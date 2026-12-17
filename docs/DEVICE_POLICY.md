@@ -135,6 +135,55 @@ A/B candidates checked on the 64-token bench (reference 57.88 tok/s, bit-exact S
   `STRATA_KQ_SPLIT=1`, `STRATA_GU_NT512=1`, `STRATA_HIP_SWIGLU_FUSED=1`, `STRATA_GU_SWIGLU=1`
   and the `--native-*` switches showed no reproducible gain on the helper or hot path.
 
+## Long-context re-measurement (16383-token prompt, 1000 generated; 2026-12-18)
+
+The earlier 64-token A/B above was too short for an acceptance-heavy decode: the long prompt
+settles into a repetitive continuation where DFlash2 accepts 97.3% of drafts (6.28 tokens per
+round) and 140 of 160 verify windows are width 7. That saturates the dense T>=4 path, which the
+64-token run barely exercised. Re-measured with a fresh engine process per row (same args as
+`strata-cuda-hip-qwen4.json`, `--device-policy cuda-hip`, `/tmp/split-prompts/pp_16384.txt`,
+`--max-new 1000`, `STRATA_PREFILL_CPU_SHARE=0`), matching the restart-per-group discipline of
+`bench/run_ab.sh`:
+
+| configuration | prefill tok/s | decode tok/s | decode vs base |
+|---|---:|---:|---:|
+| base (4 runs) | 1718-1730 | 167.37-168.60 | - |
+| `STRATA_DENSE_I8_TC_MIN_T=4` (2 runs) | 1709-1722 | 178.45-178.95 | +6.6% |
+| `MIN_T=4` + `STRATA_DENSE_I8_TC_FUSE=1` | 1719.83 | 177.65 | +6.0% |
+| `MIN_T=4` + `STRATA_VERIFY_QDEDUP=1` | 1721.42 | 178.27 | +6.3% |
+| `STRATA_VERIFY_QDEDUP=1` alone | 1717.99 | 167.51 | 0% |
+| `STRATA_VHEAD_BITPLANE=1` alone | 1713.89 | 173.82 | +3.7% |
+| `MIN_T=4` + `STRATA_VHEAD_BITPLANE=1` (2 runs) | 1707-1716 | 180.75-180.84 | +7.8% |
+| `MIN_T=4` + `QDEDUP` + `BITPLANE` (2 runs) | 1706-1712 | 180.65-180.83 | +7.8% |
+| + `STRATA_DENSE_I8_TC_FUSE=1` | 1706.97 | 179.82 | +7.3% |
+| `STRATA_FUSE_WAIT=1` | 1725.45 | 159.01 | -5.2% |
+| `STRATA_FUSE_WAIT=2` | 1727.13 | 167.34 | 0% |
+| `STRATA_QFUSE=1` | 1717.74 | 166.29 | -0.8% |
+| `STRATA_QFUSE_HC=1` | 1716.58 | 166.36 | -0.8% |
+| `STRATA_DENSE_I8_TC_Q8_ONLY=1` | 1718.89 | 167.11 | 0% |
+| `STRATA_HEAD_WIDE2=1`, `SH_FORK_LATE=0`, `CPASYNC=0`, `EXP_MODE=8`, `KQ_SPLIT=1`, `SWIGLU_FUSED=1`, `GU_SWIGLU=1` | 1715-1722 | 165.34-167.29 | noise |
+| `STRATA_GU_NT512=1` | 1720.77 | 165.34 | -1.4% |
+| `--native-router`, `--native-moe-combine`, `--native-gdn`, `--native-ple-key` | 1717-1724 | 166.99-167.13 | noise |
+
+Conclusions:
+
+- `STRATA_DENSE_I8_TC_MIN_T=4` is the real win at long decode (+6.6%): it selects the dense int8
+  tensor-core path for the width-4..8 verify windows that dominate real acceptance. The 64-token
+  test mostly hit widths 1..3, which hid the gain. TC output is not bitwise identical at logit
+  level (unit test rel_rms ~1.2e-7), but the full 1000-token token sequence matched base; T=2/3
+  still diverges (do not lower MIN_T below 4).
+- `STRATA_VHEAD_BITPLANE=1` adds +1.2% over MIN_T=4 (180.8 vs 178.7) at +277.6 MiB VRAM and
+  149 fewer hot-cache slots (3394 -> 3245; prefill streams 17334 vs 17036 experts, ~3058 vs 3353
+  resident, ~0.5-0.8% slower prefill). Combined `MIN_T=4 + BITPLANE` is +7.8% decode.
+- `STRATA_VERIFY_QDEDUP=1` is neutral once MIN_T=4 is on (180.7 vs 180.8); `FUSE=1` slightly
+  lowers it (179.8). `FUSE_WAIT=1` is a clear regression, `FUSE_WAIT=2` neutral. All other
+  switches are within the baseline/long-run noise (~±0.5-1%), and prefill is unchanged
+  (1710-1730 tok/s across every configuration).
+- The measured loss on prefill from bitplane is the hot-cache slot reduction, not the head kernel;
+  if bitplane is adopted, keeping the hot cache at 3394 slots would need the ~278 MiB from
+  elsewhere. For cuda-hip the recommended opt-in set is `MIN_T=4` alone (low risk, bit-stable
+  output on the 1000-token probe) or `MIN_T=4 + BITPLANE` for +1.2% more decode at the VRAM cost.
+
 ## Limits
 
 - The helper is POSIX-only (Linux). Windows builds keep the existing roles.
