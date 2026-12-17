@@ -15,7 +15,7 @@ import json
 import os
 import sys
 
-LOG_PATH = "/home/bing/strata/logs/engine.log"
+LOG_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "engine.log")
 
 
 def main():

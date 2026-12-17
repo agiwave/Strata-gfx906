@@ -2,7 +2,7 @@
 # 服务控制小工具：stop | start <tuning-name|-> | wait | status | restart <tuning>
 # 独立脚本文件，避免 pkill -f 匹配到调用方命令行自身。
 set -uo pipefail
-ROOT=/home/bing/strata
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT="${STRATA_PORT:-8080}"
 HOST=127.0.0.1
 

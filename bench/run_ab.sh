@@ -10,7 +10,7 @@
 #   SIZES=1024,4096 TRIALS=5 bench/run_ab.sh   # 自定义 prompt 长度与重复次数
 set -uo pipefail
 
-ROOT=/home/bing/strata
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PY="$ROOT/.venv-strata/bin/python"
 HOST=127.0.0.1
 PORT="${STRATA_PORT:-8080}"

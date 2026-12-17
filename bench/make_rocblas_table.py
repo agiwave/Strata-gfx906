@@ -9,7 +9,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument('logs', nargs='+')
 ap.add_argument('--arch', default='gfx906')
 ap.add_argument('--version', default='5.10.0.ffa945c6e')
-ap.add_argument('--outdir', default='/home/bing/strata/tuning/rocblas')
+ap.add_argument('--outdir', default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tuning', 'rocblas'))
 a = ap.parse_args()
 rows = {}
 for p in a.logs:
