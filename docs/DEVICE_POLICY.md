@@ -61,6 +61,31 @@ at its idle clock (930 MHz sclk / 350 MHz mclk) until the workload runs long eno
 helper now serves PLE for the prompt path too, which removes the 404 ms PLE read from prefill and
 moves it onto the helper (0.1 ms).
 
+## Async helper pipeline (2026-12-17)
+
+The helper command is split into `peer::submit_experts()` (host q8 quantization, staging,
+and publishing `cmd_seq` only) and `peer::wait_experts()` (waiting for `done_seq` and
+copying the owned rows). `RemoteExperts::begin()` submits; `RemoteExperts::finish()` waits
+and copies before the verify window raises the host-rows flag, so the helper's round trip
+overlaps the hot device's resident experts and the host's activation/job work.
+`STRATA_HIP_ASYNC=0` restores the old synchronous behavior. The helper's per-call metadata
+building uses fixed arrays instead of heap vectors.
+
+Measured on the same A3000 + MI50 setup (4095-token prompt + 64 decode tokens, DFlash2):
+
+| metric | before | after |
+| --- | --- | --- |
+| decode tok/s (64-token bench) | 56.58 | 57.30 |
+| verify pool dispatch `plan` / `run` (ms/round) | 5.610 / 0.077 | 0.092 / 5.278 |
+| verify window `pool` (ms/round) | 6.253 | 5.913 |
+| serve 4964-token prompt, 128 generated | 73.3 tok/s (earlier run) | 86.0 tok/s |
+| GPU stages GDN `waitCPU` / QSA `waitCPU` (ms/window) | 4.52 / 0.72 | 2.27 / 0.65 |
+| GPU stages total (ms/window) | 27.95 | 25.33 |
+
+Output tokens were bit-identical between `STRATA_HIP_ASYNC=0` and the async path.
+The remaining helper cost is dominated by the MI50's grouped expert kernel (~89 us of a
+~136 us round trip), which is largely HBM bandwidth bound on the cold expert weights.
+
 ## Limits
 
 - The helper is POSIX-only (Linux). Windows builds keep the existing roles.

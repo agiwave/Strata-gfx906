@@ -125,6 +125,7 @@ void RemoteExperts::close() {
         peer_resident_ = 0;
         peer_gib_ = 0;
         peer_n_ = 0;
+        peer_pending_ = false;
         return;
     }
     if (device_ < 0) return;
@@ -370,6 +371,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     if (peer_helper_) {
         std::fill(owned_.begin(), owned_.begin() + n, 0);
         peer_n_ = n;
+        peer_pending_ = false;
         if (!layers_present_[(size_t) layer]) return true;
         std::vector<uint8_t> allowed((size_t) n, 0);
         int64_t count = 0;
@@ -384,9 +386,11 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         }
         if (count == 0) return true;
         std::fill(peer_owned_.begin(), peer_owned_.begin() + n, 0);
-        if (!peer::run_experts((int) layer, (int) n_tok, (int) k, (int) H, x, ids, allowed.data(),
-                               peer_owned_.data(), peer_out_.data(), err)) return false;
-        for (int64_t i = 0; i < n; ++i) owned_[(size_t) i] = peer_owned_[(size_t) i] ? 1 : 0;
+        // Submit only: the helper computes the cold rows while the hot device and the CPU pool
+        // work on their share; finish() waits for the result and copies the owned rows into `out`.
+        if (!peer::submit_experts((int) layer, (int) n_tok, (int) k, (int) H, x, ids, allowed.data(),
+                                  peer_owned_.data(), peer_out_.data(), err)) return false;
+        peer_pending_ = true;
         computed_ += count;
         ++launched_layers_;
         returned_bytes_ += (uint64_t) count * (uint64_t) H * sizeof(float);
@@ -480,6 +484,17 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
 bool RemoteExperts::finish(float* out, std::string& err) {
     if (peer_helper_) {
         const int64_t n = peer_n_;
+        if (peer_pending_) {
+            if (!peer::wait_experts(err)) return false;
+            peer_pending_ = false;
+            for (int64_t i = 0; i < n; ++i) {
+                if (i < (int64_t) peer_owned_.size() && i < (int64_t) owned_.size() &&
+                    peer_owned_[(size_t) i] != owned_[(size_t) i]) {
+                    err = "HIP peer helper: owned rows differ from the submitted plan";
+                    return false;
+                }
+            }
+        }
         for (int64_t i = 0; i < n; ++i)
             if (i < (int64_t) peer_owned_.size() && peer_owned_[(size_t) i])
                 std::memcpy(out + (size_t) i * H, peer_out_.data() + (size_t) i * H, (size_t) H * sizeof(float));

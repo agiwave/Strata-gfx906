@@ -13,6 +13,14 @@ bool run_experts(int, int, int, int, const float*, const int32_t*, const uint8_t
     err = "HIP peer helper is not active";
     return false;
 }
+bool submit_experts(int, int, int, int, const float*, const int32_t*, const uint8_t*, uint8_t*, float*, std::string& err) {
+    err = "HIP peer helper is not active";
+    return false;
+}
+bool wait_experts(std::string& err) {
+    err = "HIP peer helper is not active";
+    return false;
+}
 bool ple_gather(const uint32_t*, size_t, float*, uint64_t, std::string& err) {
     err = "HIP peer helper is not active";
     return false;
@@ -60,6 +68,16 @@ pid_t g_child = -1;
 std::string g_name;
 uint32_t g_seq = 0;
 bool g_active = false;
+struct PendingExperts {
+    bool active = false;
+    uint32_t seq = 0;
+    int n = 0;
+    int n_embd = 0;
+    uint8_t* owned = nullptr;
+    float* out_rows = nullptr;
+    std::chrono::steady_clock::time_point t0;
+};
+PendingExperts g_pending;
 uint64_t g_prof_calls = 0, g_prof_us = 0, g_prof_pre = 0, g_prof_host = 0, g_prof_h2d = 0, g_prof_submit = 0, g_prof_gpu = 0, g_prof_kernel = 0, g_prof_d2h = 0, g_prof_ple_calls = 0, g_prof_ple_us = 0;
 
 // Host-side block_q8_1 quantization (36 bytes per 32 values: fp16 d, fp16 sum, int8 qs[32]),
@@ -195,8 +213,7 @@ void set_err(std::string& err, const char* fallback) {
     else err = fallback;
 }
 
-void wait_done_locked() {
-    const uint32_t want = g_seq;
+void wait_done_seq_locked(uint32_t want) {
     auto t0 = std::chrono::steady_clock::now();
     int spin = 0;
     while (g_shm->done_seq.load(std::memory_order_acquire) < want) {
@@ -215,6 +232,50 @@ void wait_done_locked() {
             break;
         }
     }
+}
+
+void wait_done_locked() {
+    wait_done_seq_locked(g_seq);
+}
+
+bool async_experts_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_HIP_ASYNC");
+        return !(v != nullptr && v[0] == '0');
+    }();
+    return on;
+}
+
+// Waits for the pending expert request, checks its status and copies the helper's owned rows
+// into the caller's buffers.  g_pending was filled by submit_experts().
+bool collect_pending_locked(std::string& err) {
+    if (!g_pending.active) return true;
+    wait_done_seq_locked(g_pending.seq);
+    g_prof_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - g_pending.t0).count();
+    g_prof_host += g_shm->last_us_host;
+    g_prof_h2d += g_shm->last_us_h2d;
+    g_prof_submit += g_shm->last_us_submit;
+    g_prof_gpu += g_shm->last_us_gpu;
+    g_prof_kernel += g_shm->last_us_kernel;
+    g_prof_d2h += g_shm->last_us_d2h;
+    if (g_shm->status.load(std::memory_order_acquire) != 0) {
+        set_err(err, "HIP peer helper: expert request failed");
+        g_pending.active = false;
+        return false;
+    }
+    std::memcpy(g_pending.owned, g_shm->owned, (size_t) g_pending.n);
+    const size_t row_bytes = (size_t) g_pending.n_embd * sizeof(float);
+    // The helper downloads only its owned rows, packed in ascending entry order into shm->out.
+    int slot = 0;
+    for (int i = 0; i < g_pending.n; ++i)
+        if (g_pending.owned[i])
+            std::memcpy(g_pending.out_rows + (size_t) i * g_pending.n_embd,
+                        g_shm->out + (size_t) slot++ * g_pending.n_embd, row_bytes);
+    g_pending.active = false;
+    g_pending.owned = nullptr;
+    g_pending.out_rows = nullptr;
+    return true;
 }
 
 bool hook_gather(const uint32_t* rows, size_t n_tokens, float* out, uint64_t /*table_rows*/, int format, void*) {
@@ -341,6 +402,9 @@ bool open(int layers, int experts, int n_embd, int n_ff, int k,
 
 void close() {
     std::lock_guard<std::recursive_mutex> lk(g_mu);
+    g_pending.active = false;
+    g_pending.owned = nullptr;
+    g_pending.out_rows = nullptr;
     strata::kernels::ple_set_remote_hooks(nullptr, nullptr, nullptr);
     if (g_shm != nullptr && g_active && g_child > 0) {
         g_shm->stop.store(1, std::memory_order_release);
@@ -388,12 +452,15 @@ void close() {
     }
 }
 
-bool run_experts(int layer, int n_tok, int k, int n_embd, const float* x, const int32_t* ids,
-                 const uint8_t* allowed, uint8_t* owned, float* out_rows, std::string& err) {
+bool submit_experts(int layer, int n_tok, int k, int n_embd, const float* x, const int32_t* ids,
+                    const uint8_t* allowed, uint8_t* owned, float* out_rows, std::string& err) {
     std::lock_guard<std::recursive_mutex> lk(g_mu);
     if (!g_active || g_shm == nullptr) {
         err = "HIP peer helper is not active";
         return false;
+    }
+    if (g_pending.active) {   // keep shm->out of the earlier request intact before staging a new one
+        if (!collect_pending_locked(err)) return false;
     }
     const int n = n_tok * k;
     if (layer < 0 || layer >= g_shm->layers || n_tok <= 0 || n_tok > kMaxTok || n <= 0 || n > kMaxEntries ||
@@ -427,29 +494,33 @@ bool run_experts(int layer, int n_tok, int k, int n_embd, const float* x, const 
     g_shm->error[0] = '\0';
     g_shm->status.store(0, std::memory_order_relaxed);
     g_seq += 1;
-    const auto prof_t0 = std::chrono::steady_clock::now();
+    g_pending.active = true;
+    g_pending.seq = g_seq;
+    g_pending.n = n;
+    g_pending.n_embd = n_embd;
+    g_pending.owned = owned;
+    g_pending.out_rows = out_rows;
+    g_pending.t0 = std::chrono::steady_clock::now();
     g_shm->cmd.store(kCmdExperts, std::memory_order_relaxed);
     g_shm->cmd_seq.store(g_seq, std::memory_order_release);
-    wait_done_locked();
     g_prof_calls++;
-    g_prof_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - prof_t0).count();
-    g_prof_host += g_shm->last_us_host;
-    g_prof_h2d += g_shm->last_us_h2d;
-    g_prof_submit += g_shm->last_us_submit;
-    g_prof_gpu += g_shm->last_us_gpu;
-    g_prof_kernel += g_shm->last_us_kernel;
-    g_prof_d2h += g_shm->last_us_d2h;
-    if (g_shm->status.load(std::memory_order_acquire) != 0) {
-        set_err(err, "HIP peer helper: expert request failed");
+    if (!async_experts_on()) return collect_pending_locked(err);
+    return true;
+}
+
+bool wait_experts(std::string& err) {
+    std::lock_guard<std::recursive_mutex> lk(g_mu);
+    if (!g_active || g_shm == nullptr) {
+        err = "HIP peer helper is not active";
         return false;
     }
-    std::memcpy(owned, g_shm->owned, (size_t) n);
-    const size_t row_bytes = (size_t) n_embd * sizeof(float);
-    // The helper downloads only its owned rows, packed in ascending entry order into shm->out.
-    int slot = 0;
-    for (int i = 0; i < n; ++i)
-        if (owned[i]) std::memcpy(out_rows + (size_t) i * n_embd, g_shm->out + (size_t) slot++ * n_embd, row_bytes);
-    return true;
+    return collect_pending_locked(err);
+}
+
+bool run_experts(int layer, int n_tok, int k, int n_embd, const float* x, const int32_t* ids,
+                 const uint8_t* allowed, uint8_t* owned, float* out_rows, std::string& err) {
+    if (!submit_experts(layer, n_tok, k, n_embd, x, ids, allowed, owned, out_rows, err)) return false;
+    return wait_experts(err);
 }
 
 bool ple_gather(const uint32_t* rows, size_t n_tokens, float* out, uint64_t /*table_rows*/, std::string& err) {

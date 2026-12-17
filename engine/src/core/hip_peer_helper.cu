@@ -382,51 +382,60 @@ int main() {
             } else {
                 const auto& fm = lay.fmt[(size_t) layer];
                 HelperMeta meta{};
-                std::vector<int32_t> group_ids;
-                std::vector<std::vector<int32_t>> group_entries;
-                std::vector<int32_t> own(n, 0);
-                for (int i = 0; i < n; ++i) {
-                    if (!shm->allowed[i]) continue;
-                    const int32_t e = shm->ids[i];
-                    if (e < 0 || e >= shm->experts) continue;
-                    const size_t idx = (size_t) layer * (size_t) shm->experts + (size_t) e;
-                    if (pair_off[idx] == ~0ull) continue;
-                    own[i] = 1;
-                }
-                // Only the rows this helper owns cross PCIe back to the hot device.  Give every owned
-                // entry a compact output slot (ascending original entry order) so the download is
-                // owned_count rows instead of all n entries (the hot cache usually takes most of them).
-                std::vector<int32_t> slot(n, -1);
+                // Fixed arrays instead of per-call heap vectors: the helper handles this command
+                // on every layer-window, and the many small allocations cost a large part of the
+                // host-side submit time (~20 us of a ~135 us round trip).
+                int32_t own[CAP];
+                int32_t slot[CAP];
+                int32_t group_ids[CAP];
+                int32_t group_head[CAP];
+                int32_t group_tail[CAP];
+                int32_t next[CAP];
+                int ng = 0;
                 int own_n = 0;
-                for (int i = 0; i < n; ++i)
-                    if (own[i]) slot[(size_t) i] = own_n++;
+                for (int i = 0; i < n; ++i) {
+                    int32_t o = 0;
+                    if (shm->allowed[i]) {
+                        const int32_t e = shm->ids[i];
+                        if (e >= 0 && e < shm->experts) {
+                            const size_t idx = (size_t) layer * (size_t) shm->experts + (size_t) e;
+                            if (pair_off[idx] != ~0ull) o = 1;
+                        }
+                    }
+                    own[i] = o;
+                    slot[i] = o ? own_n++ : -1;
+                    next[i] = -1;
+                }
                 for (int i = 0; i < n; ++i) {
                     if (!own[i]) continue;
                     const int32_t e = shm->ids[i];
                     int g = -1;
-                    for (size_t j = 0; j < group_ids.size(); ++j)
-                        if (group_ids[j] == e) { g = (int) j; break; }
+                    for (int j = 0; j < ng; ++j)
+                        if (group_ids[j] == e) { g = j; break; }
                     if (g < 0) {
-                        g = (int) group_ids.size();
-                        group_ids.push_back(e);
-                        group_entries.emplace_back();
+                        g = ng++;
+                        group_ids[g] = e;
+                        group_head[g] = i;
+                        group_tail[g] = i;
+                    } else {
+                        next[group_tail[g]] = i;
+                        group_tail[g] = i;
                     }
-                    group_entries[(size_t) g].push_back(i);
                 }
                 int entries = 0;
-                for (size_t g = 0; g < group_ids.size(); ++g) {
+                for (int g = 0; g < ng; ++g) {
                     const int32_t e = group_ids[g];
                     const size_t idx = (size_t) layer * (size_t) shm->experts + (size_t) e;
                     meta.ptr[g] = (unsigned long long) (d_experts + pair_off[idx]);
                     meta.start[g] = entries;
-                    for (int32_t i : group_entries[g]) {
-                        meta.dst[entries] = slot[(size_t) i];
+                    for (int32_t i = group_head[g]; i >= 0; i = next[i]) {
+                        meta.dst[entries] = slot[i];
                         meta.tok[entries] = i / k;
                         ++entries;
                     }
                 }
-                meta.start[group_ids.size()] = entries;
-                meta.count = (int32_t) group_ids.size();
+                meta.start[ng] = entries;
+                meta.count = ng;
                 auto us_since = [](std::chrono::steady_clock::time_point t) {
                     return (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t).count();
                 };

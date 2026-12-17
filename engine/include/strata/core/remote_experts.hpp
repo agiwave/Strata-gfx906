@@ -70,6 +70,7 @@ private:
     int64_t peer_resident_ = 0;
     double peer_gib_ = 0;
     int64_t peer_n_ = 0;         ///< entries in the last peer request
+    bool peer_pending_ = false;  ///< a helper request is in flight until finish() waits for it
     std::vector<uint8_t> peer_holds_;
     std::vector<uint8_t> peer_owned_;
     std::vector<float> peer_out_;
