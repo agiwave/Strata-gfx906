@@ -80,6 +80,8 @@ build-vision-cuda12.bat
 .vscode/
 .idea/
 .cursor/
+.workbuddy/
+tmp/
 
 /terminal/.ccache/
 /.ccache/

@@ -1,0 +1,34 @@
+{
+  "_comment": "当前全部有效项叠加（2026-12-17 第七轮定版：--kv-resident 0，256K KV 全驻 VRAM）：attn906 + --prefill auto + ring256 + gdnfast(PP=1) + RDNA2_SGEMM=all + HIP_PROMPT_F16 + SIDE_MIXER=2 + Q8_PACKED + Q8P_SMEM + Q8P_R=1 + GDN_COMMIT_HI + GR_SPLIT + GR_FUSE + GR_W9 + gfx906 rocBLAS solution 表 + 批处理 checkpoint 池（CKPT_POOL/READY=2/SLOT_CKPT_MOVE）+ --batch 2 + --kv-resident 0（每 slot 全量 256K KV 2.58 GiB 驻 VRAM，不再读 RAM；专家缓存自动缩至 9041 slots/16.57 GiB）。实测 bench/results/kvx-*：单请求 decode 101-106（流式版 92），4路 fresh 86-90、cache 102 rows/s 持平，reused 94-95%，质量不变（仅放置位置变化）；引擎 RSS 36.6→34.6 GiB。VRAM 余量 ~0.6 GiB（紧张但 190K 会话重读已验证可跑）。",
+  "env": {
+    "STRATA_CKPT_POOL": "1",
+    "STRATA_CKPT_POOL_READY": "2",
+    "STRATA_SLOT_CKPT_MOVE": "1",
+    "STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1",
+    "STRATA_GFX906_ATTN_REDUCE12": "1",
+    "STRATA_PREFILL_RING": "256",
+    "STRATA_GDN_HEAD": "1",
+    "STRATA_GDN_PP": "1",
+    "STRATA_GDN_NOY": "1",
+    "STRATA_GDN_CONVL2": "1",
+    "STRATA_RDNA2_SGEMM": "all",
+    "STRATA_HIP_PROMPT_F16": "1",
+    "STRATA_SIDE_MIXER": "2",
+    "STRATA_Q8_PACKED": "1",
+    "STRATA_GR_SPLIT": "1",
+    "STRATA_ROCBLAS_TUNING": "/home/bing/Strata-gfx906/tuning/rocblas",
+    "STRATA_GR_FUSE": "1",
+    "STRATA_GR_W9": "1",
+    "STRATA_Q8P_SMEM": "1",
+    "STRATA_Q8P_R": "1",
+    "STRATA_GDN_COMMIT_HI": "1"
+  },
+  "user_args": [
+    "--prefill",
+    "auto",
+    "--batch",
+    "2",
+    "--kv-resident",
+    "0"
+  ]
+}
