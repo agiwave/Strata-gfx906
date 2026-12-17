@@ -78,9 +78,15 @@
 #define cudaDevAttrGlobalMemoryBusWidth hipDeviceAttributeMemoryBusWidth
 #define cudaMemset2DAsync hipMemset2DAsync
 #define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
-#define cudaDevP2PAttrNativeAtomicSupported hipDeviceAttributeCudaCompatibleBegin
+// The P2P attribute enum, NOT hipDeviceAttributeCudaCompatibleBegin (that is the ECC query, a different enum):
+// hipDevP2PAttrNativeAtomicSupported asks the same question cudaDevP2PAttrNativeAtomicSupported does.
+#define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
 #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+// mgpu/probe.cpp's display-watchdog check (cudaDevAttrKernelExecTimeout) reads this attribute; ROCm has the same
+// query under hipDeviceAttributeKernelExecTimeout.  Added for the multi-backend build (the topology probe compiles
+// into a HIP build; without this the probe.cpp TU fails to compile, docs/MULTI_HW_PLAN.md).
+#define cudaDevAttrKernelExecTimeout hipDeviceAttributeKernelExecTimeout
 
 // ---- runtime: functions ----------------------------------------------------------------------------------
 #define cudaGetErrorString hipGetErrorString
@@ -134,7 +140,23 @@ template <typename T> inline hipError_t strata_host_alloc(T** p, size_t bytes, u
 #define cudaFreeHost hipHostFree
 #define cudaHostRegister hipHostRegister
 #define cudaHostUnregister hipHostUnregister
-#define cudaHostGetDevicePointer hipHostGetDevicePointer
+// A template, not the object-like macro hipHostGetDevicePointer: CUDA's runtime header has a T** overload
+// (cudaHostGetDevicePointer(&dev, host, 0) with T* dev compiles there), HIP's plain void** form would reject the
+// same call (src/kernels/qsa_append_groups_parity.cpp's Mapped host-KV helper).  The host pointer stays void* (the
+// tree mixes (void**)&slot with typed pointers at the two sites of one call), only the OUT pointer is templated -
+// same shape as strata_host_alloc above.
+template <typename T>
+inline hipError_t cudaHostGetDevicePointer(T** pDevice, void* pHost, unsigned int flags) {
+    return hipHostGetDevicePointer(reinterpret_cast<void**>(pDevice), pHost, flags);
+}
+// cudaMallocManaged: same T** overload story (the parity test's managed<T> helper).  gfx906 has no managed memory
+// (the call fails at run time), but the TU has to compile for the multi-backend build.
+#define cudaMemAttachGlobal hipMemAttachGlobal
+#define cudaMemAttachHost hipMemAttachHost
+template <typename T>
+inline hipError_t cudaMallocManaged(T** devPtr, size_t size, unsigned int flags = cudaMemAttachGlobal) {
+    return hipMallocManaged(reinterpret_cast<void**>(devPtr), size, flags);
+}
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
 #define cudaStreamCreateWithPriority hipStreamCreateWithPriority
@@ -175,6 +197,37 @@ inline hipError_t cudaFuncSetAttribute(Kernel kernel, hipFuncAttribute attribute
 }
 #define cudaMemcpyToSymbol(sym, src, ...) hipMemcpyToSymbol(HIP_SYMBOL(sym), src, __VA_ARGS__)
 #define cudaMemcpyFromSymbol(dst, sym, ...) hipMemcpyFromSymbol(dst, HIP_SYMBOL(sym), __VA_ARGS__)
+
+// ---- kernel function attributes, occupancy, capture mode, pointer attributes -------------------------------
+// Added for the multi-backend build (docs/MULTI_HW_PLAN.md): the engine asks these at runtime to pick a kernel
+// variant per card; ROCm has all of them, the shim just never mapped them.  The call sites in the tree are
+// fenced by #if !defined(__HIPCC__) or by a compute-capability check that reads false on AMD, so these are
+// here for a dual-runtime build (CUDA + HIP in one process), not to change any single-backend build.
+
+// cudaFuncAttributes: the fields the tree reads are binaryVersion / ptxVersion / numRegs / localSizeBytes /
+// sharedSizeBytes - hipFuncAttributes has every one of them under the same names.
+#define cudaFuncAttributes hipFuncAttributes
+// A template, not an object-like macro (same reason as cudaFuncSetAttribute above): the call sites pass kernels as
+// cudaFuncGetAttributes(&fa, native_kernel<T, GU, WW, NT, F16>) and a macro would rename this template's own
+// identifier into a conflicting hipFuncGetAttributes overload.  The macro-free form lets the call's kernel argument
+// bind to Kernel and forwards it as the const void* ROCm wants.
+template <typename Kernel>
+inline hipError_t cudaFuncGetAttributes(cudaFuncAttributes* attr, Kernel kernel) {
+    return hipFuncGetAttributes(attr, reinterpret_cast<const void*>(kernel));
+}
+// The occupancy query: ROCm's template overload takes the kernel by value, CUDA's takes a function pointer.
+#define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
+// Thread-local stream capture mode (the graph-capture paths swap it around their launches).
+#define cudaThreadExchangeStreamCaptureMode hipThreadExchangeStreamCaptureMode
+// Pointer attributes: where a pointer lives (device / host / managed).  The tree's on-device checks and the
+// expert-blob staging check read .type against cudaMemoryType*.
+#define cudaPointerAttributes hipPointerAttribute_t
+#define cudaPointerGetAttributes hipPointerGetAttributes
+#define cudaMemoryType hipMemoryType
+#define cudaMemoryTypeUnregistered hipMemoryTypeUnregistered
+#define cudaMemoryTypeHost hipMemoryTypeHost
+#define cudaMemoryTypeDevice hipMemoryTypeDevice
+#define cudaMemoryTypeManaged hipMemoryTypeManaged
 
 // CUDA 12 has a 3-argument cudaGraphInstantiate(exec, graph, flags) and the older 5-argument one; HIP spells
 // the first hipGraphInstantiateWithFlags.  Both are used in the tree.

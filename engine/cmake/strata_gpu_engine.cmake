@@ -1027,11 +1027,26 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME native_grouped_parity COMMAND native_grouped_parity)
   # native_expert_grouped (gate/up, SwiGLU, q8_1 of H, down) against ggml's own dequantization, for the IQ2_XXS / IQ2_XS / IQ2_S
   # downs next to the down types that were already supported (GPU, synthetic, no model)
-  add_executable(native_expert_down_ref_test tests/cuda/native_expert_down_ref_test.cpp)
-  target_include_directories(native_expert_down_ref_test PRIVATE ${_strata_gpu_include_directories})
-  target_link_libraries(native_expert_down_ref_test PRIVATE strata_kernels ggml-base ${_strata_gpu_runtime_target})
-  add_test(NAME native_expert_down_ref_test COMMAND native_expert_down_ref_test)
-  set_tests_properties(native_expert_down_ref_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # The ggml-base library exists only when the ggml subproject was configured - exactly when CMakeLists.txt builds it:
+  # STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT (strata_ggml_configure_root call at CMakeLists.txt:844).  Outside
+  # that the link died on "unable to find library -lggml-base" (pre-existing: the target was registered unconditionally).
+  if(STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT)
+    add_executable(native_expert_down_ref_test tests/cuda/native_expert_down_ref_test.cpp)
+    # the test #includes "ggml.h" (its reference dequantization).  ggml.h lives in the vendored ggml tree's include/
+    # (third_party/strata-ggml/ggml/include); third_party/ggml only holds ggml-common.h, so that is NOT the path.
+    # _strata_ggml_root is NOT used here: strata_ggml_resolve() sets it at CMakeLists.txt:833, AFTER this macro runs
+    # (strata_gpu_engine() at :823), so it is empty at expansion time.  Compute the path locally instead, with the same
+    # STRATA_ORACLE_GGML_DIR override the resolve macro honours.
+    if(STRATA_ORACLE_GGML_DIR)
+      set(_strata_down_ref_ggml_include "${STRATA_ORACLE_GGML_DIR}/ggml/include")
+    else()
+      set(_strata_down_ref_ggml_include "${CMAKE_CURRENT_SOURCE_DIR}/third_party/strata-ggml/ggml/include")
+    endif()
+    target_include_directories(native_expert_down_ref_test PRIVATE ${_strata_gpu_include_directories} "${_strata_down_ref_ggml_include}")
+    target_link_libraries(native_expert_down_ref_test PRIVATE strata_kernels ggml-base ${_strata_gpu_runtime_target})
+    add_test(NAME native_expert_down_ref_test COMMAND native_expert_down_ref_test)
+    set_tests_properties(native_expert_down_ref_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  endif()
   # native_expert_i8 (our own int8 dot-product tile kernels, research, off by default) against native_expert_grouped (GPU, synthetic, no model)
   add_executable(native_i8_parity src/kernels/native_i8_parity.cpp)
   target_include_directories(native_i8_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1199,6 +1214,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_test(NAME route_prior_parity COMMAND route_prior_parity)
   set_tests_properties(route_prior_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # the gated combine (STRATA_LFUSE) rounds the shared expert row's product on its own, bitwise the scale-rows-then-add path (#5100; GPU, synthetic, no model)
+  if(STRATA_HIP_GFX906)
+    # the gfx906 HIP toolchain flips src/*.cu + bench/micro/*.cu to HIP via the strata_hip_gfx906_sources glob; a
+    # tests/cuda/*.cu source is NOT in that glob and would stay CUDA language (no nvcc here), leaving the target
+    # with zero objects and a link that fails on "undefined symbol: main".
+    set_source_files_properties(tests/cuda/native_moe_gated_test.cu PROPERTIES LANGUAGE HIP)
+  endif()
   add_executable(native_moe_gated_test tests/cuda/native_moe_gated_test.cu)
   target_include_directories(native_moe_gated_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(native_moe_gated_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
