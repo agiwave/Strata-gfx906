@@ -35,7 +35,9 @@ import threading
 import time
 
 MIN_TOKENS = 2048                    # the decode engine's own tail below this is read in place
-KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args"}
+KNOWN_KEYS = {"prefill_gpu", "decode_gpu", "min_prompt_tokens", "dir", "shared_arena", "prefill_args", "decode_args",
+              "prefill_exe", "decode_exe", "prefill_backend", "decode_backend", "prefill_env", "decode_env"}
+BACKENDS = {"cuda", "hip", "sycl"}
 FORBIDDEN_ARGS = {                   # engine arguments that cannot be used in a split-serve engine, and why
     "--layer-split": "an engine of the split runs on one card",
     "--split-device": "an engine of the split runs on one card",
@@ -69,9 +71,12 @@ def split_spec(cfg: dict) -> dict | None:
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
             raise SplitConfigError(f'"split_serve" needs "{k}": the number of a card (0, 1, ...), not {v!r}')
         cards.append(v)
-    if cards[0] == cards[1]:
+    pb, db = raw.get("prefill_backend"), raw.get("decode_backend")
+    cross = bool(pb and db and pb != db)
+    if cards[0] == cards[1] and not cross:
         raise SplitConfigError(f'"split_serve": prefill_gpu and decode_gpu are both card {cards[0]}; each engine needs a '
-                               "card of its own")
+                               "card of its own (or name two different prefill_backend/decode_backend: then card 0 is "
+                               "the first card of each backend)")
     out = {"prefill_gpu": cards[0], "decode_gpu": cards[1]}
     n = raw.get("min_prompt_tokens", MIN_TOKENS)
     if isinstance(n, bool) or not isinstance(n, int) or n < 0:
@@ -90,6 +95,22 @@ def split_spec(cfg: dict) -> dict | None:
         if not isinstance(a, list) or not all(isinstance(x, (str, int, float)) and not isinstance(x, bool) for x in a):
             raise SplitConfigError(f'"split_serve": "{k}" must be a list of engine arguments')
         out[k] = [str(x) for x in a]
+    for k in ("prefill_exe", "decode_exe"):
+        v = raw.get(k)
+        if v is not None and (not isinstance(v, str) or not v.strip()):
+            raise SplitConfigError(f'"split_serve": "{k}" must be a program path, not {v!r}')
+        out[k] = v.strip() if isinstance(v, str) else None
+    for k in ("prefill_backend", "decode_backend"):
+        v = raw.get(k)
+        if v is not None and v not in BACKENDS:
+            raise SplitConfigError(f'"split_serve": "{k}" must be one of {", ".join(sorted(BACKENDS))}, not {v!r}')
+        out[k] = v
+    for k in ("prefill_env", "decode_env"):
+        v = raw.get(k, {})
+        if not isinstance(v, dict) or not all(isinstance(x, str) and isinstance(y, (str, int, float)) and not isinstance(y, bool)
+                                              for x, y in v.items()):
+            raise SplitConfigError(f'"split_serve": "{k}" must be an object of environment names to values')
+        out[k] = {x: str(y) for x, y in v.items()}
     return out
 
 
@@ -127,10 +148,24 @@ def role_cfg(cfg: dict, spec: dict, role: str) -> dict:
     c["log"] = _suffixed(cfg.get("log"), role)
     if cfg.get("expert_profile_save"):
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], role)
+    if spec.get(f"{role}_backend"):
+        c["backend"] = spec[f"{role}_backend"]
+    env = dict(cfg.get("env") or {})
+    env.update(spec.get(f"{role}_env") or {})
+    if spec.get("prefill_backend") and spec.get("decode_backend") and spec["prefill_backend"] != spec["decode_backend"]:
+        # Two makes (one CUDA, one HIP): the session file's identity drops the backend name on both engines.
+        env["STRATA_SESSION_CROSS_BACKEND"] = "1"
+    if env:
+        c["env"] = env
     extra = spec[f"{role}_args"]
     if extra:
         c["args"] = list(c["args"]) + extra
     return c
+
+
+def role_exe(spec: dict, role: str, default_exe: str) -> str:
+    """The program of one engine of the split: its own executable when the config names one, else the server's."""
+    return spec.get(f"{role}_exe") or default_exe
 
 
 def _arg_value(args: list, flag: str):

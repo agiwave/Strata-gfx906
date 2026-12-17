@@ -9653,13 +9653,18 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
     try:
         for role in ("prefill", "decode"):
             rc = sp.role_cfg(cfg, spec, role)
+            rexe = sp.role_exe(spec, role, exe)
+            if not os.path.isabs(rexe):
+                rexe = os.path.abspath(os.path.join(rc.get("cwd") or ".", rexe))
+            if rexe != exe:
+                print(f"[strata] split serving: the {role} engine is {rexe} (card {spec[f'{role}_gpu']}, backend {rc.get('backend') or cfg.get('backend')})", flush=True)
             if arena:
                 rc["args"] = list(rc["args"]) + ["--shared-expert-arena", arena]
             if role == "prefill":
                 warn_budget_over_ram(engine_args(rc, announce=False) if "args" in rc else [])
-            engines[role] = StrataEngine(exe, engine_args(rc, exe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
-                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, exe, effort_end),
-                                         retry_vram_args=nodraft_retry_args(rc, exe, effort_end), inkling=inkling_kind.is_inkling(rc))
+            engines[role] = StrataEngine(rexe, engine_args(rc, rexe) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
+                                         env=child_env(rc, offline=offline), lazy=lazy, retry_args=mtp_retry_args(rc, rexe, effort_end),
+                                         retry_vram_args=nodraft_retry_args(rc, rexe, effort_end), inkling=inkling_kind.is_inkling(rc))
     except BaseException:
         for e in engines.values():
             try:

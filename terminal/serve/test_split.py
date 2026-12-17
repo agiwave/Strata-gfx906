@@ -62,6 +62,28 @@ class Config(unittest.TestCase):
             self.assertNotIn("gpu_roles", c)
         self.assertEqual(cfg["args"], ["--x"])                       # the original is untouched
 
+    def test_cross_backend_roles(self):
+        cfg = {"backend": "hip", "gpu": [0], "env": {"A": "1"}, "args": ["--x"],
+               "split_serve": {"prefill_gpu": 0, "decode_gpu": 0,
+                               "prefill_exe": "/opt/cuda/strata", "decode_exe": "/opt/hip/strata",
+                               "prefill_backend": "cuda", "decode_backend": "hip",
+                               "prefill_env": {"B": "2"}, "decode_env": {"C": "3"}}}
+        spec = split_spec(cfg)
+        p, d = role_cfg(cfg, spec, "prefill"), role_cfg(cfg, spec, "decode")
+        self.assertEqual(p["backend"], "cuda")
+        self.assertEqual(d["backend"], "hip")
+        self.assertEqual(p["env"]["STRATA_SESSION_CROSS_BACKEND"], "1")
+        self.assertEqual(d["env"]["STRATA_SESSION_CROSS_BACKEND"], "1")
+        self.assertEqual((p["env"]["A"], p["env"]["B"]), ("1", "2"))
+        self.assertEqual((d["env"]["A"], d["env"]["C"]), ("1", "3"))
+        self.assertNotIn("B", d["env"])
+        self.assertEqual(sp.role_exe(spec, "prefill", "/x"), "/opt/cuda/strata")
+        self.assertEqual(sp.role_exe(spec, "decode", "/x"), "/opt/hip/strata")
+        self.assertEqual(sp.role_exe(split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1}}), "prefill", "/x"), "/x")
+        for bad in ({"prefill_exe": ""}, {"decode_backend": "metal"}, {"prefill_env": "X=1"}, {"decode_env": {"X": True}}):
+            with self.assertRaises(SplitConfigError, msg=bad):
+                split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, **bad}})
+
     def test_arena_choice(self):
         spec = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1}})
         off = split_spec({"split_serve": {"prefill_gpu": 0, "decode_gpu": 1, "shared_arena": False}})

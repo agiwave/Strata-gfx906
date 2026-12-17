@@ -61,12 +61,21 @@ def mem_available_gib():
     return 0.0
 
 
-def make_engine(cfg, gpus, tag, extra_args=(), arena=None, min_free_gib=8.0, state_hash=False):
+def make_engine(cfg, gpus, tag, extra_args=(), arena=None, min_free_gib=8.0, state_hash=False, role=None):
     free = mem_available_gib()
     if free < min_free_gib:
         raise SystemExit(f"only {free:.1f} GiB of RAM available (< {min_free_gib}): not starting an engine")
     c = copy.deepcopy(cfg)
     c["gpu"] = gpus
+    if role is not None:
+        # cross-make split: this role's own backend and executable (serve/split.py role_cfg / role_exe)
+        if cfg.get(f"{role}_backend"):
+            c["backend"] = cfg[f"{role}_backend"]
+        env_over = dict(cfg.get("env") or {})
+        env_over.update(cfg.get(f"{role}_env") or {})
+        if cfg.get("prefill_backend") and cfg.get("decode_backend") and cfg["prefill_backend"] != cfg["decode_backend"]:
+            env_over["STRATA_SESSION_CROSS_BACKEND"] = "1"
+        cfg = {**cfg, "env": env_over}
     c["args"] = list(c["args"]) + list(extra_args) + (["--shared-expert-arena", arena] if arena else [])
     c["log"] = os.path.join(cfg["dir"], f"engine-{tag}.log")
     open(c["log"], "w").close()
@@ -75,8 +84,9 @@ def make_engine(cfg, gpus, tag, extra_args=(), arena=None, min_free_gib=8.0, sta
         env["STRATA_STATE_HASH"] = "1"
     for k, v in (cfg.get("env") or {}).items():
         env[str(k)] = str(v)
+    exe = (cfg.get(f"{role}_exe") if role else None) or cfg["exe"]
     t0 = time.time()
-    e = srv.StrataEngine(c["exe"], srv.engine_args(c), cwd=c.get("cwd"), log=c["log"], env=env)
+    e = srv.StrataEngine(exe, srv.engine_args(c, exe), cwd=c.get("cwd"), log=c["log"], env=env)
     e.silence_s = 0
     e.tag, e.load_s = tag, time.time() - t0
     return e
@@ -141,7 +151,7 @@ def cmd_exact(a, cfg):
     res = {"prompt_tokens": len(ids), "new_tokens": a.tokens, "runs": {}}
     # 1. the reference twice: a fresh engine on the decode card each time
     for k in (1, 2):
-        e = make_engine(cfg, Dg, f"ref{k}", arena=arena, state_hash=True)
+        e = make_engine(cfg, Dg, f"ref{k}", arena=arena, state_hash=True, role="decode")
         pos = log_size(e)
         r = run_gen(e, ids, a.tokens)
         h = state_hashes(log_tail(e, pos))
@@ -150,7 +160,7 @@ def cmd_exact(a, cfg):
         print(f"ref{k}: {len(r['tokens'])} tokens, wall {r['wall_s']:.1f} s", flush=True)
         close_all(e)
     # 2. the split: prefill engine, save, fresh decode engine, restore, answer
-    pe = make_engine(cfg, P, "prefill", arena=arena, state_hash=True)
+    pe = make_engine(cfg, P, "prefill", arena=arena, state_hash=True, role="prefill")
     pos = log_size(pe)
     cancel = threading.Event()
     for _ in pe.generate(ids, 0, {}, cancel, prefill_only=True):
@@ -160,7 +170,7 @@ def cmd_exact(a, cfg):
     saved = pe.session_file("save", path)
     print(f"prefill engine: held {saved['tokens']} tokens, saved {saved['bytes'] / 2**20:.0f} MiB in {saved['ms']:.0f} ms",
           flush=True)
-    de = make_engine(cfg, Dg, "decode", arena=arena, state_hash=True)
+    de = make_engine(cfg, Dg, "decode", arena=arena, state_hash=True, role="decode")
     restored = de.session_file("restore", path)
     print(f"decode engine: restored {restored['tokens']} tokens in {restored['ms']:.0f} ms", flush=True)
     pos = log_size(de)
@@ -232,16 +242,16 @@ def cmd_bench(a, cfg):
         eng = make_engine(cfg, [min(P, Dg), max(P, Dg)], "layer")
         closers = [eng]
     elif arm == "single":
-        eng = make_engine(cfg, Dg, "single")
+        eng = make_engine(cfg, Dg, "single", role="decode")
         closers = [eng]
     elif arm == "single_shared":                 # one card, the arena in the shared file: what the split's engines read from
-        eng = make_engine(cfg, Dg, "single_shared", arena=arena)
+        eng = make_engine(cfg, Dg, "single_shared", arena=arena, role="decode")
         closers = [eng]
     elif arm == "split":
         spec = split_mod.split_spec({"split_serve": {"prefill_gpu": P, "decode_gpu": Dg,
                                                     "min_prompt_tokens": cfg.get("min_prompt_tokens", 2048)}})
-        pe = make_engine(cfg, P, "prefill", extra_args=cfg.get("prefill_args", []), arena=arena)
-        de = make_engine(cfg, Dg, "decode", extra_args=cfg.get("decode_args", []), arena=arena)
+        pe = make_engine(cfg, P, "prefill", extra_args=cfg.get("prefill_args", []), arena=arena, role="prefill")
+        de = make_engine(cfg, Dg, "decode", extra_args=cfg.get("decode_args", []), arena=arena, role="decode")
         eng = split_mod.SplitEngine(pe, de, min_tokens=spec["min_prompt_tokens"], work_dir=session_dir(cfg), say=print)
         closers = [pe, de]
     else:

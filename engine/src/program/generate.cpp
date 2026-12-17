@@ -16619,6 +16619,11 @@ int main(int argc, char** argv) {
 #else
                 c.backend = "cuda";
 #endif
+                // Split serving across two makes (docs/SPLIT_SERVE.md): a prefill engine and a decode engine of
+                // different backends (one CUDA, one HIP) must hash the same session identity.  Opt-in only; without
+                // this variable the backend still enters the fingerprint, so same-backend files stay as strict.
+                const char* cross_backend = std::getenv("STRATA_SESSION_CROSS_BACKEND");
+                if (cross_backend != nullptr && cross_backend[0] == '1') c.backend = "cross";
                 c.kv = o.kv;
                 c.max_context = o.max_context;
                 c.kv_resident = o.kv_resident;

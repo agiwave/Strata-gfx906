@@ -70,7 +70,7 @@ struct SessionRope {
 // the prompt-reading chunk are not here: they change what is computed next, not what the saved cells hold.
 struct SessionConfig {
     std::string engine_version;     // a file is bound to one engine version
-    std::string backend;            // "cuda" or "hip": no cross-backend restore
+    std::string backend;            // "cuda" or "hip"; "cross" with STRATA_SESSION_CROSS_BACKEND=1 (split serving over two makes)
     std::string kv;                 // --kv
     int64_t max_context = 0, kv_resident = 0, mtp_window = 0;
     bool kv_rot = false;            // STRATA_KV_ROT

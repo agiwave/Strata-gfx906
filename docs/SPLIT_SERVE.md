@@ -47,6 +47,9 @@ server stops at start and says which).
 | `dir` | `/dev/shm` if it has room, else the temp folder | Where the session file lives for the seconds of a hand-over. |
 | `shared_arena` | `true` | One copy of the experts in RAM for both engines (Linux, a file in `/dev/shm` when the experts fit there). `false`: each engine keeps its own copy (two copies of the experts in RAM). A file name: that file backs the arena (a file on disk works; it is written once). |
 | `prefill_args`, `decode_args` | none | Extra engine arguments for one role, for example a bigger expert cache for the decode engine. They must not change the [session settings](#what-must-match). |
+| `prefill_exe`, `decode_exe` | the config's `exe` | Engine program for one role (an opt-in cross-backend setup needs both). |
+| `prefill_backend`, `decode_backend` | the config's `backend` | Engine backend for one role (`cuda`, `hip`...). When the two differ, the session fingerprint uses `cross` instead of the backend name and the server sets `STRATA_SESSION_CROSS_BACKEND=1` in both engines. Both roles may then use the same card number (the card variables are per backend). |
+| `prefill_env`, `decode_env` | none | Extra environment variables for one role; the shared `env` is merged first. |
 
 The startup line says what was chosen, including when the arena cannot be shared:
 
@@ -176,28 +179,29 @@ That is the point of the two roles: the prefill engine can spend its VRAM on pro
 
 ## NVIDIA with AMD, and other PCs
 
-This version runs on any two cards of one make that each hold the model (the engine drives one make of card, and a session file is
-bound to its backend). It was tested on NVIDIA only. What the cases beyond it need, from reading the code and from #4000, none of it
-built or measured here:
+This version runs on any two cards of one make that each hold the model by default. **NVIDIA with AMD on one PC** (the setup in
+#4000) is now built as an opt-in cross-backend mode; it was first tested on one PC with an AMD MI50 (gfx906) and an NVIDIA RTX A3000
+(sm_86):
 
-**NVIDIA with AMD on one PC** (the setup in #4000):
-
-- *The session file must be allowed across backends.* Today the file's fingerprint contains the backend (`cuda` or `hip`) and the
-  arithmetic switches that differ per card family, so a restore is refused. A cross-backend mode has to compare only what defines the
-  bytes: model files, engine version, `--kv`, `--max-context`, `--kv-resident`, `--mtp-window`, the rope settings, `STRATA_KV_ROT`. The K/V,
-  running-state and draft-layer layouts come from one source tree, but nobody has checked that the bytes are interchangeable on both
-  backends.
-- *A byte check is no longer possible.* The two backends do not compute the same bits, so the proof is not a state fingerprint. It
-  would be a teacher-forced KL of the answer after a hand-over against the same backend's own continuation, with the noise floor of the
-  decode engine against itself, plus needle and task checks, as for any change of arithmetic.
-- *Two engine builds.* One CUDA and one HIP executable of the same version, so the config needs an executable and a card per role
-  (`prefill_exe`, `decode_exe`), the card variable per backend (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`), and a start check that both
-  report the same version.
-- *The shared expert arena works across makes* (#4000 does it with `--shared-expert-arena` in `/dev/shm`): it holds the pack's bytes and
-  each engine pins them with its own runtime. It needs the experts to fit `/dev/shm`, or a file on disk, as for the same-make case.
-- *Roles chosen from measurement.* Setup and `--calibrate` would read each card's prompt speed and decode speed and suggest which
-  card reads and which answers, and say when the pair is not worth splitting. Without that the owner of the PC has to know.
-- *A test machine with both makes.* We have none in 0.2.7.
+- *The session file across backends.* Set `prefill_backend: cuda`, `decode_backend: hip`, `prefill_exe`, `decode_exe`, and the role
+  environment (`prefill_env` with `LD_LIBRARY_PATH` for CUDA, `decode_env` for the gfx906 tuning variables). With two different
+  backends the fingerprint uses `cross` and both engines get `STRATA_SESSION_CROSS_BACKEND=1`. The roles can then share one card number,
+  since `CUDA_VISIBLE_DEVICES` and `HIP_VISIBLE_DEVICES` are separate. The shared expert arena is optional; do not rely on it for two
+  makes unless both runtimes can pin the same file. `--mmap-experts` works on both engines and needs no second copy of the experts in
+  RAM.
+- *What was checked.* The hand-over saved the session on the CUDA prefill engine, loaded it on the HIP decode engine and computed the
+  same state hash on the decode engine after the restore (`restore_round_trip_state_equal: true`, `terminal/tools/split_serve_check.py`). An
+  HTTP request through the split server with a 3,952-token prompt handed over in 3,112 ms, saved 171 MiB in 161 ms and restored it in 123 ms.
+  The generated 24 tokens were close in meaning but not bit-for-bit equal to a single-engine HIP run: the two backends use different
+  arithmetic (the CUDA build turns on its sm_86 switches, the HIP build uses gfx906 tuning). A byte check is not possible across
+  backends; the stronger teacher-forced KL proof is still not done.
+- *Performance on that PC.* RTX A3000 prefill was not faster than the tuned MI50: 1,268 tok/s against 1,330 tok/s at a 3.9K prompt,
+  and 1,203 tok/s against 1,417 tok/s at 8.4K. Split added about 0.3 s for save and restore, so it was 14% slower at 3.9K
+  (3.36 s against 2.95 s) and 23% slower at 8.4K (7.36 s against 5.96 s). Split serving still helps only when the prefill card is
+  clearly faster at prompts than the decode card.
+- *One machine caveat.* The two engines each load the model's experts unless the arena is shared or `--mmap-experts` is used; on a
+  45 GiB RAM PC the two default RAM arenas did not fit together.
+- *Still not built.* Roles chosen from measurement (`--calibrate`), and a test on a second NVIDIA+AMD PC.
 
 **Another PC** (prefill on one machine, decode on another):
 
