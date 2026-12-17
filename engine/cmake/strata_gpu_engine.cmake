@@ -541,13 +541,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(tune_hipblaslt ../terminal/tools/hip/tune_hipblaslt.cpp)
     target_link_libraries(tune_hipblaslt PRIVATE hip::host roc::hipblas roc::hipblaslt)
   endif()
-  if(STRATA_ENABLE_HIP AND STRATA_ROCBLAS_AVAILABLE)
+  if((STRATA_ENABLE_HIP OR STRATA_HIP_GFX906) AND STRATA_ROCBLAS_AVAILABLE)
     # the prompt path's rocBLAS solution table (STRATA_ROCBLAS_TUNING; tools/hip/tune_rocblas makes one)
     target_compile_definitions(strata_prefill PRIVATE STRATA_ROCBLAS_AVAILABLE=1)
     target_link_libraries(strata_prefill PRIVATE roc::rocblas)
 
-    add_executable(tune_rocblas ../terminal/tools/hip/tune_rocblas.cpp)
-    target_link_libraries(tune_rocblas PRIVATE hip::host roc::rocblas)
+    # gfx906 builds use STRATA_HIP_GFX906 instead of STRATA_ENABLE_HIP, but still use the
+    # rocBLAS solution table; let them build the calibrator too (otherwise the table can be
+    # consumed but never regenerated on that card).
+    if(STRATA_ENABLE_HIP OR STRATA_HIP_GFX906)
+      add_executable(tune_rocblas ../terminal/tools/hip/tune_rocblas.cpp)
+      target_link_libraries(tune_rocblas PRIVATE hip::host roc::rocblas)
+    endif()
   endif()
 
   # the prompt path's K/V append under KV streaming, both ways (the kernel's own stores to the host copy against the
