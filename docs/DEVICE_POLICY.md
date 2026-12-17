@@ -86,6 +86,55 @@ Output tokens were bit-identical between `STRATA_HIP_ASYNC=0` and the async path
 The remaining helper cost is dominated by the MI50's grouped expert kernel (~89 us of a
 ~136 us round trip), which is largely HBM bandwidth bound on the cold expert weights.
 
+## PLE helper fusion and remaining time split (2026-12-18)
+
+The helper's PLE command now runs one fused IQ4_NL kernel: `gather_ple_iq4nl_dequant_kernel`
+reads each requested 90-byte table row (five 18-byte blocks, 32 nibbles per block) and writes the
+160 floats directly, replacing `gather_ple_rows_kernel` + `ple_iq4nl_dequant` + the intermediate
+raw buffer and one extra kernel launch. The final stream wait polls `hipStreamQuery` like the
+expert path (`STRATA_HIP_HELPER_SPIN=0` restores the blocking wait). The client now finishes an
+in-flight async expert request before writing the PLE command into the single shared-memory
+command slot (`peer_helper_client.cpp`), which also attributes the pending expert's profile
+fields correctly. Output tokens are bit-identical to before (64-token bench SAME reference).
+
+Measured on the same A3000 + MI50 setup (`STRATA_HIP_HELPER_TIMING=1`):
+
+| PLE helper metric | before | after |
+| --- | --- | --- |
+| helper call total | 52.2 us | 44.1 us |
+| stream sync wait | 33.4 us | 27.1 us |
+| kernel event time | 31.7 us | 26.7 us |
+
+The client-visible PLE round trip is still ~117-131 us/call because the helper sleeps between
+bursts; `STRATA_PEER_PROFILE=1` shows the fused call count and total.
+
+`STRATA_VERIFY_PROFILE=1` in the `--tokens-file` bench now prints the same `GPU stages` report as
+serve (`generate.cpp`). A 128-token bench with `STRATA_DENSE_I8_TC_MIN_T=4 STRATA_VERIFY_QDEDUP=1
+STRATA_VHEAD_BITPLANE=1` gave 69.36 tok/s, `total 22.12 ms/window over 71 windows`:
+GDN `q8+qkv/q-idx gemv 3.65`, `head 1.95`, `waitCPU 1.55`, `VRAM hits 1.44`, `out-proj 1.35`,
+`shared+quant 0.82`, `plan+bell 0.75`, `copy+combine 0.68`, `rec 0.52`; QSA `q8+kv-idx 0.80`,
+`attention 0.56`, `out-proj 0.48`, `VRAM hits 0.40`, `k/v+norm-rope 0.33`, `shared+quant 0.27`,
+`kv-resolve 0.26`, `scores+topk 0.25`. The helper's exposed cost is the `waitCPU` stage: the
+async helper call is ~128 us (submit 12 us, MI50 grouped kernel ~100 us, D2H 9 us) and starts at
+the plan doorbell, while the GPU has only ~100 us of shared-expert/hot-expert work before it needs
+the CPU rows flag, leaving ~48 us per GDN layer uncovered.
+
+A/B candidates checked on the 64-token bench (reference 57.88 tok/s, bit-exact SAME unless noted):
+
+- `STRATA_DENSE_I8_TC_MIN_T=4` (58.69), `+ STRATA_DENSE_I8_TC_FUSE=1` (58.88),
+  `+ STRATA_VERIFY_QDEDUP=1` (59.03), `+ STRATA_VHEAD_BITPLANE=1` (59.56, +277.6 MiB VRAM and
+  the hot cache drops 3394 -> 3245 slots). `dense_i8_tc_test` now covers T=1..4,8,16; the TC
+  kernels match mmvq to rel_rms ~1.2e-7, not bitwise. At `MIN_T=2/3` the model output diverges
+  from token 13 (degenerate repetition) because verify argmax flips; `MIN_T=1` diverges at once.
+  These stay opt-in so the default path remains bit-identical.
+- `STRATA_FUSE_WAIT=1/2`, `STRATA_QFUSE=1`, `STRATA_QFUSE_HC=1` (HIP only), `STRATA_HEAD_WIDE2=1`
+  (T>32 only), `STRATA_DENSE_I8_TC_Q8_ONLY=1`: 57.6-59.4 tok/s, within run-to-run noise; not
+  enabled by default.
+- `STRATA_QSA_SPLIT_ATTN=1/2` and `STRATA_FUSE_HEAD_GR=1`: wrong/repeated output tokens; not
+  usable. `STRATA_SH_FORK_LATE=0`, `STRATA_DENSE_I8_TC_CPASYNC=0`, `STRATA_EXP_MODE=8`,
+  `STRATA_KQ_SPLIT=1`, `STRATA_GU_NT512=1`, `STRATA_HIP_SWIGLU_FUSED=1`, `STRATA_GU_SWIGLU=1`
+  and the `--native-*` switches showed no reproducible gain on the helper or hot path.
+
 ## Limits
 
 - The helper is POSIX-only (Linux). Windows builds keep the existing roles.

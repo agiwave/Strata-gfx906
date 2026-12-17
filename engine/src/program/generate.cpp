@@ -32116,6 +32116,10 @@ int main(int argc, char** argv) {
             std::printf("%-24s %lld windows, chained drafts accepted %lld of %lld\n", "lookup chain",
                         (long long) chain_windows, (long long) chain_ok, (long long) chain_drafts);
         if (spec_cost) std::printf("%-24s %s\n", "spec cost table", policy.cost_table_text().c_str());
+        {   // STRATA_VERIFY_PROFILE: the GPU stage split of the bench's windows (same report the serve path prints)
+            const std::string pr = ver.profile_report();
+            if (!pr.empty()) std::printf("GPU stages (ms/window):%s\n", pr.c_str());
+        }
         if (!t_cycle.empty()) {
             std::printf("%-24s", "window cost (ms/round)");
             for (size_t i = 1; i < t_cycle_ms.size(); ++i)

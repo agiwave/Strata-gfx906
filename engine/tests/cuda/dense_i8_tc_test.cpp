@@ -187,7 +187,7 @@ void test_decode_type(int ggml_type, const char* name, int n_in, int n_out, bool
     ck(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice), "H2D w");
     ck(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice), "H2D x");
 
-    for (int T : {1, 4, 8, 16}) {
+    for (int T : {1, 2, 3, 4, 8, 16}) {
         for (int t0 = 0; t0 < T; t0 += 8) {
             const int nt = std::min(8, T - t0);
             strata::kernels::native_quantize_q8_1(

@@ -530,6 +530,9 @@ bool ple_gather(const uint32_t* rows, size_t n_tokens, float* out, uint64_t /*ta
         return false;
     }
     if (n_tokens == 0) return true;
+    // The shared-memory protocol carries one command at a time: finish an async expert request before
+    // writing this command into the same slot (the helper would otherwise see only the newer seq).
+    if (g_pending.active && !collect_pending_locked(err)) return false;
     const size_t head_dim = (size_t) g_shm->ple_head_dim;
     for (size_t off = 0; off < n_tokens; off += (size_t) kMaxTok) {
         const size_t chunk = std::min<size_t>((size_t) kMaxTok, n_tokens - off);
@@ -563,6 +566,10 @@ bool ple_gather_raw(const uint32_t* rows, size_t n_tokens, uint8_t* out, uint64_
     std::lock_guard<std::recursive_mutex> lk(g_mu);
     if (!g_active || g_shm == nullptr) return false;
     if (n_tokens == 0) return true;
+    if (g_pending.active) {
+        std::string ignored;
+        if (!collect_pending_locked(ignored)) return false;
+    }
     const size_t rb = (size_t) g_shm->ple_row_bytes;
     if (rb == 0) return false;
     for (size_t off = 0; off < n_tokens; off += (size_t) kMaxTok) {

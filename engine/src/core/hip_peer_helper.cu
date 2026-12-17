@@ -13,6 +13,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 
 #include <hip/hip_runtime.h>
@@ -71,6 +72,27 @@ __global__ void gather_ple_rows_kernel(const uint8_t* __restrict__ table, uint64
     }
     const uint8_t* src = table + (size_t) r * row_bytes;
     for (uint32_t j = 0; j < row_bytes; ++j) o[j] = src[j];
+}
+
+// Fused IQ4_NL PLE row gather + dequant: one 160-thread CTA per row reads the table row directly
+// and writes the 160 float values, removing the intermediate raw buffer, one kernel launch and one
+// pass over pinned host memory.  Bitwise identical to gather_ple_rows_kernel + ple_iq4nl_dequant.
+__device__ __constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+__global__ void gather_ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ table, uint64_t table_rows,
+                                                const uint32_t* __restrict__ rows, int n_rows,
+                                                float* __restrict__ out) {
+    const int r = (int) blockIdx.x;
+    const int e = (int) threadIdx.x;
+    if (r >= n_rows || e >= (int) PLE_HEAD_DIM) return;
+    float* o = out + (size_t) r * PLE_HEAD_DIM;
+    const uint32_t row = rows[r];
+    if ((uint64_t) row >= table_rows) { o[e] = 0.0f; return; }
+    const uint8_t* src = table + (size_t) row * (size_t) PLE_ROW_BYTES;
+    const int b = e >> 5, j = e & 31;
+    const uint8_t* blk = src + b * 18;
+    const float d = strata::kernels::f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
+    const uint8_t q = blk[2 + (j & 15)];
+    o[e] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
 }
 
 bool hip_ok(hipError_t e, const char* what, std::string& err) {
@@ -347,6 +369,7 @@ int main() {
     const bool evon = std::getenv("STRATA_HIP_HELPER_TIMING") != nullptr;
     hipEvent_t ge0 = nullptr, ge1 = nullptr;
     if (evon) { hipEventCreate(&ge0); hipEventCreate(&ge1); }
+    uint64_t ple_calls = 0, ple_tot_us = 0, ple_sync_us = 0, ple_gpu_us = 0;
     std::fprintf(stderr, "HIP peer helper: loaded %zu cold experts (%.2f GiB) and PLE table (%llu rows, %.2f GiB)\n",
                  n_claimed, (double) total_expert_bytes / 1073741824.0, (unsigned long long) ple_rows,
                  (double) ple_rows * PLE_ROW_BYTES / 1073741824.0);
@@ -532,10 +555,10 @@ int main() {
                     shm->status.store(-1, std::memory_order_release);
                     std::snprintf(shm->error, sizeof(shm->error), "%s", err.c_str());
                 } else {
-                    const unsigned blocks = (unsigned) ((n + 127) / 128);
-                    gather_ple_rows_kernel<<<blocks, 128>>>(d_ple_table, (uint64_t) ple_rows, (uint32_t) PLE_ROW_BYTES,
-                                                            d_ple_rows, n, d_ple_raw);
                     if (cmd == kCmdPleRaw) {
+                        const unsigned blocks = (unsigned) ((n + 127) / 128);
+                        gather_ple_rows_kernel<<<blocks, 128>>>(d_ple_table, (uint64_t) ple_rows,
+                                                                (uint32_t) PLE_ROW_BYTES, d_ple_rows, n, d_ple_raw);
                         const size_t raw_bytes = (size_t) n * PLE_ROW_BYTES;
                         if (!hip_ok(hipMemcpyAsync(h_ple_raw_pin, d_ple_raw, raw_bytes, hipMemcpyDeviceToHost, 0),
                                     "PLE raw D2H", err) ||
@@ -546,15 +569,50 @@ int main() {
                             std::memcpy(shm->ple_raw, h_ple_raw_pin, raw_bytes);
                         }
                     } else {
-                        strata::kernels::ple_iq4nl_dequant(d_ple_raw, n, d_ple_out, nullptr);
+                        static_assert(PLE_HEAD_DIM % 32 == 0 && PLE_ROW_BYTES == (PLE_HEAD_DIM / 32) * 18,
+                                      "fused PLE kernel assumes IQ4_NL 18-byte blocks and a 32-multiple head dim");
+                        const auto tp0 = evon ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                        if (evon) hipEventRecord(ge0, 0);
+                        gather_ple_iq4nl_dequant_kernel<<<(unsigned) n, (unsigned) PLE_HEAD_DIM>>>(
+                            d_ple_table, (uint64_t) ple_rows, d_ple_rows, n, d_ple_out);
                         const size_t out_bytes = (size_t) n * PLE_HEAD_DIM * sizeof(float);
                         if (!hip_ok(hipMemcpyAsync(h_ple_out_pin, d_ple_out, out_bytes, hipMemcpyDeviceToHost, 0),
-                                    "PLE D2H", err) ||
-                            !hip_ok(hipStreamSynchronize(0), "PLE dequant", err)) {
+                                    "PLE D2H", err)) {
                             shm->status.store(-1, std::memory_order_release);
                             std::snprintf(shm->error, sizeof(shm->error), "%s", err.c_str());
                         } else {
-                            std::memcpy(shm->ple_out, h_ple_out_pin, out_bytes);
+                            const auto ts0 = std::chrono::steady_clock::now();
+                            hipError_t se = hipSuccess;
+                            if (spin_sync) {
+                                while ((se = hipStreamQuery(0)) == hipErrorNotReady) {
+#if defined(__x86_64__) || defined(__i386__)
+                                    __builtin_ia32_pause();
+#endif
+                                }
+                            } else {
+                                se = hipStreamSynchronize(0);
+                            }
+                            const auto ts1 = std::chrono::steady_clock::now();
+                            if (se != hipSuccess) {
+                                shm->status.store(-1, std::memory_order_release);
+                                std::snprintf(shm->error, sizeof(shm->error), "HIP peer helper: PLE dequant: %s",
+                                              hipGetErrorString(se));
+                            } else {
+                                std::memcpy(shm->ple_out, h_ple_out_pin, out_bytes);
+                                if (evon) {
+                                    hipEventRecord(ge1, 0);
+                                    if (hipEventSynchronize(ge1) == hipSuccess) {
+                                        float ms = 0.0f;
+                                        if (hipEventElapsedTime(&ms, ge0, ge1) == hipSuccess)
+                                            ple_gpu_us += (uint64_t) (ms * 1000.0f);
+                                    }
+                                    ple_calls++;
+                                    ple_tot_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - tp0).count();
+                                    ple_sync_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                                        ts1 - ts0).count();
+                                }
+                            }
                         }
                     }
                 }
@@ -566,7 +624,13 @@ int main() {
         shm->done_seq.store(seq, std::memory_order_release);
     }
 
-    if (evon) { hipEventDestroy(ge0); hipEventDestroy(ge1); }
+    if (evon) {
+        if (ple_calls > 0)
+            std::fprintf(stderr, "HIP peer helper PLE timing: calls=%llu total=%.1fus sync=%.1fus gpu=%.1fus/call\n",
+                         (unsigned long long) ple_calls, (double) ple_tot_us / (double) ple_calls,
+                         (double) ple_sync_us / (double) ple_calls, (double) ple_gpu_us / (double) ple_calls);
+        hipEventDestroy(ge0); hipEventDestroy(ge1);
+    }
     if (d_experts) hipFree(d_experts);
     if (d_ple_table) hipFree(d_ple_table);
     if (d_x) hipFree(d_x);
