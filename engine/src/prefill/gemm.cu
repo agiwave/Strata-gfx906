@@ -1,5 +1,6 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
+#include <cuda_runtime.h>
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
@@ -123,6 +124,155 @@ __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, in
         __syncthreads();
         if (c < n) y[c] = v;
         __syncthreads();
+    }
+}
+// The widening read into registers, one barrier, then the write (all reads happen before any write), so a row with
+// n <= 8192 and an even ldy (every prompt GEMM shape) needs one __syncthreads() instead of 2 * ceil(n/256).  Also
+// half2 reads and float2 writes (the FP16 image of a row is n halves at the row start; float2 needs ldy even).
+__global__ void widen_rows_f16_fast(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
+    float* y = Y + (int64_t) blockIdx.x * ldy;
+    const int64_t npairs = n >> 1;
+    const bool range = g_f16_range_on_g != 0;
+    const __half2* h2 = reinterpret_cast<const __half2*>(y);
+    float2 v[16];
+#pragma unroll
+    for (int u = 0; u < 16; ++u) {
+        const int64_t i = threadIdx.x + (int64_t) u * 256;
+        if (i < npairs) {
+            const float2 f = __half22float2(h2[i]);
+            v[u] = f;
+            if (count_nonfinite && (!isfinite(f.x) || !isfinite(f.y))) {
+                const unsigned long long add = (isfinite(f.x) ? 0ull : 1ull) + (isfinite(f.y) ? 0ull : 1ull);
+                atomicAdd(&g_f16_nonfinite, add);
+            }
+            if (range) { f16_range_note_g(1, f.x); f16_range_note_g(1, f.y); }
+        }
+    }
+    float tail = 0.0f;
+    const int tid = threadIdx.x;
+    if (tid == 0 && (n & 1)) {
+        const __half* h = reinterpret_cast<const __half*>(y);
+        tail = __half2float(h[n - 1]);
+        if (count_nonfinite && !isfinite(tail)) atomicAdd(&g_f16_nonfinite, 1ull);
+        if (range) f16_range_note_g(1, tail);
+    }
+    __syncthreads();
+    float2* y2 = reinterpret_cast<float2*>(y);
+#pragma unroll
+    for (int u = 0; u < 16; ++u) {
+        const int64_t i = tid + (int64_t) u * 256;
+        if (i < npairs) y2[i] = v[u];
+    }
+    if (tid == 0 && (n & 1)) y[n - 1] = tail;
+}
+// Tiny rows (n <= 16): one thread per row, all of the row's values read before any write.
+__global__ void widen_rows_f16_small(float* __restrict__ Y, int64_t T, int64_t n, int64_t ldy, int count_nonfinite) {
+    const int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= T) return;
+    float* y = Y + r * ldy;
+    const __half* h = reinterpret_cast<const __half*>(y);
+    const bool range = g_f16_range_on_g != 0;
+    float v[16];
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        if (c < n) {
+            v[c] = __half2float(h[c]);
+            if (count_nonfinite && !isfinite(v[c])) atomicAdd(&g_f16_nonfinite, 1ull);
+            if (range) f16_range_note_g(1, v[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < 16; ++c) {
+        if (c < n) y[c] = v[c];
+    }
+}
+// Small-N FP16 product with a BF16 weight read directly (BF16->FP32 is exact: the same values as the BF16->FP16
+// copy the GEMM path makes): Y[t][j] = sum_k X[t][k] * W[j][k] (X FP16, W BF16).  One block per token row, the
+// row's X staged in shared memory once, the block's warps split the N columns; N <= 32, K % 8 == 0, K <= 16384.
+// The FP32 sum is rounded to FP16 and back, the values an FP16-out GEMM + widen produces.
+__global__ void f16_gemv_bf16w(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W, float* __restrict__ Y,
+                               int64_t T, int N, int64_t K, int64_t ldy) {
+    extern __shared__ __align__(16) uint16_t xs[];
+    __shared__ float red[8][8];   // [part][j] partial sums when a column's K is split across warps (N <= 8)
+    const int64_t t = blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    uint4* s4 = reinterpret_cast<uint4*>(xs);
+    const uint4* x4 = reinterpret_cast<const uint4*>(X + t * K);
+    const int nvec = (int) (K >> 3);
+    for (int i = tid; i < nvec; i += (int) blockDim.x) s4[i] = x4[i];
+    __syncthreads();
+    const __half2* x2 = reinterpret_cast<const __half2*>(xs);
+    const int nwarps = (int) blockDim.x >> 5;
+    const int64_t K2 = K >> 1;
+    if (N <= 8 && nwarps >= N) {
+        const int split = nwarps / N;          // warps per column (each walks a K slice, 4 independent sums)
+        const int j = warp / split, part = warp % split;
+        if (j < N) {
+            const uint32_t* w2 = reinterpret_cast<const uint32_t*>(W + (int64_t) j * K);
+            const int64_t k2_per = (K2 + split - 1) / split;
+            const int64_t k0 = part * k2_per;
+            const int64_t k1 = k0 + k2_per < K2 ? k0 + k2_per : K2;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            int64_t k2 = k0 + lane;
+            for (; k2 + 96 < k1; k2 += 128) {
+                const uint32_t w0 = w2[k2], w1 = w2[k2 + 32], w2v = w2[k2 + 64], w3 = w2[k2 + 96];
+                const float2 xf0 = __half22float2(x2[k2]), xf1 = __half22float2(x2[k2 + 32]);
+                const float2 xf2 = __half22float2(x2[k2 + 64]), xf3 = __half22float2(x2[k2 + 96]);
+                a0 = fmaf(xf0.x, __uint_as_float((w0 & 0xffffu) << 16), a0);
+                a1 = fmaf(xf0.y, __uint_as_float(w0 & 0xffff0000u), a1);
+                a2 = fmaf(xf1.x, __uint_as_float((w1 & 0xffffu) << 16), a2);
+                a3 = fmaf(xf1.y, __uint_as_float(w1 & 0xffff0000u), a3);
+                a0 = fmaf(xf2.x, __uint_as_float((w2v & 0xffffu) << 16), a0);
+                a1 = fmaf(xf2.y, __uint_as_float(w2v & 0xffff0000u), a1);
+                a2 = fmaf(xf3.x, __uint_as_float((w3 & 0xffffu) << 16), a2);
+                a3 = fmaf(xf3.y, __uint_as_float(w3 & 0xffff0000u), a3);
+            }
+            for (; k2 < k1; k2 += 32) {
+                const float2 xf = __half22float2(x2[k2]);
+                const uint32_t wb = w2[k2];
+                a0 = fmaf(xf.x, __uint_as_float((wb & 0xffffu) << 16), a0);
+                a1 = fmaf(xf.y, __uint_as_float(wb & 0xffff0000u), a1);
+            }
+            float acc = (a0 + a1) + (a2 + a3);
+            for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+            if (split == 1) {
+                if (lane == 0) Y[t * ldy + j] = __half2float(__float2half_rn(acc));
+            } else if (lane == 0) {
+                red[part][j] = acc;
+            }
+        }
+        if (split > 1) {
+            __syncthreads();
+            if (tid < N) {
+                float s = 0.0f;
+                for (int q = 0; q < split; ++q) s += red[q][tid];
+                Y[t * ldy + tid] = __half2float(__float2half_rn(s));
+            }
+        }
+        return;
+    }
+    for (int j = warp; j < N; j += nwarps) {
+        const uint32_t* w2 = reinterpret_cast<const uint32_t*>(W + (int64_t) j * K);
+        float a0 = 0.0f, a1 = 0.0f;
+        for (int64_t k2 = lane; k2 < K2; k2 += 32) {
+            const float2 xf = __half22float2(x2[k2]);
+            const uint32_t wb = w2[k2];
+            a0 = fmaf(xf.x, __uint_as_float((wb & 0xffffu) << 16), a0);
+            a1 = fmaf(xf.y, __uint_as_float(wb & 0xffff0000u), a1);
+        }
+        float acc = a0 + a1;
+        for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+        if (lane == 0) Y[t * ldy + j] = __half2float(__float2half_rn(acc));
+    }
+}
+void widen_rows_f16_launch(float* Y, int64_t T, int64_t n, int64_t ldy, int count_nonfinite, cudaStream_t st) {
+    if (n <= 16) {
+        widen_rows_f16_small<<<(unsigned) ((T + 255) / 256), 256, 0, st>>>(Y, T, n, ldy, count_nonfinite);
+    } else if (n <= 8192 && (ldy & 1) == 0) {
+        widen_rows_f16_fast<<<(unsigned) T, 256, 0, st>>>(Y, n, ldy, count_nonfinite);
+    } else {
+        widen_rows_f16<<<(unsigned) T, 256, 0, st>>>(Y, n, ldy, count_nonfinite);
     }
 }
 // BF16 weight rows -> FP16, saturated (bench/results/2026-10-04-rdna2-fp16-prompt: none leaves FP16's range)
@@ -1328,6 +1478,15 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16
         // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
         if (beta != 0.0f) { std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n"); std::exit(1); }
+        // Small N (the HC inject N=4, ffn_gate_inp_shexp N=1, ssm_alpha/beta N=32): a dedicated GEMV instead of
+        // rocBLAS's padded-tile GEMM (measured 0.15-0.3x of the GEMM's time; STRATA_F16_GEMV=0 turns it off)
+        static const bool gemv_on = [] { const char* v = std::getenv("STRATA_F16_GEMV"); return !v || std::atoi(v) != 0; }();
+        if (gemv_on && N <= 32 && (K % 8) == 0 && K <= 16384 && ldx == 0) {
+            const int nw = N == 1 ? 4 : 8;
+            f16_gemv_bf16w<<<(unsigned) T, 32 * nw, (size_t) K * 2, (cudaStream_t) stream_>>>(
+                (const uint16_t*) X, W, Y, T, (int) N, K, ldy);
+            return;
+        }
         const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
@@ -1698,7 +1857,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
            "cublasGemmEx f16 out");
     }
     static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
-    widen_rows_f16<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0);
+    widen_rows_f16_launch(Y, T, N, ldy, dbg_nan ? 1 : 0, (cudaStream_t) stream_);
     if (dbg_nan) {   // debug only: a sync per GEMM
         unsigned long long bad = 0, zero_count = 0;
         (void) hipStreamSynchronize((hipStream_t) stream_);
@@ -2205,7 +2364,9 @@ bool Gemm::native_bf16_cat_rsh(const uint16_t* X_bf16, const uint16_t* W_route, 
 bool Gemm::bf16_out(const uint16_t* X, const uint16_t* W, uint16_t* Y_bf16, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__)
     if (T <= 0 || N <= 0 || K <= 0 || !X || !W || !Y_bf16 || f16_io_ || !strata::core::r9700_pf_fast()) return false;
+#if defined(STRATA_HIPBLASLT_AVAILABLE)
     if (try_hipblaslt_bf16_out(hipblaslt_state_, X, W, Y_bf16, T, N, K, stream_)) return true;
+#endif
     const float alpha = 1.0f, beta = 0.0f;
     if (cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                      CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) K, &beta, Y_bf16, CUDA_R_16BF, (int) N,

@@ -69,7 +69,7 @@ __host__ __device__ constexpr bool i8_d_type(int t) { return t == 20 || t == 42 
 // the decode puts the float `min` (-dmin * m, or + m for Q5_1) in the fourth word of the scale record: one fma more per (row, entry, sub-block).  Q6_K has two int8 scales per 32
 // values and no minimum (the two-scale form).  These formats run on the tile-2..4 kernels only (no tile 8).
 __host__ __device__ constexpr bool i8_min_type(int t) { return t == 12 || t == 13 || t == 7; }
-__host__ __device__ constexpr bool i8_tile8_type(int t) { return !(t == 12 || t == 13 || t == 14 || t == 7); }
+__host__ __device__ constexpr bool i8_tile8_type(int t) { (void) t; return true; }  // gfx906: variant B (tile 8) covers the K-quants too (bit-identical arithmetic, half the LDS reads)
 // raw words one thread loads for a sub-block, and the packed words the decode reads (Q8_0: the 8 code words and the scale)
 template <int T> constexpr int I8NR = T == 8 ? 9 : T == 12 ? 12 : T == 13 ? 20 : T == 14 ? 18 : 6;
 template <int T> constexpr int I8NW = T == 8 ? 9 : T == 6 ? 6 : T == 7 ? 6 : T == 12 ? 10 : T == 13 || T == 14 ? 18 : 5;

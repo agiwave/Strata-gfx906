@@ -3325,6 +3325,11 @@ void df2_attention_variant(int v) { g_attn_variant = v; }
 // (26) is 25-45% faster on every matrix of 1000 rows and more (gate+up 56 -> 44.5 us, down 39 -> 23.4, qkv 26.8 -> 21.4, o 23.6 -> 14.9, fc 61.5 -> 35.2, kv 15.2 -> 10.0), and one
 // warp a row with unroll 1 (31) is 2x faster on the 256 and 640 row matrices (akp / mkp 12.1 -> 6.3 us, selector 11.1 -> 5.2); all bitwise the same results.
 static int df2_q4_auto(int rows) {
+#if defined(STRATA_HIP_GFX906)
+    // gfx906 (df2bench q4 q4lite, cold): one row a warp (v20) for the <= 1024-row matrices, four rows a warp
+    // with unroll 1 (v42) for the large ones (gate+up 12288: 71 vs 92+ us; down/fc 64/103 vs ~100/140 us).
+    return rows <= 1024 ? 20 : 42;
+#endif
 #if defined(STRATA_USE_HIP)
     static strata::core::PerDeviceFlag<> rdna34_dev;   // per card (#4431): RDNA3 (gfx1100..gfx1151) + RDNA4 (gfx12) Wave32 tuning
     int dev = 0;
@@ -3361,7 +3366,14 @@ static int df2_q4_auto(int rows) {
 // gated on STRATA_SM120_PERF and not STRATA_DEFAULTS=026, strictly excluding sm_121 GB10): eliminate the rows >= 15000
 // cliff that dropped Qwen4 gate+up (12288 rows) into legacy gemm8_kernel<4>, and use 1w x 1r (v24/v26) across all
 // shapes (0 spill on sm_120, bitwise identical).
-static int df2_q8_auto(int rows) {
+static int df2_q8_auto(int rows, int n_in) {
+#if defined(STRATA_HIP_GFX906)
+    // gfx906 (df2bench q8 q4lite, cold): one row a warp (v20) everywhere except large-K matrices (down 6144,
+    // fc 10240: 19: 67.5/106.4 us vs 20's 104/141.9 us).  The former default (v1, gemm8_kernel<4>) is 118/142 us
+    // on gate+up/fc (VGPR 248, one wave a SIMD).
+    (void) rows;
+    return n_in >= 4096 ? 19 : 20;
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     int dev = 0;
     if (df2_current_dev(dev)) {
@@ -3535,7 +3547,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     const int variant = g_gemm_variant != 0       ? g_gemm_variant
                         : tune == 0               ? (rows % 32 == 0 ? 1 : 2)
                         : tune >= 2 && tune <= 26 ? tune
-                                                  : df2_q8_auto(rows);
+                                                  : df2_q8_auto(rows, n_in);
 #define DF2_ROWS_CASE(V, W, R, U) case V: launch_pdl(gemm_rows_kernel<W, R, U>, dim3((rows / 8) * (8 / R) / W), dim3(W * 32), 0, st, segs, xqp, xd, n_in, ncols); break;
     switch (variant) {
         DF2_ROWS_CASE(10, 4, 4, 2)

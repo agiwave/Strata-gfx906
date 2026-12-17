@@ -259,7 +259,7 @@ void SessionState::flush_gdn_deferred(void* stream) const {
 }
 
 bool SessionState::reset_gdn_deferred(void* stream) const {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (gdn_defer) return cudaMemset2DAsync(gdn_defer, sizeof(strata::kernels::GdnDeferredHead), 0, sizeof(int32_t),
                                             (size_t)gdn_alloc * gdn_defer_heads, (cudaStream_t)stream) == cudaSuccess;
 #else

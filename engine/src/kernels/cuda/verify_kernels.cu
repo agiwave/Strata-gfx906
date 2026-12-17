@@ -394,6 +394,18 @@ __global__ void __launch_bounds__(32 * RG, 4) gdn_step_commit_kernel(float* __re
     gdn_step_commit_body(state, hbuf, C, gate, beta, h_k, h_v, n);
 }
 
+__device__ __forceinline__ void gdn_step_commit_layers_body(float* __restrict__ state, long long state_stride,
+                                                             const float* __restrict__ hbuf, long long h_stride,
+                                                             int C, const float* __restrict__ gate,
+                                                             const float* __restrict__ beta, long long gb_stride,
+                                                             int h_k, int h_v, const int32_t* __restrict__ n_keep) {
+    const int n = *n_keep;
+    if (n <= 0) return;
+    const long long z = blockIdx.z;
+    gdn_step_commit_body(state + z * state_stride, hbuf + z * h_stride, C, gate + z * gb_stride, beta + z * gb_stride, h_k,
+                         h_v, n);
+}
+
 // engine-latency: gdn_step_commit_kernel for every GDN layer of the commit in one launch (blockIdx.z = the layer); each
 // layer's blocks run gdn_step_commit_body on that layer's state and rows, exactly as its own launch did
 __global__ void __launch_bounds__(32 * RG, 4) gdn_step_commit_layers_kernel(float* __restrict__ state, long long state_stride,
@@ -401,12 +413,21 @@ __global__ void __launch_bounds__(32 * RG, 4) gdn_step_commit_layers_kernel(floa
                                                                          int C, const float* __restrict__ gate,
                                                                          const float* __restrict__ beta, long long gb_stride,
                                                                          int h_k, int h_v, const int32_t* __restrict__ n_keep) {
-    const int n = *n_keep;
-    if (n <= 0) return;
-    const long long z = blockIdx.z;
-    gdn_step_commit_body(state + z * state_stride, hbuf + z * h_stride, C, gate + z * gb_stride, beta + z * gb_stride, h_k,
-                         h_v, n);
+    gdn_step_commit_layers_body(state, state_stride, hbuf, h_stride, C, gate, beta, gb_stride, h_k, h_v, n_keep);
 }
+
+#if defined(STRATA_HIP_GFX906)
+// STRATA_GDN_COMMIT_HI=1 (opt-in, gfx906): drop the 4-blocks/SIMD bound so the compiler keeps each thread's 32 state
+// values in registers instead of spilling to scratch (138 VGPRs, 0 spills, 1 wave/SIMD vs 64 VGPRs, 72 spills, 4 waves).
+// Same body and arithmetic, 9/9 paired service requests +2.2%..+2.4% (median 116.8 -> 119.5 tok/s).
+__global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_hi_kernel(float* __restrict__ state, long long state_stride,
+                                                                            const float* __restrict__ hbuf, long long h_stride,
+                                                                            int C, const float* __restrict__ gate,
+                                                                            const float* __restrict__ beta, long long gb_stride,
+                                                                            int h_k, int h_v, const int32_t* __restrict__ n_keep) {
+    gdn_step_commit_layers_body(state, state_stride, hbuf, h_stride, C, gate, beta, gb_stride, h_k, h_v, n_keep);
+}
+#endif
 
 // engine-latency: gdn_conv_commit_kernel for every GDN layer in one launch (blockIdx.y = the layer)
 __global__ void gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long long hist_stride, const float* __restrict__ qkv0,
@@ -591,7 +612,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
 }
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
 // Deferred recurrence is an experimental rank-one expansion: it preserves FP32 storage but changes rounding.
 // Each CTA owns one (slot, head), including its counter. No host-side phase decision enters graph capture.
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13 && !defined(STRATA_EXPERIMENTAL_SM60)
@@ -2176,6 +2197,18 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
+static bool gdn_commit_hi() {
+#if defined(STRATA_HIP_GFX906)
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_GDN_COMMIT_HI");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return v;
+#else
+    return false;
+#endif
+}
+
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
@@ -2193,6 +2226,13 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
         state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
+#if defined(STRATA_HIP_GFX906)
+    if (gdn_commit_hi()) {
+        gdn_step_commit_layers_hi_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
+            state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
+            h_k, h_v, n_keep);
+    } else
+#endif
     gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
         state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
         n_keep);
@@ -2279,7 +2319,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     check("gdn_ab_multi");
 }
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
 void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float* h, int C, const float* gate,
         const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv, void* stream) {
     if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || hk <= 0 || hv <= 0 || hv % hk || C < S * (2 * hk + hv)) {

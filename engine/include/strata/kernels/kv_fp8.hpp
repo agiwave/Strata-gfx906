@@ -17,6 +17,10 @@
 #include <cstring>
 
 #if defined(__HIPCC__)
+#include <hip/hip_runtime.h>
+#endif
+
+#if defined(__HIPCC__)
 #define STRATA_KVF8_MEMCPY __builtin_memcpy   // clang HIP with the MSVC STL (Windows): std::memcpy is host-only inside a __host__ __device__ function
 #else
 #define STRATA_KVF8_MEMCPY std::memcpy
