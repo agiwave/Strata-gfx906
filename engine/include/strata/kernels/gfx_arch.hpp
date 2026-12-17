@@ -38,6 +38,10 @@ inline bool gfx_arch_is_gfx12_wmma(const char* gcn) { return gfx_arch_is(gcn, "g
 /// Strix Halo (Ryzen AI Max, RDNA3.5): the part the gfx1151 defaults (docs/STRIX_HALO.md) are measured on.
 inline bool gfx_arch_is_gfx1151(const char* gcn) { return gfx_arch_is(gcn, "gfx1151"); }
 
+/// gfx906 (Instinct MI50 / MI60, Radeon VII): the wave64 target the STRATA_HIP_GFX906 kernels and defaults are
+/// measured on; feature suffixes such as gfx906:sramecc+:xnack- are the same part.
+inline bool gfx_arch_is_gfx906(const char* gcn) { return gfx_arch_is(gcn, "gfx906"); }
+
 /// RDNA2 (RX 6800 / 6900 = gfx1030, RX 6700 XT = gfx1031, RX 6600 = gfx1032, ... gfx1036): the gfx103x defaults
 /// measured on an RX 6700 XT (gfx1031).
 inline bool gfx_arch_is_gfx103x(const char* gcn) { return gcn != nullptr && std::strncmp(gcn, "gfx103", 6) == 0; }

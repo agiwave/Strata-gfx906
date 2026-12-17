@@ -20,7 +20,9 @@
 namespace strata::core {
 
 /// The environment settings that are the defaults of `gcn_arch` (hipDeviceProp_t::gcnArchName; "gfx1151" or
-/// "gfx1151:sramecc-:xnack-"): empty for every other architecture.  `defaults026` (STRATA_DEFAULTS=026, defaults_026.hpp): the gfx12 table of
+/// "gfx1151:sramecc-:xnack-"): empty for every other architecture.  gfx906 (MI50 / MI60 / Radeon VII) defaults to the
+/// measured exact speed switches of the STRATA_HIP_GFX906 branch; STRATA_GFX906_DEFAULTS=0 turns them off, and a
+/// variable the user set wins.  `defaults026` (STRATA_DEFAULTS=026, defaults_026.hpp): the gfx12 table of
 /// v0.2.6 (the five prompt switches only, without the four 0.2.7 decode switches); the one-argument form asks the environment.
 std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gcn_arch, bool defaults026);
 /// The same with the platform given instead of read from the build (a pure rule, so a test can check both).  0.2.7: on Windows the gfx1151

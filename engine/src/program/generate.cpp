@@ -4801,6 +4801,14 @@ int main(int argc, char** argv) {
         rdna23_user_env.gdn_chunked = has("STRATA_GDN_CHUNKED");
     }
     (void) rdna23_user_env;
+#if defined(STRATA_HIP_GFX906)
+    {   // gfx906 (MI50 / MI60 / Radeon VII): the measured exact speed switches are the defaults of this build
+        cudaDeviceProp ad{};
+        if (cudaGetDeviceProperties(&ad, 0) == cudaSuccess)
+            strata::core::apply_arch_defaults(ad.gcnArchName, ad.integrated != 0, o.batch, kMmqBuilt);
+        else (void) cudaGetLastError();
+    }
+#endif
 #if defined(STRATA_USE_HIP)
     {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
         // any engine code reads its switches (they are read at first use), and the user's own settings are kept

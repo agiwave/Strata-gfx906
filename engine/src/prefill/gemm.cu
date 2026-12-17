@@ -82,6 +82,9 @@
 #include <hip/hip_runtime_api.h>
 #include <rocblas/rocblas.h>
 #include <filesystem>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 #include <map>
 #include <string>
 #include <system_error>
@@ -827,7 +830,37 @@ struct RocBlasState {
 
 std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
     const char* path = std::getenv("STRATA_ROCBLAS_TUNING");
-    if (!path || !*path) return nullptr;
+    std::filesystem::path file;
+    if (path && *path) {
+        file = path;
+    } else {
+        // No variable set: use the repo's gfx906 solution table when the engine runs from a source checkout
+        // (<repo>/build-*/strata -> <repo>/tuning/rocblas, or tuning/rocblas in the working directory).  An installed
+        // build without the table keeps rocBLAS's own choice, with no message.  STRATA_GFX906_DEFAULTS=0 turns this
+        // automatic lookup off too.
+        const char* off906 = std::getenv("STRATA_GFX906_DEFAULTS");
+        if (off906 != nullptr && off906[0] == '0') return nullptr;
+        std::error_code ec;
+        std::vector<std::filesystem::path> candidates;
+#if defined(__linux__)
+        {
+            char exe[4096] = {0};
+            const ssize_t n = ::readlink("/proc/self/exe", exe, sizeof exe - 1);
+            if (n > 0) {
+                exe[n] = '\0';
+                const std::filesystem::path dir = std::filesystem::path(exe).parent_path();
+                candidates.push_back(dir / ".." / "tuning" / "rocblas");
+                candidates.push_back(dir / "tuning" / "rocblas");
+            }
+        }
+#endif
+        candidates.push_back(std::filesystem::path("tuning") / "rocblas");
+        candidates.push_back(std::filesystem::path("..") / "tuning" / "rocblas");
+        for (const auto& cand : candidates) {
+            if (std::filesystem::is_directory(cand, ec)) { file = cand; break; }
+        }
+        if (file.empty()) return nullptr;
+    }
     auto state = std::make_unique<RocBlasState>();
     if (rocblas_create_handle(&state->handle) != rocblas_status_success) {
         std::fprintf(stderr, "prefill gemm: rocBLAS handle creation failed; its default kernels run\n");
@@ -847,7 +880,6 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
     }
     std::string arch(properties.gcnArchName);
     if (const auto suffix = arch.find(':'); suffix != std::string::npos) arch.resize(suffix);
-    std::filesystem::path file(path);
     std::error_code ec;
     if (std::filesystem::is_directory(file, ec)) {
         // the table of this card and this rocBLAS build (its version string, trailing dots dropped)

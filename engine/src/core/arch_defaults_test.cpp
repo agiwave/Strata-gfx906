@@ -841,5 +841,36 @@ int main() {
         CHECK(!spill_allowed(false, true));     // an integrated GPU (Strix Halo gfx1151, APUs): the same
         CHECK(!spill_allowed(true, true));
     }
+    {   // gfx906 (MI50/MI60/Radeon VII): the measured exact switches are defaults; user setting wins; whole table has an off switch
+        unset("STRATA_GFX906_DEFAULTS");
+        for (const char* a : {"gfx906", "gfx906:sramecc+:xnack-"}) {
+            const auto t = arch_default_env(a);
+            auto find = [&t](const char* k) -> const std::string* {
+                for (const auto& kv : t) if (kv.first == k) return &kv.second;
+                return nullptr;
+            };
+            CHECK(t.size() == 20);
+            CHECK(find("STRATA_Q8_PACKED") != nullptr && *find("STRATA_Q8_PACKED") == "1");
+            CHECK(find("STRATA_GDN_COMMIT_HI") != nullptr && *find("STRATA_GDN_COMMIT_HI") == "1");
+            CHECK(find("STRATA_Q8P_SMEM") != nullptr && *find("STRATA_Q8P_SMEM") == "1");
+            CHECK(find("STRATA_GDN_PP") != nullptr && *find("STRATA_GDN_PP") == "1");
+            CHECK(find("STRATA_HIP_PROMPT_F16") != nullptr && *find("STRATA_HIP_PROMPT_F16") == "1");
+            CHECK(find("STRATA_GFX906_ATTN_QUERY_SWIZZLE") != nullptr && *find("STRATA_GFX906_ATTN_QUERY_SWIZZLE") == "1");
+        }
+        // other architectures are untouched by this table
+        CHECK(arch_default_env("gfx90a").empty());
+        CHECK(arch_default_env("gfx1030").empty());
+        put("STRATA_GDN_COMMIT_HI", "0");
+        unset("STRATA_GDN_HEAD");
+        const auto set906 = apply_arch_defaults("gfx906");
+        CHECK(std::string(std::getenv("STRATA_GDN_COMMIT_HI")) == "0");      // user's setting wins
+        CHECK(std::string(std::getenv("STRATA_GDN_HEAD")) == "1");           // the rest are set
+        for (const auto& n : set906) CHECK(n != "STRATA_GDN_COMMIT_HI");
+        put("STRATA_GFX906_DEFAULTS", "0");
+        CHECK(arch_default_env("gfx906").empty());
+        unset("STRATA_GFX906_DEFAULTS");
+        unset("STRATA_GDN_COMMIT_HI");
+        unset("STRATA_GDN_HEAD");
+    }
     return fails ? 1 : 0;
 }

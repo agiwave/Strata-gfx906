@@ -62,6 +62,36 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         t.push_back({"STRATA_GR_Q8_PFS", "1"});
         return t;
     }
+    if (strata::kernels::gfx_arch_is_gfx906(gcn_arch)) {
+        // gfx906 (MI50 / MI60 / Radeon VII, wave64): the measured exact speed switches of tuning/best.json are the
+        // defaults of the STRATA_HIP_GFX906 build, so a plain start does not need tuning env vars.  A user setting
+        // wins (NAME=0 turns one off); STRATA_GFX906_DEFAULTS=0 turns the whole table off.
+        const char* off906 = std::getenv("STRATA_GFX906_DEFAULTS");
+        if (off906 != nullptr && off906[0] == '0') return t;
+        t = {
+            {"STRATA_CKPT_POOL", "1"},
+            {"STRATA_CKPT_POOL_READY", "2"},
+            {"STRATA_SLOT_CKPT_MOVE", "1"},
+            {"STRATA_GFX906_ATTN_QUERY_SWIZZLE", "1"},
+            {"STRATA_GFX906_ATTN_REDUCE12", "1"},
+            {"STRATA_PREFILL_RING", "256"},
+            {"STRATA_GDN_HEAD", "1"},
+            {"STRATA_GDN_PP", "1"},
+            {"STRATA_GDN_NOY", "1"},
+            {"STRATA_GDN_CONVL2", "1"},
+            {"STRATA_RDNA2_SGEMM", "all"},
+            {"STRATA_HIP_PROMPT_F16", "1"},
+            {"STRATA_SIDE_MIXER", "2"},
+            {"STRATA_Q8_PACKED", "1"},
+            {"STRATA_GR_SPLIT", "1"},
+            {"STRATA_GR_FUSE", "1"},
+            {"STRATA_GR_W9", "1"},
+            {"STRATA_Q8P_SMEM", "1"},
+            {"STRATA_Q8P_R", "1"},
+            {"STRATA_GDN_COMMIT_HI", "1"},
+        };
+        return t;
+    }
     if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
     const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;
@@ -315,6 +345,7 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
     // the community-made gfx1010 / gfx1030 changes (amd_community.hpp): one line, and only on those two cards
     if (const std::string note = strata::amd_community::startup_line(gcn_arch); !note.empty())
         std::fprintf(stderr, "%s\n", note.c_str());
+    const bool is906 = strata::kernels::gfx_arch_is_gfx906(gcn_arch);
     for (const auto& kv : arch_default_env(gcn_arch)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
         set_default(kv);
@@ -409,8 +440,8 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         const bool g12 = strata::kernels::gfx_arch_is_gfx12(gcn_arch);
         std::fprintf(stderr, "strata: %s: %zu exact speed switches on by default (%s=0 turns "
                              "them off; a switch you set is kept): ",
-                     g12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)", set.size(),
-                     g12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS");
+                     g12 ? "gfx12 (RDNA4)" : is906 ? "gfx906 (MI50/MI60/Radeon VII)" : "gfx1151 (Strix Halo)", set.size(),
+                     g12 ? "STRATA_GFX12_DEFAULTS" : is906 ? "STRATA_GFX906_DEFAULTS" : "STRATA_GFX1151_DEFAULTS");
         for (size_t i = 0; i < set.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", set[i].c_str() + 7);
         std::fprintf(stderr, "\n");
     }
