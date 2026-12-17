@@ -13,6 +13,11 @@ macro(strata_mgpu)
     target_include_directories(strata_mgpu_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_features(strata_mgpu_core PUBLIC cxx_std_20)
     target_link_libraries(strata_mgpu_core PUBLIC strata_warnings ${CMAKE_DL_LIBS})
+
+    # `strata-place`: a topology JSON in (strata-topo --json), a layer-split / expert-placement recommendation out.  CPU only: no GPU header
+    # and no GPU call, so it also builds on the tests-only preset.
+    add_executable(strata-place src/mgpu/place_main.cpp)
+    target_link_libraries(strata-place PRIVATE strata_mgpu_core)
   endif()
 
   if(STRATA_BUILD_TESTS)
