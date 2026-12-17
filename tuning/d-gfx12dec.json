@@ -1,0 +1,24 @@
+{
+  "_comment": "best + gfx12 解码开关组（ATTN_LANECELL/MERGE_V2/TSUM/EXPDEC/SMALL_UNR/GR_Q32_G/GR_Q8_PFS）",
+  "env": {
+    "STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1",
+    "STRATA_GFX906_ATTN_REDUCE12": "1",
+    "STRATA_PREFILL_RING": "256",
+    "STRATA_GDN_HEAD": "1",
+    "STRATA_GDN_PP": "2",
+    "STRATA_GDN_NOY": "1",
+    "STRATA_GDN_CONVL2": "1",
+    "STRATA_RDNA2_SGEMM": "all",
+    "STRATA_ATTN_LANECELL": "1",
+    "STRATA_ATTN_MERGE_V2": "1",
+    "STRATA_TSUM": "1",
+    "STRATA_EXPDEC": "1",
+    "STRATA_SMALL_UNR": "3",
+    "STRATA_GR_Q32_G": "2",
+    "STRATA_GR_Q8_PFS": "1"
+  },
+  "user_args": [
+    "--prefill",
+    "auto"
+  ]
+}

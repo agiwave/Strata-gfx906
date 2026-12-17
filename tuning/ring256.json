@@ -1,0 +1,5 @@
+{
+  "_comment": "prefill 流式专家环加深：STRATA_PREFILL_RING=256（默认按字节预算推导，Q4_K 包约 ~200 槽）。更深环让下一层专家在本层注意力期间提前 DMA 到达，官方在 R9700 上 4K prompt +12.5%。gfx906 未实测，需 A/B。源码：prefill.cpp ring_slots()。",
+  "env": {"STRATA_PREFILL_RING": "256"},
+  "user_args": []
+}

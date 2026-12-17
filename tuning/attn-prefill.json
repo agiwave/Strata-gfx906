@@ -1,0 +1,5 @@
+{
+  "_comment": "attn906（+3.8%/+8.8%/+10.0%）叠加 --prefill auto（16K +3.5%）。",
+  "env": {"STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1", "STRATA_GFX906_ATTN_REDUCE12": "1"},
+  "user_args": ["--prefill", "auto"]
+}

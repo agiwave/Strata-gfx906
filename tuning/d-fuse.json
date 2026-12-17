@@ -1,0 +1,22 @@
+{
+  "_comment": "best + HIP 可选融合开关组合（FUSE_HITS/WAIT/CONVAB, HEAD_MIX_MULTI, ONE_TOKEN_COMMIT）",
+  "env": {
+    "STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1",
+    "STRATA_GFX906_ATTN_REDUCE12": "1",
+    "STRATA_PREFILL_RING": "256",
+    "STRATA_GDN_HEAD": "1",
+    "STRATA_GDN_PP": "2",
+    "STRATA_GDN_NOY": "1",
+    "STRATA_GDN_CONVL2": "1",
+    "STRATA_RDNA2_SGEMM": "all",
+    "STRATA_FUSE_HITS": "1",
+    "STRATA_FUSE_WAIT": "1",
+    "STRATA_FUSE_CONVAB": "1",
+    "STRATA_HEAD_MIX_MULTI": "1",
+    "STRATA_ONE_TOKEN_COMMIT": "1"
+  },
+  "user_args": [
+    "--prefill",
+    "auto"
+  ]
+}

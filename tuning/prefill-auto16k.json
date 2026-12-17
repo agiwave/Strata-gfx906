@@ -1,0 +1,5 @@
+{
+  "_comment": "prefill chunk 自动选择，上限放宽到 16384（--prefill auto:16384）。需要专家缓存能借出足够缓冲；若显存紧张引擎会自动回落。源码：generate.cpp auto:N（N=16384/32768）或 STRATA_PREFILL_AUTO_MAX。",
+  "env": {},
+  "user_args": ["--prefill", "auto:16384"]
+}

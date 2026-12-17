@@ -1,0 +1,5 @@
+{
+  "_comment": "q4_lite 快路径总开关：STRATA_Q4_ARCH=1，启用一批 qwen4-opt 移植的快速内核（含 QSA LSA scan、topk sample 等）。多为有损路径（q4_opt_lossy），不保证逐位一致；大多在 RDNA3/4 测过，gfx906 无 WMMA 可能打折扣。务必单独 A/B 并检查输出质量。源码：q4_opt.hpp / q4_arch_switch.hpp。",
+  "env": {"STRATA_Q4_ARCH": "1"},
+  "user_args": []
+}

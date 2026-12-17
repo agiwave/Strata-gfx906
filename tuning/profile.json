@@ -1,0 +1,5 @@
+{
+  "_comment": "剖析用（不用于提速）：STRATA_PREFILL_TIMING=1 让引擎在日志打印 prefill 各阶段 GPU 时间占比；STRATA_TRACE=1 打印 admission 的 read/windows 拆分。用于定位 gfx906 prefill 的真正瓶颈。",
+  "env": {"STRATA_PREFILL_TIMING": "1", "STRATA_TRACE": "1"},
+  "user_args": []
+}

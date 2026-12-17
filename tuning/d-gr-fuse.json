@@ -1,0 +1,23 @@
+{
+  "_comment": "best（第三轮前）+ STRATA_GR_FUSE=1（HC split down 转置 tile + up 内完成 lo/inject）",
+  "env": {
+    "STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1",
+    "STRATA_GFX906_ATTN_REDUCE12": "1",
+    "STRATA_PREFILL_RING": "256",
+    "STRATA_GDN_HEAD": "1",
+    "STRATA_GDN_PP": "1",
+    "STRATA_GDN_NOY": "1",
+    "STRATA_GDN_CONVL2": "1",
+    "STRATA_RDNA2_SGEMM": "all",
+    "STRATA_HIP_PROMPT_F16": "1",
+    "STRATA_SIDE_MIXER": "2",
+    "STRATA_Q8_PACKED": "1",
+    "STRATA_GR_SPLIT": "1",
+    "STRATA_ROCBLAS_TUNING": "/home/bing/Strata-gfx906/tuning/rocblas",
+    "STRATA_GR_FUSE": "1"
+  },
+  "user_args": [
+    "--prefill",
+    "auto"
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "_comment": "best + 提示路径 16 位 GEMM 走 FP16 出入",
+  "env": {
+    "STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1",
+    "STRATA_GFX906_ATTN_REDUCE12": "1",
+    "STRATA_PREFILL_RING": "256",
+    "STRATA_GDN_HEAD": "1",
+    "STRATA_GDN_PP": "2",
+    "STRATA_GDN_NOY": "1",
+    "STRATA_GDN_CONVL2": "1",
+    "STRATA_RDNA2_SGEMM": "all",
+    "STRATA_HIP_PROMPT_F16": "1"
+  },
+  "user_args": [
+    "--prefill",
+    "auto"
+  ]
+}

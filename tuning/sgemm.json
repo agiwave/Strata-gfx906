@@ -1,0 +1,6 @@
+{
+  "_comment": "最佳组合再叠加 STRATA_RDNA2_SGEMM=all：把 dense FP16/BF16 GEMM 改走 FP32 SGEMM（官方针对 hipBLAS 慢卡设计，非逐位一致）。gfx906 的 hipBLAS FP16 若慢，这是潜在大头（hc read 等 dense 投影占 ~20%）。",
+  "env": {"STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1", "STRATA_GFX906_ATTN_REDUCE12": "1", "STRATA_PREFILL_RING": "256",
+          "STRATA_RDNA2_SGEMM": "all"},
+  "user_args": ["--prefill", "auto"]
+}

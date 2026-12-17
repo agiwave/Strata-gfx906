@@ -1,0 +1,5 @@
+{
+  "_comment": "prefill chunk 自动选择：--prefill auto 让引擎在专家缓存能借出的缓冲内选最大 chunk（上限 8192），而非固定 4096。更大的 chunk 通常提升 prefill 吞吐。源码：generate.cpp --prefill auto / auto:16384。",
+  "env": {},
+  "user_args": ["--prefill", "auto"]
+}

@@ -1,0 +1,5 @@
+{
+  "_comment": "K-quant 专家内核 V2K：STRATA_EXPERT_V2K=1。gfx12 上对 UD-Q4_K_XL decode 实测 +0.8~1.2%；gfx906 被排除在默认外（源码注明 not measured on other cards）。当前模型是 Q4_K_M/Q4_K_XL，值得一试但须 A/B 验证无回归。源码：iq_kernels.cu STRATA_EXPERT_V2K。",
+  "env": {"STRATA_EXPERT_V2K": "1"},
+  "user_args": []
+}

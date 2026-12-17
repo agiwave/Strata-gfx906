@@ -1,0 +1,5 @@
+{
+  "_comment": "prefill 组合（基于源码核实的低风险项）：--prefill auto + 流式环 256 + IO 线程 32。不含注意力/Q4_ARCH 等有损或未测项。若单项 A/B 有效，可在此叠加。",
+  "env": {"STRATA_PREFILL_RING": "256", "STRATA_IO_THREADS": "32"},
+  "user_args": ["--prefill", "auto"]
+}

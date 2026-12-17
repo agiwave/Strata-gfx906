@@ -1,0 +1,6 @@
+{
+  "_comment": "剖析最佳组合（attn906 + prefill auto + ring256）的 prefill 阶段耗时与 manifest。",
+  "env": {"STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1", "STRATA_GFX906_ATTN_REDUCE12": "1", "STRATA_PREFILL_RING": "256",
+          "STRATA_PREFILL_TIMING": "1", "STRATA_TRACE": "1", "STRATA_MANIFEST": "/home/bing/strata/logs/manifest.json"},
+  "user_args": ["--prefill", "auto"]
+}

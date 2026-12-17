@@ -1,0 +1,5 @@
+{
+  "_comment": "gfx906 专用注意力快速路径：STRATA_GFX906_ATTN_QUERY_SWIZZLE=1 + STRATA_GFX906_ATTN_REDUCE12=1。INT8 批量注意力内核，覆盖 prefill/验证/MTP（含 n_q=1）。官方文档明示这两个开关默认关、仅编译进 gfx906 构建。要求 INT8 KV（当前正是 --kv int8）。源码：qsa_decode_attn.cu。",
+  "env": {"STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1", "STRATA_GFX906_ATTN_REDUCE12": "1"},
+  "user_args": []
+}

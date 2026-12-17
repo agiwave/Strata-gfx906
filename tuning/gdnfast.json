@@ -1,0 +1,6 @@
+{
+  "_comment": "最佳组合（attn906 + --prefill auto + ring256）再叠加 GDN 快速路径：STRATA_GDN_HEAD=1（4 lanes/col 递推）+ STRATA_GDN_PP=2（每 lane 两列）+ STRATA_GDN_NOY=1 + STRATA_GDN_CONVL2=1。GDN 阶段共占 prefill ~25%（gdn 12.6% + recurrence 9.2% + out proj 3.9%）。",
+  "env": {"STRATA_GFX906_ATTN_QUERY_SWIZZLE": "1", "STRATA_GFX906_ATTN_REDUCE12": "1", "STRATA_PREFILL_RING": "256",
+          "STRATA_GDN_HEAD": "1", "STRATA_GDN_PP": "2", "STRATA_GDN_NOY": "1", "STRATA_GDN_CONVL2": "1"},
+  "user_args": ["--prefill", "auto"]
+}

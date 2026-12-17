@@ -1,0 +1,5 @@
+{
+  "_comment": "基线：与 strata-gfx906-qwen4.json 当前生效设置一致，不含任何额外调优 env。作为 A/B 对比的对照组。",
+  "env": {},
+  "user_args": []
+}

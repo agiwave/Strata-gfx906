@@ -1,0 +1,5 @@
+{
+  "_comment": "KV 全部常驻显存：--kv-resident 262144。日志显示 256K KV 总占用仅约 2.6 GiB，而加载后仍有 ~8.8 GiB 显存空闲；当前只把 20480/262144 cells 放显存，其余走 pinned RAM 流式（prefill 注意力读取约 5% 走 PCIe）。把全部 KV 放进显存不改变数值，只是去掉这部分流式开销。",
+  "env": {},
+  "user_args": ["--kv-resident", "262144"]
+}

@@ -1,0 +1,5 @@
+{
+  "_comment": "PLE/专家文件直读线程数：STRATA_IO_THREADS=32（Linux 默认 16，每线程一个阻塞 pread，线程数=队列深度）。NVMe 上加深队列可能提升 prefill 的权重读取。gfx906 未实测。源码：direct_file.cpp io_threads()。",
+  "env": {"STRATA_IO_THREADS": "32"},
+  "user_args": []
+}

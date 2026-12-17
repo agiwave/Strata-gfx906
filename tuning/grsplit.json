@@ -1,0 +1,5 @@
+{
+  "_comment": "hyper-connection 读取的 K-split down：STRATA_GR_SPLIT=1，源码注明每验证窗约 +3%。代价：多 token 读取求和顺序变化，不再与单 token 逐位一致（对输出质量无实质影响）。主要作用于 decode/verify，prefill 收益有限。源码：fused_gr.cu STRATA_GR_SPLIT。",
+  "env": {"STRATA_GR_SPLIT": "1"},
+  "user_args": []
+}
