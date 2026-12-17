@@ -130,3 +130,6 @@ _tmp_audit/
 
 # prefill A/B 测量结果（每次运行产物，不入库）
 /bench/results/
+
+# 本机服务运行用的 Python venv（start-chat.sh / bench 脚本使用）
+/.venv-strata/
