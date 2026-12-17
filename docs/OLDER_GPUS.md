@@ -305,6 +305,9 @@ Setup does not build these. Build by hand and run `terminal/serve/server.py` wit
   -DCMAKE_HIP_ARCHITECTURES=gfx906` (not `STRATA_ENABLE_HIP`). Current ROCm no longer ships gfx906 libraries; the reporter used a
   community ROCm 7.14 image. Recipe, kernels and measurements:
   [AMD_HIP.md](AMD_HIP.md#gfx906-instinct-mi50--mi60-radeon-vii-wave64-built-from-source).
+  **This fork carries a full set of measured gfx906 optimizations on top of upstream** (tuned
+  kernel paths, rocBLAS solution table, A/B harness, validated tuning stack): see
+  [GFX906_BRANCH.md](GFX906_BRANCH.md).
 - **gfx1012** (RX 5500 XT): the wave32 backend, `-DSTRATA_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1012`. HIP 5.7 (Ubuntu's
   packages) works: older hipBLAS is used through rocBLAS, legacy HIP names and the missing `__syncwarp` are version-gated, and
   RDNA1's missing signed dot4 uses llama.cpp's SDWA sequence (`-DSTRATA_GFX1012_PORTABLE_DOT=ON`: the portable one).

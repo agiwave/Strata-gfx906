@@ -25,6 +25,33 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+> ### Why this fork is faster on AMD MI50 / gfx906
+>
+> **This is the gfx906 fork of [Niko1221/Strata](https://github.com/Niko1221/Strata)**
+> (base: Release 0.2.33 / engine 0.1.83). Everything upstream behaves the same; this fork adds a
+> set of measured optimizations for AMD Instinct MI50 / Radeon VII (gfx906, wave64), validated by
+> A/B benchmarks on a **MI50 32 GB** (Qwen4-35B-A3B UD-Q4_K_M, KV int8, 256K context):
+>
+> | | prefill 1K | 4K | 16K | decode |
+> |---|---:|---:|---:|---:|
+> | untuned baseline (same engine) | 711 | 811 | 789 | ~107 |
+> | **this fork (default stack)** | **1074** | **1395** | **1474** | **~120** |
+>
+> **Prefill key points** — gfx906-specific QSA attention kernel (query-swizzled LDS layout to kill
+> bank conflicts + a single wave64 shuffle reduction chain for all 12 KV heads); FP16 prompt path
+> driven by a measured **rocBLAS solution table** (rocBLAS's own pick is up to 6x slower on some
+> shapes); int8 expert kernels with automatic tile selection; GDN fast paths and the 256-entry
+> prefill ring; `-O3` builds.
+>
+> **Decode key points** — packed-Q8 expert GEMV with shared-memory reuse (`Q8_PACKED/Q8P_SMEM/Q8P_R`,
+> half the LDS traffic); split/fused GR normalization and convolution (`GR_SPLIT/FUSE/W9`); a
+> high-VGPR GDN commit kernel (138 VGPR / 0 spill instead of 72 spilled); DFlash2 speculative
+> decoding on top of the faster verify path.
+>
+> Everything ships with a reproducible A/B harness (`bench/`) and honest negative results (two
+> kernel rewrites measured slower and reverted). Full details, numbers and commit map:
+> **[docs/GFX906_BRANCH.md](docs/GFX906_BRANCH.md)**.
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.

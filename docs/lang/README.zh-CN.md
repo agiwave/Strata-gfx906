@@ -25,6 +25,30 @@
 
 **免费、开源，由你自己运行。** 在桌面上使用 Strata，或搭配你喜欢的编程工具。无需账号。
 
+> ### 本分支在 AMD MI50 / gfx906 上为何更快
+>
+> **本仓库是 [Niko1221/Strata](https://github.com/Niko1221/Strata) 的 gfx906 分支**
+>（基线：Release 0.2.33 / 引擎 0.1.83）。上游行为完全不变，本分支为 AMD Instinct MI50 /
+> Radeon VII（gfx906，wave64）增加了一套经实测验证的优化，全部在 **MI50 32 GB** 上
+>（Qwen4-35B-A3B UD-Q4_K_M、KV int8、256K 上下文）A/B 测得：
+>
+> | | prefill 1K | 4K | 16K | decode |
+> |---|---:|---:|---:|---:|
+> | 同引擎无调优基线 | 711 | 811 | 789 | ~107 |
+> | **本分支（默认栈）** | **1074** | **1395** | **1474** | **~120** |
+>
+> **Prefill 要点** —— gfx906 专属 QSA 注意力内核（query 交错 LDS 布局消除 bank conflict +
+> wave64 单条 shuffle 归约链覆盖 12 个 KV head）；FP16 prompt 路径 + 实测 **rocBLAS solution
+> 解表**（rocBLAS 默认选解在部分 shape 慢达 6 倍）；int8 专家内核自动 tile 选择；GDN 快速
+> 路径与 256 槽 prefill ring；`-O3` 构建。
+>
+> **Decode 要点** —— Q8 packed 专家 GEMV + 共享内存复用（`Q8_PACKED/Q8P_SMEM/Q8P_R`，LDS
+> 读取减半）；GR 归一化与卷积分拆/融合（`GR_SPLIT/FUSE/W9`）；GDN 提交高 VGPR 内核
+>（138 VGPR / 0 spill，替代默认 72 spill）；其上叠加 DFlash2 投机解码。
+>
+> 全部优化附可复现的 A/B 框架（`bench/`）与如实记录的负结果（两次内核重写实测更慢并已
+> 回退）。完整说明与提交对照：**[docs/GFX906_BRANCH.md](../../docs/GFX906_BRANCH.md)**。
+
 ## 模型
 
 我们**首先推荐 ISTA-DASLab**，其次是 **Unsloth** 和其他提供方，前提是有内存放得下的兼容模型。
