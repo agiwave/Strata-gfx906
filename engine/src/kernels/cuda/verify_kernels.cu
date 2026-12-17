@@ -416,10 +416,11 @@ __global__ void __launch_bounds__(32 * RG, 4) gdn_step_commit_layers_kernel(floa
     gdn_step_commit_layers_body(state, state_stride, hbuf, h_stride, C, gate, beta, gb_stride, h_k, h_v, n_keep);
 }
 
-#if defined(STRATA_HIP_GFX906)
-// STRATA_GDN_COMMIT_HI=1 (opt-in, gfx906): drop the 4-blocks/SIMD bound so the compiler keeps each thread's 32 state
-// values in registers instead of spilling to scratch (138 VGPRs, 0 spills, 1 wave/SIMD vs 64 VGPRs, 72 spills, 4 waves).
-// Same body and arithmetic, 9/9 paired service requests +2.2%..+2.4% (median 116.8 -> 119.5 tok/s).
+// STRATA_GDN_COMMIT_HI=1: drop the 4-blocks/SIMD (or 4-blocks/SM) launch bound so the compiler keeps each thread's 32
+// state values in registers instead of spilling.  On gfx906 the default bounded kernel is 64 VGPRs with 72 spills and
+// this is 138 VGPRs, 0 spills (9/9 paired service requests +2.2%..+2.4%, median 116.8 -> 119.5 tok/s).  It is on by
+// default for gfx906 (arch_defaults.cpp) and opt-in on CUDA and other HIP cards (the kernel body and arithmetic are
+// the same; measure each card).
 __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_hi_kernel(float* __restrict__ state, long long state_stride,
                                                                             const float* __restrict__ hbuf, long long h_stride,
                                                                             int C, const float* __restrict__ gate,
@@ -427,7 +428,6 @@ __global__ void __launch_bounds__(32 * RG) gdn_step_commit_layers_hi_kernel(floa
                                                                             int h_k, int h_v, const int32_t* __restrict__ n_keep) {
     gdn_step_commit_layers_body(state, state_stride, hbuf, h_stride, C, gate, beta, gb_stride, h_k, h_v, n_keep);
 }
-#endif
 
 // engine-latency: gdn_conv_commit_kernel for every GDN layer in one launch (blockIdx.y = the layer)
 __global__ void gdn_conv_commit_layers_kernel(float* __restrict__ hist0, long long hist_stride, const float* __restrict__ qkv0,
@@ -2198,15 +2198,11 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
 }
 
 static bool gdn_commit_hi() {
-#if defined(STRATA_HIP_GFX906)
     static const bool v = [] {
         const char* e = std::getenv("STRATA_GDN_COMMIT_HI");
         return e != nullptr && std::atoi(e) != 0;
     }();
     return v;
-#else
-    return false;
-#endif
 }
 
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
@@ -2226,13 +2222,11 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
     cudaStream_t st = (cudaStream_t) stream;
     gdn_conv_commit_layers_kernel<<<dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers), 256, 0, st>>>(
         state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
-#if defined(STRATA_HIP_GFX906)
     if (gdn_commit_hi()) {
         gdn_step_commit_layers_hi_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
             state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
             h_k, h_v, n_keep);
     } else
-#endif
     gdn_step_commit_layers_kernel<<<dim3((unsigned) h_v, 4u, (unsigned) n_layers), dim3(32, RG), 0, st>>>(
         state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
         n_keep);

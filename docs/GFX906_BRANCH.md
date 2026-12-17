@@ -27,7 +27,7 @@ DFlash2 投机解码）上经 A/B 实测验证。
 | --- | --- | --- |
 | Q8 packed 专家 GEMV | `STRATA_Q8_PACKED` + `Q8P_SMEM`/`Q8P_R`：专家权重打包读取，激活经共享内存复用 | decode 主路径内核，微基准实测 LDS 读取减半、端到端 A/B 验证 |
 | GR split / fuse / w9 | `STRATA_GR_SPLIT`/`GR_FUSE`/`GR_W9`：decode 的 GR 归一化与卷积分拆、融合，权重 9 路特化 | 每窗口 GR/HC 读取代价下降 |
-| GDN commit 高 VGPR 内核 | `STRATA_GDN_COMMIT_HI=1`：验证窗口的 GDN 提交内核 `__launch_bounds__` 放宽到 138 VGPR / 0 spill（默认 64 VGPR / 72 spill） | 116.8 → 119.5 tok/s |
+| GDN commit 高 VGPR 内核 | `STRATA_GDN_COMMIT_HI=1`：验证窗口的 GDN 提交内核 `__launch_bounds__` 放宽到 138 VGPR / 0 spill（默认 64 VGPR / 72 spill）；gfx906 默认开启，其它 HIP 与 CUDA 可用同名环境变量选择开启 | 116.8 → 119.5 tok/s |
 | DFlash2 投机解码 | 沿用上游，配合上述内核使验证窗口（占 decode ~85%）更快 | decode ≈ 119–120 tok/s |
 
 ### 与无调优基线的对照（同引擎 A/B）
@@ -42,7 +42,7 @@ DFlash2 投机解码）上经 A/B 实测验证。
 
 | 类别 | 上游 | 本分支 |
 | --- | --- | --- |
-| gfx906 内核优化 | 无（仅能 `-DSTRATA_HIP_GFX906=ON` 手工构建，注意力开关需手动开） | 上述内核路径 + 默认开启的调优栈 |
+| gfx906 内核优化 | 无（仅能 `-DSTRATA_HIP_GFX906=ON` 手工构建，注意力开关需手动开） | 上述内核路径 + 引擎内置的默认优化开关（无需设置环境变量） |
 | 校准工具 | tune_rocblas 仅 STRATA_ENABLE_HIP 路径 | gfx906 构建同样生成 `tune_rocblas`（cmake 改动） |
 | rocBLAS 解表 | 无 | `tuning/rocblas/` 实测解表 + `STRATA_ROCBLAS_TUNING` 加载 |
 | A/B 基准框架 | 无 | `bench/`：prefill/decode A/B、内核计时、多卡探测 |
@@ -62,7 +62,7 @@ DFlash2 投机解码）上经 A/B 实测验证。
 
 ## 实测性能（MI50 32 GB，Qwen4-35B-A3B UD-Q4_K_M，KV int8，256K 上下文）
 
-默认栈 `tuning/best.json`（18 个开关 + rocBLAS 解表，详见该文件注释）：
+引擎内置的 gfx906 默认栈（`arch_defaults.cpp`，20 个开关 + 自动发现仓库内 `tuning/rocblas/` 解表；无需设置环境变量，用户设置优先，`STRATA_GFX906_DEFAULTS=0` 关闭整套默认；`tuning/best.json` 仍可作为显式配置使用）：
 
 | 阶段 | 速度 | 说明 |
 | --- | ---: | --- |
@@ -93,5 +93,6 @@ rocBLAS 解表重新校准：构建目录中的 `tune_rocblas`（需 ROCm 开发
 ## 多卡说明
 
 `bench/multi_gpu_probe.py` 为只读探测。同后端第二张 AMD 卡（如第二张 MI50）可走
-`READY_HIP_SPLIT` 分片；跨后端（AMD + NVIDIA）当前不可行，本机探测结论为
-`NOT_READY_CROSS_BACKEND`。详见 `docs/LOCAL_MULTIHW_ASSESSMENT.md` 与 `docs/MULTI_GPU.md`。
+`READY_HIP_SPLIT` 分片。跨后端（AMD + NVIDIA）已提供 opt-in 的 split hand-over（见
+`docs/SPLIT_SERVE.md`）：本机 MI50 + RTX A3000 实测会话恢复成功，但 RTX 预填充慢于调优 MI50，
+单请求慢 12%–23%，因此默认不启用。详见 `docs/LOCAL_MULTIHW_ASSESSMENT.md` 与 `docs/MULTI_GPU.md`。
