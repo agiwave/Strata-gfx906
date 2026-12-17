@@ -283,6 +283,13 @@ private:
 void ple_prefetch_enable(bool on);
 bool ple_prefetch_enabled();
 
+/// Device policy hook (gfx906 helper): when set, gather_batch / gather_raw_iq4nl ask the remote
+/// table in VRAM first, and prefetch_rows does no local disk reads.  The callback returns false when
+/// the table's format is not supported, in which case the local table handles the call.
+using PleRemoteGatherFn = bool (*)(const uint32_t* rows, size_t n_tokens, float* out, uint64_t table_rows, int format, void* ctx);
+using PleRemoteRawFn = bool (*)(const uint32_t* rows, size_t n_tokens, uint8_t* out, uint64_t table_rows, void* ctx);
+void ple_set_remote_hooks(PleRemoteGatherFn gather, PleRemoteRawFn raw, void* ctx);
+
 // ---- NOTE ON `madvise(MADV_RANDOM)` ------------------------------------------------------------------
 // P2.S4 asks for `madvise(MADV_RANDOM)` on the mapping, and on Linux that is exactly right: a token gathers
 // 16 rows scattered over 28.8 GB, so read-ahead is pure waste and would evict useful pages.

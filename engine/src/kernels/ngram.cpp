@@ -44,10 +44,18 @@ namespace strata::kernels {
 namespace {
 /// The A/B arm.  Host-token-path only, so it needs no atomics; see the note on `ple_prefetch_enable`.
 bool g_ple_prefetch = true;
+PleRemoteGatherFn g_ple_remote_gather = nullptr;
+PleRemoteRawFn g_ple_remote_raw = nullptr;
+void* g_ple_remote_ctx = nullptr;
 }  // namespace
 
 void ple_prefetch_enable(bool on) { g_ple_prefetch = on; }
 bool ple_prefetch_enabled() { return g_ple_prefetch; }
+void ple_set_remote_hooks(PleRemoteGatherFn gather, PleRemoteRawFn raw, void* ctx) {
+    g_ple_remote_gather = gather;
+    g_ple_remote_raw = raw;
+    g_ple_remote_ctx = ctx;
+}
 
 PleConsts ple_artifact_consts() {
     // docs/gguf-dump-shard1.txt, verbatim.  Written once here rather than derived, because `head_offsets` is
@@ -564,6 +572,7 @@ void PleTable::wait_prefetches() {
 }
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
+    if (g_ple_remote_gather != nullptr) return;   // the PLE table is in the helper's VRAM: no local read
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
         for (size_t i = 0; i < impl_->n_prefetch; ++i)
@@ -699,6 +708,8 @@ bool PleTable::collect(float* out2560, std::string& err) {
 }
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+    if (g_ple_remote_gather != nullptr && impl_->fmt != nullptr && impl_->fmt->id == PleFormat::IQ4_NL && impl_->rb == PLE_ROW_BYTES &&
+        g_ple_remote_gather(rows, n_tokens, out, impl_->n_rows, 1, g_ple_remote_ctx)) return true;
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
@@ -950,6 +961,8 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
 }
 
 bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
+    if (g_ple_remote_raw != nullptr && impl_->fmt != nullptr && impl_->fmt->id == PleFormat::IQ4_NL && impl_->rb == PLE_ROW_BYTES &&
+        g_ple_remote_raw(rows, n_tokens, out, impl_->n_rows, g_ple_remote_ctx)) return true;
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;

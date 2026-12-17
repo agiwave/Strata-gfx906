@@ -1,28 +1,34 @@
 #!/usr/bin/env bash
-# Strata 脚本启动（AMD Instinct MI50 / gfx906 + Qwen4-35B-A3B）
+# Strata 脚本启动（Qwen4-35B-A3B）
 #
-# 这就是之前「非桌面」方案：直接启动 terminal/serve/server.py，由它拉起
-# 已编译的 gfx906 引擎（strata）并在 127.0.0.1:8080 提供：
+# 直接启动 terminal/serve/server.py，由它拉起已编译的引擎（strata）并在
+# 127.0.0.1:8080 提供：
 #   - OpenAI 兼容 API： /v1/chat/completions
 #   - Anthropic 兼容 API： /v1/messages
 #   - 自带聊天网页：     http://127.0.0.1:8080/
 #
-# 配置：<仓库根>/strata-gfx906-qwen4.json
+# 默认配置：<仓库根>/strata-cuda-hip-qwen4.json
+#   - NVIDIA A3000 负责 dense 权重、KV cache 与热专家缓存，AMD MI50 (gfx906)
+#     通过 strata-hip-helper 负责冷专家与 PLE 表（--device-policy cuda-hip）
 #   - --max-context 262144   (256K 上下文)
 #   - --kv int8 --kv-resident 20480
-#   - --draft dflash2        (DFlash2 草稿器，见下面的 --no-dflash 回退)
+#   - --draft dflash2        (DFlash2 草稿器)
+#   纯 gfx906 配置：<仓库根>/strata-gfx906-qwen4.json（--no-dflash/--mtp 回退用
+#   strata-gfx906-qwen4-mtp.json）
 #
 # 用法：
-#   <仓库根>/start-chat.sh              # 256K + DFlash2 + 默认调优（自动加载 tuning/best.json）
-#   <仓库根>/start-chat.sh --no-dflash  # 256K + 普通/MTP 回退
+#   <仓库根>/start-chat.sh              # 默认 cuda-hip 配置（不走 gfx906 调优）
+#   <仓库根>/start-chat.sh --no-dflash  # 纯 gfx906 的 DFlash2/MTP 回退配置
 #   <仓库根>/start-chat.sh --no-tuning  # 不叠加任何调优（纯基线配置）
-#   <仓库根>/start-chat.sh --tuning tuning/<name>.json  # 叠加指定调优（env/user_args）
+#   <仓库根>/start-chat.sh --tuning tuning/<name>.json  # 显式叠加指定调优（env/user_args）
+#   STRATA_CONFIG=<其他配置.json> ./start-chat.sh
 # 按 Ctrl+C 停止（会一并结束引擎）。
 #
 # 调优（A/B 对比）：tuning/ 下的 JSON 只写要覆盖的部分（env / user_args），
 # 由 bench/make_config.py 合并进生效配置；引擎计速日志落在 logs/engine.log。
-# 默认调优 tuning/best.json = attn906 + --prefill auto + ring256 + gdnfast + SGEMM：
-#   gfx906 prefill 相对基线 +2.5% / +13% / +22%（1K / 4K / 16K 档），实测见 bench/README.md。
+# 自动叠加 tuning/best.json 仅用于默认 gfx906 配置：它是 gfx906 测得的开关集合
+# （含 STRATA_Q8_PACKED 等），套到 CUDA 热设备上会多占约 1.3 GiB 显存并挤压热专家缓存，
+# 所以 cuda-hip 配置默认不自动叠加；需要时用 --tuning 显式指定。
 # 详见 bench/README.md 与 tuning/ 内各文件。
 
 set -uo pipefail
@@ -32,7 +38,7 @@ PORT="${STRATA_PORT:-8080}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TERMINAL="$ROOT/terminal"
 PY="$ROOT/.venv-strata/bin/python"
-CFG="${STRATA_CONFIG:-$ROOT/strata-gfx906-qwen4.json}"
+CFG="${STRATA_CONFIG:-$ROOT/strata-cuda-hip-qwen4.json}"
 LOG_DIR="$ROOT/logs"
 LOG="$LOG_DIR/chat.log"
 NO_TUNING=0
@@ -46,21 +52,32 @@ case "${1:-}" in
   *) echo "用法: $0 [--no-dflash] [--no-tuning] [--tuning <file>]" >&2; exit 2 ;;
 esac
 
-# 默认叠加 tuning/best.json（可用 --no-tuning 关闭）
-if [ "$NO_TUNING" = "0" ] && [ -z "${TUNING:-}" ] && [ -f "$ROOT/tuning/best.json" ]; then
-  TUNING="$ROOT/tuning/best.json"
-fi
+# 默认叠加 tuning/best.json（仅纯 gfx906 配置；可用 --no-tuning 关闭）。
+# cuda-hip 会持有 CUDA 热设备：gfx906 调优里的 STRATA_Q8_PACKED 等会额外打包约 1.3 GiB
+# 无收益的拷贝并压缩热专家缓存，甚至让 12 GiB 卡在加载 dense 权重时显存不足。
+case "$(basename "$CFG")" in
+  strata-gfx906-*.json)
+    if [ "$NO_TUNING" = "0" ] && [ -z "${TUNING:-}" ] && [ -f "$ROOT/tuning/best.json" ]; then
+      TUNING="$ROOT/tuning/best.json"
+    fi
+    ;;
+esac
+
+mkdir -p "$LOG_DIR"
 
 # 调优文件合并：生效配置 = 基础配置 + tuning/<name>.json 的 env/user_args，并强制写引擎日志字段
+# 即使不叠加调优也生成 run 配置：serve 只有在配置带 log 字段时才保留引擎 stderr，
+# 否则 DFlash2 启动行、decode 计速行都会被丢进 DEVNULL，看起来像草稿器没启用。
+RUN_CFG="$ROOT/logs/run-$(basename "$CFG" .json).json"
 if [ -n "${TUNING:-}" ]; then
   [ -f "$TUNING" ] || { echo "[strata] 调优文件不存在: $TUNING" >&2; exit 2; }
   RUN_CFG="$ROOT/logs/run-$(basename "$TUNING" .json).json"
   python3 "$ROOT/bench/make_config.py" "$CFG" "$TUNING" "$RUN_CFG" || exit 2
-  CFG="$RUN_CFG"
   echo "[strata] 已叠加调优: $TUNING -> $RUN_CFG"
+else
+  python3 "$ROOT/bench/make_config.py" "$CFG" "-" "$RUN_CFG" || exit 2
 fi
-
-mkdir -p "$LOG_DIR"
+CFG="$RUN_CFG"
 
 port_in_use() { (exec 3<>/dev/tcp/127.0.0.1/"$1") >/dev/null 2>&1; }
 

@@ -72,6 +72,7 @@
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/peer_helper.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -985,6 +986,9 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
 
 struct Options {
     std::string pack = "pack/full";
+    std::string device_policy;      // hot-cold[-ple], e.g. cuda-cpu, cuda-ram, cuda-hip, hip-cpu
+    std::string cold_device;        // override the cold device role: cpu | ram | hip | cuda
+    std::string ple_device;         // override the PLE device role: cpu | ram | hip | cuda
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
     int64_t max_context = 4096;
@@ -1470,6 +1474,8 @@ void usage() {
                  "strata generate --pack DIR --tokens \"1,2,3\" [options]\n"
                  "\n"
                  "  --pack DIR           the pack directory (default pack/full)\n"
+                 "  --device-policy P     hot-cold[-ple] roles: cuda-cpu, cuda-ram, cuda-hip, hip-cpu, hip-ram;\n"
+                 "                       --cold-device and --ple-device override one role (cpu | ram | hip)\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
                  "  --gpu LIST           run on these GPUs, comma-separated nvidia-smi/PCI indices (default: every\n"
@@ -4289,6 +4295,9 @@ int main(int argc, char** argv) {
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
+        else if (a == "--device-policy") o.device_policy = next("--device-policy");
+        else if (a == "--cold-device") o.cold_device = next("--cold-device");
+        else if (a == "--ple-device") o.ple_device = next("--ple-device");
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); return 2; }
             std::string e;
@@ -4752,6 +4761,138 @@ int main(int argc, char** argv) {
         const char* hv = std::getenv("STRATA_RESIDENT_HEADROOM_GIB");
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
+    }
+    // Device-role policy (mechanism, not a fixed preset): hot / cold / PLE roles.  A name is
+    // HOT-COLD[-PLE] (cuda-cpu, cuda-ram, cuda-hip, hip-cpu, hip-ram, hip-cuda, cuda-ram-hip, ...).
+    // --cold-device and --ple-device override individual roles.  The existing flags stay the switch
+    // for each role; STRATA_DEVICE_POLICY is the same as --device-policy.
+    {
+        std::string pol = o.device_policy;
+        if (pol.empty()) if (const char* ev = std::getenv("STRATA_DEVICE_POLICY")) pol = ev;
+        if (!pol.empty() || !o.cold_device.empty() || !o.ple_device.empty()) {
+            auto policy_env = [](const char* n, const char* v, bool overwrite) {
+#if defined(_WIN32)
+                if (!overwrite && std::getenv(n) != nullptr) return;
+                _putenv_s(n, v);
+#else
+                setenv(n, v, overwrite ? 1 : 0);
+#endif
+            };
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+            const std::string hot = "hip";
+#else
+            const std::string hot = "cuda";
+#endif
+            std::string cold, ple;
+            if (!pol.empty()) {
+                for (char& c : pol) if (c == ':' || c == ',') c = '-';
+                std::vector<std::string> parts;
+                size_t at = 0;
+                while (at <= pol.size()) {
+                    const size_t nx = pol.find('-', at);
+                    parts.push_back(pol.substr(at, nx == std::string::npos ? std::string::npos : nx - at));
+                    if (nx == std::string::npos) break;
+                    at = nx + 1;
+                }
+                if (parts.size() < 2 || parts.size() > 3 || parts[0].empty() || parts[1].empty()) {
+                    std::fprintf(stderr, "strata generate: --device-policy %s: use HOT-COLD[-PLE], e.g. cuda-cpu, cuda-ram, cuda-hip, hip-cpu\n", pol.c_str());
+                    return 2;
+                }
+                if (parts[0] != hot) {
+                    std::fprintf(stderr, "strata generate: --device-policy %s: hot device %s does not match this build's hot device %s\n",
+                                 pol.c_str(), parts[0].c_str(), hot.c_str());
+                    return 2;
+                }
+                cold = parts[1];
+                if (parts.size() == 3) ple = parts[2];
+                else ple = (cold == "ram") ? "cpu" : cold;
+            }
+            if (!o.cold_device.empty()) cold = o.cold_device;
+            if (!o.ple_device.empty()) ple = o.ple_device;
+            if (cold.empty()) cold = o.cold_device.empty() ? "cpu" : o.cold_device;
+            if (ple.empty()) ple = "cpu";
+            auto role = [&](std::string r) -> std::string {
+                if (r == hot + "-ram") return "ram";
+                if (r == hot + "-cpu") return "cpu";
+                if (r == hot + "-vram") return hot;
+                return r;
+            };
+            cold = role(cold);
+            ple = role(ple);
+            if (cold == hot) {
+                std::fprintf(stderr, "strata generate: device policy: cold device %s is the hot device; use ram for the hot device's host RAM or cpu for the CPU pool\n", cold.c_str());
+                return 2;
+            }
+            bool peer_helper = false;
+            const bool ple_on_peer = (ple == "hip");
+            if (cold == "cpu") {
+                // default: cold experts and PLE on the CPU pool / CPU RAM
+            } else if (cold == "ram") {
+                // CUDA/RAM: the hot device computes all misses from pinned host RAM; CPU expert pool off.
+                o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
+                o.resident_headroom = std::max<uint64_t>(o.resident_headroom, 4ull << 30);
+                if (o.pcie_frac < 0.0) o.pcie_frac = 1.0;
+                policy_env("STRATA_PREFILL_CPU_SHARE", "0", 0);
+            } else if (cold == "hip") {
+                if (hot != "cuda") {
+                    std::fprintf(stderr, "strata generate: device policy: cold device hip needs a cuda hot build for the local helper\n");
+                    return 2;
+                }
+                o.expert_cache_remote[0] = std::numeric_limits<int>::max();
+                o.expert_cache_remote_auto[0] = true;
+                peer_helper = true;
+                // The cold experts live in the helper's VRAM and the hot cache in the hot device's VRAM;
+                // copying the whole expert arena into host RAM (and pinning it) would duplicate them and
+                // leave nothing for the helper's load, so read through the mapped GGUF instead.
+                o.mmap_experts = true;
+                o.resident_cpu_experts = o.resident_pin = o.resident_soft = false;
+                policy_env("STRATA_PREFILL_CPU_SHARE", "0", 0);
+                policy_env("STRATA_DISJOINT_ADAPT", "1", 0);   // leave every helper-held expert to the helper
+#if !defined(_WIN32)
+                if (!std::getenv("STRATA_HIP_HELPER_BIN")) {
+                    char exe[4096];
+                    const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+                    if (n > 0) {
+                        exe[n] = '\0';
+                        std::string path(exe);
+                        const size_t slash = path.find_last_of('/');
+                        path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + "strata-hip-helper";
+                        if (access(path.c_str(), X_OK) == 0) policy_env("STRATA_HIP_HELPER_BIN", path.c_str(), 0);
+                    }
+                }
+#endif
+                if (!std::getenv("STRATA_HIP_HELPER_BIN")) {
+                    std::fprintf(stderr, "strata generate: device policy %s: helper binary strata-hip-helper is not built beside this engine; build the target or set STRATA_HIP_HELPER_BIN\n", hot.c_str());
+                    return 2;
+                }
+                policy_env("STRATA_HIP_HELPER_PACK", o.pack.c_str(), 0);
+                if (!o.native_preset.empty()) policy_env("STRATA_HIP_HELPER_NATIVE", o.native_preset.c_str(), 0);
+            } else if (cold == "cuda") {
+                std::fprintf(stderr, "strata generate: device policy: cold device cuda is not built as a peer helper in this build (the helper is HIP)\n");
+                return 2;
+            } else {
+                std::fprintf(stderr, "strata generate: unknown cold device %.32s (use cpu, ram or hip)\n", cold.c_str());
+                return 2;
+            }
+            if (ple == "cpu") {
+                // existing local PLE table and CPU gather
+            } else if (ple == "ram") {
+                if (!o.ple_io_explicit) o.ple_io = "ram";
+            } else if (ple == "hip") {
+                if (!peer_helper) {
+                    std::fprintf(stderr, "strata generate: device policy: PLE on hip needs cold=hip in this build (a separate PLE-only helper is not wired yet)\n");
+                    return 2;
+                }
+            } else if (ple == "cuda") {
+                std::fprintf(stderr, "strata generate: device policy: PLE on cuda VRAM is not implemented yet; use cpu, ram or hip\n");
+                return 2;
+            } else {
+                std::fprintf(stderr, "strata generate: unknown PLE device %.32s (use cpu, ram or hip)\n", ple.c_str());
+                return 2;
+            }
+            if (peer_helper) policy_env("STRATA_HIP_HELPER_PLE", ple_on_peer ? "1" : "0", 1);
+            std::fprintf(stderr, "strata generate: device policy hot=%s cold=%s ple=%s\n", hot.c_str(), cold.c_str(), ple.c_str());
+        }
     }
     struct Rdna23UserEnv {
         bool attn_lanecell = false;
@@ -5961,6 +6102,18 @@ int main(int argc, char** argv) {
     if (!o.no_ple && o.ple_gguf.empty()) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
+    }
+    if (std::getenv("STRATA_HIP_HELPER_BIN")) {
+        auto env_once = [](const char* n, const char* v) {
+#if defined(_WIN32)
+            if (std::getenv(n) == nullptr) _putenv_s(n, v);
+#else
+            setenv(n, v, 0);
+#endif
+        };
+        if (!o.ple_gguf.empty()) env_once("STRATA_HIP_HELPER_PLE_GGUF", o.ple_gguf.c_str());
+        if (!o.native_preset.empty()) env_once("STRATA_HIP_HELPER_NATIVE", o.native_preset.c_str());
+        env_once("STRATA_HIP_HELPER_PACK", o.pack.c_str());
     }
     // P7 audit: positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
@@ -7259,6 +7412,12 @@ int main(int argc, char** argv) {
     std::vector<float> ple_emb_host((size_t) strata::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
+    const bool peer_ple_on = [] {
+        const char* hb = std::getenv("STRATA_HIP_HELPER_BIN");
+        if (hb == nullptr || hb[0] == '\0') return false;
+        const char* pp = std::getenv("STRATA_HIP_HELPER_PLE");
+        return !(pp != nullptr && pp[0] == '0');
+    }();
     if (!o.ple_gguf.empty()) {
         strata::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "mmap" || o.ple_io == "ram" ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
@@ -7304,7 +7463,10 @@ int main(int argc, char** argv) {
         // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
         // died with error 1453 (ERROR_WORKING_SET_QUOTA).
         bool ple_auto_ram = false;
-        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
+        if (peer_ple_on) {
+            std::fprintf(stderr, "strata generate: PLE lives on the peer helper: local table stays direct, no host RAM copy\n");
+        }
+        if (!peer_ple_on && pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
             const strata::kernels::PleIoOptions direct_pio = pio;
             const char* auto_ram = std::getenv("STRATA_PLE_AUTO_RAM");
             bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
@@ -7341,6 +7503,7 @@ int main(int argc, char** argv) {
                     experts_ram += elay.blob_bytes(l) * (uint64_t) elay.n_expert;
 #endif
             }
+            if (o.mmap_experts) experts_ram = 0;   // no resident host arena: the mapped GGUF is the expert tier
 #if defined(STRATA_WITH_LOOP) && !defined(_WIN32) && !defined(__APPLE__) && !defined(STRATA_GPU_METAL)   // STRATA_WITH_LOOP is defined by the q4_lite geometry only: every other build compiles the text it had
             {   // the owner's rule (12-04): RAM before the drive.  The RAM copy of the experts is only the complement of what the card's cache holds (pin_cache_complement), so the experts the
                 // card will hold do not count against the table.  The cache is sized later: estimate it from the free VRAM now, less the reserve and 6 GiB for the trunk, the K/V, the drafter and
@@ -12114,7 +12277,7 @@ int main(int argc, char** argv) {
 
     std::array<strata::core::RemoteExperts, 3> remote_experts;
     std::unique_ptr<strata::core::RemoteExpertOpt> remote_opt;
-    if (o.remote_expert_opt && o.expert_cache_remote[0] > 0) remote_opt = std::make_unique<strata::core::RemoteExpertOpt>();
+    if (o.remote_expert_opt && o.expert_cache_remote[0] > 0 && !strata::core::peer::enabled()) remote_opt = std::make_unique<strata::core::RemoteExpertOpt>();
     const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
     if (o.expert_cache_remote[0] > 0) {
         if (o.expert_cache <= 0 || profile.empty() || o.no_pool) {

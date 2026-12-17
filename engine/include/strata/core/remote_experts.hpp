@@ -40,13 +40,13 @@ public:
                std::string& err);
     bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
-    bool holds(int64_t layer, int32_t expert) const { return cache_.slot_of(layer, expert) >= 0; }
-    bool optimized_decode() const { return remote_opt_ != nullptr; }
+    bool holds(int64_t layer, int32_t expert) const;
+    bool optimized_decode() const { return !peer_helper_ && remote_opt_ != nullptr; }
     bool finish(float* out, std::string& err);
-    int64_t resident() const { return cache_.resident(); }
+    int64_t resident() const { return peer_helper_ ? peer_resident_ : cache_.resident(); }
     int64_t computed() const { return computed_; }
     int64_t launched_layers() const { return launched_layers_; }
-    double gib() const { return cache_.gib(); }
+    double gib() const { return peer_helper_ ? peer_gib_ : cache_.gib(); }
     uint64_t returned_bytes() const { return returned_bytes_; }
     uint64_t full_row_bytes() const { return full_row_bytes_; }
     /// host time spent in begin() (staging + launches) and in finish() (waiting for this GPU), cumulative
@@ -66,6 +66,13 @@ private:
     friend class RemoteExpertOpt;
     RemoteExpertOpt* remote_opt_ = nullptr;
     int device_ = -1;
+    bool peer_helper_ = false;   ///< cold experts and PLE live on the peer HIP helper device
+    int64_t peer_resident_ = 0;
+    double peer_gib_ = 0;
+    int64_t peer_n_ = 0;         ///< entries in the last peer request
+    std::vector<uint8_t> peer_holds_;
+    std::vector<uint8_t> peer_owned_;
+    std::vector<float> peer_out_;
     int64_t n_expert_ = 0;
     int32_t groups_ = 0;
     int64_t computed_ = 0;
