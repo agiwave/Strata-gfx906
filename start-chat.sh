@@ -46,6 +46,7 @@ CFG="${STRATA_CONFIG:-$ROOT/strata-cuda-hip-qwen4.json}"
 LOG_DIR="$ROOT/logs"
 LOG="$LOG_DIR/chat.log"
 NO_TUNING=0
+EXTRA_TUNING=""
 
 case "${1:-}" in
   --no-dflash|--mtp) CFG="$ROOT/strata-gfx906-qwen4-mtp.json"; shift ;;
@@ -59,15 +60,22 @@ esac
 # 默认叠加 tuning/best.json（仅纯 gfx906 配置；可用 --no-tuning 关闭）。
 # cuda-hip 会持有 CUDA 热设备：gfx906 调优里的 STRATA_Q8_PACKED 等会额外打包约 1.3 GiB
 # 无收益的拷贝并压缩热专家缓存，甚至让 12 GiB 卡在加载 dense 权重时显存不足。
+# --tuning 指定额外调优时，默认叠加仍然生效（EXTRA_TUNING），两者串联合并。
 case "$(basename "$CFG")" in
   strata-gfx906-*.json)
     if [ "$NO_TUNING" = "0" ] && [ -z "${TUNING:-}" ] && [ -f "$ROOT/tuning/best.json" ]; then
       TUNING="$ROOT/tuning/best.json"
     fi
+    if [ "$NO_TUNING" = "0" ] && [ -n "${TUNING:-}" ] && [ -f "$ROOT/tuning/best.json" ]; then
+      EXTRA_TUNING="$ROOT/tuning/best.json"
+    fi
     ;;
   strata-cuda-hip-*.json)
     if [ "$NO_TUNING" = "0" ] && [ -z "${TUNING:-}" ] && [ -f "$ROOT/tuning/cuda-hip-best.json" ]; then
       TUNING="$ROOT/tuning/cuda-hip-best.json"
+    fi
+    if [ "$NO_TUNING" = "0" ] && [ -n "${TUNING:-}" ] && [ -f "$ROOT/tuning/cuda-hip-best.json" ]; then
+      EXTRA_TUNING="$ROOT/tuning/cuda-hip-best.json"
     fi
     ;;
 esac
@@ -81,8 +89,17 @@ RUN_CFG="$ROOT/logs/run-$(basename "$CFG" .json).json"
 if [ -n "${TUNING:-}" ]; then
   [ -f "$TUNING" ] || { echo "[strata] 调优文件不存在: $TUNING" >&2; exit 2; }
   RUN_CFG="$ROOT/logs/run-$(basename "$TUNING" .json).json"
-  python3 "$ROOT/bench/make_config.py" "$CFG" "$TUNING" "$RUN_CFG" || exit 2
-  echo "[strata] 已叠加调优: $TUNING -> $RUN_CFG"
+  if [ -n "${EXTRA_TUNING:-}" ]; then
+    # 两个调优串联：先叠加默认（EXTRA_TUNING），再叠加显式（TUNING，同名 flag 覆盖）
+    MID_CFG="$(mktemp)"
+    python3 "$ROOT/bench/make_config.py" "$CFG" "$EXTRA_TUNING" "$MID_CFG" || { rm -f "$MID_CFG"; exit 2; }
+    python3 "$ROOT/bench/make_config.py" "$MID_CFG" "$TUNING" "$RUN_CFG" || { rm -f "$MID_CFG"; exit 2; }
+    rm -f "$MID_CFG"
+    echo "[strata] 已叠加调优: $EXTRA_TUNING + $TUNING -> $RUN_CFG"
+  else
+    python3 "$ROOT/bench/make_config.py" "$CFG" "$TUNING" "$RUN_CFG" || exit 2
+    echo "[strata] 已叠加调优: $TUNING -> $RUN_CFG"
+  fi
 else
   python3 "$ROOT/bench/make_config.py" "$CFG" "-" "$RUN_CFG" || exit 2
 fi
