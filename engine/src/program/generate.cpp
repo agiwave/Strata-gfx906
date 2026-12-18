@@ -12427,6 +12427,46 @@ int main(int argc, char** argv) {
         }
         return held;
     };
+    // The helper tier's coverage is asked live, the way STRATA_DISJOINT_ADAPT asks it (RemoteExperts::holds): the
+    // adaptive tier can move an expert between CUDA0's cache and a helper later, and a snapshot taken here would be
+    // stale.  Only the pairs CUDA0 does not hold are scanned (a peer helper's table is fixed at open(), so those are
+    // the only ones whose answer can change).  With no helper configured this stays false and every policy below
+    // keeps the old Linux-file-tier behavior.
+    const char* io_pf_env = std::getenv("STRATA_IO_PREFETCH");
+    auto helper_held_now = [&]() -> int64_t {
+        int64_t held = 0;
+        for (int r = 0; r < 3; ++r)
+            if (o.expert_cache_remote[(size_t) r] > 0) held += remote_experts[(size_t) r].resident();
+        return held;
+    };
+    auto helpers_cover_cold = [&]() -> bool {
+        if (multi_remote) return false;
+        bool any = false;
+        for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) any = true;
+        if (!any) return false;
+        const strata::core::RemoteExperts& helper = remote_experts[(size_t) 0];
+        if (!helper.peer_helper()) return false;   // a swappable CUDA1..3 cache: not the fixed cold tier
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                if (xcache.slot_of(l, e) < 0 && !helper.holds(l, (int32_t) e)) return false;
+        return true;
+    };
+    // The helpers are the sole cold tier in cuda-hip: every expert is either in CUDA0's
+    // cache or in the HIP helper's VRAM.  Do not start the file tier's default read-ahead
+    // or routing predictor for experts whose host bytes are never consumed.  Explicit
+    // STRATA_IO_PREFETCH / STRATA_LOOKAHEAD values keep their old meaning, and any
+    // non-cuda-hip configuration with no remote experts reaches the unchanged Linux default.
+    if (srcp == &src && helpers_cover_cold() &&
+        !strata::core::file_tier_pf_auto_default(io_pf_env, g.n_layers * g.n_expert,
+                                                 xcache.slots(), helper_held_now())) {
+        src.set_io_prefetch(false, 0);
+        io_pf_by_default = false;
+        io_pf_suspended = false;
+        std::fprintf(stderr, "strata generate: file-tier read-ahead off (the helpers hold every non-resident expert: "
+                             "%lld CUDA0 + %lld HIP of %lld; STRATA_IO_PREFETCH=1 overrides)\n",
+                     (long long) xcache.slots(), (long long) helper_held_now(),
+                     (long long) (g.n_layers * g.n_expert));
+    }
     if (srcp == &src && file_tier_idle_ok) {
         gpu_held_now = count_gpu_held();
         gpu_holds_all = gpu_held_now == g.n_layers * g.n_expert;
@@ -12442,7 +12482,7 @@ int main(int argc, char** argv) {
     }
     const char* la_env = std::getenv("STRATA_LOOKAHEAD");
     const bool la_asked = (la_env != nullptr && la_env[0] != '\0' && std::atoi(la_env) != 0) ||
-                          [] { const char* v = std::getenv("STRATA_IO_PREFETCH"); return v != nullptr && v[0] != '\0' && std::atoi(v) != 0; }();
+                          (io_pf_env != nullptr && io_pf_env[0] != '\0' && std::atoi(io_pf_env) != 0);
     bool la_started = false;
     // CS-T: routing-aware prefetch of the file tier (the GGUF in place): the next layer's router on this layer's MoE
     // input predicts its experts and their pages are warmed meanwhile.  It only warms pages; STRATA_LOOKAHEAD=0 is
@@ -12480,9 +12520,12 @@ int main(int argc, char** argv) {
             else if (srcp == &src && (src.io_prefetch() || o.ssd_experts))
                 lookahead.set_depth(2);
             la_started = true;
-            if (srcp == &src && gpu_holds_all && !la_asked && !fs_ahead && !la_stats) {   // started, but not attached while nothing is read
+            if (srcp == &src && (gpu_holds_all || helpers_cover_cold()) &&
+                !la_asked && !fs_ahead && !la_stats) {   // started, but not attached while nothing is read
                 drive.d.lookahead = nullptr;
-                std::fprintf(stderr, "strata generate: routing-aware prefetch off (every expert is in the GPU caches; STRATA_LOOKAHEAD=1 runs it)\n");
+                std::fprintf(stderr, "strata generate: routing-aware prefetch off (%s; STRATA_LOOKAHEAD=1 runs it)\n",
+                             gpu_holds_all ? "every expert is in the GPU caches"
+                                           : "the helpers hold every non-resident expert");
             } else
                 std::fprintf(stderr, "strata generate: routing-aware prefetch on (the next layer's router%s)\n",
                              fs_ahead ? ", feeding the Foresight swap space" : ", file tier");
@@ -12511,7 +12554,11 @@ int main(int argc, char** argv) {
                 const char* sv = std::getenv("STRATA_IO_STATS");
                 src.set_io_stats(sv != nullptr && std::atoi(sv) != 0);
             }
-            if (la_started && !la_asked && !fs_ahead && !la_stats && drive.d.lookahead != nullptr) { drive.d.lookahead = nullptr; acted = true; }
+            if (la_started && !la_asked && !fs_ahead && !la_stats &&
+                helpers_cover_cold() && drive.d.lookahead != nullptr) {
+                drive.d.lookahead = nullptr;
+                acted = true;
+            }
             if (acted)
                 std::fprintf(stderr, "strata serve: every expert is in the GPU caches again (%lld of %lld): the file tier's Linux defaults are off\n",
                              (long long) held, (long long) total);
@@ -12522,7 +12569,9 @@ int main(int argc, char** argv) {
                 io_pf_suspended = !src.io_prefetch();
                 acted = true;
             }
-            if (la_started && drive.d.lookahead == nullptr) {
+            // the helper tier's coverage is re-asked here too: this branch runs when the GPU caches stop holding
+            // everything, which is also when the adaptive tier may have taken an expert back from a helper
+            if (la_started && !helpers_cover_cold() && drive.d.lookahead == nullptr) {
                 drive.d.lookahead = &lookahead;
                 if (!std::getenv("STRATA_IO_PREFETCH_DEPTH") && src.io_prefetch()) lookahead.set_depth(2);
                 acted = true;
@@ -30227,10 +30276,17 @@ int main(int argc, char** argv) {
                              (unsigned long long)src.avoided_exchange_copy_bytes());
             // CS-T: the tiers, cumulative - GPU cache hits (the decode lookups above), RAM copy, files (SSD / OS cache)
             if (srcp == &src) {
+                // the zero-copy share: mode 4 hands the kernels pointers into the mapping and charges the whole layer
+                // blob per hand-out, so a large figure here against no OS read is the mapping being read, not the drive
+                const uint64_t zc = src.zc_bytes();
                 std::fprintf(stderr, "strata serve: expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "
                                      "%.1f MB read%s\n", (long long) req_hits, (long long) src.ram_reads(),
                              (long long) src.file_reads(), (double) src.file_read_bytes() / 1e6,
                              src.gguf_mode() ? " (the GGUF in place)" : "");
+                if (zc > 0)
+                    std::fprintf(stderr, "strata serve: expert tiers: %.1f MB of those bytes were computed from the mapping "
+                                         "(zero-copy, STRATA_COLD_OVERLAP>=3), not copied into a stage buffer\n",
+                                 (double) zc / 1e6);
                 // what the OS did for this request (since the previous one): the drive's share of the file tier's reads
                 // against the page cache's, and what the I/O path did about it
                 static strata::platform::ProcIo io_prev;

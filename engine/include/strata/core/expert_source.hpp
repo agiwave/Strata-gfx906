@@ -934,6 +934,10 @@ public:
     /// Of those, the bytes `blob` read (decode windows, adaptive swaps; the rest are the prompt path's copies), and
     /// the time spent reading the files, summed over threads.
     uint64_t file_blob_bytes() const { return file_blob_bytes_.load(std::memory_order_relaxed); }
+    /// Of `file_read_bytes`, the bytes handed to the kernels straight out of the mapping (149-cold mode 4's zero-copy
+    /// path): the kernels touch a few rows of each, the counter charges the whole layer blob.  A report that shows
+    /// gigabytes here against no OS read is the mapping being read, not the drive.
+    uint64_t zc_bytes() const { return zc_bytes_.load(std::memory_order_relaxed); }
     double file_ms() const { return (double) file_us_.load(std::memory_order_relaxed) / 1000.0; }
     /// Threads `prefetch` reads the GGUF with (STRATA_FETCH_THREADS, default 8).
     void set_fetch_threads(int n) { fetch_threads_ = n < 1 ? 1 : n; }
@@ -1343,6 +1347,10 @@ private:
     int64_t exchanges_ = 0;
     std::atomic<int64_t> file_reads_{0};
     std::atomic<int64_t> reads_{0};   ///< (a counter only; two threads can read blobs at once)
+    /// 149-cold mode 4 (zero-copy): the layer blobs the kernels were handed straight out of the mapping.  Every one
+    /// of those bytes is also in `file_read_bytes_`, which adds the whole layer blob per hand-out; this counts the
+    /// same bytes separately so a report can say how much of the file tier is a mapping read rather than a copy.
+    std::atomic<uint64_t> zc_bytes_{0};
 #if defined(_WIN32)
     void* file_ = nullptr;
     void* mapping_ = nullptr;

@@ -68,6 +68,16 @@ int main() {
     CHECK(l3_pf_auto_default("1", 12 * GiB, 2560, kTotal, 13, 11008));      // explicit =1 still wins over helpers
     CHECK(!l3_pf_auto_default(nullptr, 16 * GiB, 4000, kTotal, 9, 7054));   // > 13 GiB: OFF regardless
 
+    // 4c. the file tier's default read-ahead is suppressed only when the helpers
+    // cover all non-resident experts.  Explicit values remain authoritative; with
+    // no helper this matches the old Linux default.
+    CHECK(file_tier_pf_auto_default(nullptr, kTotal, 0, 0));
+    CHECK(file_tier_pf_auto_default(nullptr, kTotal, 3186, 7054));            // helpers leave CPU misses: ON
+    CHECK(file_tier_pf_auto_default(nullptr, kTotal, 3186, 21389));           // one expert short of full: ON
+    CHECK(!file_tier_pf_auto_default(nullptr, kTotal, 3186, 21390));          // full non-resident coverage: OFF
+    CHECK(file_tier_pf_auto_default("1", kTotal, 3186, 21390));
+    CHECK(!file_tier_pf_auto_default("0", kTotal, 3186, 0));
+
     // 5. #6128/#5915 Windows WDDM discrete free-VRAM safety floor
     CHECK(is_wddm_discrete(true, false, false));
     CHECK(!is_wddm_discrete(false, false, false));   // Linux

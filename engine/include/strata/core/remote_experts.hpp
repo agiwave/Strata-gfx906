@@ -42,6 +42,10 @@ public:
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const;
     bool optimized_decode() const { return !peer_helper_ && remote_opt_ != nullptr; }
+    /// True when a HIP peer helper is the cold tier (cuda-hip): its table is fixed at open() and never swaps,
+    /// so a caller may rely on `holds()` for the whole session.  False for the CUDA1..3 caches, which the
+    /// adaptive tier swaps in and out and whose coverage must therefore be asked per expert, per request.
+    bool peer_helper() const { return peer_helper_; }
     bool finish(float* out, std::string& err);
     int64_t resident() const { return peer_helper_ ? peer_resident_ : cache_.resident(); }
     int64_t computed() const { return computed_; }

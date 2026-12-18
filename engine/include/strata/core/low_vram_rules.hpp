@@ -144,4 +144,18 @@ inline bool l3_pf_auto_default(const char* env, uint64_t total_vram_bytes, int64
     return true;
 }
 
+/// Whether the file tier's default Linux read-ahead (whole-blob preads plus the
+/// decode gate) may run.  An explicit environment value always wins.  With no
+/// helpers this preserves the old Linux-file-tier behavior.  When helpers cover
+/// every non-resident expert, auto turns it off; even one uncovered expert leaves
+/// a CPU miss possible, so the file path must remain available.
+inline bool file_tier_pf_auto_default(const char* env, int64_t total_experts,
+                                      int64_t resident_slots,
+                                      int64_t remote_held) noexcept {
+    if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
+    if (total_experts <= 0) return true;
+    const int64_t non_resident = total_experts - resident_slots;
+    return non_resident <= 0 || remote_held < non_resident;
+}
+
 }  // namespace strata::core
