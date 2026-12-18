@@ -1,11 +1,15 @@
 {
-  "_comment": "cuda-hip 默认叠加（start-chat.sh 对 strata-cuda-hip-*.json 自动加载）：2026-12-18 长上下文实测（16383-token prompt / 1000 decode，同 run_ab.sh 每组重启）：STRATA_DENSE_I8_TC_MIN_T=4 启用宽度 4..8 verify 窗口的 dense int8 TC 路径（decode +6.6%，1000 token 输出与基线一致；T<=3 路径仍不启用）；STRATA_VHEAD_BITPLANE=1 启用 exact bit-plane LM head（再 +1.2%，+277.6 MiB VRAM，热专家缓存少 149 槽，16K prefill 约 -0.6%）；--prefill auto 走 8192 chunk（实测 16K prefill 1720 vs 显式 4096 的 1341 tok/s 且 4096 chunk 输出退化）。不启用 QDEDUP/FUSE/FUSE_WAIT 等无收益或回退项。",
+  "_comment": "cuda-hip 默认叠加（start-chat.sh 对 strata-cuda-hip-*.json 自动加载）：2026-12-18 长上下文实测（16383-token prompt / 1000 decode，同 run_ab.sh 每组重启）：STRATA_DENSE_I8_TC_MIN_T=4 启用宽度 4..8 verify 窗口的 dense int8 TC 路径（decode +6.6%，1000 token 输出与基线一致；T<=3 路径仍不启用）；STRATA_VHEAD_BITPLANE=1 启用 exact bit-plane LM head（再 +1.2%，+277.6 MiB VRAM，热专家缓存少 149 槽，16K prefill 约 -0.6%）；--prefill auto 走 8192 chunk（实测 16K prefill 1720 vs 显式 4096 的 1341 tok/s 且 4096 chunk 输出退化）。不启用 QDEDUP/FUSE/FUSE_WAIT 等无收益或回退项。2026-12-18 晚内存优化（会话模型 26 GiB RSS 分析后）：--conversation-cache-mib 2048 把会话缓存从 8 GiB 上限压到 2 GiB（parked 会话快照 ~1.4 GiB/个 + 2 GiB 段池 + checkpoint 池仍算在预算内，1 个驻留会话仍命中提示词复用；45 GiB 内存机上不再预占 8 GiB）；STRATA_KV_HOST_LAZY=1 把 KV 流式的主机副本从一次性钉住 2.58 GiB 改为按需分步钉住（匿名预留不算 RSS，只有实际用到的步才钉住并计账；未用满 256K 上下文时主机钉住内存随上下文增长，省下的钉住额度留给会话缓存与页缓存）；STRATA_KV_HOST_SHRINK=1 允许提示词过后回收主机 K/V 步。KV 权威数据仍在 VRAM（--kv-resident 20480 不变），主机副本只是流式中转，性能路径不变。",
   "env": {
     "STRATA_DENSE_I8_TC_MIN_T": "4",
-    "STRATA_VHEAD_BITPLANE": "1"
+    "STRATA_VHEAD_BITPLANE": "1",
+    "STRATA_KV_HOST_LAZY": "1",
+    "STRATA_KV_HOST_SHRINK": "1"
   },
   "user_args": [
     "--prefill",
-    "auto"
+    "auto",
+    "--conversation-cache-mib",
+    "2048"
   ]
 }
