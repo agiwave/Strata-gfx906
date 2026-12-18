@@ -4,7 +4,8 @@
     "STRATA_DENSE_I8_TC_MIN_T": "4",
     "STRATA_VHEAD_BITPLANE": "1",
     "STRATA_KV_HOST_LAZY": "1",
-    "STRATA_KV_HOST_SHRINK": "1"
+    "STRATA_KV_HOST_SHRINK": "1",
+    "STRATA_DECODE_TIMING": "1"
   },
   "user_args": [
     "--prefill",
