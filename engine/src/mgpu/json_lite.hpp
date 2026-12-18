@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,11 +46,17 @@ struct Value {
     double n = 0.0;
     std::string s;
     std::vector<Value> a;
-    std::vector<std::pair<std::string, Value>> o;
+    // The object entries sit in a std::map: a direct std::vector<std::pair<std::string, Value>> member of a type
+    // that still contains it makes AMD clang + the GCC 15 headers fail with "incomplete type ... used in type
+    // trait expression" (stl_pair.h's is_trivially_destructible instantiated while Value is still incomplete);
+    // the map's node allocation keeps the instantiation chain from ever needing the complete pair inside Value.
+    // get() keeps returning the same pointer shape; duplicate keys keep the first, as the old loop did.
+    std::map<std::string, Value> o;
 
     const Value* get(const std::string& key) const {
         if (type != Object) return nullptr;
-        for (const auto& kv : o) if (kv.first == key) return &kv.second;
+        const auto it = o.find(key);
+        return it == o.end() ? nullptr : &it->second;
         return nullptr;
     }
     double num_or(const std::string& key, double d) const { const Value* v = get(key); return v && v->type == Number ? v->n : d; }
@@ -132,7 +139,7 @@ private:
                 ++p_;
                 Value child;
                 if (!value(child, depth + 1)) return false;
-                v.o.emplace_back(std::move(k), std::move(child));
+                v.o.emplace(std::move(k), std::move(child));
                 ws();
                 if (p_ < t_.size() && t_[p_] == ',') { ++p_; continue; }
                 if (p_ < t_.size() && t_[p_] == '}') { ++p_; return true; }
