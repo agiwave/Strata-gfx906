@@ -131,12 +131,17 @@ inline int64_t low_vram_pin_slots(int64_t resident_slots, int64_t total_experts,
 
 /// Whether STRATA_L3_PF (next-layer CPU L3 expert prefetch) should run.
 /// Explicit env value always wins; when unset, auto-enables on <= 13 GiB GPUs with > 50% host experts and >= 8 workers.
+/// `remote_held` is how many experts a peer helper (cuda-hip) holds in its own VRAM: with the helpers covering
+/// every expert this table calls non-resident, the pool computes no CPU jobs at all and the prefetch's reads
+/// are pure waste, so auto turns it off (the router logits it spends 13 workers on feed nothing).
 inline bool l3_pf_auto_default(const char* env, uint64_t total_vram_bytes, int64_t resident_slots,
-                               int64_t total_experts, int pool_workers) noexcept {
+                               int64_t total_experts, int pool_workers, int64_t remote_held) noexcept {
     if (env != nullptr && env[0] != '\0') return std::atoi(env) != 0;
     if (total_vram_bytes == 0 || total_vram_bytes > kLowVram13GiB) return false;
     if (total_experts <= 0 || resident_slots * 2 >= total_experts) return false;
-    return pool_workers >= 8;
+    if (pool_workers < 8) return false;
+    if (remote_held * 2 >= total_experts - resident_slots) return false;   // the helpers hold most non-residents
+    return true;
 }
 
 }  // namespace strata::core

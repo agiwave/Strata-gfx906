@@ -12646,9 +12646,13 @@ int main(int argc, char** argv) {
     {
         const char* pf_env = std::getenv("STRATA_L3_PF");
         const char* st_env = std::getenv("STRATA_POOL_STATIC");
+        // A peer helper (cuda-hip) holds its experts in its own VRAM: when it covers every expert this table
+        // calls non-resident, the pool computes no CPU jobs at all and the prefetch's reads are pure waste.
+        int64_t remote_held = 0;
+        for (int r = 0; r < 3; ++r) remote_held += remote_experts[(size_t) r].resident();
         size_t fb_pf = 0, tb_pf = 0;
         if (cudaMemGetInfo(&fb_pf, &tb_pf) != cudaSuccess) { (void) cudaGetLastError(); tb_pf = 0; }
-        const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(), g.n_layers * g.n_expert, pool.workers());
+        const bool want_pf = strata::core::l3_pf_auto_default(pf_env, (uint64_t) tb_pf, xcache.slots(), g.n_layers * g.n_expert, pool.workers(), remote_held);
         const bool want_static = want_pf || (st_env != nullptr && std::atoi(st_env) != 0);
         if (want_static && !o.no_pool && strata::kernels::cpu::expert_layout().native) {
             pool.set_static_slices(true);
@@ -12679,6 +12683,8 @@ int main(int argc, char** argv) {
                 (void) cudaGetLastError();
                 std::fprintf(stderr, "strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)\n");
             }
+        } else if (pf_env == nullptr && remote_held * 2 >= (int64_t) (g.n_layers * g.n_expert) - xcache.slots()) {
+            std::fprintf(stderr, "strata generate: L3 prefetch off (the helpers hold every expert the pool could compute)\n");
         }
     }
 

@@ -49,15 +49,24 @@ int main() {
     CHECK(low_vram_pin_slots(1400, kTotal, "0.5") == 700);         // explicit 50%
     CHECK(low_vram_pin_slots(1400, kTotal, "0.99") == 1050);       // clamped to 75%
 
-    // 4. Auto STRATA_L3_PF=1 (<= 13 GiB, > 50% host experts, >= 8 workers)
-    CHECK(l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 9));       // 12 GB + 9 workers: ON
-    CHECK(l3_pf_auto_default(nullptr, 8 * GiB, 1400, kTotal, 8));        // 8 GB + 8 workers: ON
-    CHECK(!l3_pf_auto_default(nullptr, 8 * GiB, 1400, kTotal, 5));       // 5 workers: OFF (static slice hurts)
-    CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 2039, kTotal, 5));      // 5 workers (owner): OFF
-    CHECK(!l3_pf_auto_default(nullptr, 16 * GiB, 4000, kTotal, 16));     // > 13 GiB: OFF
-    CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 13000, kTotal, 16));    // >= 50% VRAM resident: OFF
-    CHECK(l3_pf_auto_default("1", 24 * GiB, 24000, kTotal, 4));          // explicit =1 wins
-    CHECK(!l3_pf_auto_default("0", 12 * GiB, 2560, kTotal, 16));         // explicit =0 wins
+    // 4. Auto STRATA_L3_PF=1 (<= 13 GiB, > 50% host experts, >= 8 workers, helpers do not hold the non-residents)
+    CHECK(l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 9, 0));       // 12 GB + 9 workers: ON
+    CHECK(l3_pf_auto_default(nullptr, 8 * GiB, 1400, kTotal, 8, 0));        // 8 GB + 8 workers: ON
+    CHECK(!l3_pf_auto_default(nullptr, 8 * GiB, 1400, kTotal, 5, 0));       // 5 workers: OFF (static slice hurts)
+    CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 2039, kTotal, 5, 0));      // 5 workers (owner): OFF
+    CHECK(!l3_pf_auto_default(nullptr, 16 * GiB, 4000, kTotal, 16, 0));     // > 13 GiB: OFF
+    CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 13000, kTotal, 16, 0));    // >= 50% VRAM resident: OFF
+    CHECK(l3_pf_auto_default("1", 24 * GiB, 24000, kTotal, 4, 0));          // explicit =1 wins
+    CHECK(!l3_pf_auto_default("0", 12 * GiB, 2560, kTotal, 16, 0));         // explicit =0 wins
+
+    // 4b. peer helpers (cuda-hip) holding the non-resident experts: auto OFF (nothing left for the pool to compute)
+    CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 13, 11008)); // exactly half of non-residents: OFF
+    CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 13, 13000)); // helpers hold 13000 of 22016: OFF
+    CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 9, 22016));  // helpers hold every non-resident: OFF
+    CHECK(l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 9, 11007));   // helpers hold < half: ON
+    CHECK(l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 9, 7054));    // 7054 of 22016 (< half): ON, not this branch
+    CHECK(l3_pf_auto_default("1", 12 * GiB, 2560, kTotal, 13, 11008));      // explicit =1 still wins over helpers
+    CHECK(!l3_pf_auto_default(nullptr, 16 * GiB, 4000, kTotal, 9, 7054));   // > 13 GiB: OFF regardless
 
     // 5. #6128/#5915 Windows WDDM discrete free-VRAM safety floor
     CHECK(is_wddm_discrete(true, false, false));
