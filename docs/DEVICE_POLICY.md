@@ -184,6 +184,16 @@ Conclusions:
   elsewhere. For cuda-hip the recommended opt-in set is `MIN_T=4` alone (low risk, bit-stable
   output on the 1000-token probe) or `MIN_T=4 + BITPLANE` for +1.2% more decode at the VRAM cost.
 
+Default adoption: `tuning/cuda-hip-best.json` sets `STRATA_DENSE_I8_TC_MIN_T=4`,
+`STRATA_VHEAD_BITPLANE=1` and `--prefill auto`; `start-chat.sh` auto-loads it for
+`strata-cuda-hip-*.json` (like `tuning/best.json` for gfx906; `--no-tuning` disables). The
+explicit `--prefill 4096` in the base JSON was also measured: at 16383 tokens it runs 4 chunks
+(32020 streamed experts, 11815 ms) and produced a degenerate repeated token sequence, while
+`--prefill auto` (8192 chunks, 2 chunks, 8940 ms) matches the baseline 1000-token output.
+Serve startup check after the change: bit-plane head enabled (+277.6 MiB), cache auto 3185
+slots, `prompt chunk auto: 8192`, `/v1/models` loaded and a 30-token chat request returned
+normal text.
+
 ## Limits
 
 - The helper is POSIX-only (Linux). Windows builds keep the existing roles.

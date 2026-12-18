@@ -15,6 +15,8 @@
 #   - --draft dflash2        (DFlash2 草稿器)
 #   纯 gfx906 配置：<仓库根>/strata-gfx906-qwen4.json（--no-dflash/--mtp 回退用
 #   strata-gfx906-qwen4-mtp.json）
+#   默认叠加 tuning/cuda-hip-best.json（cuda-hip 长上下文最优；--no-tuning 关闭）
+#   与 tuning/best.json（仅纯 gfx906 配置自动叠加）
 #
 # 用法：
 #   <仓库根>/start-chat.sh              # 默认 cuda-hip 配置（不走 gfx906 调优）
@@ -26,9 +28,11 @@
 #
 # 调优（A/B 对比）：tuning/ 下的 JSON 只写要覆盖的部分（env / user_args），
 # 由 bench/make_config.py 合并进生效配置；引擎计速日志落在 logs/engine.log。
-# 自动叠加 tuning/best.json 仅用于默认 gfx906 配置：它是 gfx906 测得的开关集合
-# （含 STRATA_Q8_PACKED 等），套到 CUDA 热设备上会多占约 1.3 GiB 显存并挤压热专家缓存，
-# 所以 cuda-hip 配置默认不自动叠加；需要时用 --tuning 显式指定。
+# 自动叠加：gfx906 配置叠加 tuning/best.json（gfx906 开关集合，含 STRATA_Q8_PACKED 等，
+# 套到 CUDA 热设备上会多占约 1.3 GiB 显存并挤压热专家缓存，所以不用于 cuda-hip）；
+# cuda-hip 配置叠加 tuning/cuda-hip-best.json（dense TC MIN_T=4 + exact bit-plane head +
+# --prefill auto；2026-12-18 16K prompt / 1000 decode 实测 decode +7.8%、prefill +28%）。
+# 需要显式其他调优用 --tuning；--no-tuning 关闭自动叠加。
 # 详见 bench/README.md 与 tuning/ 内各文件。
 
 set -uo pipefail
@@ -59,6 +63,11 @@ case "$(basename "$CFG")" in
   strata-gfx906-*.json)
     if [ "$NO_TUNING" = "0" ] && [ -z "${TUNING:-}" ] && [ -f "$ROOT/tuning/best.json" ]; then
       TUNING="$ROOT/tuning/best.json"
+    fi
+    ;;
+  strata-cuda-hip-*.json)
+    if [ "$NO_TUNING" = "0" ] && [ -z "${TUNING:-}" ] && [ -f "$ROOT/tuning/cuda-hip-best.json" ]; then
+      TUNING="$ROOT/tuning/cuda-hip-best.json"
     fi
     ;;
 esac

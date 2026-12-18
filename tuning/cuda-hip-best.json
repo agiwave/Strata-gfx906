@@ -1,0 +1,11 @@
+{
+  "_comment": "cuda-hip 默认叠加（start-chat.sh 对 strata-cuda-hip-*.json 自动加载）：2026-12-18 长上下文实测（16383-token prompt / 1000 decode，同 run_ab.sh 每组重启）：STRATA_DENSE_I8_TC_MIN_T=4 启用宽度 4..8 verify 窗口的 dense int8 TC 路径（decode +6.6%，1000 token 输出与基线一致；T<=3 路径仍不启用）；STRATA_VHEAD_BITPLANE=1 启用 exact bit-plane LM head（再 +1.2%，+277.6 MiB VRAM，热专家缓存少 149 槽，16K prefill 约 -0.6%）；--prefill auto 走 8192 chunk（实测 16K prefill 1720 vs 显式 4096 的 1341 tok/s 且 4096 chunk 输出退化）。不启用 QDEDUP/FUSE/FUSE_WAIT 等无收益或回退项。",
+  "env": {
+    "STRATA_DENSE_I8_TC_MIN_T": "4",
+    "STRATA_VHEAD_BITPLANE": "1"
+  },
+  "user_args": [
+    "--prefill",
+    "auto"
+  ]
+}
