@@ -13021,6 +13021,25 @@ int main(int argc, char** argv) {
                 if (xcache.slot_of(l, e) < 0 && !helper.holds(l, (int32_t) e)) return false;
         return true;
     };
+    // The full-VRAM check for the prompt loan (owner 2026-12-18): EVERY (layer, expert) of the model lives in a
+    // GPU tier - CUDA0's cache, the peer HIP helper's cold tier, or a layer split's stage caches.  When this holds,
+    // a prompt loan evicts resident experts only to re-read them from the file tier at the refill (the log showed
+    // 2579 of 3192 CUDA0 experts resident between requests: the borrowed tail had just emptied), so the loan buys
+    // nothing and costs the mmap's resident pages.  Called from the serve block below, once the caches and the
+    // helpers are filled.
+    auto all_in_vram = [&]() -> bool {
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e) {
+                if (xcache.slot_of(l, e) != strata::core::kNotResident) continue;
+                bool held = false;
+                for (int r = 0; r < 3 && !held; ++r)
+                    if (o.expert_cache_remote[(size_t) r] > 0 && remote_experts[(size_t) r].holds(l, (int32_t) e)) held = true;
+                for (const auto& st : stages)
+                    if (!held && l >= st->lb && l < st->le && st->cache.slot_of(l, e) != strata::core::kNotResident) held = true;
+                if (!held) return false;
+            }
+        return true;
+    };
     // The helpers are the sole cold tier in cuda-hip: every expert is either in CUDA0's
     // cache or in the HIP helper's VRAM.  Do not start the file tier's default read-ahead
     // or routing predictor for experts whose host bytes are never consumed.  Explicit
@@ -15679,6 +15698,45 @@ int main(int argc, char** argv) {
         int64_t pf_fit_small = 0;     // that scan's small_max (0.1.39's chunk): the request path's today's-cut limit after a tail-0 scan
         bool pf_small_taken = false;  // the small-card prompt path was taken
 #endif
+        // The full-VRAM no-loan rule (owner 2026-12-18): when every expert already sits in a GPU tier, the prompt
+        // path keeps its own buffers instead of borrowing cache slots.  A loan here evicts resident experts only to
+        // re-read them from the file tier at the refill (the log: 2579 of 3192 CUDA0 experts resident between
+        // requests - the borrowed tail had just emptied), so it buys nothing and costs the mmap's resident pages.
+        // Same rule as the R9700 / Strix Halo blocks above (validated there: 100% bit-exact), generalized to the
+        // cuda-hip helper and layer-split configurations.  STRATA_FULL_VRAM_NO_BORROW=0 restores the loan (A/B arm).
+        // The chunk is not fixed here: with the cache full the card has little free VRAM, so the rule steps the chunk
+        // down (own_fits in init_prompt_paths does the same arithmetic) until the owned buffers fit beside the
+        // reserve - a smaller chunk costs the long prompt a few more steps, and short prompts never feel it.
+        static constexpr int64_t kNoLoanChunks[] = {32768, 16384, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 512, 256};
+        if (pf_borrow && !multi_gpu && stages.empty() && o.peer_device < 1 &&
+            std::getenv("STRATA_FULL_VRAM_NO_BORROW") == nullptr && all_in_vram()) {
+            const int64_t kHeadroom = (o.prefill_chunk <= 512 ? 128ll : 512ll) << 20;   // same headroom own_fits uses
+            auto no_loan_fits = [&](int64_t c) -> bool {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+                const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr);
+                return need + kHeadroom <= (int64_t) fb;
+            };
+            int64_t c = 0;
+            for (const int64_t s : kNoLoanChunks) {
+                if (o.prefill_auto_cap > 0 && s > o.prefill_auto_cap) continue;   // the operator's cap (#1630)
+                if (no_loan_fits(s)) { c = s; break; }
+            }
+            if (c > 0) {
+                size_t fb = 0, tb = 0;
+                cudaMemGetInfo(&fb, &tb);
+                const int64_t need = (int64_t) strata::prefill::Prefill::bytes_needed(g, ss, c, srcp != nullptr);
+                std::fprintf(stderr, "strata serve: every expert is in VRAM: the prompt path keeps its own buffers "
+                                     "(%lld MiB for a %lld-token chunk, %lld MiB free): no cache loan, no expert leaves "
+                                     "the GPU for a prompt (STRATA_FULL_VRAM_NO_BORROW=0 restores the loan)\n",
+                             (long long) (need >> 20), (long long) c, (long long) (fb >> 20));
+                pf_borrow = false;
+                o.prefill_chunk = c;   // the owned buffers are sized from this in init_prompt_paths
+            } else {
+                std::fprintf(stderr, "strata serve: every expert is in VRAM, but the prompt path's own buffers do not "
+                                     "fit beside the reserve at any chunk (down to 256): the loan stays\n");
+            }
+        }
         // a cache too small to lend the prompt path its buffers would make it allocate them on top - on a card
         // whose cache already filled its reserve, that is the over-subscription the auto sizing avoids - so the
         // chunk is the largest one EVERY participant can lend (a smaller chunk only reads slower)
