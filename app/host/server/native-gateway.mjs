@@ -22,7 +22,7 @@ export async function nativeGateway({req,res,path,body,control,serving,fetcher=f
    if(same){try{instance=control.resolveInstance(same.id);}catch{}}
    if(!instance){res.writeHead(404,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:notLoadedMessage(body.model,ready.map(i=>i.apiModelId)),type:'invalid_request_error',param:'model',code:'model_not_found'}}));return;}
   }
-  if(!instance&&body.model){try{instance=control.resolveInstance(undefined);}catch{}}
+  if(!instance&&body.model){/* the first running model answers: what model "auto" means (resolveInstance), and a name that is not loaded stays a 400 when there is nothing to serve. */try{instance=control.resolveInstance(undefined);}catch{}}
   if(!instance){res.writeHead(400,{'content-type':'application/json'});res.end(JSON.stringify({error:{message:unknownModelMessage(e,body.model,control),type:'invalid_request_error',param:'model',code:null}}));return;}}
  const abort=new AbortController(),started=Date.now();let sawDone=false;/* #4690: a client that hangs up after `data: [DONE]` (the OpenAI SDK does) has the whole answer: that is not a cancel. */res.on('close',()=>{if(!res.writableEnded&&!sawDone)abort.abort();});
  const entry=serving.open({client:req.headers['user-agent']?.slice(0,100)??'API client',endpoint:path.slice(3),model:instance.apiModelId,instanceId:instance.id,gpuIds:instance.gpus.map(String),cancel:()=>abort.abort()});

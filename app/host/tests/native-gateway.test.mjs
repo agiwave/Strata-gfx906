@@ -81,3 +81,24 @@ test('an Anthropic client that sends a model name of its own gets the one loaded
   r=await call(p2,'/v1/responses',{model:'claude-5-5-sonnet',input:'Hi'});assert.equal(r.status,400);
  }finally{await close(single);await close(pair);await close(engine);}
 });
+
+test('model "auto": the first running model answers, with its own ID; "auto" with nothing loaded is a 400, not a guess',{timeout:10000},async()=>{
+ const received=[];const engine=http.createServer(async(req,res)=>{let text='';for await(const chunk of req)text+=chunk;received.push(JSON.parse(text));res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({type:'message',content:[{type:'text',text:'Hi'}],usage:{input_tokens:1,output_tokens:1}}));});
+ const port=await listen(engine);const records=[];
+ const serving={open:value=>{const r={...value,id:String(records.length)};records.push(r);return r;},mark:(id,value)=>Object.assign(records[Number(id)],value),finish:(id,value)=>Object.assign(records[Number(id)],value)};
+ const make=instances=>({resolveInstance:id=>{
+  if(id!==undefined&&id!==null&&String(id).trim().toLowerCase()==='auto'){const ready=instances.find(i=>i.status==='ready');if(!ready)throw new Error(instances.length?'No model is ready. Load one, or name a loaded model ID.':'No model is loaded. Load one in Strata, or name a loaded model ID.');return ready;}
+  const found=instances.find(i=>i.apiModelId===id);if(!found)throw new Error('Choose a loaded model ID.');return found;}});
+ const twoLoaded=[{id:'a',apiModelId:'iq2_xs',status:'ready',port,key:'k',gpus:[0]},{id:'b',apiModelId:'iq3_s',status:'ready',port,key:'k',gpus:[1]}];
+ const serve=control=>http.createServer(async(req,res)=>{let text='';for await(const chunk of req)text+=chunk;await nativeGateway({req,res,path:req.url,body:JSON.parse(text),control,serving});});
+ const pair=serve(make(twoLoaded)),empty=serve(make([]));const p1=await listen(pair),p2=await listen(empty);
+ const call=(p,path,body)=>fetch(`http://127.0.0.1:${p}${path}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+ try{
+  for(const [path,extra] of [['/v1/chat/completions',{messages:[]}],['/v1/messages',{messages:[],max_tokens:5}],['/v1/responses',{input:'Hi'}]]){
+   const r=await call(p1,path,{model:'auto',...extra});assert.equal(r.status,200,path);await r.text();
+   assert.equal(received.at(-1).model,'iq2_xs',`${path}: "auto" reaches the first running model with its own ID`);
+  }
+  const caseR=await call(p1,'/v1/chat/completions',{model:'AUTO',messages:[]});assert.equal(caseR.status,200);await caseR.text();assert.equal(received.at(-1).model,'iq2_xs');
+  const none=await call(p2,'/v1/chat/completions',{model:'auto',messages:[]});assert.equal(none.status,400);const e=(await none.json()).error;assert.equal(e.param,'model');assert.match(e.message,/No model is loaded/);assert.equal(received.length,4,'nothing reached the engine with nothing loaded');
+ }finally{await close(pair);await close(empty);await close(engine);}
+});
