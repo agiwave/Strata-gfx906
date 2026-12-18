@@ -1,0 +1,15 @@
+{
+  "_comment": "HIP budget 20 GiB: PLE auto; cold experts overflow to CPU",
+  "env": {
+    "STRATA_DENSE_I8_TC_MIN_T": "4",
+    "STRATA_VHEAD_BITPLANE": "1"
+  },
+  "user_args": [
+    "--prefill",
+    "auto",
+    "--device-order",
+    "cuda:0,hip:0,cpu",
+    "--device-budget",
+    "hip:0=21474836480"
+  ]
+}

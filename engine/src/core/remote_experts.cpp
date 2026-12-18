@@ -1,5 +1,6 @@
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/peer_helper.hpp"
+#include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
 
@@ -88,7 +89,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
     // The layer waits for this GPU on the CPU pool's critical path: spin instead of sleeping, whose wake-up
     // costs more than a small expert batch takes (measured: ~0.3 ms per round trip on Windows).  Only possible
     // before the device's context exists, so first thing; STRATA_REMOTE_SPIN=0 keeps the driver's default.
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
     const char* spin = std::getenv("STRATA_REMOTE_SPIN");
     if (!(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
     cudaGetLastError();
@@ -179,20 +180,69 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
             err = "peer helper experts: only native (GGUF) expert packs are supported";
             return false;
         }
+        // Optional HIP budget from the device plan (--device-order / --device-budget): exact bytes for the
+        // helper's PLE table plus cold experts.  Experts that do not fit stay unclaimed and fall through to
+        // the CPU pool (or the file tier), so the run still works with less HIP VRAM.
+        uint64_t budget_bytes = 0;
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+        if (const char* b = std::getenv("STRATA_CUDA_VRAM_BUDGET_BYTES")) {
+#else
+        if (const char* b = std::getenv("STRATA_HIP_VRAM_BUDGET_BYTES")) {
+#endif
+            const unsigned long long v = std::strtoull(b, nullptr, 10);
+            if (v > 0) budget_bytes = (uint64_t) v;
+        }
+        uint64_t ple_bytes = 0;
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+        const char* use_ple = std::getenv("STRATA_CUDA_HELPER_PLE");
+#else
+        const char* use_ple = std::getenv("STRATA_HIP_HELPER_PLE");
+#endif
+        const bool ple_on = !(use_ple != nullptr && use_ple[0] == '0');
+        if (budget_bytes > 0 && ple_on) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+            const char* pp = std::getenv("STRATA_CUDA_HELPER_PLE_GGUF");
+#else
+            const char* pp = std::getenv("STRATA_HIP_HELPER_PLE_GGUF");
+#endif
+            if (pp != nullptr && *pp != '\0') {
+                try {
+                    strata::GgufFile gf(pp);
+                    if (const strata::TensorInfo* t = gf.find("per_layer_token_embd.weight"))
+                        ple_bytes = strata::tensor_payload_bytes(*t);
+                } catch (...) {
+                    ple_bytes = 0;
+                }
+            }
+        }
         std::vector<uint8_t> picked(claimed.size(), 0);
         std::vector<std::pair<int32_t, int32_t>> selected;
-        uint64_t bytes = 0;
+        uint64_t bytes = 0, budget_used = ple_bytes;
+        size_t overflow = 0;
         for (const auto& pr : ranked) {
             if (pr.first < 0 || pr.first >= layers || pr.second < 0 || pr.second >= experts) continue;
             const size_t index = (size_t) pr.first * (size_t) experts + (size_t) pr.second;
             if (primary.slot_of(pr.first, pr.second) >= 0 || claimed[index] || picked[index]) continue;
+            const uint64_t eb = (play.blob_bytes(pr.first) + 255) & ~(uint64_t) 255;
+            if (budget_bytes > 0 && (budget_used > budget_bytes || eb > budget_bytes - budget_used)) {
+                ++overflow;
+                continue;
+            }
             picked[index] = 1;
             selected.push_back(pr);
             bytes += play.blob_bytes(pr.first);
+            budget_used += eb;
         }
-        if (selected.empty()) {
-            err = "peer helper experts: no unclaimed experts remain for the cold device";
-            return false;
+        if (selected.empty() && budget_bytes == 0)
+            std::fprintf(stderr, "strata: peer helper has no unclaimed experts to hold (all are in the hot cache); the helper stays idle\n");
+        if (budget_bytes > 0) {
+            if (selected.empty())
+                std::fprintf(stderr, "strata: HIP helper VRAM budget %llu MiB: PLE %llu MiB; no cold expert fits, all %zu cold experts use the CPU pool\n",
+                             (unsigned long long) (budget_bytes / 1048576), (unsigned long long) (ple_bytes / 1048576), overflow);
+            else
+                std::fprintf(stderr, "strata: HIP helper VRAM budget %llu MiB: PLE %llu MiB + %zu cold experts %.1f MiB = %.1f MiB; %zu cold experts overflow to the CPU pool\n",
+                             (unsigned long long) (budget_bytes / 1048576), (unsigned long long) (ple_bytes / 1048576),
+                             selected.size(), (double) bytes / 1048576.0, (double) budget_used / 1048576.0, overflow);
         }
         peer_helper_ = true;
         n_expert_ = experts;
@@ -509,7 +559,7 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     // takes - on HIP especially, where the CUDA branch's cudaInitDevice(ScheduleSpin) does not exist and the
     // device keeps its default policy.  STRATA_REMOTE_SPIN=0 keeps the blocking sync (the same switch the CUDA
     // branch reads).
-#if defined(STRATA_USE_HIP)   // HIP only: the CUDA branch's cudaInitDevice(ScheduleSpin) already makes the sync spin
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)   // HIP only: the CUDA branch's cudaInitDevice(ScheduleSpin) already makes the sync spin
     static const bool spin = [] {
         const char* v = std::getenv("STRATA_REMOTE_SPIN");
         return !(v != nullptr && v[0] == '0');

@@ -1,0 +1,15 @@
+{
+  "_comment": "HIP budget 8 GiB: PLE auto (moves CPU), cold experts use 8 GiB",
+  "env": {
+    "STRATA_DENSE_I8_TC_MIN_T": "4",
+    "STRATA_VHEAD_BITPLANE": "1"
+  },
+  "user_args": [
+    "--prefill",
+    "auto",
+    "--device-order",
+    "cuda:0,hip:0,cpu",
+    "--device-budget",
+    "hip:0=8589934592"
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "_comment": "hot device expert budget 4 GiB + HIP 24 GiB: verifies Qwen4 caps the hot expert cache from the device budget",
+  "env": {
+    "STRATA_DENSE_I8_TC_MIN_T": "4",
+    "STRATA_VHEAD_BITPLANE": "1"
+  },
+  "user_args": [
+    "--prefill",
+    "auto",
+    "--device-order",
+    "cuda:0,hip:0,cpu",
+    "--device-budget",
+    "cuda:0=4294967296,hip:0=25769803776"
+  ]
+}

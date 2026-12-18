@@ -59,6 +59,22 @@ bool ple_gather_raw(const uint32_t*, size_t, uint8_t*, uint64_t) { return false;
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+#define STRATA_PEER_HELPER_LABEL "CUDA"
+#define STRATA_PEER_HELPER_BIN_ENV "STRATA_CUDA_HELPER_BIN"
+#define STRATA_PEER_HELPER_SHM_ENV "STRATA_CUDA_HELPER_SHM"
+#define STRATA_PEER_HELPER_PLE_ENV "STRATA_CUDA_HELPER_PLE"
+#define STRATA_PEER_HELPER_PLE_GGUF_ENV "STRATA_CUDA_HELPER_PLE_GGUF"
+#define STRATA_PEER_HELPER_NAME_PREFIX "/strata-cuda-helper-"
+#else
+#define STRATA_PEER_HELPER_LABEL "HIP"
+#define STRATA_PEER_HELPER_BIN_ENV "STRATA_HIP_HELPER_BIN"
+#define STRATA_PEER_HELPER_SHM_ENV "STRATA_HIP_HELPER_SHM"
+#define STRATA_PEER_HELPER_PLE_ENV "STRATA_HIP_HELPER_PLE"
+#define STRATA_PEER_HELPER_PLE_GGUF_ENV "STRATA_HIP_HELPER_PLE_GGUF"
+#define STRATA_PEER_HELPER_NAME_PREFIX "/strata-hip-helper-"
+#endif
+
 namespace strata::core::peer {
 namespace {
 std::recursive_mutex g_mu;
@@ -292,7 +308,7 @@ bool hook_raw(const uint32_t* rows, size_t n_tokens, uint8_t* out, uint64_t /*ta
 } // namespace
 
 bool enabled() {
-    return env_on("STRATA_HIP_HELPER_BIN");
+    return env_on(STRATA_PEER_HELPER_BIN_ENV);
 }
 
 bool active() {
@@ -313,7 +329,7 @@ bool open(int layers, int experts, int n_embd, int n_ff, int k,
         err = "HIP peer helper: model geometry is outside the local protocol limits";
         return false;
     }
-    g_name = "/strata-hip-helper-" + std::to_string((long long) getpid());
+    g_name = std::string(STRATA_PEER_HELPER_NAME_PREFIX) + std::to_string((long long) getpid());
     shm_unlink(g_name.c_str());
     g_fd = shm_open(g_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (g_fd < 0) {
@@ -343,12 +359,12 @@ bool open(int layers, int experts, int n_embd, int n_ff, int k,
         if (pr.first < 0 || pr.first >= layers || pr.second < 0 || pr.second >= experts) continue;
         g_shm->claimed[(size_t) pr.first * (size_t) experts + (size_t) pr.second] = 1;
     }
-    if (setenv("STRATA_HIP_HELPER_SHM", g_name.c_str(), 1) != 0) {
-        err = "HIP peer helper: cannot set STRATA_HIP_HELPER_SHM";
+    if (setenv(STRATA_PEER_HELPER_SHM_ENV, g_name.c_str(), 1) != 0) {
+        err = STRATA_PEER_HELPER_LABEL " peer helper: cannot set " STRATA_PEER_HELPER_SHM_ENV;
         close();
         return false;
     }
-    const char* bin = std::getenv("STRATA_HIP_HELPER_BIN");
+    const char* bin = std::getenv(STRATA_PEER_HELPER_BIN_ENV);
     g_child = fork();
     if (g_child < 0) {
         err = std::string("HIP peer helper: fork failed: ") + std::strerror(errno);
@@ -393,7 +409,7 @@ bool open(int layers, int experts, int n_embd, int n_ff, int k,
     g_shm->done_seq.store(0, std::memory_order_relaxed);
     g_seq = 0;
     g_active = true;
-    const char* use_ple = std::getenv("STRATA_HIP_HELPER_PLE");
+    const char* use_ple = std::getenv(STRATA_PEER_HELPER_PLE_ENV);
     const bool ple_on = !(use_ple != nullptr && use_ple[0] == '0');
     if (ple_on) strata::kernels::ple_set_remote_hooks(hook_gather, hook_raw, nullptr);
     std::fprintf(stderr, "strata: HIP peer helper ready: %zu cold experts; PLE on peer=%s\n", pairs.size(), ple_on ? "yes" : "no");
@@ -447,7 +463,7 @@ void close() {
     }
     if (!g_name.empty()) {
         shm_unlink(g_name.c_str());
-        unsetenv("STRATA_HIP_HELPER_SHM");
+        unsetenv(STRATA_PEER_HELPER_SHM_ENV);
         g_name.clear();
     }
 }

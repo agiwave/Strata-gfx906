@@ -18,7 +18,9 @@
 // [--force IDS] [--dump-full-logits F] (tools/qwen35/kl.py's reference interface), --bench-pp N / --bench-tg N.
 #include "strata/artifact/dequant.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/device_policy.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/core/placement_table.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -92,6 +94,15 @@ using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 constexpr int kThreads = 256;
+
+// Dense layer split (device pool): --device-order / --scheduler / --device-budget on a dense qwen35 model.
+struct DenseSplitConfig {
+    std::string device_order;
+    std::string scheduler;
+    std::string budgets;   // device=GiB entries separated by commas, e.g. "hip:0=0.4,cpu=10"
+    bool any = false;
+};
+DenseSplitConfig g_dense_split;
 // ---- --kv: the width of the K / V cache.  fp32 is the engine's own (the default, byte-identical); fp16 halves it;
 // fp8 (int8) quarters it with one float scale per (KV head, cell); fp4 (q4_0) gives 4-bit values in 32-value blocks
 // with one fp16 scale each.  The width is fixed at the first allocation, so it is a start-time decision.
@@ -1262,6 +1273,11 @@ struct Layer {
     // attention
     Mat wq, wk, wv, wo;
     const float *q_norm = nullptr, *k_norm = nullptr;
+    // dense FFN (Qwen3.5 dense: no routed or shared experts)
+    bool dense = false;
+    bool cpu = false;            // dense layer placed on the CPU (device pool split)
+    const float* host_attn_norm = nullptr, *host_post_norm = nullptr;   // host copies for a CPU->GPU boundary norm
+    Mat ff_gate, ff_up, ff_down;
     // MoE
     const float* router = nullptr;   // [n_expert][N] f32
     float* router_ext = nullptr;     // the same with the shared expert's gate row appended: [n_expert + 1][N]
@@ -1281,6 +1297,15 @@ struct Layer {
 struct Model {
     strata::core::ModelGeometry g;
     std::shared_ptr<strata::GgufModel> file;   // kept mapped: the experts are placed after the engine's buffers
+    bool dense = false;                        // Qwen3.5 dense: dense FFN on every layer, no expert placement
+    const float* out_norm_host = nullptr;      // host copy of output_norm when dense splitting is active
+    std::vector<uint8_t> layer_cpu;            // dense layer owner: 0 GPU, 1 CPU (empty: all GPU)
+    std::vector<std::unique_ptr<float[]>> host_f32;   // host copies for CPU layers / merged dense tensors
+    bool has_cpu_layers() const {
+        for (uint8_t v : layer_cpu)
+            if (v) return true;
+        return false;
+    }
     bool hybrid = false;                       // not every expert fits in VRAM: slots + the CPU pool
     // the packed Q8_0 decode copies (gguf weights, packed copy, bytes): given back when that lets every expert fit
     std::vector<std::tuple<const uint8_t*, uint8_t*, size_t>> packed;
@@ -1351,9 +1376,9 @@ float f16_to_f32(uint16_t h) {
     return f;
 }
 
-/// A tensor as f32 on the device (F32 as it is, BF16 / F16 widened).
-float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
-    std::vector<float> h((size_t) t.elements());
+/// A tensor widened to host f32: F32 as it is, BF16 / F16 / Q8_0 / K-quants (the formats this engine reads).
+void dequant_to_f32(const strata::TensorInfo& t, const uint8_t* src, std::vector<float>& h) {
+    h.resize((size_t) t.elements());
     if (t.type == 0) std::memcpy(h.data(), src, h.size() * 4);
     else if (t.type == 30)
         for (size_t i = 0; i < h.size(); ++i) h[i] = bf16_to_f32((uint16_t) (src[2 * i] | (src[2 * i + 1] << 8)));
@@ -1378,6 +1403,12 @@ float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
         std::fprintf(stderr, "strata-q36: %s is %s, expected F32, BF16, F16, Q8_0, Q3_K..Q6_K or IQ4_XS\n", t.name.c_str(), t.type_name());
         std::exit(1);
     }
+}
+
+/// A tensor as f32 on the device (F32 as it is, BF16 / F16 widened).
+float* upload_f32(const strata::TensorInfo& t, const uint8_t* src) {
+    std::vector<float> h;
+    dequant_to_f32(t, src, h);
     float* d = nullptr;
     CK(cudaMalloc(&d, h.size() * 4));
     CK(cudaMemcpy(d, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
@@ -1389,8 +1420,9 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     const strata::GgufModel& gm = *m.file;
     if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
-    if (m.g.family != strata::ModelFamily::Qwen35Moe) {
-        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) files only";
+    m.dense = m.g.family == strata::ModelFamily::Qwen35Dense;
+    if (m.g.family != strata::ModelFamily::Qwen35Moe && !m.dense) {
+        err = "strata-q36 runs Qwen3.6-35B-A3B (qwen35moe) and Qwen3.5 dense (qwen35) files only";
         return false;
     }
     size_t checked = 0;
@@ -1400,7 +1432,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         err = "a geometry this driver's kernels do not take (head 256, state 128, conv 4, <= 512 experts, top-k <= 15)";
         return false;
     }
-    const std::string p = "qwen35moe.";
+    const std::string p = std::string(strata::model_family_arch(m.g.family)) + ".";
     if (const strata::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
@@ -1450,8 +1482,162 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         }
         return w;
     };
+    auto host_f32 = [&](const std::string& name) -> const float* {
+        size_t s = 0;
+        const strata::TensorInfo* t = find(name, s);
+        bytes += t->elements() * 4;
+        std::vector<float> h;
+        dequant_to_f32(*t, gm.shard(s).tensor_data(*t), h);
+        auto buf = std::make_unique<float[]>(h.size());
+        std::memcpy(buf.get(), h.data(), h.size() * sizeof(float));
+        const float* p = buf.get();
+        m.host_f32.push_back(std::move(buf));
+        return p;
+    };
+    auto host_mat = [&](const std::string& name) -> Mat {
+        size_t s = 0;
+        const strata::TensorInfo* t = find(name, s);
+        Mat w;
+        w.type = (int) t->type;
+        w.n_in = (int) t->shape[0];
+        w.n_out = (int) t->shape[1];
+        if (w.type != 8 && w.type != 0) {
+            std::fprintf(stderr, "strata-q36: %s is %s; the CPU dense layer takes Q8_0 or F32 weights\n", name.c_str(), t->type_name());
+            std::exit(1);
+        }
+        const uint64_t nb = strata::tensor_payload_bytes(*t);
+        bytes += nb;
+        w.d = gm.shard(s).tensor_data(*t);
+        return w;
+    };
     auto L = [](int64_t l, const char* s) { return "blk." + std::to_string(l) + "." + s; };
     m.layers.resize((size_t) g.n_layers);
+    m.layer_cpu.assign((size_t) g.n_layers, 0);
+    if (m.dense && g_dense_split.any) {
+        strata::core::DevicePolicySpec spec;
+        std::string perr;
+        if (!strata::core::parse_device_policy_spec(g_dense_split.device_order, g_dense_split.scheduler, spec, perr)) {
+            err = "dense split: " + perr;
+            return false;
+        }
+#if defined(STRATA_HIP_GFX906) || defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)
+        const strata::core::DeviceKind gpu_kind = strata::core::DeviceKind::Hip;
+#else
+        const strata::core::DeviceKind gpu_kind = strata::core::DeviceKind::Cuda;
+#endif
+        // Parse budgets: device=GiB entries; a device without one uses its free memory (GPU) or 10 GiB (CPU).
+        std::vector<double> budget_gib;
+        size_t gpu_budget_i = (size_t) -1, cpu_budget_i = (size_t) -1;
+        std::vector<uint64_t> budgets;
+        std::vector<std::string> entries;
+        {
+            std::string b = g_dense_split.budgets;
+            size_t at = 0;
+            while (at <= b.size()) {
+                size_t comma = b.find(',', at);
+                std::string e = strata::core::trim_copy(b.substr(at, comma == std::string::npos ? std::string::npos : comma - at));
+                if (!e.empty()) entries.push_back(e);
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+        }
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        for (const std::string& ref : spec.device_order) {
+            strata::core::DeviceRef r;
+            if (!strata::core::parse_device_ref(ref, r, perr)) { err = "dense split: " + perr; return false; }
+            if (r.kind == gpu_kind && r.ordinal == 0 && gpu_budget_i == (size_t) -1) gpu_budget_i = budgets.size();
+            else if (r.kind == strata::core::DeviceKind::Cpu) cpu_budget_i = budgets.size();
+            else {
+                err = "dense split: this q36 build runs one GPU (" + std::string(strata::core::device_kind_name(gpu_kind)) +
+                      ":0) plus cpu; '" + ref + "' is not a device of this process (a second GPU needs the multi-process helper path)";
+                return false;
+            }
+            budgets.push_back(0);
+        }
+        for (const std::string& e : entries) {
+            const size_t eq = e.find('=');
+            double gib = 0;
+            if (eq == std::string::npos) {
+                gib = std::atof(e.c_str());
+                // positional: assign to remaining devices in order
+                for (size_t i = 0; i < budgets.size(); ++i)
+                    if (budgets[i] == 0) { budgets[i] = (uint64_t) (gib * (double) (1ull << 30)); break; }
+                continue;
+            }
+            const std::string key = strata::core::trim_copy(e.substr(0, eq));
+            gib = std::atof(strata::core::trim_copy(e.substr(eq + 1)).c_str());
+            bool set = false;
+            for (size_t i = 0; i < spec.device_order.size(); ++i) {
+                strata::core::DeviceRef r;
+                if (strata::core::parse_device_ref(spec.device_order[i], r, perr) && strata::core::device_ref_text(r) == key) {
+                    budgets[i] = (uint64_t) (gib * (double) (1ull << 30));
+                    set = true;
+                    break;
+                }
+            }
+            if (!set) { err = "dense split: --device-budget names '" + key + "' which is not in --device-order"; return false; }
+        }
+        for (size_t i = 0; i < budgets.size(); ++i) {
+            if (budgets[i] > 0) continue;
+            if (i == gpu_budget_i) budgets[i] = fr;
+            else if (i == cpu_budget_i) budgets[i] = 10ull << 30;
+            else { err = "dense split: no budget for device " + spec.device_order[i]; return false; }
+        }
+        // per-layer dense tensor bytes (the largest layer, so the solver never over-commits a device)
+        uint64_t max_layer_bytes = 1;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            uint64_t lb = 0;
+            for (const auto& nm : strata::core::layer_tensors(g, l)) {
+                size_t s = 0;
+                const strata::TensorInfo* t = gm.find(L(l, nm.name.c_str()), &s);
+                if (t) lb += strata::tensor_payload_bytes(*t);
+            }
+            if (lb > max_layer_bytes) max_layer_bytes = lb;
+        }
+        strata::core::PlacementSolveInput pin;
+        pin.n_layers = (int) g.n_layers;
+        pin.dense_layer_bytes = max_layer_bytes;
+        for (size_t i = 0; i < budgets.size(); ++i) pin.devices.push_back(strata::core::PlacementDevice{budgets[i], true});
+        strata::core::PlacementTable table;
+        if (!strata::core::solve_placement(pin, table, perr)) { err = "dense split: " + perr; return false; }
+        size_t gpu_layers = 0, cpu_layers = 0;
+        std::string layout;
+        for (int l = 0; l < table.n_layers; ++l) {
+            const int owner = table.layer_owner_of(l);
+            if (owner < 0) {
+                err = "dense split: layer " + std::to_string(l) + " does not fit the GPU/CPU budgets (" +
+                      std::to_string(max_layer_bytes) + " bytes per layer); raise --device-budget";
+                return false;
+            }
+            if (owner == (int) gpu_budget_i) ++gpu_layers;
+            else if (owner == (int) cpu_budget_i) { m.layer_cpu[(size_t) l] = 1; ++cpu_layers; }
+            else { err = "dense split: internal owner mismatch"; return false; }
+            layout += (owner == (int) gpu_budget_i ? "G" : "C");
+        }
+        std::fprintf(stderr, "strata-q36: dense layer split (%s, %s): %zu GPU, %zu CPU, layer layout %s, %.1f MiB/layer, budgets %.2f / %.2f GiB\n",
+                     g_dense_split.device_order.c_str(), spec.scheduler.c_str(), gpu_layers, cpu_layers, layout.c_str(),
+                     (double) max_layer_bytes / 1048576.0, (double) budgets[0] / (double) (1ull << 30),
+                     budgets.size() > 1 ? (double) budgets[1] / (double) (1ull << 30) : 0.0);
+    }
+    // debug / test hook: force named dense layers onto the CPU regardless of the placement
+    if (m.dense && g_dense_split.any) {
+        if (const char* fl = std::getenv("STRATA_Q36_CPU_LAYERS")) {
+            std::string s = fl, cur;
+            size_t at = 0;
+            while (at <= s.size()) {
+                size_t comma = s.find(',', at);
+                cur = strata::core::trim_copy(s.substr(at, comma == std::string::npos ? std::string::npos : comma - at));
+                if (!cur.empty()) {
+                    const int l = std::atoi(cur.c_str());
+                    if (l >= 0 && l < (int) g.n_layers) m.layer_cpu[(size_t) l] = 1;
+                }
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
+            std::fprintf(stderr, "strata-q36: dense split override: CPU layers %s\n", fl);
+        }
+    }
     // the MTP block whenever the file has one, with or without drafts (--mtp): the VRAM it takes is then the same
     // either way, so the hybrid mode's slot tables - and with them the greedy text - do not depend on --mtp
     (void) want_mtp;
@@ -1459,27 +1645,63 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
         const bool is_mtp = l == g.n_layers;
         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
+        const bool cpu_layer = !is_mtp && m.dense && l < (int64_t) m.layer_cpu.size() && m.layer_cpu[(size_t) l] != 0;
+        y.cpu = cpu_layer;
         y.attn = is_mtp || strata::core::is_qsa_layer(g, l);
         y.attn_norm = f32(L(l, "attn_norm.weight"));
         y.post_norm = f32(L(l, "post_attention_norm.weight"));
-        if (!y.attn) {
-            y.qkv = mat(L(l, "attn_qkv.weight"));
-            y.zg = mat(L(l, "attn_gate.weight"));
-            y.ssm_out = mat(L(l, "ssm_out.weight"));
-            y.alpha = f32(L(l, "ssm_alpha.weight"));
-            y.beta = f32(L(l, "ssm_beta.weight"));
-            y.dt = f32(L(l, "ssm_dt.bias"));
-            y.ssm_a = f32(L(l, "ssm_a"));
-            y.conv = f32(L(l, "ssm_conv1d.weight"));
-            y.ssm_norm = f32(L(l, "ssm_norm.weight"));
-        } else {
-            y.wq = mat(L(l, "attn_q.weight"));
-            y.wk = mat(L(l, "attn_k.weight"));
-            y.wv = mat(L(l, "attn_v.weight"));
-            y.wo = mat(L(l, "attn_output.weight"));
-            y.q_norm = f32(L(l, "attn_q_norm.weight"));
-            y.k_norm = f32(L(l, "attn_k_norm.weight"));
+        if (m.dense && g_dense_split.any && !is_mtp) {
+            y.host_attn_norm = host_f32(L(l, "attn_norm.weight"));
+            y.host_post_norm = host_f32(L(l, "post_attention_norm.weight"));
         }
+        y.dense = m.dense;
+        auto hm = [&](const std::string& name) -> Mat { return cpu_layer ? host_mat(name) : mat(name); };
+        auto hf = [&](const std::string& name) -> const float* { return cpu_layer ? host_f32(name) : f32(name); };
+        if (!y.attn) {
+            if (m.dense) {
+                // llama.cpp's merged tensor attn_qkv_gate: [qkv(conv_channels) | gate(value_dim)] along the output dim
+                Mat w = hm(L(l, "attn_qkv_gate.weight"));
+                const size_t rb = row_bytes(w.type, w.n_in);
+                y.qkv = w;
+                y.qkv.n_out = (int) g.ssm_conv_channels;
+                y.zg = w;
+                y.zg.n_out = (int) g.ssm_value_dim;
+                y.zg.d = w.d + rb * (size_t) g.ssm_conv_channels;
+            } else {
+                y.qkv = mat(L(l, "attn_qkv.weight"));
+                y.zg = mat(L(l, "attn_gate.weight"));
+            }
+            y.ssm_out = hm(L(l, "ssm_out.weight"));
+            if (m.dense) {
+                // merged ssm_beta_alpha: [beta | alpha], each [ssm_v_heads][N] f32
+                size_t s = 0;
+                const strata::TensorInfo* t = find(L(l, "ssm_beta_alpha.weight"), s);
+                const float* ba_const = cpu_layer ? host_f32(L(l, "ssm_beta_alpha.weight")) : upload_f32(*t, gm.shard(s).tensor_data(*t));
+                if (!cpu_layer) bytes += (size_t) (2 * g.ssm_v_heads * g.n_embd) * 4;
+                float* ba = const_cast<float*>(ba_const);
+                y.beta = ba;
+                y.alpha = ba + (size_t) g.ssm_v_heads * g.n_embd;
+            } else {
+                y.alpha = f32(L(l, "ssm_alpha.weight"));
+                y.beta = f32(L(l, "ssm_beta.weight"));
+            }
+            y.dt = hf(L(l, "ssm_dt.bias"));
+            y.ssm_a = hf(L(l, "ssm_a"));
+            y.conv = hf(L(l, "ssm_conv1d.weight"));
+            y.ssm_norm = hf(L(l, "ssm_norm.weight"));
+        } else {
+            y.wq = hm(L(l, "attn_q.weight"));
+            y.wk = hm(L(l, "attn_k.weight"));
+            y.wv = hm(L(l, "attn_v.weight"));
+            y.wo = hm(L(l, "attn_output.weight"));
+            y.q_norm = hf(L(l, "attn_q_norm.weight"));
+            y.k_norm = hf(L(l, "attn_k_norm.weight"));
+        }
+        if (m.dense) {
+            y.ff_gate = hm(L(l, "ffn_gate.weight"));
+            y.ff_up = hm(L(l, "ffn_up.weight"));
+            y.ff_down = hm(L(l, "ffn_down.weight"));
+        } else {
         y.router = f32(L(l, "ffn_gate_inp.weight"));
         y.sh_gate = mat(L(l, "ffn_gate_shexp.weight"));
         y.sh_up = mat(L(l, "ffn_up_shexp.weight"));
@@ -1514,6 +1736,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         y.src_d = gm.shard(sd).tensor_data(*td);
         y.src_gsz = gsz;
         y.src_dsz = dsz;
+        }
     }
     if (m.has_mtp) {
         const int64_t l = g.n_layers;
@@ -1523,7 +1746,13 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         m.mtp_shnorm = f32(L(l, "nextn.shared_head_norm.weight"));
     }
     m.out_norm = f32("output_norm.weight");
-    m.head = mat("output.weight");
+    if (m.dense && g_dense_split.any) m.out_norm_host = host_f32("output_norm.weight");
+    if (gm.find("output.weight", nullptr))
+        m.head = mat("output.weight");
+    else if (m.dense && gm.find("token_embd.weight", nullptr))
+        m.head = mat("token_embd.weight");   // tied head (Qwen3.5-0.8B has no output.weight)
+    else
+        m.head = mat("output.weight");        // reports the missing tensor
     {
         size_t s = 0;
         const strata::TensorInfo* t = find("token_embd.weight", s);
@@ -1964,9 +2193,10 @@ struct Engine {
         ctx = ctx_;
         n_sess = std::max(1, std::min(n_sessions, kVerify));
         vision = vision_;
-        tmax = std::max(tmax_, kVerify);
+        tmax = std::max(tmax_, m->has_cpu_layers() ? 1 : kVerify);
         const auto& g = m->g;
-        const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
+        init_cpu_dense();
+        const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = m->dense ? 1 : (size_t) std::max<int64_t>(1, m->top_k), FF = (size_t) g.n_ff;
         const size_t C = (size_t) g.ssm_conv_channels;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         x = dalloc(T * N); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N);
@@ -1988,7 +2218,9 @@ struct Engine {
             std::exit(1);
         }
         att_s = dalloc(kAttScoreFloats);
-        sk_part = dalloc((size_t) kSplitK * T * (g.n_expert + 1));
+        // split-K partials for the F32 projections: the router (n_expert + 1) on MoE models, and the GDN
+        // alpha / beta (ssm_v_heads) on dense models, where n_expert is 0
+        sk_part = dalloc((size_t) kSplitK * T * (size_t) std::max<int64_t>(g.n_expert + 1, g.ssm_v_heads));
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
         k16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
         v16 = dalloc_t<__half>((size_t) g.n_head_kv * ctx * g.head_dim);
@@ -2004,6 +2236,14 @@ struct Engine {
         // Strata's fused kernels where they cover the layer's pair on this card: the default on the cards the Flash-Next engine's rule takes (sm_86-class and sm_120 cards
         // with 80+ SMs, the staged launches on 40-79 SMs: fused_tile::q36_takes, the rule of takes_by_default), STRATA_PF_FUSED=1 on every card that covers the pair,
         // STRATA_PF_FUSED=0 keeps every layer on MMQ; HIP builds, cards under 40 SMs and compute capability below 8 are as before (MMQ)
+        size_t n_fused = 0;
+        if (m->dense) {
+            // dense FFN layers have no routed experts: no expert route and no expert buffers
+            use_pf = false;
+            use_mmq = false;
+            n_i8 = 0;
+            i8_on.assign(n_state, 0);
+        } else {
         if (g.n_embd == FQ::kQ36Embd && g.n_ff == FQ::kQ36FF)
             for (size_t i = 0; i < n_state; ++i) {
                 const Layer& L = layer_at((int) i);
@@ -2018,7 +2258,7 @@ struct Engine {
         i8_few = K::native_expert_i8_few_rows_limit();
         use_pf = true;
         bool any_mmq = false;
-        size_t n_fused = 0, n_grouped = 0;
+        size_t n_grouped = 0;
         for (size_t i = 0; i < n_state; ++i) {
             const Layer& Li = layer_at((int) i);
             const bool mmq_takes = !fused_on[i] && mmq_avail && mmq_ok(Li);
@@ -2039,6 +2279,7 @@ struct Engine {
             any_mmq = false;
         }
         use_mmq = use_pf && any_mmq;
+        }
         if (n_i8 > 0) CK(cudaMalloc(&i8x, K::native_q8_1_bytes((int) N, 1) * T));
         if (use_pf) {
             const int64_t ne = (int64_t) T * Kp;
@@ -2074,7 +2315,8 @@ struct Engine {
             mq_gu = dalloc((size_t) ne * 2 * FF);
             mq_h = dalloc((size_t) ne * FF);
         }
-        if (n_i8 > 0)
+        if (m->dense) {
+        } else if (n_i8 > 0)
             std::fprintf(stderr, "strata-q36: prompt experts: %zu of %zu layers on the fused int8 kernels, %zu on our int8 kernels, %zu on MMQ (int8)\n", n_fused, n_state, n_i8,
                          n_state - n_fused - n_i8);
         else if (n_fused == n_state)
@@ -2088,7 +2330,8 @@ struct Engine {
             std::string gerr;
             int64_t big = 0;
             auto take = [&](const Layer& L) {
-                for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down})
+                for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down,
+                                     &L.ff_gate, &L.ff_up, &L.ff_down})
                     big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
             };
             for (const Layer& L : m->layers) take(L);
@@ -2705,6 +2948,297 @@ struct Engine {
         }
     }
 
+    // ---- debug: per-layer activation statistics (STRATA_Q36_DEBUG_LAYER=N) -----------------------------------------
+    void dbg_stats(const char* tag, const float* d, size_t n, bool host) {
+        const char* e = std::getenv("STRATA_Q36_DEBUG_LAYER");
+        if (!e) return;
+        const int want = std::atoi(e);
+        if (want < 0) return;
+        std::vector<float> h(n);
+        if (host) std::memcpy(h.data(), d, n * sizeof(float));
+        else { CK(cudaStreamSynchronize(st)); CK(cudaMemcpy(h.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost)); }
+        double s = 0.0; float mx = 0.0f;
+        for (float v : h) { s += (double) v * v; if (std::fabs(v) > mx) mx = std::fabs(v); }
+        std::fprintf(stderr, "DBG %s n=%zu rms=%.6g max=%.6g v0=%.6g v1=%.6g v2=%.6g\n", tag, n, std::sqrt(s / (double) n), mx,
+                     h.size() > 0 ? h[0] : 0.0f, h.size() > 1 ? h[1] : 0.0f, h.size() > 2 ? h[2] : 0.0f);
+    }
+    bool dbg_layer(size_t li) {
+        const char* e = std::getenv("STRATA_Q36_DEBUG_LAYER");
+        return e && std::atoi(e) == (int) li;
+    }
+    // ---- CPU dense layer path (device pool split on dense Qwen3.5) ------------------------------------------------
+    struct CpuDenseState {
+        struct LayerState {
+            bool attn = false;
+            std::vector<float> conv, S, kc, vc;
+            size_t pos = 0;
+        };
+        std::vector<LayerState> ls;
+        std::vector<float> x, h, y, nrm, qkv, z, al, be, conv, gdn_y, qg, kx, vx, att, w, scores, ffg, ffu, ffh;
+        bool ready = false;
+    } cpu;
+
+    void init_cpu_dense() {
+        const auto& g = m->g;
+        if (!m->dense || !m->has_cpu_layers()) return;
+        const int N = (int) g.n_embd, C = (int) g.ssm_conv_channels, ZV = (int) g.ssm_value_dim;
+        const int HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size, H = (int) g.n_head, HKV = (int) g.n_head_kv;
+        const int HD = (int) g.head_dim, FF = (int) g.n_ff;
+        cpu.ls.assign(m->layers.size(), CpuDenseState::LayerState{});
+        for (size_t l = 0; l < m->layers.size(); ++l) {
+            if (l >= m->layer_cpu.size() || !m->layer_cpu[l]) continue;
+            auto& ls = cpu.ls[l];
+            ls.attn = m->layers[l].attn;
+            if (ls.attn) {
+                ls.kc.assign((size_t) HKV * ctx * HD, 0.0f);
+                ls.vc.assign((size_t) HKV * ctx * HD, 0.0f);
+            } else {
+                ls.conv.assign((size_t) C * 3, 0.0f);
+                ls.S.assign((size_t) D * HV * D, 0.0f);
+            }
+        }
+        cpu.x.assign((size_t) N, 0.0f); cpu.h.assign((size_t) N, 0.0f); cpu.y.assign((size_t) N, 0.0f);
+        cpu.nrm.assign((size_t) N, 0.0f);
+        cpu.qkv.assign((size_t) C, 0.0f); cpu.z.assign((size_t) ZV, 0.0f);
+        cpu.al.assign((size_t) HV, 0.0f); cpu.be.assign((size_t) HV, 0.0f); cpu.conv.assign((size_t) C, 0.0f);
+        cpu.gdn_y.assign((size_t) ZV, 0.0f);
+        cpu.qg.assign((size_t) 2 * H * HD, 0.0f); cpu.kx.assign((size_t) HKV * HD, 0.0f);
+        cpu.vx.assign((size_t) HKV * HD, 0.0f); cpu.att.assign((size_t) H * HD, 0.0f);
+        cpu.w.assign((size_t) std::max({H, FF, 2 * H * HD}) + 1, 0.0f);
+        cpu.scores.assign((size_t) ctx, 0.0f);
+        cpu.ffg.assign((size_t) FF, 0.0f); cpu.ffu.assign((size_t) FF, 0.0f); cpu.ffh.assign((size_t) FF, 0.0f);
+        cpu.ready = true;
+    }
+
+    static float h2f(const uint8_t* p) {
+        __half h;
+        std::memcpy(&h, p, 2);
+        return __half2float(h);
+    }
+    static float cpumv_dot(const float* w, const float* x, int n) {
+        float s = 0.0f;
+        for (int i = 0; i < n; ++i) s += w[i] * x[i];
+        return s;
+    }
+    static void cpumv(const Mat& W, const float* x, float* y, int n_in, int n_out) {
+        if (W.type == 0) {
+            const float* w = (const float*) W.d;
+            for (int o = 0; o < n_out; ++o) y[o] = cpumv_dot(w + (size_t) o * n_in, x, n_in);
+            return;
+        }
+        // Q8_0 weights: the activation is quantized to the same q8_1 block the GPU's native MMVQ reads
+        // (scale d = amax / 127 rounded to fp16, int8 codes roundf(x / d)); the dot is d_w * d_x * sum(q_w * q_x).
+        static thread_local std::vector<int8_t> qx;
+        static thread_local std::vector<float> xd;
+        const int nb = n_in / 32;
+        qx.resize((size_t) n_in);
+        xd.resize((size_t) nb);
+        for (int b = 0; b < nb; ++b) {
+            const float* xb = x + (size_t) b * 32;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) { const float a = std::fabs(xb[j]); if (a > amax) amax = a; }
+            const float d = amax / 127.0f;
+            const __half dh_h = __float2half(d);
+            const float dh = __half2float(dh_h);
+            xd[(size_t) b] = dh;
+            for (int j = 0; j < 32; ++j) {
+                if (amax == 0.0f) { qx[(size_t) b * 32 + j] = 0; continue; }
+                const float q = std::round(xb[j] / d);
+                qx[(size_t) b * 32 + j] = (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
+            }
+        }
+        const uint8_t* base = W.d;
+        const size_t rb = (size_t) nb * 34;
+        for (int o = 0; o < n_out; ++o) {
+            const uint8_t* row = base + (size_t) o * rb;
+            float acc = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* blk = row + (size_t) b * 34;
+                const float d = h2f(blk) * xd[(size_t) b];
+                const int8_t* qs = (const int8_t*) (blk + 2);
+                const int8_t* xq = qx.data() + (size_t) b * 32;
+                int sum = 0;
+                for (int j = 0; j < 32; ++j) sum += (int) qs[j] * (int) xq[j];
+                acc += d * (float) sum;
+            }
+            y[o] = acc;
+        }
+    }
+    static void cpu_rms(const float* x, const float* w, float* out, int n, float eps) {
+        float ss = 0.0f;
+        for (int i = 0; i < n; ++i) ss += x[i] * x[i];
+        const float r = 1.0f / std::sqrt(ss / (float) n + eps);
+        for (int i = 0; i < n; ++i) out[i] = x[i] * r * w[i];
+    }
+    void cpu_gdn(const Layer& L, size_t li, const float* hin, float* out) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, C = (int) g.ssm_conv_channels, ZV = (int) g.ssm_value_dim;
+        const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
+        const int Cqk = 2 * HK * D;
+        auto& ls = cpu.ls[li];
+        cpumv(L.qkv, hin, cpu.qkv.data(), N, C);
+        cpumv(L.zg, hin, cpu.z.data(), N, ZV);
+        for (int r = 0; r < HV; ++r) {
+            const float a = cpumv_dot(L.alpha + (size_t) r * N, hin, N) + L.dt[r];
+            cpu.al[r] = (a > 20.0f ? a : std::log1p(std::exp(a))) * L.ssm_a[r];
+            const float b = cpumv_dot(L.beta + (size_t) r * N, hin, N);
+            cpu.be[r] = 1.0f / (1.0f + std::exp(-b));
+        }
+        // conv1d (4 taps) + SiLU; L2 norm on the first 2*HK*D channels per 128-channel head
+        for (int c = 0; c < C; ++c) {
+            const float v0 = ls.conv[c * 3], v1 = ls.conv[c * 3 + 1], v2 = ls.conv[c * 3 + 2];
+            const float xv = cpu.qkv[c];
+            const float sum = v0 * L.conv[c * 4] + v1 * L.conv[c * 4 + 1] + v2 * L.conv[c * 4 + 2] + xv * L.conv[c * 4 + 3];
+            ls.conv[c * 3] = v1;
+            ls.conv[c * 3 + 1] = v2;
+            ls.conv[c * 3 + 2] = xv;
+            cpu.conv[c] = sum / (1.0f + std::exp(-sum));
+        }
+        for (int h = 0; h < 2 * HK; ++h) {
+            float ss = 0.0f;
+            for (int j = 0; j < D; ++j) { const float v = cpu.conv[h * D + j]; ss += v * v; }
+            const float r = 1.0f / std::sqrt(ss + m->eps);
+            for (int j = 0; j < D; ++j) cpu.conv[h * D + j] *= r;
+        }
+        const int S = D;
+        const size_t row_stride = (size_t) HV * S;
+        for (int head = 0; head < HV; ++head) {
+            const int qh = head % HK;
+            const float decay = std::exp(cpu.al[head]);
+            const float beta = cpu.be[head];
+            const float* K = cpu.conv.data() + HK * S + qh * S;
+            const float* Q = cpu.conv.data() + qh * S;
+            const float* V = cpu.conv.data() + Cqk + head * S;
+            float* st = ls.S.data() + (size_t) head * S;   // state element (row r, head, col): st[r * row_stride + col]
+            for (int col = 0; col < S; ++col) {
+                float kv = 0.0f;
+                for (int r = 0; r < S; ++r) kv += st[(size_t) r * row_stride + col] * K[r];
+                const float delta = (V[col] - decay * kv) * beta;
+                float o = 0.0f;
+                for (int r = 0; r < S; ++r) {
+                    float v = decay * st[(size_t) r * row_stride + col] + K[r] * delta;
+                    st[(size_t) r * row_stride + col] = v;
+                    o += v * Q[r];
+                }
+                cpu.gdn_y[head * S + col] = o * (1.0f / std::sqrt((float) S));
+            }
+            float ss = 0.0f;
+            for (int col = 0; col < S; ++col) { const float v = cpu.gdn_y[head * S + col]; ss += v * v; }
+            const float scale = 1.0f / std::sqrt(ss / (float) S + m->eps);
+            for (int col = 0; col < S; ++col) {
+                const float zz = cpu.z[head * S + col];
+                cpu.gdn_y[head * S + col] = cpu.gdn_y[head * S + col] * scale * L.ssm_norm[col] * (zz / (1.0f + std::exp(-zz)));
+            }
+        }
+        if (dbg_layer(li)) {
+            dbg_stats("cpu qkv", cpu.qkv.data(), (size_t) C, true);
+            dbg_stats("cpu z", cpu.z.data(), (size_t) ZV, true);
+            dbg_stats("cpu al", cpu.al.data(), (size_t) HV, true);
+            dbg_stats("cpu be", cpu.be.data(), (size_t) HV, true);
+            dbg_stats("cpu hc", cpu.conv.data(), (size_t) C, true);
+            dbg_stats("cpu gdn_y", cpu.gdn_y.data(), (size_t) ZV, true);
+        }
+        cpumv(L.ssm_out, cpu.gdn_y.data(), out, ZV, N);
+    }
+    void cpu_attn(const Layer& L, size_t li, int64_t pos, const float* hin, float* out) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        auto& ls = cpu.ls[li];
+        cpumv(L.wq, hin, cpu.qg.data(), N, 2 * H * HD);
+        cpumv(L.wk, hin, cpu.kx.data(), N, HKV * HD);
+        cpumv(L.wv, hin, cpu.vx.data(), N, HKV * HD);
+        const int n_rot = m->n_rot;
+        const float base = m->rope_base;
+        auto rope = [&](float* v) {
+            const int half = n_rot / 2;
+            for (int i = 0; i < n_rot; ++i) {
+                const int pp = i < half ? i : i - half;
+                const float theta = (float) pos * std::pow(base, -2.0f * (float) pp / (float) n_rot);
+                const float sn = std::sin(theta), cs = std::cos(theta);
+                v[i] = i < half ? v[i] * cs - v[i + half] * sn : v[i - half] * sn + v[i] * cs;
+            }
+        };
+        // prepare K/V for the current token first (k_attn_prep stores at pos before the attention reads it)
+        for (int kh = 0; kh < HKV; ++kh) {
+            const float* ksrc = cpu.kx.data() + (size_t) kh * HD;
+            float* k = cpu.w.data();
+            cpu_rms(ksrc, L.k_norm, k, HD, m->eps);
+            rope(k);
+            float* kc = ls.kc.data() + ((size_t) kh * ctx + (size_t) pos) * HD;
+            float* vc = ls.vc.data() + ((size_t) kh * ctx + (size_t) pos) * HD;
+            std::memcpy(kc, k, (size_t) HD * sizeof(float));
+            std::memcpy(vc, cpu.vx.data() + (size_t) kh * HD, (size_t) HD * sizeof(float));
+        }
+        for (int h = 0; h < H; ++h) {
+            const float* src = cpu.qg.data() + (size_t) h * 2 * HD;
+            float* q = cpu.w.data();
+            cpu_rms(src, L.q_norm, q, HD, m->eps);
+            rope(q);
+            float gatev[256];
+            for (int i = 0; i < HD; ++i) gatev[i] = src[HD + i];
+            const int kvh = h / (H / HKV);
+            float* sc = cpu.scores.data();
+            float mx = -1e30f;
+            const float scale = 1.0f / std::sqrt((float) HD);
+            for (int p = 0; p <= (int) pos; ++p) {
+                const float* kp = ls.kc.data() + ((size_t) kvh * ctx + p) * HD;
+                float a = 0.0f;
+                for (int i = 0; i < HD; ++i) a += q[i] * kp[i];
+                sc[p] = a * scale;
+                if (sc[p] > mx) mx = sc[p];
+            }
+            float sum = 0.0f;
+            for (int p = 0; p <= (int) pos; ++p) { sc[p] = std::exp(sc[p] - mx); sum += sc[p]; }
+            for (int i = 0; i < HD; ++i) {
+                float o = 0.0f;
+                for (int p = 0; p <= (int) pos; ++p)
+                    o += sc[p] * ls.vc[((size_t) kvh * ctx + p) * HD + i];
+                o /= sum;
+                cpu.att[(size_t) h * HD + i] = o / (1.0f + std::exp(-gatev[i]));
+            }
+        }
+        cpumv(L.wo, cpu.att.data(), out, H * HD, N);
+    }
+    void layer_cpu(const Layer& L, size_t li, int64_t p0, const float* wn, float* hout) {
+        const auto& g = m->g;
+        const int N = (int) g.n_embd, FF = (int) g.n_ff;
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(cpu.h.data(), h, (size_t) N * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(cpu.x.data(), x, (size_t) N * 4, cudaMemcpyDeviceToHost));
+        if (dbg_layer(li)) { dbg_stats("cpu h_in", cpu.h.data(), (size_t) N, true); dbg_stats("cpu x_in", cpu.x.data(), (size_t) N, true); }
+        if (!L.attn) cpu_gdn(L, li, cpu.h.data(), cpu.y.data());
+        else cpu_attn(L, li, p0, cpu.h.data(), cpu.y.data());
+        if (dbg_layer(li)) dbg_stats("cpu y_mix", cpu.y.data(), (size_t) N, true);
+        for (int i = 0; i < N; ++i) cpu.x[i] += cpu.y[i];
+        cpu_rms(cpu.x.data(), L.host_post_norm ? L.host_post_norm : L.post_norm, cpu.nrm.data(), N, m->eps);
+        if (dbg_layer(li)) dbg_stats("cpu nrm", cpu.nrm.data(), (size_t) N, true);
+        cpumv(L.ff_gate, cpu.nrm.data(), cpu.ffg.data(), N, FF);
+        cpumv(L.ff_up, cpu.nrm.data(), cpu.ffu.data(), N, FF);
+        for (int i = 0; i < FF; ++i) {
+            const float gh = cpu.ffg[i];
+            cpu.ffh[i] = (gh / (1.0f + std::exp(-gh))) * cpu.ffu[i];
+        }
+        if (dbg_layer(li)) {
+            dbg_stats("cpu ffg", cpu.ffg.data(), (size_t) FF, true);
+            dbg_stats("cpu ffu", cpu.ffu.data(), (size_t) FF, true);
+            dbg_stats("cpu ffh", cpu.ffh.data(), (size_t) FF, true);
+        }
+        cpumv(L.ff_down, cpu.ffh.data(), cpu.y.data(), FF, N);
+        if (dbg_layer(li)) dbg_stats("cpu ff_down", cpu.y.data(), (size_t) N, true);
+        for (int i = 0; i < N; ++i) cpu.x[i] += cpu.y[i];
+        // the next norm is host memory: the next layer's attn_norm (or output_norm) is a GPU pointer
+        const float* wn_h = (li + 1 < m->layers.size()) ? m->layers[li + 1].host_attn_norm : m->out_norm_host;
+        if (wn_h == nullptr) wn_h = wn;
+        if (wn_h != nullptr) cpu_rms(cpu.x.data(), wn_h, cpu.h.data(), N, m->eps);
+        if (dbg_layer(li)) { dbg_stats("cpu x_final", cpu.x.data(), (size_t) N, true); dbg_stats("cpu h_final", cpu.h.data(), (size_t) N, true); }
+        CK(cudaMemcpy(x, cpu.x.data(), (size_t) N * 4, cudaMemcpyHostToDevice));
+        if (wn_h != nullptr) CK(cudaMemcpy(hout, cpu.h.data(), (size_t) N * 4, cudaMemcpyHostToDevice));
+        else CK(cudaMemcpy(hout, cpu.x.data(), (size_t) N * 4, cudaMemcpyHostToDevice));
+        xq_ready = false;
+        xq_post = false;
+        CK(cudaStreamSynchronize(st));
+    }
+
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
@@ -2715,6 +3249,11 @@ struct Engine {
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, D = (int) g.ssm_state_size;
         const int C = (int) g.ssm_conv_channels;
         const int H = (int) g.n_head, HKV = (int) g.n_head_kv, HD = (int) g.head_dim;
+        if (L.cpu) {
+            layer_cpu(L, li, p0, wn, hout);
+            return;
+        }
+        if (dbg_layer(li)) { dbg_stats("gpu h_in", h, (size_t) N, false); dbg_stats("gpu x_in", x, (size_t) N, false); }
         if (!L.attn) {
             float* qkv_b = verify ? v_qkv[li] : qkv;
             float* hc_b = verify ? v_hc[li] : hc;
@@ -2753,6 +3292,16 @@ struct Engine {
                 } else {   // decode, verify windows and commits: one kernel, so a window's rows are a decode step's rows
                     k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[li], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV,
                                                            T, !verify);
+                }
+            }
+            if (dbg_layer(li)) {
+                if (T == 1) {
+                    dbg_stats("gpu qkv", qkv, (size_t) C, false);
+                    dbg_stats("gpu z", z, (size_t) g.ssm_value_dim, false);
+                    dbg_stats("gpu al", alpha, (size_t) HV, false);
+                    dbg_stats("gpu be", beta, (size_t) HV, false);
+                    dbg_stats("gpu hc", hc, (size_t) C, false);
+                    dbg_stats("gpu gdn_y", gdn_y, (size_t) g.ssm_value_dim, false);
                 }
             }
             mm(L.ssm_out, gdn_y, y, T);
@@ -2891,7 +3440,37 @@ struct Engine {
             }
             mm(L.wo, att, y, T);
         }
+        if (dbg_layer(li)) dbg_stats("gpu y_mix", y, (size_t) N, false);
         add_rms_post(L, T);
+        if (dbg_layer(li)) { dbg_stats("gpu nrm", h, (size_t) N, false); dbg_stats("gpu x_post", x, (size_t) N, false); }
+        if (L.dense) {
+            // dense FFN: SwiGLU(ff_gate, ff_up) -> ff_down, then the residual add and the next norm
+            if (T > kGemmT)
+                k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
+            else if (!xq_post)
+                quant(h, N, T, xq);
+            apply(L.ff_gate, xq, sg, T);
+            apply(L.ff_up, xq, su, T);
+            if (T <= kGemmT) {
+                if (dbg_layer(li)) { dbg_stats("gpu ffg", sg, (size_t) FF, false); dbg_stats("gpu ffu", su, (size_t) FF, false); }
+                K::native_swiglu_quantize_q8_1(sg, su, q8, FF, T, st);
+                mmq(L.ff_down, q8, sy, T);
+                if (dbg_layer(li)) { dbg_stats("gpu ff_down", sy, (size_t) N, false); }
+            } else {
+                k_swiglu<<<grid1((int64_t) T * FF), kThreads, 0, st>>>(sg, su, shh, (int64_t) T * FF);
+                mm(L.ff_down, shh, sy, T);
+            }
+            if (T <= kGemmT && wn != nullptr && hout == h) {
+                q36k::k_add_rms_q<<<T, 256, 0, st>>>(x, sy, wn, hout, (q36k::QB*) xq, N, m->eps);
+                xq_ready = true;
+            } else {
+                k_add<<<grid1((int64_t) T * N), kThreads, 0, st>>>(x, sy, (int64_t) T * N);
+                if (wn != nullptr) k_rms<<<T, kThreads, 0, st>>>(x, wn, hout, N, m->eps);
+                xq_ready = false;
+            }
+            if (dbg_layer(li)) { dbg_stats("gpu x_final", x, (size_t) N, false); dbg_stats("gpu h_final", hout, (size_t) N, false); }
+            return;
+        }
         // routed experts (one token: the router and the shared expert's gate in one product, the gate its last row)
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
@@ -5387,6 +5966,9 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--dump-expert-profile") dump_profile = next();   // STRP profile of the routing counts
         else if (a == "--peer-device") peer_device = std::atoi(next().c_str());        // the second card's tier
         else if (a == "--peer-slots") peer_slots = std::atoi(next().c_str());          // 0: as many as fit
+        else if (a == "--device-order") { g_dense_split.device_order = next(); g_dense_split.any = true; }
+        else if (a == "--scheduler") g_dense_split.scheduler = next();
+        else if (a == "--device-budget") g_dense_split.budgets = next();
         else if (a == "--peer-reserve-mib" || a == "--peer-reserve") peer_reserve = std::atoi(next().c_str());  // left free on the peer
         else if (a == "--expert-profile") expert_profile = next();                    // STRP v1 ranked pairs
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
@@ -5463,6 +6045,14 @@ int strata::qwen35::run(int argc, char** argv) {
         std::fprintf(stderr, "strata-q36: %s\n", e.what());
         return 1;
     }
+    if (m.has_cpu_layers()) {
+        graph = false;
+        chunk = 1;   // the CPU dense path handles one token at a time
+        if (mtp_d > 0) {
+            std::fprintf(stderr, "strata-q36: dense layer split on CPU: MTP drafts are off\n");
+            mtp_d = 0;
+        }
+    }
     Engine E;
     E.kv_mode = kv_mode;
     E.dump_profile = dump_profile;
@@ -5520,11 +6110,13 @@ int strata::qwen35::run(int argc, char** argv) {
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);
     }
     E.init(m, ctx, chunk, batch, vision);
-    if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
-        std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
-        return 1;
+    if (!m.dense) {
+        if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
+            std::fprintf(stderr, "strata-q36: %s\n", err.c_str());
+            return 1;
+        }
+        E.expert_info = strata::qwen35::expert_info(m.layers, m.g.n_expert);   // #5012: what the placement left in VRAM
     }
-    E.expert_info = strata::qwen35::expert_info(m.layers, m.g.n_expert);   // #5012: what the placement left in VRAM
     struct Report {
         Engine& E;
         ~Report() {

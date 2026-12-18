@@ -606,6 +606,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(strata-hip-helper PRIVATE strata_engine strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   endif()
 
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+    # Peer CUDA device helper for the HIP hot / CUDA cold device-role policy (symmetric to strata-hip-helper):
+    # a local process with its own CUDA context; HIP hot and CUDA cold/PLE talk through POSIX shared memory.
+    add_executable(strata-cuda-helper EXCLUDE_FROM_ALL src/core/cuda_peer_helper.cu)
+    target_include_directories(strata-cuda-helper PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+    target_link_libraries(strata-cuda-helper PRIVATE strata_engine strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+  endif()
+
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
   if(MSVC)
@@ -641,11 +649,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata-q36ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-q36ref PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/qwen35/q36_engine.cu, a
-  # library that `strata` switches to for a qwen35moe model (the family switch at the top of its main) and that
-  # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
-  # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
-  # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
-  if(NOT STRATA_HIP_GFX906)
+  # library that `strata` switches to for a qwen35moe (and dense qwen35) model (the family switch at the top of its
+  # main) and that strata-q36 wraps on its own.  Built on gfx906 too: the wave64 compat layer maps the cuBLAS
+  # entry points it uses and supplies logical 32-lane warps for its 32-lane kernels.
   add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
@@ -659,7 +665,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata-q36 PRIVATE strata_qwen35 ${_strata_gpu_runtime_target})
   target_link_libraries(strata PRIVATE strata_qwen35)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_QWEN35=1)
-  endif()
 
   if(STRATA_ENABLE_HIP)
     enable_testing()

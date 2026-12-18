@@ -655,8 +655,11 @@ on any other card.
 
 The gfx906 build is community-tested: the maintainers have no gfx906 card, and the engine here is checked to compile for
 gfx906 and nothing more. The attention switches `STRATA_GFX906_ATTN_QUERY_SWIZZLE=1` and `STRATA_GFX906_ATTN_REDUCE12=1` are
-off by default and compiled only into this build. A wave32 card seen by this build is refused at start. The Qwen3.6 family
-is not part of this build; `strata --families` lists what the binary runs. Please report how it runs on your card.
+off by default and compiled only into this build. A wave32 card seen by this build is refused at start. The Qwen3.6
+(`qwen35moe`) and dense Qwen3.5 (`qwen35`) families are part of this build through the 32-lane compat layer;
+`strata --families` lists what the binary runs. Qwen3.5-0.8B-Q8_0 ran on an MI50 32 GB: a 29-token prompt
+generated 32 tokens at about 270 tok/s decode and 806 tok/s prefill, with coherent English output. Please report
+how it runs on your card.
 
 **ROCm.** AMD's current ROCm releases no longer ship gfx906 libraries. The build used HIP 7.14 from the community image
 [`mixa3607/rocm-gfx906:7.14-complete`](https://hub.docker.com/r/mixa3607/rocm-gfx906) (rocBLAS/hipBLAS with gfx906 kernels)

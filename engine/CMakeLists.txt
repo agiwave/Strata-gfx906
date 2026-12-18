@@ -566,6 +566,20 @@ if(STRATA_BUILD_TESTS)
   target_include_directories(low_vram_rules_test PRIVATE include)
   add_test(NAME low_vram_rules_test COMMAND low_vram_rules_test)
 
+  # multi-device architecture core (docs/MULTI_DEVICE_ARCHITECTURE.md): device abstraction, registry, policy
+  # parsing, placement solver and device pool / scheduler policies (header-only, no GPU, no model)
+  foreach(_t device_backend placement_table device_pool scheduler_policy)
+    if(_t STREQUAL "placement_table")
+      add_executable(placement_table_test tests/core/placement_table_test.cpp)
+      target_include_directories(placement_table_test PRIVATE include)
+      add_test(NAME placement_table_test COMMAND placement_table_test)
+    else()
+      add_executable(${_t}_test tests/core/${_t}_test.cpp)
+      target_include_directories(${_t}_test PRIVATE include)
+      add_test(NAME ${_t}_test COMMAND ${_t}_test)
+    endif()
+  endforeach()
+
   # the Turing (sm_75) kernel series is on by default, STRATA_SM75_PERF=0 turns it off (#7041, #7076): header-only rule
   add_executable(sm75_series_test src/core/sm75_series_test.cpp)
   target_include_directories(sm75_series_test PRIVATE include)

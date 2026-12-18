@@ -1,0 +1,15 @@
+{
+  "_comment": "HIP budget 24 GiB (exact bytes): all cold experts (12.92 GiB) + PLE (10.73 GiB) fit; PLE auto",
+  "env": {
+    "STRATA_DENSE_I8_TC_MIN_T": "4",
+    "STRATA_VHEAD_BITPLANE": "1"
+  },
+  "user_args": [
+    "--prefill",
+    "auto",
+    "--device-order",
+    "cuda:0,hip:0,cpu",
+    "--device-budget",
+    "hip:0=25769803776"
+  ]
+}

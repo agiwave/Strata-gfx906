@@ -1052,11 +1052,25 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
 /// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) and
 /// hy4-flash (hy_v4_flash) must carry every key their own geometry is read from.
+/// Dense Qwen3.5 (`qwen35`, e.g. 0.8B): every geometry key it is read from must be present.
+inline std::string check_architecture_qwen35_dense(const GgufFile& g) {
+    static const char* const kRequired[] = {
+        "qwen35.block_count", "qwen35.embedding_length", "qwen35.feed_forward_length",
+        "qwen35.attention.head_count", "qwen35.attention.head_count_kv", "qwen35.attention.key_length",
+        "qwen35.attention.value_length", "qwen35.attention.layer_norm_rms_epsilon", "qwen35.rope.freq_base",
+        "qwen35.ssm.conv_kernel", "qwen35.ssm.state_size", "qwen35.ssm.group_count",
+        "qwen35.ssm.time_step_rank", "qwen35.ssm.inner_size", "qwen35.full_attention_interval"};
+    for (const char* k : kRequired)
+        if (!g.get(k)) return std::string("missing ") + k;
+    return {};
+}
+
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
+    if (family == ModelFamily::Qwen35Dense) return check_architecture_qwen35_dense(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);

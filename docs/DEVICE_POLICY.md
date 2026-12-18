@@ -205,3 +205,118 @@ normal text.
   hip` is used.
 - `cuda-ram` uses the hot device's PCIe copy engine for every missed expert; on the 6.7 GB/s link
   above this is much slower in decode than the CPU pool or the HIP helper.
+
+## Structured device order and scheduler (multi-device architecture core)
+
+The architecture proposal in [MULTI_DEVICE_ARCHITECTURE.md](MULTI_DEVICE_ARCHITECTURE.md) has a new
+core layer under `engine/include/strata/core/`:
+
+- `device_backend.hpp` — `DeviceKind`, `DeviceCaps`, `ExpertJob`, `PleJob` and the `DeviceBackend` interface.
+- `device_cpu.hpp` — `CpuDevice` (host memory backend, zero-copy).
+- `device_policy.hpp` — `--device-order "cuda:0,hip:0,cpu"` and `--scheduler layered|parallel|hybrid`
+  parsing into `DevicePolicySpec`; the old `--device-policy` string still works and maps to the same spec.
+- `placement_table.hpp` — `PlacementTable` and the pure `solve_placement()` solver: earlier devices get
+  the hottest blocks that fit, the rest overflow to later devices. Experts are atomic. Dense models use
+  `layer_owner` (whole layers in priority order) because they have no routed experts.
+- `device_pool.hpp` — `DeviceRegistry`, `DevicePool`, and the `layered` (default), `parallel` and `hybrid`
+  `SchedulerPolicy` implementations. All policies share one placement table and keep router-order output.
+
+The unit tests `device_backend_test`, `placement_table_test`, `device_pool_test` and `scheduler_policy_test`
+run on a CPU runner without a GPU or a model. They cover the dense hip:0 (0.4 GiB) + cpu (10 GiB) overflow
+case, a three-device dense Qwen3.5-0.8B case (`cuda:0` 0.3 GiB + `hip:0` 0.4 GiB + `cpu` 10 GiB: 9 / 12 / 4
+layers, routed by the layered scheduler and dispatched through `DevicePool` mocks), and the Qwen4 35B
+cuda/hip/cpu (40 layers x 256 experts) case.
+
+The CLI flags are parsed in `generate.cpp`; the new policy layer is not yet connected to the existing
+expert dispatch path (`expert_pool_dispatch_multi` still uses the legacy roles).
+
+Dense Qwen3.5 (`qwen35`, e.g. Qwen3.5-0.8B Q8_0) now runs on the `qwen35` engine path.  The engine reads
+its merged `attn_qkv_gate` / `ssm_beta_alpha` tensors, dense FFN weights and tied head (`output.weight`
+absent uses `token_embd.weight`), and skips routed-expert placement.  Verified on an RTX A3000 12 GB
+(CUDA 13.2, engine build 0.1.83): Qwen3.5-0.8B-Q8_0 with a 29-token prompt (prefill > 8 rows) generated
+32 tokens at about 212 tok/s decode and 1130 tok/s prefill, with coherent English output.  The dense
+model now also has a real GPU + CPU layered split in the `qwen35` engine: `--device-order cuda:0,cpu`
+(or `hip:0,cpu`) with `--device-budget` assigns whole dense layers by `solve_placement` (priority order:
+GPU first, CPU overflow) and runs the CPU-owned layers on the host.  Qwen3.5-0.8B-Q8_0 with 5 GPU layers
+and 19 CPU layers generated the same first token as the all-GPU run on both CUDA and MI50; with forced
+continuation tokens the split logits had KL 0.012-0.169 (CUDA) and 0.014-0.051 (MI50) against the
+all-GPU logits, and the forced tokens matched top-1.  Greedy generation can diverge after a few tokens
+because the CPU layer kernels use FP32 activations/math while the GPU uses its Q8_1 activation image.
+A single qwen35 process still runs only one GPU backend, so a simultaneous CUDA + HIP dense layer split
+is covered by the placement/scheduler unit tests and the existing Qwen4 CUDA+HIP helper path, not yet by
+a real dense CUDA+HIP run.  The `qwen35` engine is also built in the gfx906 (MI50) HIP build;
+Qwen3.5-0.8B-Q8_0 ran there as well (same 29-token prompt, 32 tokens generated, about 270 tok/s decode
+and 806 tok/s prefill, coherent English).
+
+## Device list and byte budgets (2026-12-18)
+
+Qwen4 now accepts a device list with optional exact byte budgets instead of only the fixed
+`cuda-hip` / `cuda-cpu` policy names:
+
+```
+--device-order cuda:0,hip:0,cpu
+--device-budget cuda:0=10737418240,hip:0=21474836480
+```
+
+`--device-budget` takes integer bytes (or exact `KiB` / `MiB` / `GiB` suffixes); floats are refused.
+A device without a budget is sized by the engine. The old `--hip-vram-budget-mib` flag is removed:
+the HIP budget is the `hip:0` entry in the device list. `--device-policy` and `--ple-device` still
+work; an explicit `--ple-device` is a constraint, otherwise Qwen4 chooses the PLE device.
+
+Qwen4 allocates from the budgets:
+
+- The hot device (`cuda:0` in the CUDA build, `hip:0` in the HIP build) holds dense weights, KV and
+  the hot expert cache. A hot-device budget caps the hot expert cache slots.
+- The cold HIP device holds PLE and cold experts. PLE is placed first when it fits; if the budget
+  cannot hold PLE plus every cold expert, Qwen4 keeps PLE on the CPU and gives the HIP budget to cold
+  experts. This is automatic unless `--ple-device hip` or `--ple-device cpu` is given.
+- The CPU pool takes the overflow. `cpu` must be the last device in the list.
+- `hip+cuda` is refused with a clear error: the CUDA build's hot device is `cuda:0`, and there is no
+  CUDA cold helper. `cuda+hip` works; pure HIP is the gfx906 build with `hip:0,cpu`.
+
+Measured on RTX A3000 12 GB + MI50 32 GB, 2026-12-18, Qwen4 35B, `--prefill auto`,
+`STRATA_DENSE_I8_TC_MIN_T=4`, `STRATA_VHEAD_BITPLANE=1`. Decode: 3 prompts x 128 tokens, 1 trial;
+prefill: 4096 and 16384 fresh tokens, 1 trial. All runs used the same model and flags except the
+device budget / PLE choice.
+
+| HIP budget | PLE | cold experts on HIP | overflow to CPU | decode tok/s | prefill 4K | prefill 16K |
+| --- | --- | --- | --- | --- | --- | --- |
+| none (baseline) | HIP | 7048 (12.92 GiB) | 0 | 91.8 | 1234 | 1700 |
+| 24 GiB | HIP (auto) | 7048 | 0 | 91.2 | 1217 | 1691 |
+| 20 GiB | CPU (auto) | 7048 | 0 | 90.2 | 1248 | 1679 |
+| 20 GiB | HIP (forced) | 5058 | 1990 | 68.3 | 1230 | 1695 |
+| 12 GiB | CPU (auto) | 6547 | 501 | 84.2 | 1178 | 1684 |
+| 12 GiB | HIP (forced) | 692 | 6356 | 38.7 | 943 | 1549 |
+| 8 GiB | CPU (auto) | 4364 | 2684 | 72.1 | 1266 | 1696 |
+
+The key result: PLE on the CPU costs about 1-2% decode when all cold experts stay on HIP, while
+putting PLE on HIP and pushing cold experts to the CPU costs 25-60% decode. PLE on HIP is only
+worth it when the HIP budget holds PLE and every cold expert (24 GiB here). Prefill is much less
+sensitive to cold-expert overflow than decode.
+
+## Context (KV) placement
+
+KV stays on the hot device that runs attention. For Qwen4 int8 KV is 1056 B per cell per QSA layer
+(10 QSA layers): the full 262144-cell context is 2.58 GiB, and `--kv-resident 20480` keeps 20480
+cells per layer in VRAM (about 216 MiB) with the full copy in pinned RAM. Measured KV streaming hit
+rate at 20480 cells was about 98.4% (about 1.6% of block reads from RAM, ~192 MiB per request).
+Spending another 2.36 GiB of hot VRAM to keep the whole context resident would cost roughly 1280
+hot expert slots (1 GiB is about 545 experts at 1.88 MiB each) for that last 1.6% of KV reads, so
+20480 resident cells is the better trade on this card. `--kv-grow` can allocate KV only as the
+context grows and give slots back to the hot expert cache.
+
+In the placement solver, context is reserved before experts (`PlacementDevice.context_bytes`), then
+dense layers, then PLE, then routed experts. The CPU tests cover the context reserve and PLE
+priority cases.
+
+## Remote helper and the device queue
+
+The remote helper is still the right transport for a cross-backend device: a CUDA process cannot
+call HIP kernels directly (one backend per build), so the HIP helper process is wrapped as the
+cross-process form of `HipDevice`. It is not the right place for placement policy. The device queue
+/ `DevicePool` and `PlacementTable` should decide which device owns each block; the helper should
+only load the blocks assigned to it and execute the jobs submitted to it. The current
+`RemoteExperts::open` peer-helper branch still selects cold experts itself, but it now reads the
+device budget and lets Qwen4 choose PLE placement; moving that selection into the placement solver
+is the next step. `--scheduler layered|parallel|hybrid` is parsed and stored, but the Qwen4 runtime
+still uses the existing async helper pipeline rather than three distinct schedulers.

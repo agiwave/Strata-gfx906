@@ -32,6 +32,7 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     err = strata::check_architecture(meta);
     if (!err.empty()) return false;
     const strata::ModelFamily family = strata::model_family(meta);
+    const bool dense = family == strata::ModelFamily::Qwen35Dense;
     const std::string p = std::string(strata::model_family_arch(family)) + ".";
     g = ModelGeometry{};
     g.family = family;
@@ -53,6 +54,14 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     g.n_expert_used = top_k;
     num("expert_feed_forward_length", g.n_ff);
     num("expert_shared_feed_forward_length", g.n_ff_shexp);
+    if (dense) {
+        g.n_expert = 0;
+        g.n_expert_used = 0;
+        top_k = 0;
+        num("feed_forward_length", g.n_ff);   // dense FFN width
+        g.n_ff_shexp = g.n_ff;
+        num("rope.dimension_count", g.n_rot);
+    }
     num("ssm.conv_kernel", g.ssm_d_conv);
     num("ssm.state_size", g.ssm_state_size);
     num("ssm.group_count", g.ssm_k_heads);
@@ -64,9 +73,12 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     // its single MTP layer as blk.<block_count-1>, announced by the same key.  Flash-Next files do not carry the
     // key, so n_mtp_layers stays 0 there.  Only a build whose compiled shape has an in-file MTP block (q4_lite) reads
     // it for qwen4exp; every other shape keeps the code it had.
-    if (family == strata::ModelFamily::Qwen35Moe || kCompiledGeometry.n_mtp_layers > 0)
+    if (family == strata::ModelFamily::Qwen35Moe || dense || kCompiledGeometry.n_mtp_layers > 0)
         num("nextn_predict_layers", g.n_mtp_layers);
-    if (family == strata::ModelFamily::Qwen35Moe) {
+    if (dense) {
+        g.hc = g.hc_lr = 0;                 // a plain pre-norm residual
+        g.idx_q_heads = g.idx_key_dim = 0;  // dense attention, no sparse indexer
+    } else if (family == strata::ModelFamily::Qwen35Moe) {
         // #6522: Ollama/llama.cpp GGUFs may encode attention.head_count_kv (and head_count) as a per-layer array
         // (e.g. [0,0,0,2] x 10); resolve via the shared helper so we never fall back to entry 0 or defaults.
         std::string per_err = strata::read_qwen35moe_layer_int(meta, "qwen35moe.attention.head_count", block_count,
@@ -94,9 +106,9 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         err = buf;
         return false;
     };
-    if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
-        top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 ||
-        g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
+    if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 ||
+        (!dense && (g.n_expert <= 0 || top_k <= 0 || top_k > g.n_expert)) || g.n_ff <= 0 || g.ssm_state_size <= 0 ||
+        g.ssm_k_heads <= 0 || g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
         return bad("a geometry key is zero or out of range");
     if (value_length >= 0 && value_length != key_length) return bad("attention.key_length != attention.value_length");
     if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) return bad("ssm.inner_size != ssm.state_size * ssm.time_step_rank");
@@ -179,6 +191,38 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
     const int64_t N = g.n_embd, NE = g.n_expert, FF = g.n_ff, FS = g.n_ff_shexp;
     std::vector<TensorWant> t;
     auto add = [&](const char* s, std::vector<int64_t> shape) { t.push_back({s, std::move(shape)}); };
+    if (g.family == strata::ModelFamily::Qwen35Dense) {
+        add("attn_norm.weight", {N});
+        add("post_attention_norm.weight", {N});
+        if (kind == LayerKind::Gdn) {
+            // llama.cpp's merged tensors: [qkv | gate] and [beta | alpha] along the output dimension
+            add("attn_qkv_gate.weight", {N, g.ssm_conv_channels + g.ssm_value_dim});
+            add("ssm_out.weight", {g.ssm_value_dim, N});
+            add("ssm_conv1d.weight", {g.ssm_d_conv, g.ssm_conv_channels});
+            add("ssm_beta_alpha.weight", {N, 2 * g.ssm_v_heads});
+            add("ssm_a", {g.ssm_v_heads});
+            add("ssm_dt.bias", {g.ssm_v_heads});
+            add("ssm_norm.weight", {g.ssm_state_size});
+        } else {
+            add("attn_q.weight", {N, 2 * g.n_head * g.head_dim});
+            add("attn_k.weight", {N, g.n_head_kv * g.head_dim});
+            add("attn_v.weight", {N, g.n_head_kv * g.head_dim});
+            add("attn_output.weight", {g.n_head * g.head_dim, N});
+            add("attn_q_norm.weight", {g.head_dim});
+            add("attn_k_norm.weight", {g.head_dim});
+        }
+        // dense FFN (SwiGLU) on every layer
+        add("ffn_gate.weight", {N, FF});
+        add("ffn_up.weight", {N, FF});
+        add("ffn_down.weight", {FF, N});
+        if (kind == LayerKind::Mtp) {
+            add("nextn.eh_proj.weight", {2 * N, N});
+            add("nextn.enorm.weight", {N});
+            add("nextn.hnorm.weight", {N});
+            add("nextn.shared_head_norm.weight", {N});
+        }
+        return t;
+    }
     // MoE, every layer (the MTP block's too)
     add("ffn_gate_inp.weight", {N, NE});
     add("ffn_gate_inp_shexp.weight", {N});
@@ -253,7 +297,8 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
 inline std::vector<TensorWant> global_tensors(const ModelGeometry& g) {
     std::vector<TensorWant> t;
     t.push_back({"token_embd.weight", {g.n_embd, g.n_vocab}});
-    t.push_back({"output.weight", {g.n_embd, g.n_vocab}});
+    if (g.family != strata::ModelFamily::Qwen35Dense)   // dense Qwen3.5 may tie its head to token_embd
+        t.push_back({"output.weight", {g.n_embd, g.n_vocab}});
     if (g.has_hyper_connections()) {
         t.push_back({"output_hc_down.weight", {g.hc_dim(), g.hc_lr}});
         t.push_back({"output_hc_up.weight", {g.hc_lr, g.hc_dim()}});

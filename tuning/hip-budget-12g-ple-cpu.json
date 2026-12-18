@@ -1,0 +1,17 @@
+{
+  "_comment": "HIP budget 12 GiB, PLE forced CPU: cold experts use the full 12 GiB",
+  "env": {
+    "STRATA_DENSE_I8_TC_MIN_T": "4",
+    "STRATA_VHEAD_BITPLANE": "1"
+  },
+  "user_args": [
+    "--prefill",
+    "auto",
+    "--device-order",
+    "cuda:0,hip:0,cpu",
+    "--device-budget",
+    "hip:0=12884901888",
+    "--ple-device",
+    "cpu"
+  ]
+}

@@ -211,6 +211,43 @@ int main(int argc, char** argv) {
               "the existing families map as before");
     }
     {
+        // dense Qwen3.5 (Qwen3.5-0.8B-Q8_0 metadata): family, guard and geometry
+        const std::string p = "qwen35.";
+        std::vector<Kv> kv = {
+            fixture::str("general.architecture", "qwen35"),
+            fixture::u32(p + "block_count", 25), fixture::u32(p + "embedding_length", 1024),
+            fixture::u32(p + "feed_forward_length", 3584), fixture::u32(p + "attention.head_count", 8),
+            fixture::u32(p + "attention.head_count_kv", 2), fixture::u32(p + "attention.key_length", 256),
+            fixture::u32(p + "attention.value_length", 256), fixture::f32(p + "attention.layer_norm_rms_epsilon", 1e-6f),
+            fixture::f32(p + "rope.freq_base", 10000000.0f), fixture::u32(p + "rope.dimension_count", 64),
+            fixture::u32(p + "ssm.conv_kernel", 4), fixture::u32(p + "ssm.state_size", 128),
+            fixture::u32(p + "ssm.group_count", 16), fixture::u32(p + "ssm.time_step_rank", 16),
+            fixture::u32(p + "ssm.inner_size", 2048), fixture::u32(p + "full_attention_interval", 4),
+            fixture::u32(p + "nextn_predict_layers", 1)};
+        const fs::path dense = d.path / "qwen35-dense.gguf";
+        fixture::write(dense, kv, {});
+        const strata::GgufFile df(dense.string());
+        check(strata::model_family(df) == strata::ModelFamily::Qwen35Dense &&
+                  std::string(strata::model_family_arch(strata::ModelFamily::Qwen35Dense)) == "qwen35",
+              "qwen35 dense: family and arch round trip");
+        check(strata::check_architecture(df).empty(), "the architecture guard accepts dense qwen35");
+        strata::core::ModelGeometry g;
+        int64_t k = 0;
+        std::string err;
+        check(strata::core::geometry_from_gguf(df, g, k, err), "dense qwen35 geometry reads: " + err);
+        check(g.family == strata::ModelFamily::Qwen35Dense && g.n_layers == 24 && g.n_mtp_layers == 1 &&
+                  g.n_embd == 1024 && g.n_ff == 3584 && g.n_ff_shexp == 3584 && g.n_expert == 0 && k == 0,
+              "dense qwen35: 24 trunk + 1 MTP layer, hidden 1024, FF 3584, no routed experts");
+        check(g.n_qsa_layers() == 6 && g.n_gdn_layers() == 18 && g.n_head == 8 && g.n_head_kv == 2 && g.head_dim == 256,
+              "dense qwen35: 6 attention / 18 GDN layers, 8 Q / 2 KV x 256");
+        for (auto it = kv.begin(); it != kv.end(); ++it)
+            if (it->key == p + "feed_forward_length") { kv.erase(it); break; }
+        const fs::path dmiss = d.path / "qwen35-miss.gguf";
+        fixture::write(dmiss, kv, {});
+        check(strata::check_architecture(strata::GgufFile(dmiss.string())).find("feed_forward_length") != std::string::npos,
+              "a dense qwen35 file without feed_forward_length is refused, naming the key");
+    }
+    {
         // the guards
         const fs::path q36 = d.path / "q36.gguf", fn = d.path / "fn.gguf", other = d.path / "other.gguf";
         fixture::write(q36, metadata("qwen35moe", kQwen36, 8), {});
