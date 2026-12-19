@@ -1,27 +1,37 @@
 #!/usr/bin/env python3
-"""Re-container a Qwen4-35B-A3B DFlash2 drafter GGUF (Q8_0, 81 tensors, llama.cpp "dflash" naming)
-into the engine's DF2P v1 runtime pack without dequantizing the weight matrices.
+"""Re-container a DFlash2 drafter GGUF (llama.cpp "dflash" naming) into the engine's DF2P v1
+runtime pack without changing the weight values.
 
-    python tools/gguf_dflash2_pack.py in.gguf out.pack
+    python tools/gguf_dflash2_pack.py in.gguf out.pack [--codebook-from bf16.gguf]
 
-The matrices stay in their original ggml Q8_0 blocks (the engine tiles Q8_0 itself, rows x cols blocks),
-F32 vectors are copied byte for byte, and the two selector codebooks (Q8_0 [vocab, 256]) are dequantized
-and re-quantized to ggml Q4_0 rows exactly like `tools/dflash2_pack.py --q4_0-selector`
-(ggml quantize_row_q4_0_ref, block order, not tiled - the engine reads those rows directly).
-Reads a GGUF v3 header with tools/gguf_reader.py; needs only numpy.
+Every weight is copied byte for byte from an ORIGINAL GGUF -- never dequantized then re-quantized:
+there is no Q4 -> Q8 upcast (which cannot recover lost precision) and no codebook re-quantization.
+Q8_0 / Q4_0 matrices stay in their original ggml blocks (the engine tiles them itself), F32 vectors
+are copied verbatim, and selector codebooks are copied in their source dtype:
+
+  * Q4_0 codebook  -> copied byte for byte (engine reads q4_0 rows directly);
+  * BF16 codebook  -> copied byte for byte (engine accepts bf16 codebooks natively);
+  * Q8_0 codebook  -> the engine does NOT accept q8_0 codebooks.  By default this is REJECTED with
+                      a message telling the user to pass --codebook-from with the BF16 original.
+                      Only the explicit --allow-q8-codebook-requant opt-in re-quantizes q8_0 -> q4_0
+                      (legacy, lossy) for packs that have no BF16 original.
+
+--codebook-from takes the two selector codebooks from a second, higher-precision ORIGINAL GGUF
+(the official BF16 draft).  This is how to build a lossless Q8_0 pack: matrices from the Q8_0
+original, codebooks from the BF16 original, both byte-for-byte copies.  Both 2-D and trailing-ones
+4-D GGUF shapes are accepted.  Reads GGUF v3 headers with tools/gguf_reader.py; needs only the
+stdlib; numpy is needed only for the lossy --allow-q8-codebook-requant path.
 """
-import json
 import struct
 import sys
+from contextlib import ExitStack
+from math import prod
 from pathlib import Path
-
-import numpy as np
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from dflash2_pack import quant_q4_0  # noqa: E402
 from gguf_reader import BLOCK_GEOMETRY, GGUFFile  # noqa: E402
 
 
@@ -70,8 +80,22 @@ def layer_key(name):
     return int(head), tail
 
 
-def q8_0_dequant_rows(raw, n_cols, float_dtype=np.float32):
-    """ggml Q8_0 bytes of `rows x n_cols` -> (rows, n_cols) float array (d fp16 + 32 int8 per 32 values)."""
+def matrix_shape(t):
+    """GGUF [in, out] or [in, out, 1, 1] -> the pack's (rows=out, cols=in)."""
+    shape = [int(x) for x in t.shape]
+    while len(shape) > 2 and shape[-1] == 1:
+        shape.pop()
+    if len(shape) != 2:
+        raise ValueError("%s: expected a 2-D matrix, got %s" % (t.name, t.shape))
+    return shape[1], shape[0]
+
+
+def q8_0_dequant_rows(raw, n_cols, float_dtype=None):
+    """ggml Q8_0 bytes of `rows x n_cols` -> float rows (d fp16 + 32 int8 per 32 values)."""
+    import numpy as np
+
+    if float_dtype is None:
+        float_dtype = np.float32
     nb = n_cols // 32
     b = np.frombuffer(raw, dtype=np.uint8).reshape(-1, nb, 34)
     d = b[..., :2].copy().view(np.float16).astype(float_dtype)
@@ -79,8 +103,9 @@ def q8_0_dequant_rows(raw, n_cols, float_dtype=np.float32):
     return (d * q).reshape(-1, n_cols)
 
 
-def convert(gguf_path, out_path, say=print):
+def convert(gguf_path, out_path, codebook_from=None, allow_q8_requant=False, say=print):
     g = GGUFFile(gguf_path)
+    g_cb = GGUFFile(codebook_from) if codebook_from else None
     meta = g.metadata
     f32_of = lambda k, default=None: float(meta[k]) if k in meta else default
     int_of = lambda k, default=None: int(meta[k]) if k in meta else default
@@ -102,7 +127,7 @@ def convert(gguf_path, out_path, say=print):
     taps = sorted(int(x) - 1 for x in meta["dflash.target_layers"])  # 1-based in gguf metadata -> 0-based layer ids
     vocab = len(meta["tokenizer.ggml.tokens"])
     mask_token = int(meta.get("tokenizer.ggml.mask_token_id", meta.get("dflash.mask_token_id", 0)))
-    source = "RadixArk/Qwen4-35B-A3B-Dflash2 (GGUF Q8_0 re-pack)"
+    source = str(meta.get("general.name", "GGUF DFlash2 drafter")) + " (GGUF re-pack)"
 
     pack_meta = {
         "hidden": hidden, "layers": layers, "heads": heads, "kv_heads": kv_heads, "head_dim": head_dim,
@@ -111,16 +136,14 @@ def convert(gguf_path, out_path, say=print):
         "top_k": top_k, "taps": ",".join(str(x) for x in taps), "vocab": vocab, "source": source,
     }
 
-    total_file = Path(gguf_path).stat().st_size
-    tensors = []   # dicts: name, dtype, rows, cols, bytes, src_off (relative to data section), src_kind
-    with open(gguf_path, "rb") as fh:
-        fh.seek(g.data_start)
+    tensors = []   # dicts: name, dtype, rows, cols, bytes, src_off, src_kind, src_file(0=main,1=codebook)
+    with ExitStack() as stack:
+        fh = stack.enter_context(open(gguf_path, "rb"))
+        fh_cb = stack.enter_context(open(codebook_from, "rb")) if codebook_from else None
 
-        def raw_at(t):
-            fh.seek(g.data_start + t.offset)
         for t in g.tensors:
             name = t.name
-            elem = int(np.prod(t.shape)) if t.shape else 1
+            elem = int(prod(t.shape)) if t.shape else 1
             tb = tbytes(t)
             lk = layer_key(name)
             if name in MATRIX_MAP:
@@ -137,23 +160,47 @@ def convert(gguf_path, out_path, say=print):
                 raise ValueError("unmapped GGUF tensor: %s" % name)
 
             if "_codebook" in dst:
-                if t.type_name != "Q8_0" or len(t.shape) != 2:
-                    raise ValueError("%s: expected 2-D Q8_0 codebook, got %s %s" % (name, t.shape, t.type_name))
-                rows, cols = t.shape[1], t.shape[0]   # gguf [rank=256, vocab] -> pack rows=vocab, cols=rank
+                # Take the codebooks from the higher-precision original when requested; otherwise
+                # from the main GGUF.  Never dequant/re-quant: copy the source dtype verbatim.
+                src_g, src_file = g, 0
+                if g_cb is not None:
+                    matches = [x for x in g_cb.tensors if x.name == name]
+                    if not matches:
+                        raise ValueError("--codebook-from %s has no tensor %s" % (codebook_from, name))
+                    t = matches[0]
+                    tb = tbytes(t)
+                    src_g, src_file = g_cb, 1
+                rows, cols = matrix_shape(t)   # gguf [rank=256, vocab] -> pack rows=vocab, cols=rank
                 if cols != rank:
                     raise ValueError("%s: codebook width %d != selector_rank %d" % (name, cols, rank))
-                src_bytes = rows * cols // 32 * 34
-                tensors.append({"name": dst, "dtype": "q4_0", "rows": rows, "cols": cols, "bytes": rows * cols // 32 * 18,
-                                "src_kind": "q8_to_q4", "src_off": t.offset, "src_bytes": src_bytes})
-            elif t.type_name == "Q8_0":
-                if len(t.shape) != 2:
-                    raise ValueError("%s: Q8_0 matrix with shape %s" % (name, t.shape))
-                rows, cols = t.shape[1], t.shape[0]   # gguf [in, out] -> pack rows=out, cols=in
-                nb = rows * cols // 32 * 34
+                if t.type_name == "BF16":
+                    tensors.append({"name": dst, "dtype": "bf16", "rows": rows, "cols": cols,
+                                    "bytes": rows * cols * 2, "src_kind": "copy", "src_off": t.offset,
+                                    "src_file": src_file})
+                elif t.type_name == "Q4_0":
+                    tensors.append({"name": dst, "dtype": "q4_0", "rows": rows, "cols": cols, "bytes": tb,
+                                    "src_kind": "copy", "src_off": t.offset, "src_file": src_file})
+                elif t.type_name == "Q8_0":
+                    if not allow_q8_requant:
+                        raise ValueError(
+                            "%s: the engine has no q8_0 codebook path. Re-quantizing q8_0 -> q4_0 loses "
+                            "precision. Pass --codebook-from with the official BF16 draft so the codebooks "
+                            "are copied byte for byte as bf16 (or --allow-q8-codebook-requant for the "
+                            "legacy lossy path)." % name)
+                    src_bytes = rows * cols // 32 * 34
+                    tensors.append({"name": dst, "dtype": "q4_0", "rows": rows, "cols": cols,
+                                    "bytes": rows * cols // 32 * 18, "src_kind": "q8_to_q4",
+                                    "src_off": t.offset, "src_bytes": src_bytes, "src_file": src_file})
+                else:
+                    raise ValueError("%s: expected BF16 or Q4_0 codebook, got %s (upcasting a lower "
+                                     "precision codebook cannot recover lost precision)" % (name, t.type_name))
+            elif t.type_name in ("Q8_0", "Q4_0"):
+                rows, cols = matrix_shape(t)   # gguf [in, out] -> pack rows=out, cols=in
+                nb = rows * cols // 32 * (34 if t.type_name == "Q8_0" else 18)
                 if nb != tb:
-                    raise ValueError("%s: Q8_0 size %d != computed %d" % (name, tb, nb))
-                tensors.append({"name": dst, "dtype": "q8_0", "rows": rows, "cols": cols, "bytes": nb,
-                                "src_kind": "copy", "src_off": t.offset})
+                    raise ValueError("%s: %s size %d != computed %d" % (name, t.type_name, tb, nb))
+                tensors.append({"name": dst, "dtype": t.type_name.lower(), "rows": rows, "cols": cols,
+                                "bytes": nb, "src_kind": "copy", "src_off": t.offset, "src_file": 0})
             elif t.type_name == "F32":
                 vals = tb // 4
                 if vals != elem or tb != elem * 4:
@@ -162,9 +209,9 @@ def convert(gguf_path, out_path, say=print):
                     rows, cols = vals, 1
                 else:
                     rev = list(reversed(t.shape))
-                    rows, cols = int(np.prod(rev[:-1])), rev[-1]
+                    rows, cols = int(prod(rev[:-1])), rev[-1]
                 tensors.append({"name": dst, "dtype": "f32", "rows": rows, "cols": cols, "bytes": tb,
-                                "src_kind": "copy", "src_off": t.offset})
+                                "src_kind": "copy", "src_off": t.offset, "src_file": 0})
             else:
                 raise ValueError("%s: unsupported GGUF dtype %s" % (name, t.type_name))
 
@@ -187,22 +234,33 @@ def convert(gguf_path, out_path, say=print):
                 o.seek(base + t["offset"])
                 if t["src_kind"] == "copy":
                     left = t["bytes"]
-                    fh.seek(g.data_start + t["src_off"])
+                    if t.get("src_file") == 1:
+                        src_fh, src_g = fh_cb, g_cb
+                    else:
+                        src_fh, src_g = fh, g
+                    src_fh.seek(src_g.data_start + t["src_off"])
                     while left:
-                        chunk = fh.read(min(left, 1 << 24))
+                        chunk = src_fh.read(min(left, 1 << 24))
                         if not chunk:
                             raise ValueError("unexpected end of %s" % gguf_path)
                         o.write(chunk)
                         left -= len(chunk)
-                else:
-                    fh.seek(g.data_start + t["src_off"])
-                    raw = fh.read(t["src_bytes"])
+                else:  # q8_to_q4 (legacy, lossy): dequant q8_0 rows, re-quant to ggml q4_0 blocks
+                    from dflash2_pack import quant_q4_0  # numpy is only needed for this path
+
+                    if t.get("src_file") == 1:
+                        src_fh, src_g = fh_cb, g_cb
+                    else:
+                        src_fh, src_g = fh, g
+                    src_fh.seek(src_g.data_start + t["src_off"])
+                    raw = src_fh.read(t["src_bytes"])
                     if len(raw) != t["src_bytes"]:
                         raise ValueError("short read for %s" % t["name"])
                     step = 4096
+                    row_bytes = t["src_bytes"] // t["rows"]
                     for r0 in range(0, t["rows"], step):
                         r1 = min(t["rows"], r0 + step)
-                        part = raw[r0 * (t["src_bytes"] // t["rows"]): r1 * (t["src_bytes"] // t["rows"])]
+                        part = raw[r0 * row_bytes: r1 * row_bytes]
                         w = q8_0_dequant_rows(part, t["cols"])
                         o.write(quant_q4_0(w))
             written = o.tell()
@@ -215,10 +273,22 @@ def convert(gguf_path, out_path, say=print):
 
 
 def main(argv):
-    if len(argv) != 3:
+    args = argv[1:]
+    codebook_from = None
+    if "--codebook-from" in args:
+        i = args.index("--codebook-from")
+        if i + 1 >= len(args):
+            print("--codebook-from needs a GGUF path", file=sys.stderr)
+            return 2
+        codebook_from = args[i + 1]
+        del args[i:i + 2]
+    allow_q8_requant = "--allow-q8-codebook-requant" in args
+    if allow_q8_requant:
+        args.remove("--allow-q8-codebook-requant")
+    if len(args) != 2:
         print(__doc__, file=sys.stderr)
         return 2
-    convert(argv[1], argv[2])
+    convert(args[0], args[1], codebook_from=codebook_from, allow_q8_requant=allow_q8_requant)
     return 0
 
 
