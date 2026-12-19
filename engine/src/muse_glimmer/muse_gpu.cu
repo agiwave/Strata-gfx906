@@ -210,13 +210,18 @@ __global__ void embed_kernel(const uint8_t* __restrict__ W, uint32_t type, size_
     for (int64_t i = threadIdx.x; i < k; i += blockDim.x) dst[i] = dequant_at(type, src, i);
 }
 
-// Convert a [nt][in_ld] float matrix to fp16 [pad_nt][out_ld], zero-padding the extra token rows.
+// Convert a [nt][in_ld] float matrix to fp16, zero-padding the extra token rows.  The output is stored
+// blocked by K-block so each GEMM's shared-memory tile is one contiguous [pad_nt][32] uint4 copy:
+// half element j of token tok lives at (((j>>8)*pad_nt + tok)*32 + ((j>>3)&31))*8 + (j&7).
 __global__ void convert_f16_kernel(const float* __restrict__ in, __half* __restrict__ out, int64_t row_len,
                                    int in_ld, int out_ld, int nt, int pad_nt) {
     const int tok = blockIdx.y;
     const int j = (int)blockIdx.x * blockDim.x + threadIdx.x;
     if (j >= out_ld || tok >= pad_nt) return;
-    const size_t o = (size_t)tok * out_ld + j;
+    const int c0 = j >> 8;
+    const int chunk = (j >> 3) & 31;
+    const int lane = j & 7;
+    const size_t o = (((size_t)c0 * pad_nt + tok) * 32 + chunk) * 8 + lane;
     if (tok < nt && j < row_len)
         out[o] = __float2half(in[(size_t)tok * in_ld + j]);
     else
@@ -427,13 +432,12 @@ __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16(const uint8_t* __rest
     for (int i = 0; i < NT; ++i) acc[i] = 0.0f;
     const uint8_t* row = (r < N) ? W + (size_t)r * row_bytes : nullptr;
     uint4* sxu = reinterpret_cast<uint4*>(sx);
+    const uint4* gX = reinterpret_cast<const uint4*>(X) + tid;
+    constexpr int kLoads = NT * 32 / (WAVES * 64);
     for (int c0 = 0; c0 < nblk; ++c0) {
-        for (int i = tid; i < NT * 32; i += blockDim.x) {
-            const int tok = i >> 5;
-            const int k = i & 31;
-            sxu[tok * 32 + k] =
-                reinterpret_cast<const uint4*>(X + (size_t)tok * ldx + (int64_t)c0 * 256)[k];
-        }
+#pragma unroll
+        for (int n = 0; n < kLoads; ++n)
+            sxu[tid + n * (WAVES * 64)] = gX[(size_t)c0 * (NT * 32) + n * (WAVES * 64)];
         __syncthreads();
         if (r < N) {
             const uint8_t* blk = row + (size_t)c0 * 144;
@@ -492,29 +496,47 @@ __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16(const uint8_t* __rest
     }
 }
 
-// Same Q4_K block decode as q4k_gemm_f16 uses: 8 weights -> four half2 (4-bit codes scaled by a, offset b).
-__device__ __forceinline__ void q4k_gemm_wh(const uint8_t* blk, int sb, int quarter, bool big, int hshift, int bshift,
-                                            uint32_t wh[4]) {
-    const uint4 h = *reinterpret_cast<const uint4*>(blk);
+// Convert byte B of a packed VGPR straight to fp32.  On gfx906 the byte-select converter reads the byte
+// out of the register before converting (one instruction instead of a bitfield extract plus convert).
+template <int B>
+__device__ __forceinline__ float cvt_byte_f32(uint32_t v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    float f;
+    if constexpr (B == 0) asm("v_cvt_f32_ubyte0_e32 %0, %1" : "=v"(f) : "v"(v));
+    else if constexpr (B == 1) asm("v_cvt_f32_ubyte1_e32 %0, %1" : "=v"(f) : "v"(v));
+    else if constexpr (B == 2) asm("v_cvt_f32_ubyte2_e32 %0, %1" : "=v"(f) : "v"(v));
+    else asm("v_cvt_f32_ubyte3_e32 %0, %1" : "=v"(f) : "v"(v));
+    return f;
+#else
+    return (float)((v >> (8 * B)) & 0xffu);
+#endif
+}
+
+// Q4_K block decode with the per-lane block parameters precomputed once outside the K loop: no divergent
+// branch for the 6-bit scale/min unpacking (the two layouts are blended with a lane-constant mask) and
+// the nibble values use the byte-select converter.  Per weight the half result is bitwise identical.
+__device__ __forceinline__ void q4k_gemm_wh_decode(uint4 h, uint2 wv, int hshift, int bshift, uint32_t bigmask,
+                                                   uint32_t smallmask, uint32_t wh[4]) {
     const __half2 hd = *reinterpret_cast<const __half2*>(&h.x);
     const float2 dd = __half22float2(hd);
     const uint32_t y = (h.y >> bshift) & 255u;
     const uint32_t z = (h.z >> bshift) & 255u;
     const uint32_t w = (h.w >> bshift) & 255u;
-    const int sc = big ? (int)((w & 15u) | ((y >> 6) << 4)) : (int)(y & 63u);
-    const int m = big ? (int)((w >> 4) | ((z >> 6) << 4)) : (int)(z & 63u);
+    const uint32_t sc_big = (w & 15u) | ((y >> 6) << 4);
+    const uint32_t m_big = (w >> 4) | ((z >> 6) << 4);
+    const int sc = (int)(((y & 63u) & smallmask) | (sc_big & bigmask));
+    const int m = (int)(((z & 63u) & smallmask) | (m_big & bigmask));
     const float a = dd.x * (float)sc;
     const float b = dd.y * (float)m;
-    const uint2 wv = *reinterpret_cast<const uint2*>(blk + 16 + 32 * (sb >> 1) + quarter * 8);
     const uint32_t q0 = (wv.x >> hshift) & 0x0f0f0f0fu;
     const uint32_t q1 = (wv.y >> hshift) & 0x0f0f0f0fu;
     const __half2 ah = __float2half2_rn(a);
     const __half2 bh = __float2half2_rn(-b);
     __half2 qpair[4];
-    qpair[0] = __floats2half2_rn((float)(q0 & 15), (float)((q0 >> 8) & 15));
-    qpair[1] = __floats2half2_rn((float)((q0 >> 16) & 15), (float)((q0 >> 24) & 15));
-    qpair[2] = __floats2half2_rn((float)(q1 & 15), (float)((q1 >> 8) & 15));
-    qpair[3] = __floats2half2_rn((float)((q1 >> 16) & 15), (float)((q1 >> 24) & 15));
+    qpair[0] = __floats2half2_rn(cvt_byte_f32<0>(q0), cvt_byte_f32<1>(q0));
+    qpair[1] = __floats2half2_rn(cvt_byte_f32<2>(q0), cvt_byte_f32<3>(q0));
+    qpair[2] = __floats2half2_rn(cvt_byte_f32<0>(q1), cvt_byte_f32<1>(q1));
+    qpair[3] = __floats2half2_rn(cvt_byte_f32<2>(q1), cvt_byte_f32<3>(q1));
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         __half2 wj = __hfma2(qpair[j], ah, bh);
@@ -542,6 +564,9 @@ __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16_x2(const uint8_t* __r
     const bool big = (sb & 4) != 0;
     const int hshift = (sb & 1) ? 4 : 0;
     const int bshift = (sb & 3) * 8;
+    const uint32_t bigmask = big ? 0xffffffffu : 0u;
+    const uint32_t smallmask = ~bigmask;
+    const int qs_off = 16 + 32 * (sb >> 1) + quarter * 8;
     float acc0[NT], acc1[NT];
 #pragma unroll
     for (int i = 0; i < NT; ++i) {
@@ -549,20 +574,33 @@ __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16_x2(const uint8_t* __r
         acc1[i] = 0.0f;
     }
     // Tail rows read row 0 (valid memory) and their results are simply not stored.
-    const uint8_t* row0 = W + (size_t)(r0 < N ? r0 : 0) * row_bytes;
-    const uint8_t* row1 = W + (size_t)(r1 < N ? r1 : 0) * row_bytes;
+    const uint8_t* p0 = W + (size_t)(r0 < N ? r0 : 0) * row_bytes;
+    const uint8_t* p1 = W + (size_t)(r1 < N ? r1 : 0) * row_bytes;
+    uint4 h0 = *reinterpret_cast<const uint4*>(p0);
+    uint2 q0 = *reinterpret_cast<const uint2*>(p0 + qs_off);
+    uint4 h1 = *reinterpret_cast<const uint4*>(p1);
+    uint2 q1 = *reinterpret_cast<const uint2*>(p1 + qs_off);
+    p0 += 144;
+    p1 += 144;
     uint4* sxu = reinterpret_cast<uint4*>(sx);
+    const uint4* gX = reinterpret_cast<const uint4*>(X) + tid;
+    constexpr int kLoads = NT * 32 / (WAVES * 64);
     for (int c0 = 0; c0 < nblk; ++c0) {
-        for (int i = tid; i < NT * 32; i += blockDim.x) {
-            const int tok = i >> 5;
-            const int k = i & 31;
-            sxu[tok * 32 + k] =
-                reinterpret_cast<const uint4*>(X + (size_t)tok * ldx + (int64_t)c0 * 256)[k];
-        }
+#pragma unroll
+        for (int n = 0; n < kLoads; ++n)
+            sxu[tid + n * (WAVES * 64)] = gX[(size_t)c0 * (NT * 32) + n * (WAVES * 64)];
         __syncthreads();
         uint32_t wh0[4], wh1[4];
-        q4k_gemm_wh(row0 + (size_t)c0 * 144, sb, quarter, big, hshift, bshift, wh0);
-        q4k_gemm_wh(row1 + (size_t)c0 * 144, sb, quarter, big, hshift, bshift, wh1);
+        q4k_gemm_wh_decode(h0, q0, hshift, bshift, bigmask, smallmask, wh0);
+        q4k_gemm_wh_decode(h1, q1, hshift, bshift, bigmask, smallmask, wh1);
+        if (c0 + 1 < nblk) {
+            h0 = *reinterpret_cast<const uint4*>(p0);
+            q0 = *reinterpret_cast<const uint2*>(p0 + qs_off);
+            h1 = *reinterpret_cast<const uint4*>(p1);
+            q1 = *reinterpret_cast<const uint2*>(p1 + qs_off);
+            p0 += 144;
+            p1 += 144;
+        }
         uint4 xv0 = sxu[0 * 32 + t];
         uint4 xv1 = sxu[1 * 32 + t];
 #pragma unroll
@@ -753,7 +791,7 @@ void launch_matmul(const uint8_t* W, uint32_t type, int64_t K, int64_t N, size_t
         }
         if (nt > 1 && scratch_h && K == ldx) {
             const int pad = (nt <= 8) ? 8 : (nt <= 16) ? 16 : 32;
-            // gfx906: 4 waves (256 threads) is faster for short prompt chunks, 8 waves for 16-32 tokens.
+            // gfx906: 4 waves (256 threads, 8 rows/block) for up to 8 tokens and 8 waves for up to 16.
             // The grouped rows and the fp16 dot products are unchanged, so the result is bit-exact.
             const int waves = (nt <= 8) ? 4 : 8;
             if (!x_prepared) {
@@ -761,14 +799,11 @@ void launch_matmul(const uint8_t* W, uint32_t type, int64_t K, int64_t N, size_t
                 convert_f16_kernel<<<cgrid, 256>>>(X, scratch_h, K, ldx, ldx, nt, pad);
             }
             const int kRowsPerBlock = waves * 2;
-            const int block = waves * 64;
             const dim3 grid((unsigned)((N + kRowsPerBlock - 1) / kRowsPerBlock));
             if (pad == 8) {
-                if (waves == 4) q4k_gemm_f16<8, 4><<<grid, block>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
-                else            q4k_gemm_f16<8, 8><<<grid, block>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
+                q4k_gemm_f16<8, 4><<<grid, 256>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
             } else if (pad == 16) {
-                if (waves == 4) q4k_gemm_f16<16, 4><<<grid, block>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
-                else            q4k_gemm_f16<16, 8><<<grid, block>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
+                q4k_gemm_f16<16, 8><<<grid, 512>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
             } else {
                 // Two rows per 32-lane group: the shared X slice is loaded into registers once per token
                 // and reused for both rows, cutting LDS traffic in half.  4 waves (16 rows/block) measured
