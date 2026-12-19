@@ -180,8 +180,9 @@ public:
     /// otherwise each K in `split_at` is the first layer of the next stage and `split_devs` names one device
     /// per stage (a single device index for every stage runs the same code path, which is the bit-exact check).
     Engine(const std::string& path, int ctx, bool want_gpu = true, std::vector<int> split_at = {},
-           std::vector<int> split_devs = {})
-        : ctx_(ctx), split_at_(std::move(split_at)), split_devs_(std::move(split_devs)) {
+           std::vector<int> split_devs = {}, std::string peer_bin = {})
+        : ctx_(ctx), split_at_(std::move(split_at)), split_devs_(std::move(split_devs)),
+          peer_bin_(std::move(peer_bin)) {
         g_ = std::make_unique<GgufFile>(path);
         const MetaValue* arch = g_->get("general.architecture");
         if (!arch || arch->s != "muse-glimmer")
@@ -297,9 +298,11 @@ public:
             }
             mv.layers = lv.data();
             std::string err;
-            gpu_ = GpuRunner::create(mv, &err, split_at_, split_devs_);
+            gpu_ = GpuRunner::create(mv, &err, split_at_, split_devs_, peer_bin_, path);
             if (gpu_) {
                 device_desc_ = "gpu (" + gpu_->device_name() + ")";
+            } else if (!peer_bin_.empty()) {
+                throw std::runtime_error("muse-glimmer: stage peer unavailable: " + err);
             } else {
                 std::fprintf(stderr, "strata-muse: GPU backend unavailable (%s); using CPU\n", err.c_str());
                 device_desc_ = "cpu";
@@ -622,6 +625,7 @@ private:
 #ifdef STRATA_MUSE_GPU
     std::unique_ptr<GpuRunner> gpu_;
     std::vector<int> split_at_, split_devs_;
+    std::string peer_bin_;
 #if defined(STRATA_HAVE_DFLASH2)
     std::unique_ptr<strata::core::Dflash2Drafter> df2_;
     bool draft_on_ = false;
@@ -1185,7 +1189,124 @@ bool has_flag(int argc, char** argv, const char* name) {
     return false;
 }
 
+// Worker process for a cross-backend layer split (spawned by PeerRunner): loads only layers
+// [layer-begin, layer-end) on this process's GPU backend and serves hidden rows / taps over the POSIX
+// shared-memory region named by --shm until the parent sends the quit command.
+#ifdef STRATA_MUSE_GPU
+int run_stage_server_cli(int argc, char** argv) {
+    const char* path = flag_value(argc, argv, "--model");
+    if (!path) path = flag_value(argc, argv, "--native");
+    const char* shm = flag_value(argc, argv, "--shm");
+    if (!path || !shm) {
+        std::fprintf(stderr, "strata-muse: --stage-server needs --model PATH --shm NAME\n");
+        return 2;
+    }
+    int lb = 0, le = 0, ctx = 32768;
+    if (const char* v = flag_value(argc, argv, "--layer-begin")) lb = std::atoi(v);
+    if (const char* v = flag_value(argc, argv, "--layer-end")) le = std::atoi(v);
+    for (const char* fl : {"--context", "--max-context", "--ctx", "--max-ctx"})
+        if (const char* v = flag_value(argc, argv, fl)) ctx = std::max(64, std::atoi(v));
+    GgufFile g(path);
+    const MetaValue* arch = g.get("general.architecture");
+    if (!arch || arch->s != "muse-glimmer")
+        throw std::runtime_error("muse-glimmer: stage server: file architecture is not 'muse-glimmer'");
+    const int n_layers = (int)meta_u64(g, "muse-glimmer.block_count");
+    const int n_embd = (int)meta_u64(g, "muse-glimmer.embedding_length");
+    const int n_ff = (int)meta_u64(g, "muse-glimmer.feed_forward_length");
+    const int n_head = (int)meta_u64(g, "muse-glimmer.attention.head_count");
+    const int n_head_kv = (int)meta_u64(g, "muse-glimmer.attention.head_count_kv");
+    const int head_dim = (int)meta_u64(g, "muse-glimmer.attention.key_length");
+    const float rope_base = meta_f32(g, "muse-glimmer.rope.freq_base", 500000.0f);
+    const float rms_eps = meta_f32(g, "muse-glimmer.attention.layer_norm_rms_epsilon", 1e-5f);
+    const float softcap = meta_f32(g, "muse-glimmer.final_logit_softcapping", 0.0f, false);
+    const float logit_scale = meta_f32(g, "muse-glimmer.logit_scale", 1.0f, false);
+    const int swa = (int)meta_u64(g, "muse-glimmer.attention.sliding_window");
+    if (lb < 0 || le <= lb || le > n_layers)
+        throw std::runtime_error("muse-glimmer: stage server layer range out of bounds");
+    const MetaValue* p = g.get("muse-glimmer.attention.sliding_window_pattern");
+    if (!p) throw std::runtime_error("muse-glimmer: missing sliding_window_pattern");
+    std::vector<bool> pattern;
+    for (const auto& it : p->items) pattern.push_back(it.u != 0);
+    if ((int)pattern.size() != n_layers)
+        throw std::runtime_error("muse-glimmer: sliding_window_pattern length does not match block_count");
+
+    struct StageLayerHold {
+        std::vector<float> attn_norm, ffn_norm, post_attention_norm, post_ffw_norm, q_norm, k_norm;
+        Mat wq, wk, wv, wgate, wo, ffn_gate, ffn_up, ffn_down;
+    };
+    std::vector<StageLayerHold> hold((size_t)n_layers);
+    std::vector<LayerView> lv((size_t)n_layers);
+    auto view_mat = [](const Mat& m) {
+        MatView v;
+        v.data = m.data;
+        v.type = m.type;
+        v.k = m.k;
+        v.n = m.n;
+        v.row_bytes = m.row_bytes;
+        return v;
+    };
+    for (int l = lb; l < le; ++l) {
+        StageLayerHold& H = hold[(size_t)l];
+        const std::string pre = "blk." + std::to_string(l) + ".";
+        H.attn_norm = load_vec(g, pre + "attn_norm.weight", n_embd);
+        H.ffn_norm = load_vec(g, pre + "ffn_norm.weight", n_embd);
+        H.post_attention_norm = load_vec(g, pre + "post_attention_norm.weight", n_embd);
+        H.post_ffw_norm = load_vec(g, pre + "post_ffw_norm.weight", n_embd);
+        H.q_norm = load_vec(g, pre + "attn_q_norm.weight", head_dim);
+        H.k_norm = load_vec(g, pre + "attn_k_norm.weight", head_dim);
+        H.wq = load_mat(g, pre + "attn_q.weight", n_embd, (int64_t)n_head * head_dim);
+        H.wk = load_mat(g, pre + "attn_k.weight", n_embd, (int64_t)n_head_kv * head_dim);
+        H.wv = load_mat(g, pre + "attn_v.weight", n_embd, (int64_t)n_head_kv * head_dim);
+        H.wgate = load_mat(g, pre + "attn_gate.weight", n_embd, (int64_t)n_head * head_dim);
+        H.wo = load_mat(g, pre + "attn_output.weight", (int64_t)n_head * head_dim, n_embd);
+        H.ffn_gate = load_mat(g, pre + "ffn_gate.weight", n_embd, n_ff);
+        H.ffn_up = load_mat(g, pre + "ffn_up.weight", n_embd, n_ff);
+        H.ffn_down = load_mat(g, pre + "ffn_down.weight", n_ff, n_embd);
+        LayerView& V = lv[(size_t)l];
+        V.attn_norm = H.attn_norm.data();
+        V.ffn_norm = H.ffn_norm.data();
+        V.post_attention_norm = H.post_attention_norm.data();
+        V.post_ffw_norm = H.post_ffw_norm.data();
+        V.q_norm = H.q_norm.data();
+        V.k_norm = H.k_norm.data();
+        V.wq = view_mat(H.wq);
+        V.wk = view_mat(H.wk);
+        V.wv = view_mat(H.wv);
+        V.wgate = view_mat(H.wgate);
+        V.wo = view_mat(H.wo);
+        V.ffn_gate = view_mat(H.ffn_gate);
+        V.ffn_up = view_mat(H.ffn_up);
+        V.ffn_down = view_mat(H.ffn_down);
+        V.sliding = pattern[(size_t)l];
+    }
+    ModelView mv;
+    mv.n_layers = n_layers;
+    mv.n_embd = n_embd;
+    mv.n_ff = n_ff;
+    mv.n_head = n_head;
+    mv.n_head_kv = n_head_kv;
+    mv.head_dim = head_dim;
+    mv.ctx = ctx;
+    mv.swa = swa;
+    mv.rope_base = rope_base;
+    mv.rms_eps = rms_eps;
+    mv.softcap = softcap;
+    mv.logit_scale = logit_scale;
+    const TensorInfo* emb = g.find("token_embd.weight");
+    mv.n_vocab = (emb && emb->shape.size() == 2) ? (int64_t)emb->shape[1] : 0;
+    mv.layers = lv.data();
+    return GpuRunner::run_stage_server(mv, lb, le, ctx, shm);
+}
+#else
+int run_stage_server_cli(int argc, char** argv) {
+    (void)argc; (void)argv;
+    std::fprintf(stderr, "strata-muse: --stage-server needs a GPU build\n");
+    return 2;
+}
+#endif
+
 int run_cli(int argc, char** argv) {
+    if (has_flag(argc, argv, "--stage-server")) return run_stage_server_cli(argc, argv);
     const char* path = flag_value(argc, argv, "--native");
     if (!path) path = flag_value(argc, argv, "--model");
     if (!path) {
@@ -1243,7 +1364,11 @@ int run_cli(int argc, char** argv) {
     // Layer split across devices (Qwen4's mechanism): each K is the FIRST layer of the next stage.
     // --split-device names one device per stage, stage 0 included; with no list every later stage takes its
     // own card and a single K runs both stages on CUDA0, which doubles as the bit-exact split check.
+    // --stage-peer PATH runs the suffix layers in a peer process built for the other GPU backend (mixed
+    // CUDA+HIP): local embed + layers [0, K) + head + drafter, peer layers [K, n_layers) over shared memory.
     std::vector<int> split_at, split_devs;
+    std::string peer_bin;
+    if (const char* v = flag_value(argc, argv, "--stage-peer")) peer_bin = v;
 #ifdef STRATA_MUSE_GPU
     const int gpu_dev_count = GpuRunner::device_count();
 #else
@@ -1265,7 +1390,7 @@ int run_cli(int argc, char** argv) {
             split_devs.push_back(std::atoi(item.c_str()));
         }
     }
-    if (!split_at.empty() && split_devs.empty()) {
+    if (!split_at.empty() && split_devs.empty() && peer_bin.empty()) {
         // No device list: a single K keeps both stages on CUDA0 (the bit-exact split check); more Ks take
         // one card per later stage, stage 0 on CUDA0.
         split_devs.push_back(0);
@@ -1275,7 +1400,23 @@ int run_cli(int argc, char** argv) {
             for (int d = 1; d < gpu_dev_count && split_devs.size() < split_at.size() + 1; ++d)
                 split_devs.push_back(d);
     }
-    {
+    if (!peer_bin.empty()) {
+        bool ok = split_at.size() == 1 && split_at[0] >= 1 && split_devs.empty();
+#ifdef STRATA_MUSE_GPU
+        if (!use_gpu) {
+            std::fprintf(stderr, "strata-muse: --stage-peer needs the GPU backend\n");
+            return 2;
+        }
+#else
+        ok = false;
+#endif
+        if (!ok) {
+            std::fprintf(stderr,
+                         "strata-muse: --stage-peer BIN needs exactly one --layer-split K (local layers "
+                         "0..K-1, peer process layers K..n_layers-1) and no --split-device\n");
+            return 2;
+        }
+    } else {
         bool ok = true;
         if (!split_at.empty()) {
             ok = split_devs.size() == split_at.size() + 1;
@@ -1297,7 +1438,7 @@ int run_cli(int argc, char** argv) {
         }
     }
 
-    Engine e(path, ctx, use_gpu, split_at, split_devs);
+    Engine e(path, ctx, use_gpu, split_at, split_devs, peer_bin);
     if (!draft_pack.empty()) {
 #if STRATA_MUSE_HAS_DF2
         if (!use_gpu) {
@@ -1327,7 +1468,8 @@ int run_cli(int argc, char** argv) {
                      e.device().c_str(), e.ctx(), e.n_layers(), (long long)e.n_vocab());
         std::fprintf(stderr, "usage: strata-muse --model FILE [--serve | --tokens IDS [--n N] ...] [--device auto|gpu|cpu]\n"
                              "                   [--draft dflash2 --draft-model PACK [--draft-max N] [--draft-conf P]]\n"
-                             "                   [--layer-split K[,K2..] [--split-device D0,D1,..]]\n");
+                             "                   [--layer-split K[,K2..] [--split-device D0,D1,..]]\n"
+                             "                   [--stage-peer STRATA_MUSE_BIN --layer-split K]  (cross-backend layers K..)\n");
         return 0;
     }
     bool ok = false;

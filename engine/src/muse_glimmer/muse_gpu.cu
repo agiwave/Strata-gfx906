@@ -8,20 +8,38 @@
 // The dequant rules follow include/strata/artifact/dequant.hpp (same values as the CPU engine).  The source
 // uses the CUDA runtime names and compiles as CUDA or, for AMD cards, as HIP through the shared compat layer.
 #include "strata/muse_glimmer/gpu_backend.hpp"
+#include "strata/muse_glimmer/stage_ipc.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <cerrno>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 
 namespace strata::muse_glimmer {
 namespace {
@@ -1961,6 +1979,495 @@ private:
     std::string dev_name_;
 };
 
+// Cross-backend layer split: this process runs embed + layers [0, K) + head + drafter on its own GPU
+// backend; a child process of the other backend runs layers [K, n_layers) on its GPU.  Hidden rows and
+// taps cross through one POSIX shared-memory region with atomic sequence counters (the same process-level
+// handoff as Qwen4's CUDA+HIP helper, since one process cannot link both GPU runtimes).
+class PeerRunner final : public GpuRunner {
+public:
+    PeerRunner(const ModelView& v, int split_at, const std::string& peer_bin, const std::string& peer_model)
+        : view_(v), split_(split_at), n_embd_(v.n_embd), n_layers_(v.n_layers) {
+#if defined(__linux__)
+        if (split_ <= 0 || split_ >= n_layers_)
+            throw std::runtime_error("muse-gpu: --stage-peer needs --layer-split K with 0 < K < layers");
+        if (peer_bin.empty()) throw std::runtime_error("muse-gpu: empty stage peer binary");
+        if (peer_model.empty()) throw std::runtime_error("muse-gpu: empty stage peer model path");
+        static std::atomic<uint32_t> counter{0};
+        shm_name_ = "/strata-muse-stage-" + std::to_string((long)getpid()) + "-" +
+                    std::to_string(++counter);
+        shm_fd_ = shm_open(shm_name_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (shm_fd_ < 0) throw std::runtime_error(std::string("muse-gpu: shm_open: ") + std::strerror(errno));
+        shm_size_ = stage_ipc::shm_bytes(n_embd_);
+        if (ftruncate(shm_fd_, (off_t)shm_size_) != 0) {
+            const std::string msg = std::string("muse-gpu: ftruncate shm: ") + std::strerror(errno);
+            cleanup();
+            throw std::runtime_error(msg);
+        }
+        void* p = mmap(nullptr, shm_size_, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd_, 0);
+        if (p == MAP_FAILED) {
+            const std::string msg = std::string("muse-gpu: mmap shm: ") + std::strerror(errno);
+            cleanup();
+            throw std::runtime_error(msg);
+        }
+        shm_map_ = p;
+        hdr_ = reinterpret_cast<stage_ipc::Header*>(shm_map_);
+        std::memset(shm_map_, 0, sizeof(stage_ipc::Header));
+        hdr_->magic = stage_ipc::kMagic;
+        hdr_->version = stage_ipc::kVersion;
+        hdr_->cmd_seq.store(0, std::memory_order_relaxed);
+        hdr_->done_seq.store(0, std::memory_order_relaxed);
+        hdr_->cmd.store(stage_ipc::kCmdNone, std::memory_order_relaxed);
+        hdr_->status.store(0, std::memory_order_relaxed);
+        hdr_->ready.store(0, std::memory_order_relaxed);
+        hdr_->n_layers = n_layers_;
+        hdr_->n_embd = n_embd_;
+        hdr_->n_ff = v.n_ff;
+        hdr_->n_head = v.n_head;
+        hdr_->n_head_kv = v.n_head_kv;
+        hdr_->head_dim = v.head_dim;
+        hdr_->context = v.ctx;
+        hdr_->layer_begin = split_;
+        hdr_->layer_end = n_layers_;
+        shm_hidden_ = stage_ipc::hidden_ptr(hdr_);
+        shm_taps_ = stage_ipc::taps_ptr(hdr_, n_embd_);
+
+        std::vector<std::string> args = {
+            peer_bin, "--stage-server", "--model", peer_model, "--shm", shm_name_,
+            "--layer-begin", std::to_string(split_), "--layer-end", std::to_string(n_layers_),
+            "--context", std::to_string(v.ctx), "--device", "gpu"};
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 1);
+        for (auto& a : args) argv.push_back(a.data());
+        argv.push_back(nullptr);
+        const int rc = posix_spawnp(&peer_pid_, args[0].c_str(), nullptr, nullptr, argv.data(), environ);
+        if (rc != 0) {
+            const std::string msg = std::string("muse-gpu: spawn stage peer ") + peer_bin + ": " + std::strerror(rc);
+            cleanup();
+            throw std::runtime_error(msg);
+        }
+        try {
+            local_ = std::make_unique<Runner>(view_, 0, 0, split_, true, true);
+            wait_ready(peer_bin);
+        } catch (...) {
+            shutdown();
+            throw;
+        }
+        dev_name_ = local_->device_name() + " + peer " + std::string(hdr_->dev_name) + " (layers " +
+                    std::to_string(split_) + "-" + std::to_string(n_layers_ - 1) + ")";
+#else
+        (void)split_;
+        (void)peer_bin;
+        (void)peer_model;
+        throw std::runtime_error("muse-gpu: cross-backend stage peer requires Linux");
+#endif
+    }
+
+    ~PeerRunner() override { shutdown(); }
+
+    void reset() override {
+        if (local_) local_->reset();
+    }
+
+    bool set_taps(const int* layers, int n, std::string* err) override {
+        if (!local_) return false;
+        if (n > stage_ipc::kMaxTaps) {
+            if (err) *err = "muse-gpu: too many taps for the stage peer (" + std::to_string(stage_ipc::kMaxTaps) + " max)";
+            return false;
+        }
+        if (!local_->set_taps(layers, n, err)) return false;
+        tap_layers_.assign(layers, layers + (n > 0 ? n : 0));
+        local_tap_globals_.clear();
+        peer_tap_globals_.clear();
+        for (int g = 0; g < n; ++g) {
+            if (tap_layers_[(size_t)g] >= split_ && tap_layers_[(size_t)g] < n_layers_)
+                peer_tap_globals_.push_back(g);
+        }
+        const auto& lls = local_->local_tap_layers();
+        for (int ll : lls) {
+            int g = -1;
+            for (int i = 0; i < (int)tap_layers_.size(); ++i)
+                if (tap_layers_[(size_t)i] == ll) { g = i; break; }
+            local_tap_globals_.push_back(g);
+        }
+        if (gtaps_) {
+            (void)cudaSetDevice(0);
+            (void)cudaDeviceSynchronize();
+            (void)cudaFree(gtaps_);
+            gtaps_ = nullptr;
+        }
+        if (n > 0) gtaps_ = alloc_device_f32((size_t)stage_ipc::kMaxBatch * (size_t)n * (size_t)n_embd_);
+        hdr_->n_taps = n;
+        for (int i = 0; i < n; ++i) hdr_->tap_layers[i] = layers[i];
+        int st = 0;
+        send_cmd(stage_ipc::kCmdSetTaps, st);
+        if (st != 0) {
+            if (err) *err = std::string("muse-gpu: stage peer set_taps: ") + hdr_->error;
+            return false;
+        }
+        return true;
+    }
+
+    const float* taps_device() const override { return gtaps_; }
+
+    void copy_taps_row(int dst_row, int src_row) override {
+        if (!gtaps_ || tap_layers_.empty()) return;
+        (void)cudaSetDevice(0);
+        const size_t row = (size_t)tap_layers_.size() * (size_t)n_embd_;
+        cuda_check(cudaMemcpy(gtaps_ + (size_t)dst_row * row, gtaps_ + (size_t)src_row * row,
+                              row * sizeof(float), cudaMemcpyDeviceToDevice),
+                   "copy taps row");
+    }
+
+    const void* output_weights_device() const override { return local_->output_weights_device(); }
+    int output_weight_type() const override { return local_->output_weight_type(); }
+    int draft_device() const override { return 0; }
+    bool prepare_draft(std::string* err) override { return local_->prepare_draft(err); }
+    void embed_dev(const int32_t* tokens_dev, int n, float* out, void* stream) override {
+        local_->embed_dev(tokens_dev, n, out, stream);
+    }
+    void sync() override {
+        if (local_) local_->sync();
+    }
+
+    void forward(const int32_t* tokens, int nt, int pos, bool want_logits) override {
+        run_forward(tokens, nt, pos, false, nullptr, want_logits);
+    }
+    void verify(const int32_t* tokens, int nt, int pos, int32_t* out_tokens, bool want_logits) override {
+        run_forward(tokens, nt, pos, true, out_tokens, want_logits);
+    }
+    const std::vector<float>& logits() const override { return local_->logits(); }
+    const std::string& device_name() const override { return dev_name_; }
+
+private:
+    void cleanup_shm() {
+        if (shm_map_) {
+            munmap(shm_map_, shm_size_);
+            shm_map_ = nullptr;
+        }
+        hdr_ = nullptr;
+        shm_hidden_ = nullptr;
+        shm_taps_ = nullptr;
+        if (shm_fd_ >= 0) {
+            close(shm_fd_);
+            shm_fd_ = -1;
+        }
+        if (!shm_name_.empty()) {
+            shm_unlink(shm_name_.c_str());
+            shm_name_.clear();
+        }
+    }
+    void cleanup() {
+        if (peer_pid_ > 0) {
+            int st = 0;
+            pid_t r = waitpid(peer_pid_, &st, WNOHANG);
+            if (r == 0) {
+                kill(peer_pid_, SIGTERM);
+                waitpid(peer_pid_, &st, 0);
+            }
+            peer_pid_ = -1;
+        }
+        cleanup_shm();
+    }
+    void shutdown() {
+        if (hdr_ && peer_pid_ > 0) {
+            uint32_t seq = ++seq_;
+            hdr_->cmd.store(stage_ipc::kCmdQuit, std::memory_order_relaxed);
+            hdr_->cmd_seq.store(seq, std::memory_order_release);
+            bool reaped = false;
+            for (int i = 0; i < 2000; ++i) {
+                int st = 0;
+                pid_t r = waitpid(peer_pid_, &st, WNOHANG);
+                if (r == peer_pid_) { reaped = true; break; }
+                if (r < 0) break;
+                usleep(1000);
+            }
+            if (!reaped) {
+                kill(peer_pid_, SIGTERM);
+                int st = 0;
+                (void)waitpid(peer_pid_, &st, 0);
+            }
+            peer_pid_ = -1;
+        }
+        if (gtaps_) {
+            (void)cudaSetDevice(0);
+            (void)cudaDeviceSynchronize();
+            (void)cudaFree(gtaps_);
+            gtaps_ = nullptr;
+        }
+        cleanup_shm();
+    }
+    void wait_ready(const std::string& peer_bin) {
+#if defined(__linux__)
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+            const int32_t r = hdr_->ready.load(std::memory_order_acquire);
+            if (r > 0) return;
+            if (r < 0)
+                throw std::runtime_error("muse-gpu: stage peer failed to load: " + std::string(hdr_->error));
+            int st = 0;
+            pid_t w = waitpid(peer_pid_, &st, WNOHANG);
+            if (w == peer_pid_) {
+                peer_pid_ = -1;
+                std::string why = hdr_->error[0] ? hdr_->error : "stage peer exited before ready";
+                throw std::runtime_error("muse-gpu: " + why);
+            }
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (sec > 600.0)
+                throw std::runtime_error("muse-gpu: timed out waiting for stage peer " + peer_bin);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+#else
+        (void)peer_bin;
+        throw std::runtime_error("muse-gpu: cross-backend stage peer requires Linux");
+#endif
+    }
+    void send_cmd(int32_t cmd, int& status) {
+#if defined(__linux__)
+        const uint32_t seq = ++seq_;
+        hdr_->cmd.store(cmd, std::memory_order_relaxed);
+        hdr_->status.store(0, std::memory_order_relaxed);
+        hdr_->cmd_seq.store(seq, std::memory_order_release);
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t spins = 0;
+        while (hdr_->done_seq.load(std::memory_order_acquire) != seq) {
+            int st = 0;
+            if ((spins & 0x3ff) == 0 && waitpid(peer_pid_, &st, WNOHANG) == peer_pid_) {
+                peer_pid_ = -1;
+                throw std::runtime_error("muse-gpu: stage peer exited while serving a command");
+            }
+            if (spins < 2000) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            ++spins;
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 600.0)
+                throw std::runtime_error("muse-gpu: timed out waiting for stage peer");
+        }
+        status = hdr_->status.load(std::memory_order_acquire);
+#else
+        (void)cmd;
+        status = -1;
+#endif
+    }
+    void merge_local_taps(int nt) {
+        if (!gtaps_ || local_tap_globals_.empty()) return;
+        const int lt = local_->local_tap_count();
+        if (lt <= 0) return;
+        const int n = (int)tap_layers_.size();
+        const size_t lrow = local_->local_tap_row();
+        const float* src = local_->local_taps_device();
+        (void)cudaSetDevice(0);
+        for (int ls = 0; ls < lt; ++ls) {
+            const int gs = ls < (int)local_tap_globals_.size() ? local_tap_globals_[(size_t)ls] : -1;
+            if (gs < 0) continue;
+            cuda_check(cudaMemcpy2D(gtaps_ + (size_t)gs * (size_t)n_embd_, (size_t)n * (size_t)n_embd_ * sizeof(float),
+                                    src + (size_t)ls * (size_t)n_embd_, lrow * sizeof(float),
+                                    (size_t)n_embd_ * sizeof(float), (size_t)nt, cudaMemcpyDeviceToDevice),
+                       "merge local taps");
+        }
+    }
+    void merge_peer_taps(int nt) {
+        if (!gtaps_ || peer_tap_globals_.empty()) return;
+        const int n = (int)tap_layers_.size();
+        (void)cudaSetDevice(0);
+        for (int gs : peer_tap_globals_) {
+            cuda_check(cudaMemcpy2D(gtaps_ + (size_t)gs * (size_t)n_embd_, (size_t)n * (size_t)n_embd_ * sizeof(float),
+                                    shm_taps_ + (size_t)gs * (size_t)n_embd_, (size_t)n * (size_t)n_embd_ * sizeof(float),
+                                    (size_t)n_embd_ * sizeof(float), (size_t)nt, cudaMemcpyHostToDevice),
+                       "merge peer taps");
+        }
+    }
+    void run_forward(const int32_t* tokens, int nt, int pos, bool verify_mode, int32_t* out_tokens,
+                     bool want_logits) {
+        const bool sdot = verify_mode && nt >= 2 && nt <= 16 && (n_embd_ % 256) == 0;
+        local_->stage_embed(tokens, nt);
+        local_->stage_layers(nt, pos, sdot);
+        const size_t bytes = (size_t)nt * (size_t)n_embd_ * sizeof(float);
+        cuda_check(cudaSetDevice(0), "cudaSetDevice");
+        cuda_check(cudaMemcpy(shm_hidden_, local_->hidden_buffer(), bytes, cudaMemcpyDeviceToHost),
+                   "hidden to peer");
+        hdr_->req_nt = nt;
+        hdr_->req_pos = pos;
+        hdr_->req_sdot = sdot ? 1 : 0;
+        const uint32_t seq = ++seq_;
+        hdr_->cmd.store(stage_ipc::kCmdLayers, std::memory_order_relaxed);
+        hdr_->status.store(0, std::memory_order_relaxed);
+        hdr_->cmd_seq.store(seq, std::memory_order_release);
+        // Overlap the local tap gather with the peer's suffix layers.
+        merge_local_taps(nt);
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t spins = 0;
+        while (hdr_->done_seq.load(std::memory_order_acquire) != seq) {
+            if (spins < 2000) {
+                std::this_thread::yield();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            ++spins;
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 600.0)
+                throw std::runtime_error("muse-gpu: timed out waiting for stage peer");
+        }
+        if (hdr_->status.load(std::memory_order_acquire) != 0)
+            throw std::runtime_error(std::string("muse-gpu: stage peer: ") + hdr_->error);
+        cuda_check(cudaMemcpy(local_->hidden_buffer(), shm_hidden_, bytes, cudaMemcpyHostToDevice),
+                   "hidden from peer");
+        merge_peer_taps(nt);
+        if (verify_mode)
+            local_->stage_verify_head(nt, out_tokens, want_logits);
+        else if (want_logits)
+            local_->stage_head_logits_last(nt);
+    }
+
+    ModelView view_;
+    int split_ = 0;
+    int n_embd_ = 0;
+    int n_layers_ = 0;
+    std::unique_ptr<Runner> local_;
+    pid_t peer_pid_ = -1;
+#if defined(__linux__)
+    int shm_fd_ = -1;
+    void* shm_map_ = nullptr;
+    size_t shm_size_ = 0;
+    std::string shm_name_;
+    stage_ipc::Header* hdr_ = nullptr;
+    float* shm_hidden_ = nullptr;
+    float* shm_taps_ = nullptr;
+#endif
+    uint32_t seq_ = 0;
+    std::vector<int> tap_layers_;
+    std::vector<int> local_tap_globals_;
+    std::vector<int> peer_tap_globals_;
+    float* gtaps_ = nullptr;
+    std::string dev_name_;
+};
+
+// Worker side of PeerRunner: owns the suffix layers on this process's GPU backend and serves hidden
+// rows through the shared-memory region until the parent sends kCmdQuit.
+int stage_server_loop(const ModelView& view, int layer_begin, int layer_end, int context,
+                      const std::string& shm_name) {
+#if defined(__linux__)
+    // Die with the primary process if it disappears (crash or kill) instead of spinning on the mailbox.
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    if (getppid() == 1) return 1;
+    const int fd = shm_open(shm_name.c_str(), O_RDWR, 0);
+    if (fd < 0) {
+        std::fprintf(stderr, "strata-muse: stage server: shm_open %s failed: %s\n", shm_name.c_str(),
+                     std::strerror(errno));
+        return 1;
+    }
+    const size_t size = stage_ipc::shm_bytes(view.n_embd);
+    void* map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        std::fprintf(stderr, "strata-muse: stage server: mmap failed: %s\n", std::strerror(errno));
+        close(fd);
+        return 1;
+    }
+    stage_ipc::Header* hdr = reinterpret_cast<stage_ipc::Header*>(map);
+    auto fail_load = [&](const std::string& msg) {
+        std::fprintf(stderr, "strata-muse: stage server: %s\n", msg.c_str());
+        std::snprintf(hdr->error, stage_ipc::kMaxError, "%s", msg.c_str());
+        hdr->ready.store(-1, std::memory_order_release);
+        munmap(map, size);
+        close(fd);
+        return 1;
+    };
+    if (hdr->magic != stage_ipc::kMagic || hdr->version != stage_ipc::kVersion)
+        return fail_load("shared-memory header magic/version mismatch");
+    if (hdr->n_embd != view.n_embd || hdr->n_layers != view.n_layers)
+        return fail_load("model geometry does not match the primary process");
+    std::unique_ptr<Runner> rep;
+    try {
+        rep = std::make_unique<Runner>(view, 0, layer_begin, layer_end, false, false);
+    } catch (const std::exception& ex) {
+        return fail_load(std::string("runner: ") + ex.what());
+    }
+    {
+        const std::string dn = rep->device_name();
+        std::snprintf(hdr->dev_name, sizeof(hdr->dev_name), "%s", dn.c_str());
+    }
+    (void)context;
+    hdr->ready.store(1, std::memory_order_release);
+    float* hidden = stage_ipc::hidden_ptr(hdr);
+    float* taps = stage_ipc::taps_ptr(hdr, view.n_embd);
+    uint32_t seen = 0;
+    for (;;) {
+        uint32_t s = hdr->cmd_seq.load(std::memory_order_acquire);
+        if (s == seen) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+            continue;
+        }
+        seen = s;
+        const int32_t cmd = hdr->cmd.load(std::memory_order_relaxed);
+        if (cmd == stage_ipc::kCmdQuit) {
+            hdr->status.store(0, std::memory_order_relaxed);
+            hdr->done_seq.store(seen, std::memory_order_release);
+            break;
+        }
+        int32_t status = 0;
+        try {
+            if (cmd == stage_ipc::kCmdSetTaps) {
+                const int n = hdr->n_taps;
+                if (n < 0 || n > stage_ipc::kMaxTaps) throw std::runtime_error("bad tap count");
+                std::string err;
+                if (!rep->set_taps(n > 0 ? hdr->tap_layers : nullptr, n, &err))
+                    throw std::runtime_error(err.empty() ? "set_taps failed" : err);
+            } else if (cmd == stage_ipc::kCmdReset) {
+                rep->reset();
+            } else if (cmd == stage_ipc::kCmdLayers) {
+                const int nt = hdr->req_nt;
+                const int pos = hdr->req_pos;
+                const bool sdot = hdr->req_sdot != 0;
+                if (nt < 1 || nt > stage_ipc::kMaxBatch)
+                    throw std::runtime_error("request token count out of range");
+                const size_t bytes = (size_t)nt * (size_t)view.n_embd * sizeof(float);
+                cuda_check(cudaSetDevice(0), "cudaSetDevice");
+                cuda_check(cudaMemcpy(rep->hidden_buffer(), hidden, bytes, cudaMemcpyHostToDevice),
+                           "hidden from shared memory");
+                rep->stage_layers(nt, pos, sdot);
+                cuda_check(cudaMemcpy(hidden, rep->hidden_buffer(), bytes, cudaMemcpyDeviceToHost),
+                           "hidden to shared memory");
+                const int lt = rep->local_tap_count();
+                const int n_taps = hdr->n_taps;
+                if (lt > 0 && n_taps > 0) {
+                    const size_t lrow = rep->local_tap_row();
+                    std::vector<float> tmp((size_t)nt * lrow);
+                    cuda_check(cudaMemcpy(tmp.data(), rep->local_taps_device(), tmp.size() * sizeof(float),
+                                          cudaMemcpyDeviceToHost),
+                               "taps to host");
+                    const auto& tls = rep->local_tap_layers();
+                    for (int ls = 0; ls < lt; ++ls) {
+                        int gs = -1;
+                        for (int i = 0; i < n_taps; ++i)
+                            if (hdr->tap_layers[i] == tls[(size_t)ls]) { gs = i; break; }
+                        if (gs < 0) continue;
+                        for (int t = 0; t < nt; ++t) {
+                            std::memcpy(taps + ((size_t)t * (size_t)n_taps + (size_t)gs) * (size_t)view.n_embd,
+                                        tmp.data() + ((size_t)t * (size_t)lt + (size_t)ls) * (size_t)view.n_embd,
+                                        (size_t)view.n_embd * sizeof(float));
+                        }
+                    }
+                }
+            } else {
+                throw std::runtime_error("unknown stage command");
+            }
+        } catch (const std::exception& ex) {
+            status = -1;
+            std::snprintf(hdr->error, stage_ipc::kMaxError, "%s", ex.what());
+        }
+        hdr->status.store(status, std::memory_order_release);
+        hdr->done_seq.store(seen, std::memory_order_release);
+    }
+    rep.reset();
+    munmap(map, size);
+    close(fd);
+    return 0;
+#else
+    (void)view; (void)layer_begin; (void)layer_end; (void)context; (void)shm_name;
+    return 1;
+#endif
+}
+
 }  // namespace
 
 bool GpuRunner::compiled() { return true; }
@@ -1983,14 +2490,40 @@ int GpuRunner::device_count() {
 
 std::unique_ptr<GpuRunner> GpuRunner::create(const ModelView& view, std::string* err,
                                              const std::vector<int>& split_at,
-                                             const std::vector<int>& split_devs) {
+                                             const std::vector<int>& split_devs,
+                                             const std::string& peer_bin,
+                                             const std::string& peer_model) {
     try {
+        if (!peer_bin.empty()) {
+            if (split_at.size() != 1)
+                throw std::runtime_error("muse-gpu: --stage-peer needs exactly one --layer-split K");
+            if (!split_devs.empty())
+                throw std::runtime_error("muse-gpu: --stage-peer cannot be combined with --split-device");
+            return std::make_unique<PeerRunner>(view, split_at[0], peer_bin, peer_model);
+        }
         if (split_at.empty()) return std::make_unique<Runner>(view);
         return std::make_unique<SplitRunner>(view, split_at, split_devs);
     } catch (const std::exception& ex) {
         if (err) *err = ex.what();
         return nullptr;
     }
+}
+
+std::unique_ptr<GpuRunner> GpuRunner::create_stage(const ModelView& view, std::string* err, int layer_begin,
+                                                   int layer_end, int device) {
+    try {
+        if (layer_begin < 0 || layer_end <= layer_begin || layer_end > view.n_layers)
+            throw std::runtime_error("muse-gpu: stage layer range out of bounds");
+        return std::make_unique<Runner>(view, device, layer_begin, layer_end, false, false);
+    } catch (const std::exception& ex) {
+        if (err) *err = ex.what();
+        return nullptr;
+    }
+}
+
+int GpuRunner::run_stage_server(const ModelView& view, int layer_begin, int layer_end, int context,
+                                const std::string& shm_name) {
+    return stage_server_loop(view, layer_begin, layer_end, context, shm_name);
 }
 
 }  // namespace strata::muse_glimmer

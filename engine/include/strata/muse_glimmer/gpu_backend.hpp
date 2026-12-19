@@ -55,9 +55,21 @@ public:
     /// `split_at` holds the first layer of every stage after the first (strictly rising, in
     /// (0, n_layers)); empty keeps one stage on device 0.  `split_devs` gives one device per stage
     /// (stage 0 included); empty puts stage 0 on device 0 and each later stage on devices 1, 2, ...
+    /// When `peer_bin` is not empty, `split_at` holds one K and the suffix [K, n_layers) runs in a
+    /// peer process (`peer_bin --stage-server ...`, built for the other GPU backend) through
+    /// shared memory: the local process keeps embed + layers [0, K) + head + drafter.  `peer_model`
+    /// is the model path handed to that process.
     static std::unique_ptr<GpuRunner> create(const ModelView& view, std::string* err,
                                              const std::vector<int>& split_at = {},
-                                             const std::vector<int>& split_devs = {});
+                                             const std::vector<int>& split_devs = {},
+                                             const std::string& peer_bin = {},
+                                             const std::string& peer_model = {});
+    /// A bare layer range on one device without embedding or head (the stage peer's worker).
+    static std::unique_ptr<GpuRunner> create_stage(const ModelView& view, std::string* err,
+                                                   int layer_begin, int layer_end, int device = 0);
+    /// Runs the stage-server loop for layers [layer_begin, layer_end) over shared memory `shm_name`.
+    static int run_stage_server(const ModelView& view, int layer_begin, int layer_end, int context,
+                                const std::string& shm_name);
     /// Number of visible GPU devices of this build's backend.
     static int device_count();
 
