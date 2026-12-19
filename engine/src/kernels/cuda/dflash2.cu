@@ -212,28 +212,32 @@ constexpr int PS = 36;    // stride of the transposed probabilities P[key][query
 __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict__ q, const float* __restrict__ kring, const float* __restrict__ vring,
                                                        const float* __restrict__ kblk, const float* __restrict__ vblk,
                                                        const int32_t* __restrict__ anchor_pos, int ring_slots, int window, int kv_heads, int groups_per_kv, float* __restrict__ part, int variant,
-                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, bool causal) {
+                                                       const int64_t* __restrict__ tag, const int32_t* __restrict__ epoch_ptr, bool causal,
+                                                       int block_rows, int q_heads) {
     __shared__ __align__(16) float Qs[32 * AS];
     __shared__ __align__(16) float Ks[32 * AS];   // the K tile, then the V tile
     __shared__ __align__(16) float Ps[32 * PS];
     __shared__ float Sc[32 * 33];
     __shared__ float m_s[32], l_s[32], corr_s[32];
     __shared__ unsigned char kvalid[32];   // key t of the tile holds the context row it should (ring tags, serve: a ring left by another conversation)
-    const int qgroup = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
+    const int gs = blockIdx.x, chunk = blockIdx.y, tid = threadIdx.x;
+    const int nsplit = block_rows >> 3;   // 8-row query splits a 4-head group runs (1 for 8 rows, 2 for 16)
+    const int qgroup = gs / nsplit;       // head group
+    const int row_base = (gs % nsplit) * 8;
     const int kvh = qgroup / groups_per_kv;
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
     const int nctx = s - lo;
-    const int nkeys = nctx + kDf2Rows;
+    const int nkeys = nctx + block_rows;
     const int k_begin = chunk * kDf2Chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
-    float* const pbase = part + (((size_t) chunk * gridDim.x + qgroup) * 32) * 130;
+    float* const pbase = part + (((size_t) chunk * gridDim.x + gs) * 32) * 130;
     if (k_begin >= nkeys) return;
     const float scale = rsqrtf((float) HD);
     for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
         const int a = i / (HD / 4), d4 = i % (HD / 4);
-        const int row = a >> 2, g = a & 3;
-        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * (gridDim.x * 4) + qgroup * 4 + g) * HD + d4 * 4);
+        const int row = row_base + (a >> 2), g = a & 3;
+        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * q_heads + qgroup * 4 + g) * HD + d4 * 4);
         v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
         *reinterpret_cast<float4*>(&Qs[a * AS + d4 * 4]) = v;
     }
@@ -298,7 +302,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
             for (int i = 0; i < 4; ++i)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
+                    const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = row_base + (qi >> 2);
                     bool ok = k < nkeys;
                     if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t];   // s + row - j < window, and the slot holds that row
                     else if (ok) ok = df2_block_key_visible(causal, row, k - nctx);
@@ -1062,30 +1066,33 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* xq, float* xd);
 
 template <bool DYN_CHUNK = false>
-__global__ void attn_merge_kernel(const float* part_, const int32_t* anchor_pos_, int window, int8_t* xq_, float* xd_) {
+__global__ void attn_merge_kernel(const float* part_, const int32_t* anchor_pos_, int window, int8_t* xq_, float* xd_, int block_rows) {
     const float* DF2_PDL_RESTRICT part = part_;
     const int32_t* DF2_PDL_RESTRICT anchor_pos = anchor_pos_;
-    const int a = blockIdx.x;                      // qgroup * 32 + qi
-    const int qgroup = a >> 5, qi = a & 31, d = threadIdx.x;
+    const int a = blockIdx.x;                      // a head group's (block_rows rows x 4 heads) queries
+    const int per_group = block_rows * 4;
+    const int qgroup = a / per_group, qi_g = a % per_group, row = qi_g >> 2, g = qi_g & 3;
+    const int d = threadIdx.x;
+    const int nsplit = block_rows >> 3;
+    const int pidx = (qgroup * nsplit + (row >> 3)) * 32 + ((row & 7) * 4 + g);   // the query's slot in its split's partial
     pdl_wait();
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
-    const int nkeys = (s - lo) + kDf2Rows;
+    const int nkeys = (s - lo) + block_rows;
     const int eff_chunk = DYN_CHUNK ? ((nkeys <= 512) ? 32 : (nkeys <= 1024) ? 64 : kDf2Chunk) : kDf2Chunk;
     int nchunks = (nkeys + eff_chunk - 1) / eff_chunk;
     if (nchunks > kDf2MaxChunks) nchunks = kDf2MaxChunks;
     float M = -INFINITY;
-    for (int c = 0; c < nchunks; ++c) M = fmaxf(M, part[((size_t) c * gridDim.x + a) * 130]);
+    for (int c = 0; c < nchunks; ++c) M = fmaxf(M, part[((size_t) c * gridDim.x + pidx) * 130]);
     float L = 0.0f, o = 0.0f;
     for (int c = 0; c < nchunks; ++c) {
-        const float* p = part + ((size_t) c * gridDim.x + a) * 130;
+        const float* p = part + ((size_t) c * gridDim.x + pidx) * 130;
         const float mc = p[0];
         const float w = (mc == -INFINITY) ? 0.0f : __expf(mc - M);
         L += p[1] * w;
         o = fmaf(p[2 + d], w, o);
     }
-    const int row = qi >> 2, g = qi & 3;
-    const int q_heads = gridDim.x / kDf2Rows;
+    const int q_heads = gridDim.x / block_rows;
     pdl_trigger();
     quant_block(L > 0.0f ? o / L : 0.0f, (qgroup * 4 + g) * (HD / 32) + (d >> 5), row, q_heads * HD, xq_, xd_);
 }
@@ -3190,38 +3197,47 @@ void df2_record_kv_all(const Df2KvLayerDesc* layers, int n_layers, int heads, co
 #endif
 }
 
-void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch, bool causal) {
+void df2_attention_rows(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                        int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                        const int64_t* tag, const int32_t* epoch, bool causal, int block_rows) {
     const int groups = q_heads / 4;
     if (q_heads < 4 || q_heads % 4 || kv_heads < 1 || groups % kv_heads)
         throw std::invalid_argument("df2_attention: each KV head must serve whole groups of four query heads");
+    if (block_rows != kDf2Rows && block_rows != kDf2MaxRows)
+        throw std::invalid_argument("df2_attention: block_rows must be 8 or 16");
     const int groups_per_kv = groups / kv_heads;
-    const dim3 grid(groups, kDf2MaxChunks);
+    const int nsplit = block_rows / 8;
+    const dim3 grid(groups * nsplit, kDf2MaxChunks);
     cudaStream_t st = (cudaStream_t) stream;
 #if defined(__HIP_PLATFORM_AMD__)
-    if (g_attn_variant == 0 && df2_attn_wmma_g12_enabled()) {
-        attn_part_wmma_gfx12_kernel<false><<<grid, 128, 0, st>>>(q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
+    if (block_rows == kDf2Rows && g_attn_variant == 0 && df2_attn_wmma_g12_enabled()) {
+        attn_part_wmma_gfx12_kernel<false><<<dim3(groups, kDf2MaxChunks), 128, 0, st>>>(q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
         check("attn_part_wmma_gfx12");
-    } else if (g_attn_variant == 0 && df2_attn_wmma_enabled()) {
-        attn_part_wmma_gfx11_kernel<<<grid, 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
+    } else if (block_rows == kDf2Rows && g_attn_variant == 0 && df2_attn_wmma_enabled()) {
+        attn_part_wmma_gfx11_kernel<<<dim3(groups, kDf2MaxChunks), 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
         check("attn_part_wmma_gfx11");
     } else
 #elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     int dev = 0;
-    if (df2_attn_tc_env_ok() && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
-        launch_pdl(attn_part_tc_kernel<false>, grid, dim3(128), 0, st, q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal);
+    if (block_rows == kDf2Rows && df2_attn_tc_env_ok() && df2_current_dev(dev) && df2_dev_is_sm80_plus(dev)) {
+        launch_pdl(attn_part_tc_kernel<false>, dim3(groups, kDf2MaxChunks), dim3(128), 0, st, q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal);
         check("attn_part_tc");
-        launch_pdl(attn_merge_kernel<true>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
+        launch_pdl(attn_merge_kernel<true>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd, kDf2Rows);
         check("attn_merge");
         return;
     } else
 #endif
     {
-        attn_part_kernel<<<grid, 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal);
+        attn_part_kernel<<<grid, 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal, block_rows, q_heads);
         check("attn_part");
     }
-    launch_pdl(attn_merge_kernel<false>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
+    launch_pdl(attn_merge_kernel<false>, dim3(groups * block_rows * 4), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd, block_rows);
     check("attn_merge");
+}
+
+void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                   int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch, bool causal) {
+    df2_attention_rows(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, q_heads, kv_heads, part, xq, xd, stream, tag, epoch, causal, kDf2Rows);
 }
 
 void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
@@ -3255,7 +3271,7 @@ void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* v
     const dim3 grid(groups, kDf2MaxChunks);
     launch_pdl(attn_part_tc_kernel<true>, grid, dim3(128), 0, st, q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal);
     check("attn_part_tc_bf16");
-    launch_pdl(attn_merge_kernel<true>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
+    launch_pdl(attn_merge_kernel<true>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd, kDf2Rows);
     check("attn_merge_bf16");
 #elif defined(__HIP_PLATFORM_AMD__)
     const int groups = q_heads / 4;
@@ -3266,7 +3282,7 @@ void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* v
     cudaStream_t st = (cudaStream_t) stream;
     attn_part_wmma_gfx12_kernel<true><<<grid, 128, 0, st>>>(q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
     check("attn_part_wmma_gfx12_bf16");
-    launch_pdl(attn_merge_kernel<false>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
+    launch_pdl(attn_merge_kernel<false>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd, kDf2Rows);
     check("attn_merge_bf16");
 #else
     (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos;
@@ -3877,7 +3893,7 @@ void df2_select_tree16(const float* hp, const float* unary, const int32_t* tok,
                        int32_t* out_depth, uint32_t* out_anc, float* out_reach,
                        void* stream, bool q4_cb, const float* log_z_tail) {
     if (rank != 256) throw std::invalid_argument("df2_select_tree16: selector rank must be 256");
-    if (rows < 1 || rows > 14) throw std::invalid_argument("df2_select_tree16: rows must be in [1, 14]");
+    if (rows < 1 || rows > 15) throw std::invalid_argument("df2_select_tree16: rows must be in [1, 15]");
     if (q4_cb) {
         df2_select_tree16_kernel<true><<<1, 256, 0, (cudaStream_t) stream>>>(
             hp, unary, tok, pred_cb, succ_cb, rank, rows, max_nodes,

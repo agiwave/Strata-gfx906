@@ -11,7 +11,8 @@
 
 namespace strata::kernels {
 
-constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
+constexpr int kDf2Rows = 8;            ///< default block rows (the anchor + 7 masks); a pack may declare 16 (kDf2MaxRows)
+constexpr int kDf2MaxRows = 16;        ///< largest block the kernels support (the anchor + 15 masks)
 constexpr int kDf2Kv = 8;              ///< Flash-Next K/V heads
 constexpr int kDf2Gqa = 4;             ///< Flash-Next query heads per K/V head
 constexpr int kDf2Hd = 128;            ///< head dim
@@ -41,13 +42,17 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 
 /// Eight block rows attend over a head-major KV ring [kv_heads][ring_slots][128] and the block's own
 /// keys and values [8][kv_heads][128]. Row i sees context j when anchor + i - j < window; `causal` masks later block keys on CUDA/HIP.
-/// Four contiguous query heads share each tile. Partials are [kDf2MaxChunks][q_heads / 4][32][130].
+/// Four contiguous query heads share each tile. Partials are [kDf2MaxChunks][q_heads / 4][block_rows / 8][32][130].
 /// q and the planar-quantized output both have row width q_heads * 128.
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
 /// Flash-Next geometry (also used by the SYCL backend; SYCL rejects causal mode).
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+/// Same with an explicit block height (8 or 16 rows: the anchor plus masks).  A 16-row block runs two 8-row query splits.
+void df2_attention_rows(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                        int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                        const int64_t* tag, const int32_t* epoch, bool causal, int block_rows);
 /// True when the active device runs the CUDA sm_80+ BF16 TC attention path (so a BF16 KV ring is bit-exact and halves KV ring traffic).
 bool df2_bf16_ring_supported();
 /// Attention partial-chunk capacity required by df2_attention_bf16 (kDf2MaxChunks by default; 65 for kv_heads <= 4 or 33 for kv_heads > 4 when STRATA_DF2_ATTN_SPLIT=1 on CUDA sm_80+).

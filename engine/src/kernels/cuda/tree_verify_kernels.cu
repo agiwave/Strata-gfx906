@@ -984,8 +984,8 @@ __global__ void __launch_bounds__(256) mtp_top4_prob_kernel(
 
 void df2_logits_tail_sink(const float* logits, int n_vocab, const float* topval, int rows,
                           float* out_log_z_tail, void* stream, float* part_scratch) {
-    if (rows < 1 || rows >= kTreeMaxT || n_vocab < kDf2TopK)
-        throw std::invalid_argument("df2_logits_tail_sink: invalid rows or n_vocab");
+    if (rows < 1 || rows > 15 || n_vocab < kDf2TopK)   // a 16-row block has 15 draft rows
+        throw std::invalid_argument("df2_logits_tail_sink: rows must be in [1, 15] and n_vocab >= 16");
     cudaStream_t cs = (cudaStream_t) stream;
     if (part_scratch != nullptr) {
         df2_logits_tail_sink_part_kernel<<<dim3((unsigned) kTailParts, (unsigned) rows), 256, 0, cs>>>(

@@ -1,18 +1,18 @@
 // DFlash2 parallel block-diffusion drafter (CUDA / HIP).
 //
-// The pack defines the hidden width, target tap layers, attention heads and grouped convolution.
-// The block holds the anchor and seven masks. The rank-256 selector walks the head's top 16
-// candidates at each position, producing seven draft tokens from one forward pass.
+// The pack defines the hidden width, target tap layers, attention heads, grouped convolution and the block height
+// (8 rows: the anchor and seven masks; 16 rows: the anchor and fifteen masks, e.g. Muse-Glimmer 1.5).  The rank-256
+// selector walks the head's top 16 candidates at each position, producing max_drafts() draft tokens from one pass.
 //
 //   context    concatenate the target taps -> fc -> hidden_norm -> per-layer K (norm + rope) and V -> ring
-//   block      8 rows: embed(anchor), embed(mask) x 7; per layer
+//   block      block_rows() rows (8 or 16): embed(anchor), embed(mask) x 7 or 15; per layer
 //                rms -> dynamic 2-tap conv (prepare) -> q, k, v -> q/k norm + rope -> attention over the ring + the block's own keys
 //                -> o -> conv (finish) + residual -> rms -> conv (prepare) -> gate/up -> silu*up -> down -> conv (finish) + residual
-//   selector   final norm -> head over the draft vocabulary (rows 1..7) -> top-16 -> walk
+//   selector   final norm -> head over the draft vocabulary (rows 1..drafts_) -> top-16 -> walk
 //
 // The ring holds only COMMITTED rows (an accepted window row's taps arrive after the verify window), and the block's keys stay outside
-// it, so a rejected draft leaves nothing to roll back.  One CUDA graph per context-row count n = 1..8 holds the context update and the
-// block; the host stages the positions and the anchor and waits for the 7 drafts.
+// it, so a rejected draft leaves nothing to roll back.  One CUDA graph per context-row count n = 1..block_rows() holds the context
+// update and the block; the host stages the positions and the anchor and waits for the drafts.
 #pragma once
 #include <cstdlib>
 
@@ -39,8 +39,10 @@ class NativeHead;
 
 class Dflash2Drafter {
 public:
-    static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
+    static constexpr int kRows = 8;           ///< default block rows: the anchor + 7 masks (packs may declare 16: block_rows())
     static constexpr int kDrafts = kRows - 1;
+    static constexpr int kMaxRows = 16;       ///< largest block a pack may declare (the anchor + 15 masks)
+    static constexpr int kMaxDrafts = kMaxRows - 1;
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
     static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
 
@@ -171,7 +173,7 @@ public:
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
 
-    /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
+    /// Captures the block_rows()+1 round graphs (n_new = 0..block_rows()) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
@@ -206,7 +208,9 @@ public:
     int n_embd() const { return N_; }
     int n_layers() const { return L_; }
     int n_kv_heads() const { return NKV_; }
-    int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's 7 mask rows (the split engine stages the block's embeddings itself)
+    int block_rows() const { return block_rows_; }   ///< 8 (the default) or 16: the block's rows, the anchor plus masks
+    int max_drafts() const { return drafts_; }       ///< block_rows() - 1: the drafts one round produces
+    int mask_token() const { return mask_token_; }   ///< the token whose embedding fills the block's mask rows (the split engine stages the block's embeddings itself)
     const std::vector<int>& tap_layers() const { return taps_; }
     const std::string& pack_tap() const { return pack_tap_; }
     const std::string& pack_source() const { return pack_source_; }
@@ -238,6 +242,8 @@ private:
     void spec_ctx_cancel_impl(int timeout_ms, cudaStream_t extra_drain);
 #endif
     bool alloc(std::string& err);
+    /// The draft head over `rows` (<= max_drafts()) rows of x, in column chunks the Q8_1 kernel accepts; logits_ gets [rows][n_dvocab_].
+    void head_mmvq(const float* x, int rows, cudaStream_t cs);
     struct Prof;
     Prof* prof_ = nullptr;
     void stamp(const char* name);
@@ -283,15 +289,33 @@ private:
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
     bool bound_ = false;
 
+    // block geometry and the metadata staging layout (int32 words of d_meta_ / m_meta_)
+    int block_rows_ = kRows;        ///< 8 or 16 (the pack's cfg block)
+    int drafts_ = kRows - 1;        ///< block_rows_ - 1
+    static constexpr int kMetaCtxPos = 0;       ///< [0..15] context positions
+    static constexpr int kMetaBlkPos = 16;      ///< [16..31] block positions
+    static constexpr int kMetaAnchorTok = 32;   ///< the anchor token (the selector's prev0)
+    static constexpr int kMetaAnchorPos = 33;   ///< the anchor position s (attention window anchor)
+    static constexpr int kMetaEpoch = 34;       ///< the ring tag epoch
+    static constexpr int kMetaLongCursor = 35;  ///< the sparse KV pool cursor
+    static constexpr int kMetaNPrefix = 36;     ///< Eagle / overlap prefix rows
+    static constexpr int kMetaSrcRow0 = 37;     ///< Eagle source row
+    static constexpr int kMetaNDraftKv = 38;    ///< Eagle drafted KV rows
+    static constexpr int kMetaAnchor2 = 39;     ///< 2-branch second anchor
+    static constexpr int kMetaBlkTok = 40;      ///< [40..55] block tokens (anchor then masks)
+    static constexpr int kMetaPfx1Tok = 56;     ///< [56..71] 2-branch second branch tokens
+    static constexpr int kMetaBlk2Pos = 72;     ///< [72..87] 2-branch second branch positions
+    static constexpr int kMetaWords = 128;      ///< staged words (d_meta_ / h_meta_ / m_meta_)
+
     // device buffers
-    int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
+    int32_t* d_meta_ = nullptr;     ///< block-geometry metadata: see kMeta* offsets
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
-    int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
+    int32_t* h_out_ = nullptr;      ///< pinned: up to 15 draft tokens then 15 probabilities (offsets 0 and 16)
     float* hp_out_ = nullptr;
     void *kring_[kMaxLayers] = {}, *vring_[kMaxLayers] = {};
     bool ring_bf16_ = false;        ///< CUDA sm_80+ BF16 KV ring (halves KV ring VRAM & bandwidth, bit-exact with TC attention)
-    float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128
+    float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + block_rows_ * 128
     double* rope_inv_ = nullptr;   ///< theta^(-2 i / 128), once
     cudaEvent_t ev_hs_[2] = {};     ///< the selector's projection runs beside the head
     uint8_t* xq_ = nullptr;         ///< the head's q8_1 activations
@@ -309,8 +333,8 @@ private:
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
-    cudaGraphExec_t exec_[kRows + 1] = {};
-    cudaGraphExec_t exec_tree_[kRows + 1] = {};
+    cudaGraphExec_t exec_[kMaxRows + 1] = {};
+    cudaGraphExec_t exec_tree_[kMaxRows + 1] = {};
     cudaGraphExec_t exec_eagle_[5] = {};
     cudaGraphExec_t exec_2br_[5] = {};
     cudaGraphExec_t exec_2br_eagle_[5] = {};
@@ -394,7 +418,7 @@ private:
     float* vc_all_ = nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     // Opt-in STRATA_DF2_OVERLAP_CTX=1 speculative context overlap state
-    cudaGraphExec_t ctx_exec_[kRows + 1] = {};
+    cudaGraphExec_t ctx_exec_[kMaxRows + 1] = {};
     int32_t* d_ctx_meta_ = nullptr;
     int32_t* h_ctx_meta_ = nullptr;
     int32_t* m_ctx_meta_ = nullptr;
