@@ -20,6 +20,17 @@
 
 namespace strata::kernels {
 
+/// STRATA_GDN_STATE_ROUND (alesha-pro/Strata qwen4-max-sm86 aa2c4662, opt-in quality probe): the host-side sync shared
+/// by the verify/commit kernels (verify_kernels.cu) and the single-token fused step (fused_gdn.cu), so one probe run
+/// rounds EVERY GDN state write-back, not just one of the two kernels.  Off by default: both then write bitwise as
+/// before.  The device helpers live inside those two .cu files (a header-level cuda_fp16.h include would clash with
+/// the __shfl_xor_sync overloads here).  CUDA / HIP only (SYCL / Metal paths do not read it).
+#if defined(__CUDACC__) || defined(__HIPCC__)
+/// Reads STRATA_GDN_STATE_ROUND once (the first call wins) and pushes the mode to the device flag.  Called at the top
+/// of every host entry that launches a rounding-aware GDN kernel (verify_kernels.cu, fused_gdn.cu).
+void sync_gdn_state_round();
+#endif
+
 /// The most rows one verify / batch window holds (8; 16 in the CUDA / HIP builds, window_limits.hpp).  A window of up to
 /// kVerifyNarrowT rows runs the kernels it always ran.
 inline constexpr int kVerifyMaxT = kWindowMaxT;

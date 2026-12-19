@@ -260,6 +260,14 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "usage: gdn_parity [--selftest] [--bench] [--deferred-parity] [--bench-deferred]\n"); return 2; }
     }
 
+    // STRATA_GDN_STATE_ROUND is the engine's opt-in probe (verify_kernels.hpp); when it is on, the single-token and
+    // verify-window kernels round the state differently per write, so their bitwise-parity checks below do not hold -
+    // say so and judge the observable properties only (the probe's own correctness is the engine run's KL check).
+    const bool probe_round = [] {
+        const char* v = std::getenv("STRATA_GDN_STATE_ROUND");
+        return v && v[0] != '0';
+    }();
+
     const int S = 128, h_k = 16, h_v = 48;      // the artifact's real geometry
     std::mt19937 rng(2024);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
@@ -694,7 +702,7 @@ int main(int argc, char** argv) {
                     ++sn_n;
                     cudaFree(d_q); cudaFree(d_qr);
                 }
-                if (!ok) {
+                if (!ok && !probe_round) {
                     std::printf("    *** gdn_step_norm_multi T=%d '%s' differs from fused_gdn_step_norm (memcmp): %zu of %zu y words%s ***\n",
                                 T, c.name, y_bad, y_all,
                                 std::memcmp(st.data(), (c.n_keep < 0 ? st0 : sr).data(), st.size() * 4) != 0 ? ", state too" : "");
@@ -706,7 +714,8 @@ int main(int argc, char** argv) {
         }
         cudaFree(d_wa); cudaFree(d_wb); cudaFree(d_dt); cudaFree(d_sa); cudaFree(d_gm);
         std::printf("\n  %-42s %s (%d cases)\n", "gdn_ab_multi T=1..8 == fused_gdn_ab", ab_bad ? "*** NO ***" : "bitwise", ab_n);
-        std::printf("  %-42s %s (%d cases)\n", "gdn_step_norm_multi T=1..8 == single-token", sn_bad ? "*** NO ***" : "bitwise", sn_n);
+        std::printf("  %-42s %s (%d cases)\n", "gdn_step_norm_multi T=1..8 == single-token",
+                    probe_round ? "skipped (STRATA_GDN_STATE_ROUND on)" : (sn_bad ? "*** NO ***" : "bitwise"), sn_n);
         bad += ab_bad + sn_bad;
     }
 

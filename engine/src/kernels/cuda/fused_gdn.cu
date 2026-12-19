@@ -1,8 +1,13 @@
 // src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
+#include "strata/kernels/verify_kernels.hpp"   // STRATA_GDN_STATE_ROUND: sync_gdn_state_round (host-side)
 #include "strata/core/geometry.hpp"
 
+#include <cuda_fp16.h>
+#if !defined(__HIPCC__)
+#include <cuda_bf16.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -15,6 +20,19 @@ constexpr int S = 128;          // state size (rows = cols = 128)
 static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "fused_gdn is compiled for core/geometry.hpp");
 constexpr int RG = 4;           // row groups
 constexpr int RPG = S / RG;     // 32 rows per thread
+
+// STRATA_GDN_STATE_ROUND (alesha-pro/Strata qwen4-max-sm86 aa2c4662, opt-in quality probe): the device helpers, a copy
+// of verify_kernels.cu's (each TU keeps its own; a header-level cuda_fp16.h include would clash with the
+// __shfl_xor_sync overloads there).  The single-token step's state write-back is rounded with the probe on, so a probe
+// run rounds EVERY GDN state write in the engine, not just the verify window's.  Off by default: bitwise the FP32 store.
+__device__ __forceinline__ float gdn_round_state(float x, int mode) {
+    if (mode == 1) return __half2float(__float2half_rn(x));
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+    if (mode == 2) return __bfloat162float(__float2bfloat16_rn(x));
+#endif
+    return x;
+}
+__device__ int g_gdn_state_round_dev = 0;
 
 // SILU: the output gate is SiLU(z) (Qwen3.6, qwen35moe) instead of sigmoid(z) (Flash-Next); a compile-time flag, so
 // the sigmoid instantiation is the kernel it was.
@@ -55,7 +73,11 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     for (int r = 0; r < RPG; ++r) {
         s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
         o = fmaf(s[r], sq[rg * RPG + r], o);
+#if defined(__CUDACC__) || defined(__HIPCC__)
+        base[r * row_stride] = g_gdn_state_round_dev ? gdn_round_state(s[r], g_gdn_state_round_dev) : s[r];
+#else
         base[r * row_stride] = s[r];
+#endif
     }
     red_o[rg][col] = o;
     __syncthreads();
@@ -162,6 +184,7 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
     }
+    sync_gdn_state_round();   // STRATA_GDN_STATE_ROUND: push the probe mode before this kernel's state write-back
     gdn_step_norm_kernel<SILU><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta,
                                                                                          z, gamma, eps, y, h_k, h_v);
     const cudaError_t e = cudaGetLastError();

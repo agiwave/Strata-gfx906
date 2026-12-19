@@ -21,6 +21,9 @@
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
+#if !defined(__HIPCC__)
+#include <cuda_bf16.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -45,6 +48,21 @@ void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
 }
+
+// STRATA_GDN_STATE_ROUND (alesha-pro/Strata qwen4-max-sm86 aa2c4662, opt-in quality probe): round the GDN state to
+// FP16 (1) or BF16 (2) on its way back to memory. The state is the largest thing the recurrence reads and writes per
+// step; a narrower image trades a little accuracy (the probe prints its mode once) for a smaller state footprint.
+// Off by default: every write below is bitwise the FP32 store unless the probe is on.  fused_gdn.cu's single-token
+// step carries its own copy of the two device helpers (a header-level cuda_fp16.h include would clash with the
+// __shfl_xor_sync overloads); sync_gdn_state_round, declared in verify_kernels.hpp, is defined here.
+__device__ __forceinline__ float gdn_round_state(float x, int mode) {
+    if (mode == 1) return __half2float(__float2half_rn(x));
+#if !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+    if (mode == 2) return __bfloat162float(__float2bfloat16_rn(x));
+#endif
+    return x;
+}
+__device__ int g_gdn_state_round_dev = 0;
 
 // `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
 __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* __restrict__ qkv,
@@ -506,7 +524,7 @@ __device__ __forceinline__ void gdn_step_commit_body(float* __restrict__ state, 
     asm volatile("" : "+l"(base));
 #endif
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+    for (int r = 0; r < RPG; ++r) base[r * row_stride] = g_gdn_state_round_dev ? gdn_round_state(s[r], g_gdn_state_round_dev) : s[r];
 }
 
 // S26 (STRATA_QFUSE=1): the q8_1 image of a 32-column block, written by the warp that holds those columns with
@@ -628,7 +646,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         asm volatile("" : "+l"(base));
 #endif
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = g_gdn_state_round_dev ? gdn_round_state(s[r], g_gdn_state_round_dev) : s[r];
     }
 }
 
@@ -815,7 +833,7 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_step_split_kernel(float* __r
     }
     if (n_keep != nullptr && n > 0) {
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = g_gdn_state_round_dev ? gdn_round_state(s[r], g_gdn_state_round_dev) : s[r];
     }
 }
 
@@ -885,7 +903,7 @@ __global__ void __launch_bounds__(GS_COLS * RG) gdn_state_replay_kernel(float* _
     }
     if (n_keep != nullptr && n > 0) {
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = g_gdn_state_round_dev ? gdn_round_state(s[r], g_gdn_state_round_dev) : s[r];
     }
 }
 // y = oc * rsqrt(mean(oc^2) + eps) * gamma * sigmoid(z) per head and token: gdn_step_norm_multi_kernel's tail with its
@@ -1013,7 +1031,7 @@ __global__ void __launch_bounds__(32) gdn_step_split8_kernel(float* state_, cons
             asm volatile("" : "+l"(base));
 #endif
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+            for (int r = 0; r < RPG; ++r) base[r * row_stride] = g_gdn_state_round_dev ? gdn_round_state(s[r], g_gdn_state_round_dev) : s[r];
         }
     }
     pdl_trigger();
@@ -1236,7 +1254,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 1 ? 8 : (WARPS == 2 ? 4 :
             asm volatile("" : "+l"(base));
 #endif
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+            for (int r = 0; r < RPG; ++r) base[r * row_stride] = g_gdn_state_round_dev ? gdn_round_state(s[r], g_gdn_state_round_dev) : s[r];
         }
     }
     pdl_trigger();
@@ -1518,7 +1536,7 @@ __global__ void __launch_bounds__(32) gdn_step_split8_r97_kernel(
     if constexpr (!RO_STATE) {
         if (n_keep != nullptr && n > 0) {
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+            for (int r = 0; r < RPG; ++r) base[r * row_stride] = g_gdn_state_round_dev ? gdn_round_state(s[r], g_gdn_state_round_dev) : s[r];
         }
     }
 }
@@ -1721,6 +1739,29 @@ __global__ void force_token_kernel(int32_t* tok, const int32_t* force, int j) {
 }
 
 }  // namespace
+
+// STRATA_GDN_STATE_ROUND's host half (declared in verify_kernels.hpp, shared with fused_gdn.cu): reads the setting
+// once (the first call wins) and pushes the mode to the device flag the kernels above test on every state write.
+void sync_gdn_state_round() {
+    static bool done = [] {
+        const char* v = std::getenv("STRATA_GDN_STATE_ROUND");
+        int m = 0;
+        if (v) {
+            if (v[0] == '1' || v[0] == 'f' || v[0] == 'F') m = 1;
+            else if (v[0] == '2' || v[0] == 'b' || v[0] == 'B') m = 2;
+        }
+        if (m != 0) {
+#if defined(__HIPCC__)
+            (void) hipMemcpyToSymbol(g_gdn_state_round_dev, &m, sizeof(int));
+#else
+            (void) cudaMemcpyToSymbol(g_gdn_state_round_dev, &m, sizeof(int));
+#endif
+            std::fprintf(stderr, "strata: STRATA_GDN_STATE_ROUND=%d (%s quality probe active)\n", m, m == 1 ? "FP16" : "BF16");
+        }
+        return true;
+    }();
+    (void) done;
+}
 
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
                  const unsigned long long* dst2) {
@@ -2257,6 +2298,7 @@ void gdn_conv_commit_groups(const GdnConvCommitGroups& groups, const float* qkv,
 bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, const float* qkv, int64_t qkv_stride,
                        const float* h, int64_t h_stride, const float* gate, const float* beta, int64_t gb_stride,
                        int conv_channels, int h_k, int h_v, int n_max, int n_layers, const int32_t* n_keep, void* stream) {
+    sync_gdn_state_round();
     // the per-layer commit's kernel choice (gdn_step_norm_multi below): only its state-only kernel is batched here
     static const bool per_layer = [] {
         const char* sp = std::getenv("STRATA_GDN_SPLIT");
@@ -2388,6 +2430,7 @@ void gdn_deferred_flush(float* state, GdnDeferredHead* deferred, int hv, void* s
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream, bool state_only) {
+    sync_gdn_state_round();
     if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k) {
         std::fprintf(stderr, "gdn_step_norm_groups: invalid arguments\n");
         std::exit(1);
@@ -2438,6 +2481,7 @@ void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_c
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
+    sync_gdn_state_round();
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread

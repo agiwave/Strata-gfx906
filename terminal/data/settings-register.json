@@ -13706,6 +13706,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_STATE_ROUND",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 1747,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/gdn_parity.cpp",
+     "line": 267,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "alesha-pro/Strata qwen4-max-sm86 aa2c4662 (ported 2026-12-19)",
+   "note": "quality probe: round the GDN state to FP16 (1) or BF16 (2) on its way back to memory (the verify/commit write-backs in verify_kernels.cu and the single-token step in fused_gdn.cu); trades a little accuracy for a smaller state footprint; default off = bitwise FP32 (gdn_parity 0 failures); gdn_parity skips its bitwise checks while on",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_TC",
    "backends": [
     "cuda-hip"
