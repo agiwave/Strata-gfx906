@@ -396,11 +396,14 @@ bool Dflash2Drafter::load(const std::string& path, int device, std::string& err)
         err = "dflash2: target tap layers must be distinct and nonnegative";
         return false;
     }
-    // The finish convolution holds three 1024-element tiles. The hidden, MLP and attention
-    // widths are GEMM reduction dimensions (multiples of 512); projected outputs need 16 rows.
+    // The finish convolution (conv_rms_quant_kernel) holds DF2_CONV_TILES=7 tiles of 1024 -> H <= 7168.
+    // The hidden, MLP and attention widths are GEMM reduction dimensions (multiples of 512); the GEMMs loop
+    // over 512-wide steps dynamically, so a 6656-wide (Muse-Glimmer-1.5) drafter is supported.  Projected
+    // outputs need 16 rows.
+    constexpr int64_t kMaxHidden = 7 * 1024;   // conv_rms_quant_kernel tile capacity
     if (tensors_.empty() || taps_.empty() || L_ < 1 || L_ > kMaxLayers ||
         HD_ != kernels::kDf2Hd || NH_ < 4 || NH_ % 4 ||
-        NKV_ < 1 || (NH_ / 4) % NKV_ || (int64_t) NH_ + NKV_ > 65535 || N_ < 512 || N_ > 3072 || N_ % 512 ||
+        NKV_ < 1 || (NH_ / 4) % NKV_ || (int64_t) NH_ + NKV_ > 65535 || N_ < 512 || N_ > kMaxHidden || N_ % 512 ||
         I_ <= 0 || I_ > INT_MAX / 2 || I_ % 512 || group_ <= 0 || N_ % group_ || conv_stride() % 16 ||
         window_ < 1 || window_ > kRing - 16 || conv_kernel != 2 || block != kRows ||
         top_k != kernels::kDf2TopK || rank_ != 256 || vocab_ <= 0 || vocab_ > INT_MAX ||

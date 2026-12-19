@@ -2429,7 +2429,11 @@ __global__ void conv_quant_kernel(const float* x_, const float* dyn_, int dyn_st
 }
 
 // h += conv(x) (the finish convolution with its residual), then RMS norm of the new h with `gamma` -> xn (optional) and the planar quantization.
-// One block of 1024 threads per row: a warp owns whole 32-blocks (80 of them for 2560), so the quantization needs no exchange.
+// One block of 1024 threads per row: a warp owns whole 32-blocks (80 of them for 2560, 208 for 6656), so the
+// quantization needs no exchange.  The unrolled tile count is DF2_CONV_TILES (7 -> H up to 7168); for the
+// original H <= 3072 tiles j=3..6 are skipped by the `blk < nb` guard, so the ss accumulation order and every
+// stored value are bitwise identical to the old 3-tile kernel.
+#define DF2_CONV_TILES 7
 __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, const float* dyn_, int dyn_stride, const float* base,
                                                               float* h_, const float* gamma, float* xn_, int H, int group,
                                                               float eps, int8_t* xq_, float* xd_, int block_len) {
@@ -2442,10 +2446,10 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, c
     const int groups = H / group, nb = H / 32;
     __shared__ float red[32];
     pdl_wait();
-    float v[3];
+    float v[DF2_CONV_TILES];
     float ss = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < DF2_CONV_TILES; ++j) {
         const int blk = warp + j * 32;
         v[j] = 0.0f;
         if (blk < nb) {
@@ -2470,7 +2474,7 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, c
     const float scale = rsqrtf(tot / (float) H + eps);
     pdl_trigger();
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
+    for (int j = 0; j < DF2_CONV_TILES; ++j) {
         const int blk = warp + j * 32;
         if (blk < nb) {
             const int c = blk * 32 + lane;
@@ -2480,6 +2484,7 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_kernel(const float* x_, c
         }
     }
 }
+#undef DF2_CONV_TILES
 
 // q and k of the block: per (row, head) RMS norm and rope; blockIdx.y < q_heads is a q head (-> qo, row-major rows), the rest k heads (-> ko)
 __global__ void norm_rope_qk_kernel(const float* q_, const float* k_, const float* gq, const float* gk,
@@ -3273,7 +3278,8 @@ void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* v
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
                         float eps, void* xq, float* xd, void* stream, int block_len) {
-    if (H > 3 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
+    if (H > 7 * 1024) throw std::invalid_argument("df2_conv_rms_quant: H too large");
+    if (H % 32 || H <= 0) throw std::invalid_argument("df2_conv_rms_quant: H must be a positive multiple of 32");
     launch_pdl(conv_rms_quant_kernel, dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps, static_cast<int8_t*>(xq), xd, block_len);
     check("conv_rms_quant");
 }
