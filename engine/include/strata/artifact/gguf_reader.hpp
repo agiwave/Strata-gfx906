@@ -1065,6 +1065,19 @@ inline std::string check_architecture_qwen35_dense(const GgufFile& g) {
     return {};
 }
 
+/// Muse-Glimmer 1.5 (`muse-glimmer`): every geometry key its own engine reads must be present.
+inline std::string check_architecture_muse_glimmer(const GgufFile& g) {
+    static const char* const kRequired[] = {
+        "muse-glimmer.block_count", "muse-glimmer.embedding_length", "muse-glimmer.feed_forward_length",
+        "muse-glimmer.attention.head_count", "muse-glimmer.attention.head_count_kv",
+        "muse-glimmer.attention.key_length", "muse-glimmer.attention.value_length",
+        "muse-glimmer.attention.layer_norm_rms_epsilon", "muse-glimmer.rope.freq_base",
+        "muse-glimmer.attention.sliding_window", "muse-glimmer.attention.sliding_window_pattern"};
+    for (const char* k : kRequired)
+        if (!g.get(k)) return std::string("missing ") + k;
+    return {};
+}
+
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
@@ -1072,6 +1085,7 @@ inline std::string check_architecture(const GgufFile& f) {
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
     if (family == ModelFamily::Qwen35Dense) return check_architecture_qwen35_dense(f);
     if (family == ModelFamily::Hy4Flash) return check_architecture_hy4_flash(f);
+    if (family == ModelFamily::MuseGlimmer) return check_architecture_muse_glimmer(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

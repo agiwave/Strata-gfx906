@@ -33,7 +33,7 @@ SCHEMA = 1
 EXTENSIONS = (".gguf", ".strata", ".safetensors")
 MAX_FILES = 5000
 SHARD = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$", re.I)
-KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3"}
+KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3", "muse-glimmer"}
 PLE_TENSOR = re.compile(r"per_layer_token_embd|ple_embd|ngram", re.I)
 MTP_TENSOR = re.compile(r"(^|\.)mtp\.|nextn|eh_proj", re.I)
 

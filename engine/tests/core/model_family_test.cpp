@@ -203,6 +203,10 @@ int main(int argc, char** argv) {
                   strata::model_family_from_arch(strata::model_family_arch(ModelFamily::Ling32Air)) == ModelFamily::Ling32Air &&
                   !strata::model_family_runs(ModelFamily::Ling32Air),
               "Ling32Air: title, arch round trip, not a family of Flash-Next's engine path (it has its own runner, strata-ling32)");
+        check(strata::model_family_from_arch("muse-glimmer") == ModelFamily::MuseGlimmer &&
+                  std::string(strata::model_family_title(ModelFamily::MuseGlimmer)) == "Muse-Glimmer 1.5" &&
+                  strata::model_family_from_arch(strata::model_family_arch(ModelFamily::MuseGlimmer)) == ModelFamily::MuseGlimmer,
+              "Muse-Glimmer 1.5: arch, title and round trip");
         check(strata::model_family_from_arch("hy_v4_flash") == ModelFamily::Hy4Flash &&
                   strata::model_family_from_arch("inkling2") == ModelFamily::Inkling2Loop &&
                   strata::model_family_from_arch("qwen4exp") == ModelFamily::Qwen4Exp &&

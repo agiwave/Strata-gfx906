@@ -857,9 +857,57 @@ target_link_libraries(strata_plan INTERFACE strata_warnings)
 add_executable(strata-plan src/plan/plan_main.cpp)
 target_link_libraries(strata-plan PRIVATE strata_plan)
 
+# ---- strata_muse: Muse-Glimmer 1.5 (GGUF `muse-glimmer`) engine ---------------------
+# CPU engine plus the GPU backend on the shared CUDA/HIP build: src/muse_glimmer/muse_gpu.cu takes the same
+# CUDA/HIP toolchain and gfx906 source-language path as the other model engines.
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/muse_glimmer/muse_engine.cpp")
+  find_package(OpenMP QUIET)
+  set(_strata_muse_srcs src/muse_glimmer/muse_engine.cpp src/hy4flash_gguf/cpu/own_rows.cpp)
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    list(APPEND _strata_muse_srcs src/hy4flash_gguf/cpu/own_rows_avx2.cpp src/hy4flash_gguf/cpu/own_rows_vnni.cpp)
+  endif()
+  set(_strata_muse_gpu FALSE)
+  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+    list(APPEND _strata_muse_srcs src/muse_glimmer/muse_gpu.cu)
+    set(_strata_muse_gpu TRUE)
+  endif()
+  add_library(strata_muse STATIC ${_strata_muse_srcs})
+  target_include_directories(strata_muse PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+      PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/hy4flash_gguf)
+  if(_strata_muse_gpu)
+    target_compile_definitions(strata_muse PRIVATE STRATA_MUSE_GPU=1)
+    target_include_directories(strata_muse PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(strata_muse PUBLIC ${_strata_gpu_runtime_target})
+  endif()
+  if(NOT MSVC)
+    set_source_files_properties(src/hy4flash_gguf/cpu/own_rows.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  endif()
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    target_compile_definitions(strata_muse PRIVATE STRATA_OWN_ROWS_X86=1)
+    if(MSVC)
+      set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+      set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_vnni.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    else()
+      set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_avx2.cpp PROPERTIES COMPILE_OPTIONS
+                                  "-mavx2;-mf16c;-mfma;-ffp-contract=off")
+      set_source_files_properties(src/hy4flash_gguf/cpu/own_rows_vnni.cpp PROPERTIES COMPILE_OPTIONS
+                                  "-mavx2;-mf16c;-mfma;-mavx512f;-mavx512vl;-mavx512bw;-mavx512dq;-mavx512vnni;-ffp-contract=off")
+    endif()
+  endif()
+  if(TARGET OpenMP::OpenMP_CXX)
+    target_link_libraries(strata_muse PUBLIC OpenMP::OpenMP_CXX)
+  endif()
+  add_executable(strata-muse src/muse_glimmer/muse_main.cpp)
+  target_link_libraries(strata-muse PRIVATE strata_muse)
+  if(TARGET strata)
+    target_link_libraries(strata PRIVATE strata_muse)
+    target_compile_definitions(strata PRIVATE STRATA_HAVE_MUSE_GLIMMER=1)
+  endif()
+endif()
 
 strata_cpu_kernels()
 

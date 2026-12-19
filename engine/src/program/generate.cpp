@@ -207,6 +207,9 @@
 #if defined(STRATA_HAVE_HY4_FLASH)
 #include "strata/hy4flash_gguf/engine.hpp"
 #endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+#include "strata/muse_glimmer/engine.hpp"
+#endif
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
@@ -4329,6 +4332,9 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_QWEN35)
         if (family == strata::ModelFamily::Qwen35Moe || family == strata::ModelFamily::Qwen35Dense)
             return strata::qwen35::run(argc, argv);
+#endif
+#if defined(STRATA_HAVE_MUSE_GLIMMER)
+        if (family == strata::ModelFamily::MuseGlimmer) return strata::muse_glimmer::run(argc, argv);
 #endif
 #if defined(STRATA_HAVE_HY4_FLASH)
         if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);
