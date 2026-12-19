@@ -1412,7 +1412,8 @@ struct Options {
     int64_t tail_role_token = -1;
     /// --serve: a text part of the prompt of at most N tokens (a chat message, the assistant header, a short tool
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
-    /// the batched path)
+    /// the batched path).  On a long reused prefix the limit shrinks (see windows_ok): a window costs more per
+    /// token there, while the batched path's fixed expert stream does not grow with the context.
     int64_t short_read = 64;
     bool short_read_set = false;       // --short-read given: the class default (Prefill::short_read_default) does not apply
     /// --prefill-yield-tokens N (--serve --batch, opt-in): a prompt read beside decoding slots goes in N-token pieces
@@ -1642,7 +1643,10 @@ void usage() {
                  "                       the conversation checkpoint (a trailing effort turn; default -1 = off)\n"
                  "  --short-read N       --serve: read at most N fresh text tokens through the decode windows instead\n"
                  "                       of the batched prompt path (default 64, or 24 on Windows Strix Halo with a\n"
-                 "                       UD-Q4_K_XL set, where the batched path is quicker from 26 tokens; 0 = off)\n"
+                 "                       UD-Q4_K_XL set, where the batched path is quicker from 26 tokens; 0 = off).\n"
+                 "                       A reused prefix above 8,192 tokens shrinks N by 1 token per 32 prefix tokens\n"
+                 "                       (at least 256): the batched path's ~2 s expert stream stays worth it sooner\n"
+                 "                       at a long context (measured: 4.3 ms a token at 16K, about 6 ms at 150K)\n"
                  "  --prefill-yield-tokens N  --serve --batch: a prompt read beside decoding slots goes in pieces of N\n"
                  "                       tokens (on the prompt chunk grid) with ONE decode step for every slot between\n"
                  "                       two (default: STRATA_PREFILL_YIELD_TOKENS, unset = off; 0 = off)\n"
@@ -26481,7 +26485,15 @@ int main(int argc, char** argv) {
                                      "whole prompt through the batched path, none of it through the verify windows\n");
             }
             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
-                if (no_short || b - a > req_short_read) return false;
+                if (no_short || req_short_read <= 0) return false;
+                int64_t lim = req_short_read;
+                // A verify window reads S tokens through the decode path (~4.3 ms a token at a 16K context, about 6 ms
+                // at 150K with KV streaming); the batched path pays its ~2 s expert stream and then ~0.7-1 ms a token.
+                // So the length that still wins through the windows falls with the reused prefix.  Measured on the
+                // RTX A3000 + MI50 cuda-hip pair, 2026-12-19: 16K suffix 321 tokens 1.42 s through windows vs 2.42 s
+                // batched; a 900-token suffix loses batched (about 2.8 s) when the windows take 3.9 s.
+                if (read_from > 8192) lim = std::max<int64_t>(256, lim - (read_from - 8192) / 32);
+                if (b - a > lim) return false;
                 if (sp.embd_rows != nullptr)
                     for (int64_t i = a; i < b; ++i)
                         if (sp.embd_rows[i] != nullptr) return false;
