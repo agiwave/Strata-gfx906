@@ -968,7 +968,8 @@ def is_qwen4_model(model_name: str | None = None, family: str | None = None, *,
             return True
         if flag == "--native":
             facts = gguf_facts(val)
-            if facts and facts.get("arch") == TARGET_ARCH and facts.get("hidden") == 2048 and facts.get("layers") in (40, 41):
+            # None layers: a GSQ-RCO file may defer block_count (q4_lite_draft_mode's note above); arch + hidden suffice.
+            if facts and facts.get("arch") == TARGET_ARCH and facts.get("hidden") == 2048 and facts.get("layers") in (None, 40, 41):
                 return True
     return False
 
@@ -2450,7 +2451,9 @@ def q4_lite_draft_mode(cfg: dict[str, Any], family: str | None = None, slots: in
     directory = Path(cfg.get("cwd") or ".")
     facts = gguf_facts(directory / native) if native else None
     if facts:
-        return mode if facts["arch"] == TARGET_ARCH and facts["hidden"] == 2048 and facts["layers"] in (40, 41) else None
+        # None: a GSQ-RCO qwen4exp file may defer <arch>.block_count past the first megabyte (alesha-pro/Strata
+        # qwen4-max-sm86 115eccf2); arch and hidden still say it is the Qwen4 shape the pack was made for.
+        return mode if facts["arch"] == TARGET_ARCH and facts["hidden"] == 2048 and facts["layers"] in (None, 40, 41) else None
     if TARGET_ARCH in (cfg.get("arch"), family, cfg.get("family")):
         target = _pack_target(directory / pack)
         if target and target.get("hidden") == 2048 and target.get("taps") == (19, 23, 27, 31, 35):
