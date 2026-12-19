@@ -43,6 +43,7 @@
 #include <memory>
 #include <mutex>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -175,7 +176,12 @@ struct Layer {
 
 class Engine {
 public:
-    Engine(const std::string& path, int ctx, bool want_gpu = true) : ctx_(ctx) {
+    /// `split_at` / `split_devs` go straight to GpuRunner::create: empty keeps one stage on device 0;
+    /// otherwise each K in `split_at` is the first layer of the next stage and `split_devs` names one device
+    /// per stage (a single device index for every stage runs the same code path, which is the bit-exact check).
+    Engine(const std::string& path, int ctx, bool want_gpu = true, std::vector<int> split_at = {},
+           std::vector<int> split_devs = {})
+        : ctx_(ctx), split_at_(std::move(split_at)), split_devs_(std::move(split_devs)) {
         g_ = std::make_unique<GgufFile>(path);
         const MetaValue* arch = g_->get("general.architecture");
         if (!arch || arch->s != "muse-glimmer")
@@ -291,7 +297,7 @@ public:
             }
             mv.layers = lv.data();
             std::string err;
-            gpu_ = GpuRunner::create(mv, &err);
+            gpu_ = GpuRunner::create(mv, &err, split_at_, split_devs_);
             if (gpu_) {
                 device_desc_ = "gpu (" + gpu_->device_name() + ")";
             } else {
@@ -615,6 +621,7 @@ private:
     std::unique_ptr<GgufFile> g_;
 #ifdef STRATA_MUSE_GPU
     std::unique_ptr<GpuRunner> gpu_;
+    std::vector<int> split_at_, split_devs_;
 #if defined(STRATA_HAVE_DFLASH2)
     std::unique_ptr<strata::core::Dflash2Drafter> df2_;
     bool draft_on_ = false;
@@ -660,6 +667,7 @@ bool Engine::enable_draft(const std::string& pack, int max_drafts, std::string& 
     };
     if (!d->bind_raw(embed, gpu_->output_weights_device(), gpu_->output_weight_type(), n_vocab_, {}, err))
         return false;
+    if (!gpu_->prepare_draft(&err)) return false;   // a stage runner can load what the drafter reads here
     if (!d->prepare(gpu_->taps_device(), err)) return false;
     df2_ = std::move(d);
     draft_max_ = md;
@@ -1197,6 +1205,12 @@ int run_cli(int argc, char** argv) {
     bool use_gpu = true;
     if (has_flag(argc, argv, "--cpu") || has_flag(argc, argv, "--no-gpu") || has_flag(argc, argv, "--no-hip"))
         use_gpu = false;
+#ifdef STRATA_MUSE_GPU
+    if (!use_gpu && (flag_value(argc, argv, "--layer-split") || flag_value(argc, argv, "--split-device"))) {
+        std::fprintf(stderr, "strata-muse: --layer-split / --split-device need the GPU backend\n");
+        return 2;
+    }
+#endif
     if (const char* v = flag_value(argc, argv, "--device")) {
         const std::string d(v);
         if (d == "cpu") use_gpu = false;
@@ -1226,7 +1240,64 @@ int run_cli(int argc, char** argv) {
     float draft_conf = -1.0f;
     if (const char* v = flag_value(argc, argv, "--draft-conf")) draft_conf = (float)std::atof(v);
 
-    Engine e(path, ctx, use_gpu);
+    // Layer split across devices (Qwen4's mechanism): each K is the FIRST layer of the next stage.
+    // --split-device names one device per stage, stage 0 included; with no list every later stage takes its
+    // own card and a single K runs both stages on CUDA0, which doubles as the bit-exact split check.
+    std::vector<int> split_at, split_devs;
+#ifdef STRATA_MUSE_GPU
+    const int gpu_dev_count = GpuRunner::device_count();
+#else
+    const int gpu_dev_count = 0;
+#endif
+    if (const char* v = flag_value(argc, argv, "--layer-split")) {
+        std::stringstream ss(v);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (item.empty()) continue;
+            split_at.push_back(std::atoi(item.c_str()));
+        }
+    }
+    if (const char* v = flag_value(argc, argv, "--split-device")) {
+        std::stringstream ss(v);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (item.empty()) continue;
+            split_devs.push_back(std::atoi(item.c_str()));
+        }
+    }
+    if (!split_at.empty() && split_devs.empty()) {
+        // No device list: a single K keeps both stages on CUDA0 (the bit-exact split check); more Ks take
+        // one card per later stage, stage 0 on CUDA0.
+        split_devs.push_back(0);
+        if (split_at.size() == 1)
+            split_devs.push_back(0);
+        else
+            for (int d = 1; d < gpu_dev_count && split_devs.size() < split_at.size() + 1; ++d)
+                split_devs.push_back(d);
+    }
+    {
+        bool ok = true;
+        if (!split_at.empty()) {
+            ok = split_devs.size() == split_at.size() + 1;
+            for (size_t i = 0; ok && i < split_at.size(); ++i)
+                ok = split_at[i] >= 2 && (i == 0 || split_at[i] > split_at[i - 1]);
+            for (size_t i = 0; ok && i < split_devs.size(); ++i) ok = split_devs[i] >= 0;
+        } else {
+            ok = split_devs.empty();
+        }
+        if (!ok) {
+            const char* ls = flag_value(argc, argv, "--layer-split");
+            const char* ds = flag_value(argc, argv, "--split-device");
+            std::fprintf(stderr,
+                         "strata-muse: --layer-split K[,K2..] needs one device per stage in --split-device (or "
+                         "none: one K runs both stages on CUDA0). K is the FIRST layer of each later stage, "
+                         "rising from 2 (got \"%s\" / \"%s\")\n",
+                         ls ? ls : "", ds ? ds : "");
+            return 2;
+        }
+    }
+
+    Engine e(path, ctx, use_gpu, split_at, split_devs);
     if (!draft_pack.empty()) {
 #if STRATA_MUSE_HAS_DF2
         if (!use_gpu) {
@@ -1255,7 +1326,8 @@ int run_cli(int argc, char** argv) {
                      "strata-muse: Muse-Glimmer 1.5 is loaded (device %s, ctx %d, %d layers, dense, vocab %lld)\n",
                      e.device().c_str(), e.ctx(), e.n_layers(), (long long)e.n_vocab());
         std::fprintf(stderr, "usage: strata-muse --model FILE [--serve | --tokens IDS [--n N] ...] [--device auto|gpu|cpu]\n"
-                             "                   [--draft dflash2 --draft-model PACK [--draft-max N] [--draft-conf P]]\n");
+                             "                   [--draft dflash2 --draft-model PACK [--draft-max N] [--draft-conf P]]\n"
+                             "                   [--layer-split K[,K2..] [--split-device D0,D1,..]]\n");
         return 0;
     }
     bool ok = false;

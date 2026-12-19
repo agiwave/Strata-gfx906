@@ -1255,6 +1255,13 @@ __global__ void probe_kernel(float* out) { *out = 1.0f; }
 
 int ilaunch_dim(int64_t n) { return (int)std::min<int64_t>((n + 255) / 256, 65535); }
 
+// Device float allocation with the runtime's error check; shared by the Runner stages below.
+float* alloc_device_f32(size_t n) {
+    float* p = nullptr;
+    cuda_check(cudaMalloc(&p, n * sizeof(float)), "cudaMalloc activation");
+    return p;
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Device data
 // ---------------------------------------------------------------------------------------------------------
@@ -1282,10 +1289,17 @@ struct DLayer {
 
 class Runner final : public GpuRunner {
 public:
-    explicit Runner(const ModelView& v) : view_(v) {
-        cuda_check(cudaSetDevice(0), "cudaSetDevice");
+    explicit Runner(const ModelView& v, int device = 0, int layer_begin = 0, int layer_end = -1,
+                    bool load_embed = true, bool load_head = true)
+        : view_(v),
+          device_(device),
+          layer_begin_(layer_begin),
+          layer_end_(layer_end < 0 ? v.n_layers : layer_end),
+          has_embed_(load_embed),
+          has_head_(load_head) {
+        use_device();
         cudaDeviceProp prop{};
-        cuda_check(cudaGetDeviceProperties(&prop, 0), "cudaGetDeviceProperties");
+        cuda_check(cudaGetDeviceProperties(&prop, device_), "cudaGetDeviceProperties");
         dev_name_ = prop.name;
 #if defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
         if (prop.gcnArchName[0]) {
@@ -1297,14 +1311,18 @@ public:
         probe_d_ = alloc_f32(1);
 
         tok_d_ = alloc_i32(32);
-        upload_mat(view_.token_embd, embd_, false);
-        upload_mat(view_.output, output_, false);
-        output_norm_ = upload_f32(view_.output_norm, view_.n_embd);
+        if (has_embed_) upload_mat(view_.token_embd, embd_, false);
+        if (has_head_) {
+            upload_mat(view_.output, output_, false);
+            output_norm_ = upload_f32(view_.output_norm, view_.n_embd);
+        }
 
-        layers_.resize((size_t)view_.n_layers);
-        for (int l = 0; l < view_.n_layers; ++l) {
+        const int nstage = layer_end_ - layer_begin_;
+        layers_.resize((size_t)nstage);
+        for (int li = 0; li < nstage; ++li) {
+            const int l = layer_begin_ + li;
             const LayerView& src = view_.layers[l];
-            DLayer& L = layers_[(size_t)l];
+            DLayer& L = layers_[(size_t)li];
             L.attn_norm = upload_f32(src.attn_norm, view_.n_embd);
             L.ffn_norm = upload_f32(src.ffn_norm, view_.n_embd);
             L.post_attention_norm = upload_f32(src.post_attention_norm, view_.n_embd);
@@ -1346,9 +1364,11 @@ public:
         cuda_check(cudaMalloc(&xq_, (size_t)max_batch * (size_t)max_k), "cudaMalloc int8 x scratch");
         cuda_check(cudaMalloc(&xi_, (size_t)max_batch * (size_t)(max_k / 16) * sizeof(float2)),
                    "cudaMalloc x summary");
-        logits_d_ = alloc_f32((size_t)view_.n_vocab);
-        logits_multi_d_ = alloc_f32((size_t)max_batch * (size_t)view_.n_vocab);
-        argmax_d_ = alloc_i32((size_t)max_batch);
+        if (has_head_) {
+            logits_d_ = alloc_f32((size_t)view_.n_vocab);
+            logits_multi_d_ = alloc_f32((size_t)max_batch * (size_t)view_.n_vocab);
+            argmax_d_ = alloc_i32((size_t)max_batch);
+        }
         logits_.assign((size_t)view_.n_vocab, 0.0f);
 
         // Probe: run one kernel and sync.  Catches a missing gfx code object before the first token.
@@ -1358,6 +1378,7 @@ public:
     }
 
     ~Runner() override {
+        (void)cudaSetDevice(device_);
         const cudaError_t sync_err = cudaDeviceSynchronize();
         (void)sync_err;
         auto fr = [](auto*& p) {
@@ -1421,13 +1442,20 @@ public:
         fr(taps_);
     }
 
-    void reset() override {}
+    void reset() override { use_device(); }
 
     bool set_taps(const int* layers, int n, std::string* err) override {
+        use_device();
+        tap_slot_.assign(layers_.size(), -1);
+        tap_layers_.clear();
         if (n <= 0 || layers == nullptr) {
-            tap_slot_.clear();
-            tap_layers_.clear();
+            if (taps_) {
+                (void)cudaDeviceSynchronize();
+                (void)cudaFree(taps_);
+                taps_ = nullptr;
+            }
             n_taps_ = 0;
+            tap_row_ = 0;
             return true;
         }
         std::vector<int> slot((size_t)view_.n_layers, -1);
@@ -1443,19 +1471,28 @@ public:
             }
             slot[(size_t)l] = i;
         }
+        std::vector<int> glist;
+        int nl = 0;
+        for (int li = 0; li < (int)layers_.size(); ++li) {
+            const int l = layer_begin_ + li;
+            if (slot[(size_t)l] >= 0) {
+                tap_slot_[(size_t)li] = nl++;
+                glist.push_back(l);
+            }
+        }
         const int max_batch = 32;
-        const size_t row = (size_t)n * (size_t)view_.n_embd;
+        const size_t row = (size_t)nl * (size_t)view_.n_embd;
         if (taps_ == nullptr || tap_row_ != row) {
             if (taps_) {
                 (void)cudaDeviceSynchronize();
                 (void)cudaFree(taps_);
                 taps_ = nullptr;
             }
-            taps_ = alloc_f32((size_t)max_batch * row);
+            if (nl > 0) taps_ = alloc_f32((size_t)max_batch * row);
         }
-        tap_slot_ = std::move(slot);
+        tap_layers_ = std::move(glist);
         tap_row_ = row;
-        n_taps_ = n;
+        n_taps_ = nl;
         return true;
     }
 
@@ -1463,6 +1500,7 @@ public:
 
     void copy_taps_row(int dst_row, int src_row) override {
         if (!taps_ || tap_row_ == 0) return;
+        use_device();
         cuda_check(cudaMemcpy(taps_ + (size_t)dst_row * tap_row_, taps_ + (size_t)src_row * tap_row_,
                               tap_row_ * sizeof(float), cudaMemcpyDeviceToDevice),
                    "copy taps row");
@@ -1472,32 +1510,59 @@ public:
     int output_weight_type() const override { return (int)output_.type; }
 
     void embed_dev(const int32_t* tokens_dev, int n, float* out, void* stream) override {
+        use_device();
+        if (!has_embed_) load_embed_now();
         const cudaStream_t cs = (cudaStream_t)stream;
         embed_kernel<<<n, 256, 0, cs>>>(embd_.d, embd_.type, embd_.row_bytes, view_.n_embd, tokens_dev, out);
         // Muse applies a weightless RMSNorm to the token embeddings before layer 0 (as its forward does).
         rmsnorm_kernel<<<n, 256, 0, cs>>>(out, nullptr, view_.n_embd, view_.rms_eps, out);
     }
 
-    void sync() override { cuda_check(cudaStreamSynchronize(0), "stream sync"); }
-
-    void forward(const int32_t* tokens, int nt, int pos, bool want_logits) override {
-        run_layers(tokens, nt, pos);
-        if (want_logits) {
-            const int embd = view_.n_embd;
-            const float eps = view_.rms_eps;
-            const int64_t nv = view_.n_vocab;
-            const float* last = x_ + (size_t)(nt - 1) * (size_t)embd;
-            rmsnorm_kernel<<<1, 256>>>(last, output_norm_, embd, eps, final_h_);
-            launch_matmul(output_.d, output_.type, output_.k, output_.n, output_.row_bytes, final_h_, 1, embd,
-                          logits_d_, (int)nv, scratch_h_, xq_, xi_);
-            logits_finalize_kernel<<<ilaunch_dim(nv), 256>>>(logits_d_, nv, view_.logit_scale, view_.softcap);
-            cuda_check(cudaMemcpy(logits_.data(), logits_d_, (size_t)nv * 4, cudaMemcpyDeviceToHost), "copy logits");
-        }
+    bool prepare_draft(std::string* err) override {
+        (void)err;
+        use_device();
+        if (!has_embed_) load_embed_now();
+        return true;
     }
 
-    void verify(const int32_t* tokens, int nt, int pos, int32_t* out_tokens, bool want_logits) override {
-        const bool sdot = nt >= 2 && nt <= 16 && (view_.n_embd % 256) == 0;
-        run_layers(tokens, nt, pos, sdot);
+    int draft_device() const override { return device_; }
+
+    void sync() override {
+        use_device();
+        cuda_check(cudaStreamSynchronize(0), "stream sync");
+    }
+
+    int device() const { return device_; }
+    float* hidden_buffer() { return x_; }
+    int local_tap_count() const { return n_taps_; }
+    size_t local_tap_row() const { return tap_row_; }
+    const std::vector<int>& local_tap_layers() const { return tap_layers_; }
+    const float* local_taps_device() const { return taps_; }
+
+    void stage_embed(const int32_t* tokens, int nt) {
+        use_device();
+        if (!has_embed_) load_embed_now();
+        const int embd = view_.n_embd;
+        cuda_check(cudaMemcpy(tok_d_, tokens, (size_t)nt * 4, cudaMemcpyHostToDevice), "copy tokens");
+        embed_kernel<<<nt, 256>>>(embd_.d, embd_.type, embd_.row_bytes, embd, tok_d_, x_);
+        rmsnorm_kernel<<<nt, 256>>>(x_, nullptr, embd, view_.rms_eps, x_);
+    }
+
+    void stage_head_logits_last(int nt) {
+        use_device();
+        const int embd = view_.n_embd;
+        const float eps = view_.rms_eps;
+        const int64_t nv = view_.n_vocab;
+        const float* last = x_ + (size_t)(nt - 1) * (size_t)embd;
+        rmsnorm_kernel<<<1, 256>>>(last, output_norm_, embd, eps, final_h_);
+        launch_matmul(output_.d, output_.type, output_.k, output_.n, output_.row_bytes, final_h_, 1, embd,
+                      logits_d_, (int)nv, scratch_h_, xq_, xi_);
+        logits_finalize_kernel<<<ilaunch_dim(nv), 256>>>(logits_d_, nv, view_.logit_scale, view_.softcap);
+        cuda_check(cudaMemcpy(logits_.data(), logits_d_, (size_t)nv * 4, cudaMemcpyDeviceToHost), "copy logits");
+    }
+
+    void stage_verify_head(int nt, int32_t* out_tokens, bool want_logits) {
+        use_device();
         const int embd = view_.n_embd;
         const float eps = view_.rms_eps;
         const int64_t nv = view_.n_vocab;
@@ -1513,6 +1578,7 @@ public:
             cuda_check(cudaMemcpy(out_tokens, argmax_d_, 4, cudaMemcpyDeviceToHost), "copy argmax");
             return;
         }
+        const bool sdot = nt <= 16 && (embd % 256) == 0;
         launch_matmul(output_.d, output_.type, output_.k, output_.n, output_.row_bytes, final_h_, nt, embd,
                       logits_multi_d_, (int)nv, scratch_h_, xq_, xi_, false, sdot);
         logits_finalize_kernel<<<ilaunch_dim((int64_t)nt * nv), 256>>>(logits_multi_d_, (int64_t)nt * nv,
@@ -1525,23 +1591,28 @@ public:
         cuda_check(cudaMemcpy(out_tokens, argmax_d_, (size_t)nt * 4, cudaMemcpyDeviceToHost), "copy argmax");
     }
 
-    const std::vector<float>& logits() const override { return logits_; }
-    const std::string& device_name() const override { return dev_name_; }
+    void forward(const int32_t* tokens, int nt, int pos, bool want_logits) override {
+        stage_embed(tokens, nt);
+        stage_layers(nt, pos, false);
+        if (want_logits) stage_head_logits_last(nt);
+    }
 
-private:
-    void run_layers(const int32_t* tokens, int nt, int pos, bool sdot_multi = false) {
+    void verify(const int32_t* tokens, int nt, int pos, int32_t* out_tokens, bool want_logits) override {
+        stage_embed(tokens, nt);
+        const bool sdot = nt >= 2 && nt <= 16 && (view_.n_embd % 256) == 0;
+        stage_layers(nt, pos, sdot);
+        stage_verify_head(nt, out_tokens, want_logits);
+    }
+
+    void stage_layers(int nt, int pos, bool sdot_multi = false) {
+        use_device();
         const int embd = view_.n_embd, ff = view_.n_ff, nh = view_.n_head, nkv = view_.n_head_kv, hd = view_.head_dim;
         const int q_dim = nh * hd, kv_dim = nkv * hd;
         const float eps = view_.rms_eps;
-
-        cuda_check(cudaMemcpy(tok_d_, tokens, (size_t)nt * 4, cudaMemcpyHostToDevice), "copy tokens");
-
-        embed_kernel<<<nt, 256>>>(embd_.d, embd_.type, embd_.row_bytes, embd, tok_d_, x_);
-        rmsnorm_kernel<<<nt, 256>>>(x_, nullptr, embd, eps, x_);
-
-        for (int l = 0; l < view_.n_layers; ++l) {
-            DLayer& L = layers_[(size_t)l];
-            ensure_kv(L, pos + nt);
+        const int nstage = (int)layers_.size();
+        for (int li = 0; li < nstage; ++li) {
+            DLayer& L = layers_[(size_t)li];
+            ensure_kv(L, (size_t)pos + nt);
 
             rmsnorm_kernel<<<nt, 256>>>(x_, L.attn_norm, embd, eps, h_);
             // wq/wk/wv/wgate share h_: quantize/cvt the activation once for the group.
@@ -1602,10 +1673,23 @@ private:
                           ff, fd_, embd, scratch_h_, xq_, xi_, false, sdot_multi);
             rmsnorm_add_kernel<<<nt, 256>>>(fd_, L.post_ffw_norm, embd, 1e-8f, x_);
             if (taps_ != nullptr && !tap_slot_.empty()) {
-                const int slot = tap_slot_[(size_t)l];
+                const int slot = tap_slot_[(size_t)li];
                 if (slot >= 0)
                     write_taps_kernel<<<nt, 256>>>(x_, taps_, nt, embd, (int)tap_row_, slot);
             }
+        }
+    }
+
+    const std::vector<float>& logits() const override { return logits_; }
+    const std::string& device_name() const override { return dev_name_; }
+
+private:
+    void use_device() const { cuda_check(cudaSetDevice(device_), "cudaSetDevice"); }
+    void load_embed_now() {
+        use_device();
+        if (!has_embed_) {
+            upload_mat(view_.token_embd, embd_, false);
+            has_embed_ = true;
         }
     }
 
@@ -1664,6 +1748,11 @@ private:
     }
 
     ModelView view_;
+    int device_ = 0;
+    int layer_begin_ = 0;
+    int layer_end_ = 0;
+    bool has_embed_ = true;
+    bool has_head_ = true;
     std::string dev_name_;
     DMat embd_, output_;
     float* output_norm_ = nullptr;
@@ -1686,6 +1775,192 @@ private:
     std::vector<float> logits_;
 };
 
+// Layer split across devices: stage 0 embeds and runs layers [0, K1), later stages run [K_i, K_i+1) on
+// their own device and the last stage runs the output head (and hosts the DFlash2 drafter).  The hidden
+// state of the batch rows crosses stages through host memory; the last stage reads every stage's captured
+// taps from its own copy of the fixed taps buffer.  Works with several devices of one backend; a single
+// device index for every stage runs the same code path for a bit-exact split check.
+class SplitRunner final : public GpuRunner {
+public:
+    SplitRunner(const ModelView& v, const std::vector<int>& split_at, const std::vector<int>& devs) : view_(v) {
+        const int ns = (int)split_at.size() + 1;
+        if ((int)devs.size() != ns) throw std::runtime_error("muse-gpu: split device count does not match layer split");
+        std::vector<int> beg((size_t)ns), end((size_t)ns);
+        for (int i = 0; i < ns; ++i) {
+            beg[(size_t)i] = i == 0 ? 0 : split_at[(size_t)i - 1];
+            end[(size_t)i] = i == ns - 1 ? v.n_layers : split_at[(size_t)i];
+            if (beg[(size_t)i] < 0 || end[(size_t)i] <= beg[(size_t)i] || end[(size_t)i] > v.n_layers)
+                throw std::runtime_error("muse-gpu: layer split boundaries must rise inside the layer count");
+        }
+        stages_.reserve((size_t)ns);
+        for (int i = 0; i < ns; ++i)
+            stages_.emplace_back(new Runner(v, devs[(size_t)i], beg[(size_t)i], end[(size_t)i], i == 0, i == ns - 1));
+        last_dev_ = devs.back();
+        host_.resize((size_t)32 * (size_t)v.n_embd);
+        std::string dn;
+        for (int i = 0; i < ns; ++i) {
+            if (i) dn += " + ";
+            dn += stages_[(size_t)i]->device_name() + " layers " + std::to_string(beg[(size_t)i]) + "-" +
+                  std::to_string(end[(size_t)i] - 1);
+        }
+        dev_name_ = dn;
+    }
+
+    ~SplitRunner() override { free_gtaps(); }
+
+    void reset() override {
+        for (auto& s : stages_) s->reset();
+    }
+
+    bool set_taps(const int* layers, int n, std::string* err) override {
+        if (n <= 0 || layers == nullptr) {
+            for (auto& s : stages_)
+                if (!s->set_taps(nullptr, 0, err)) return false;
+            free_gtaps();
+            gtaps_n_ = 0;
+            gtaps_row_ = 0;
+            tap_map_.clear();
+            return true;
+        }
+        std::vector<int> slot((size_t)view_.n_layers, -1);
+        for (int i = 0; i < n; ++i) {
+            const int l = layers[i];
+            if (l < 0 || l >= view_.n_layers) {
+                if (err) *err = "muse-gpu: taps layer out of range";
+                return false;
+            }
+            if (slot[(size_t)l] >= 0) {
+                if (err) *err = "muse-gpu: duplicate taps layer";
+                return false;
+            }
+            slot[(size_t)l] = i;
+        }
+        for (auto& s : stages_)
+            if (!s->set_taps(layers, n, err)) return false;
+        const size_t row = (size_t)n * (size_t)view_.n_embd;
+        if (gtaps_ == nullptr || gtaps_row_ != row) {
+            free_gtaps();
+            cuda_check(cudaSetDevice(last_dev_), "cudaSetDevice");
+            gtaps_ = alloc_device_f32((size_t)32 * row);
+            gtaps_row_ = row;
+        }
+        gtaps_n_ = n;
+        tap_map_.assign(stages_.size(), {});
+        for (size_t si = 0; si < stages_.size(); ++si) {
+            const auto& gl = stages_[si]->local_tap_layers();
+            for (size_t li = 0; li < gl.size(); ++li)
+                tap_map_[si].push_back({slot[(size_t)gl[li]], (int)li});
+        }
+        return true;
+    }
+
+    const float* taps_device() const override { return gtaps_; }
+
+    void copy_taps_row(int dst_row, int src_row) override {
+        if (!gtaps_ || gtaps_row_ == 0) return;
+        cuda_check(cudaSetDevice(last_dev_), "cudaSetDevice");
+        cuda_check(cudaMemcpy(gtaps_ + (size_t)dst_row * gtaps_row_, gtaps_ + (size_t)src_row * gtaps_row_,
+                              gtaps_row_ * sizeof(float), cudaMemcpyDeviceToDevice),
+                   "copy taps row");
+    }
+
+    const void* output_weights_device() const override { return stages_.back()->output_weights_device(); }
+    int output_weight_type() const override { return stages_.back()->output_weight_type(); }
+    int draft_device() const override { return last_dev_; }
+    bool prepare_draft(std::string* err) override { return stages_.back()->prepare_draft(err); }
+    void embed_dev(const int32_t* tokens_dev, int n, float* out, void* stream) override {
+        stages_.back()->embed_dev(tokens_dev, n, out, stream);
+    }
+
+    void sync() override {
+        for (auto& s : stages_) s->sync();
+    }
+
+    void forward(const int32_t* tokens, int nt, int pos, bool want_logits) override {
+        run_stages(tokens, nt, pos, false, nullptr, want_logits);
+    }
+
+    void verify(const int32_t* tokens, int nt, int pos, int32_t* out_tokens, bool want_logits) override {
+        run_stages(tokens, nt, pos, true, out_tokens, want_logits);
+    }
+
+    const std::vector<float>& logits() const override { return stages_.back()->logits(); }
+    const std::string& device_name() const override { return dev_name_; }
+
+private:
+    void free_gtaps() {
+        if (gtaps_) {
+            (void)cudaSetDevice(last_dev_);
+            (void)cudaDeviceSynchronize();
+            (void)cudaFree(gtaps_);
+            gtaps_ = nullptr;
+        }
+    }
+    void handoff(Runner& from, Runner& to, int nt) {
+        const size_t bytes = (size_t)nt * (size_t)view_.n_embd * sizeof(float);
+        cuda_check(cudaSetDevice(from.device()), "cudaSetDevice");
+        cuda_check(cudaMemcpy(host_.data(), from.hidden_buffer(), bytes, cudaMemcpyDeviceToHost), "handoff to host");
+        cuda_check(cudaSetDevice(to.device()), "cudaSetDevice");
+        cuda_check(cudaMemcpy(to.hidden_buffer(), host_.data(), bytes, cudaMemcpyHostToDevice), "handoff from host");
+    }
+    void collect_taps(int si, int nt) {
+        if (!gtaps_ || gtaps_n_ <= 0 || tap_map_.empty()) return;
+        Runner& st = *stages_[(size_t)si];
+        const int lt = st.local_tap_count();
+        if (lt <= 0) return;
+        const int embd = view_.n_embd;
+        const size_t lrow = st.local_tap_row();
+        if (st.device() == last_dev_) {
+            cuda_check(cudaSetDevice(last_dev_), "cudaSetDevice");
+            for (const auto& pr : tap_map_[(size_t)si]) {
+                const float* src = st.local_taps_device() + (size_t)pr.second * (size_t)embd;
+                float* dst = gtaps_ + (size_t)pr.first * (size_t)embd;
+                cuda_check(cudaMemcpy2DAsync(dst, gtaps_row_ * sizeof(float), src, lrow * sizeof(float),
+                                             (size_t)embd * sizeof(float), (size_t)nt, cudaMemcpyDeviceToDevice, 0),
+                           "taps copy");
+            }
+            return;
+        }
+        std::vector<float> tmp((size_t)nt * (size_t)embd);
+        for (const auto& pr : tap_map_[(size_t)si]) {
+            const float* src = st.local_taps_device() + (size_t)pr.second * (size_t)embd;
+            cuda_check(cudaSetDevice(st.device()), "cudaSetDevice");
+            cuda_check(cudaMemcpy2D(tmp.data(), (size_t)embd * sizeof(float), src, lrow * sizeof(float),
+                                    (size_t)embd * sizeof(float), (size_t)nt, cudaMemcpyDeviceToHost),
+                       "taps to host");
+            cuda_check(cudaSetDevice(last_dev_), "cudaSetDevice");
+            float* dst = gtaps_ + (size_t)pr.first * (size_t)embd;
+            cuda_check(cudaMemcpy2D(dst, gtaps_row_ * sizeof(float), tmp.data(), (size_t)embd * sizeof(float),
+                                    (size_t)embd * sizeof(float), (size_t)nt, cudaMemcpyHostToDevice),
+                       "taps from host");
+        }
+    }
+    void run_stages(const int32_t* tokens, int nt, int pos, bool verify_mode, int32_t* out_tokens, bool want_logits) {
+        const int nst = (int)stages_.size();
+        stages_[0]->stage_embed(tokens, nt);
+        const bool sdot = verify_mode && nt >= 2 && nt <= 16 && (view_.n_embd % 256) == 0;
+        for (int i = 0; i < nst; ++i) {
+            stages_[(size_t)i]->stage_layers(nt, pos, sdot);
+            collect_taps(i, nt);
+            if (i + 1 < nst) handoff(*stages_[(size_t)i], *stages_[(size_t)(i + 1)], nt);
+        }
+        if (verify_mode)
+            stages_.back()->stage_verify_head(nt, out_tokens, want_logits);
+        else if (want_logits)
+            stages_.back()->stage_head_logits_last(nt);
+    }
+
+    ModelView view_;
+    std::vector<std::unique_ptr<Runner>> stages_;
+    int last_dev_ = 0;
+    float* gtaps_ = nullptr;
+    int gtaps_n_ = 0;
+    size_t gtaps_row_ = 0;
+    std::vector<std::vector<std::pair<int, int>>> tap_map_;
+    std::vector<float> host_;
+    std::string dev_name_;
+};
+
 }  // namespace
 
 bool GpuRunner::compiled() { return true; }
@@ -1700,9 +1975,18 @@ bool GpuRunner::available(std::string* why) {
     return true;
 }
 
-std::unique_ptr<GpuRunner> GpuRunner::create(const ModelView& view, std::string* err) {
+int GpuRunner::device_count() {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
+    return n;
+}
+
+std::unique_ptr<GpuRunner> GpuRunner::create(const ModelView& view, std::string* err,
+                                             const std::vector<int>& split_at,
+                                             const std::vector<int>& split_devs) {
     try {
-        return std::make_unique<Runner>(view);
+        if (split_at.empty()) return std::make_unique<Runner>(view);
+        return std::make_unique<SplitRunner>(view, split_at, split_devs);
     } catch (const std::exception& ex) {
         if (err) *err = ex.what();
         return nullptr;

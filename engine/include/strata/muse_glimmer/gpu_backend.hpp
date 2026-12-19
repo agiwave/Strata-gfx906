@@ -52,7 +52,14 @@ public:
     /// True when a GPU device is present and a trivial kernel runs on it.  `why` gets a reason on failure.
     static bool available(std::string* why);
     /// Creates the device runner and uploads the weights.  Returns null and sets `err` on any failure.
-    static std::unique_ptr<GpuRunner> create(const ModelView& view, std::string* err);
+    /// `split_at` holds the first layer of every stage after the first (strictly rising, in
+    /// (0, n_layers)); empty keeps one stage on device 0.  `split_devs` gives one device per stage
+    /// (stage 0 included); empty puts stage 0 on device 0 and each later stage on devices 1, 2, ...
+    static std::unique_ptr<GpuRunner> create(const ModelView& view, std::string* err,
+                                             const std::vector<int>& split_at = {},
+                                             const std::vector<int>& split_devs = {});
+    /// Number of visible GPU devices of this build's backend.
+    static int device_count();
 
     virtual ~GpuRunner() = default;
     virtual void reset() = 0;
@@ -77,6 +84,9 @@ public:
     virtual void embed_dev(const int32_t* tokens_dev, int n, float* out, void* stream) = 0;
     /// Waits for the runner's work stream to finish.
     virtual void sync() = 0;
+    /// Device the DFlash drafter runs on (last stage on a split) and the head/embedding it reads there.
+    virtual int draft_device() const { return 0; }
+    virtual bool prepare_draft(std::string* err) { (void)err; return true; }
     virtual const std::vector<float>& logits() const = 0;
     virtual const std::string& device_name() const = 0;
 };
