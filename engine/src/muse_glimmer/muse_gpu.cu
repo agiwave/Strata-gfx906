@@ -20,6 +20,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::muse_glimmer {
@@ -747,6 +748,153 @@ __global__ void __launch_bounds__(WAVES * 64) q4k_gemv16_sdot_sh(const uint8_t* 
     if (t == 0 && r < N) Y[r] = total;
 }
 
+// Quantize nt token activation rows into the blocked layout the multi-token GEMV reads:
+// XQ [nblk][nt][256] int8 and XI [nblk][nt][16] float2 (per 16-element chunk scale and fp32 sum).
+// The arithmetic per chunk is the same as quantize_x_kernel, so each row is bitwise the one-token path.
+__global__ void quantize_x_multi_kernel(const float* __restrict__ X, int8_t* __restrict__ XQ,
+                                        float2* __restrict__ XI, int64_t K, int ldx, int nt) {
+    const int64_t gid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane16 = (int)threadIdx.x & 15;
+    const int64_t group = gid >> 4;
+    const int64_t nchunk = K >> 4;
+    const int64_t tok_g = group / nchunk;
+    const int64_t tok = tok_g < nt ? tok_g : 0;
+    const int64_t chunk = group - tok_g * nchunk;
+    const float v = X[tok * ldx + (chunk << 4) + lane16];
+    float mx = fabsf(v), sum = v;
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        mx = fmaxf(mx, shfl_xor_f(mx, off, 16));
+        sum += shfl_xor_f(sum, off, 16);
+    }
+    const float xs = mx > 0.0f ? mx / 127.0f : 1.0f;
+    int q = __float2int_rn(v / xs);
+    q = q > 127 ? 127 : (q < -127 ? -127 : q);
+    const int64_t c = chunk >> 4;
+    const int within = (int)(chunk & 15);
+    if (tok_g < nt) {
+        XQ[(c * nt + tok) * 256 + within * 16 + lane16] = (int8_t)q;
+        if (lane16 == 0) XI[(c * nt + tok) * 16 + within] = make_float2(xs, sum);
+    }
+}
+
+// Multi-token Q4_K matmul on the same lane layout and dp4a math as q4k_gemv16_sdot_sh: 16 lanes per
+// output row, one 256-weight block decoded per iteration and reused for every token row.  The weight
+// block order, per-lane fmaf order and 16-lane reduction are the one-token GEMV's, so every (row,
+// token) output is bitwise identical to running the one-token kernel for each token separately.
+template <int NT, int WAVES>
+__global__ void __launch_bounds__(WAVES * 64) q4k_gemm16_sdot_multi(const uint8_t* __restrict__ W, int64_t K,
+                                                                    int64_t N, size_t row_bytes,
+                                                                    const int8_t* __restrict__ XQ,
+                                                                    const float2* __restrict__ XI,
+                                                                    float* __restrict__ Y, int ldy) {
+    __shared__ __align__(16) uint8_t sxq[NT * 256];
+    __shared__ __align__(16) float2 sxi[NT * 16];
+    const int tid = threadIdx.x;
+    const int t = tid & 15;
+    const int row_in_block = tid >> 4;
+    const int64_t r = (int64_t)blockIdx.x * (WAVES * 4) + row_in_block;
+    const int nblk = (int)(K >> 8);
+    const int sb = t >> 1;
+    const int halfsb = t & 1;
+    const bool big = (sb & 4) != 0;
+    const int hshift = (sb & 1) ? 4 : 0;
+    const int bshift = (sb & 3) * 8;
+    float acc[NT];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) acc[i] = 0.0f;
+    const uint8_t* row = (r < N) ? W + (size_t)r * row_bytes : nullptr;
+    uint4* sxq4 = reinterpret_cast<uint4*>(sxq);
+    uint4* sxi4 = reinterpret_cast<uint4*>(sxi);
+    constexpr int kThreads = WAVES * 64;
+    for (int c = 0; c < nblk; ++c) {
+        const uint4* gxq = reinterpret_cast<const uint4*>(XQ + (size_t)c * NT * 256);
+#pragma unroll
+        for (int i = tid; i < NT * 16; i += kThreads) sxq4[i] = gxq[i];
+        const uint4* gxi = reinterpret_cast<const uint4*>(XI + (size_t)c * NT * 16);
+#pragma unroll
+        for (int i = tid; i < NT * 8; i += kThreads) sxi4[i] = gxi[i];
+        __syncthreads();
+        if (r < N) {
+            const uint8_t* blk = row + (size_t)c * 144;
+            const uint4 h = *reinterpret_cast<const uint4*>(blk);
+            const uint4 q = *reinterpret_cast<const uint4*>(blk + 16 + 32 * (sb >> 1) + halfsb * 16);
+            const __half2 hd = *reinterpret_cast<const __half2*>(&h.x);
+            const float2 dd = __half22float2(hd);
+            const uint32_t y = (h.y >> bshift) & 255u;
+            const uint32_t z = (h.z >> bshift) & 255u;
+            const uint32_t w = (h.w >> bshift) & 255u;
+            const int sc = big ? (int)((w & 15u) | ((y >> 6) << 4)) : (int)(y & 63u);
+            const int m = big ? (int)((w >> 4) | ((z >> 6) << 4)) : (int)(z & 63u);
+            const float a = dd.x * (float)sc;
+            const float b = dd.y * (float)m;
+            const int qx = (int)((q.x >> hshift) & 0x0f0f0f0fu);
+            const int qy = (int)((q.y >> hshift) & 0x0f0f0f0fu);
+            const int qz = (int)((q.z >> hshift) & 0x0f0f0f0fu);
+            const int qw = (int)((q.w >> hshift) & 0x0f0f0f0fu);
+#pragma unroll
+            for (int tok = 0; tok < NT; ++tok) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(sxq + tok * 256 + t * 16);
+                const float2 xi = sxi[tok * 16 + t];
+                int idot = 0;
+                idot = sdot4_i32(qx, (int)xv.x, idot);
+                idot = sdot4_i32(qy, (int)xv.y, idot);
+                idot = sdot4_i32(qz, (int)xv.z, idot);
+                idot = sdot4_i32(qw, (int)xv.w, idot);
+                acc[tok] = fmaf(a * xi.x, (float)idot, acc[tok]);
+                acc[tok] = fmaf(-b, xi.y, acc[tok]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int tok = 0; tok < NT; ++tok) {
+        const float total = subwarp_sum16(acc[tok]);
+        if (t == 0 && r < N) Y[(size_t)tok * ldy + r] = total;
+    }
+}
+
+void launch_quantize_multi(const float* X, int8_t* XQ, float2* XI, int64_t K, int ldx, int nt) {
+    const int64_t groups = (int64_t)nt * (K >> 4);
+    const int64_t threads = groups * 16;
+    const unsigned blocks = (unsigned)((threads + 255) / 256);
+    quantize_x_multi_kernel<<<blocks, 256>>>(X, XQ, XI, K, ldx, nt);
+}
+
+template <int NT>
+void launch_sdot_multi_t(const uint8_t* W, int64_t K, int64_t N, size_t row_bytes, const int8_t* XQ,
+                         const float2* XI, float* Y, int ldy) {
+    constexpr int WAVES = 4;
+    constexpr int kRowsPerBlock = WAVES * 4;
+    const dim3 grid((unsigned)((N + kRowsPerBlock - 1) / kRowsPerBlock));
+    q4k_gemm16_sdot_multi<NT, WAVES><<<grid, WAVES * 64>>>(W, K, N, row_bytes, XQ, XI, Y, ldy);
+}
+
+bool launch_sdot_multi(const uint8_t* W, int64_t K, int64_t N, size_t row_bytes, const int8_t* XQ,
+                       const float2* XI, float* Y, int ldy, int nt) {
+#define STRATA_MUSE_SDOT_CASE(n_) \
+    case n_: launch_sdot_multi_t<n_>(W, K, N, row_bytes, XQ, XI, Y, ldy); return true;
+    switch (nt) {
+        STRATA_MUSE_SDOT_CASE(2)
+        STRATA_MUSE_SDOT_CASE(3)
+        STRATA_MUSE_SDOT_CASE(4)
+        STRATA_MUSE_SDOT_CASE(5)
+        STRATA_MUSE_SDOT_CASE(6)
+        STRATA_MUSE_SDOT_CASE(7)
+        STRATA_MUSE_SDOT_CASE(8)
+        STRATA_MUSE_SDOT_CASE(9)
+        STRATA_MUSE_SDOT_CASE(10)
+        STRATA_MUSE_SDOT_CASE(11)
+        STRATA_MUSE_SDOT_CASE(12)
+        STRATA_MUSE_SDOT_CASE(13)
+        STRATA_MUSE_SDOT_CASE(14)
+        STRATA_MUSE_SDOT_CASE(15)
+        STRATA_MUSE_SDOT_CASE(16)
+    default: return false;
+    }
+#undef STRATA_MUSE_SDOT_CASE
+}
+
 int device_warp_size() {
     static int ws = 0;
     if (ws == 0) {
@@ -764,8 +912,12 @@ int device_warp_size() {
 // repeat the activation pass for every matrix.
 void launch_matmul(const uint8_t* W, uint32_t type, int64_t K, int64_t N, size_t row_bytes, const float* X,
                    int nt, int ldx, float* Y, int ldy, __half* scratch_h, int8_t* xq, float2* xi,
-                   bool x_prepared = false) {
+                   bool x_prepared = false, bool sdot_multi = false) {
     if (type == 12) {
+        if (sdot_multi && nt >= 2 && nt <= 16 && xq && xi && (K % 256) == 0) {
+            if (!x_prepared) launch_quantize_multi(X, xq, xi, K, ldx, nt);
+            if (launch_sdot_multi(W, K, N, row_bytes, xq, xi, Y, ldy, nt)) return;
+        }
         if (nt == 1 && xq && xi && (K % 256) == 0) {
             if (!x_prepared) {
                 const unsigned qgrid = (unsigned)((K + 255) / 256);
@@ -1055,6 +1207,50 @@ __global__ void logits_finalize_kernel(float* __restrict__ y, int64_t n, float s
     }
 }
 
+// Argmax of each logits row (one block per row, 256 threads).  Ties keep the lower index, matching the
+// host greedy sampler's ascending `>` scan.
+__global__ void argmax_rows_kernel(const float* __restrict__ y, int64_t n, int32_t* __restrict__ out) {
+    __shared__ float sv[256];
+    __shared__ int si[256];
+    const int row = blockIdx.x;
+    const float* r = y + (size_t)row * (size_t)n;
+    float best = -3.402823466e+38f;
+    int bi = 0;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const float v = r[i];
+        if (v > best || (v == best && (int)i < bi)) {
+            best = v;
+            bi = (int)i;
+        }
+    }
+    const int tid = (int)threadIdx.x;
+    sv[tid] = best;
+    si[tid] = bi;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float v2 = sv[tid + s];
+            const int i2 = si[tid + s];
+            if (v2 > sv[tid] || (v2 == sv[tid] && i2 < si[tid])) {
+                sv[tid] = v2;
+                si[tid] = i2;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) out[row] = si[0];
+}
+
+// Copies one layer's hidden rows x[nt][embd] into the fixed taps buffer [row][n_taps * embd] at `slot`.
+__global__ void write_taps_kernel(const float* __restrict__ x, float* __restrict__ taps, int nt, int embd, int tap_row,
+                                  int slot) {
+    const int t = (int)blockIdx.x;
+    if (t >= nt) return;
+    const float* src = x + (size_t)t * (size_t)embd;
+    float* dst = taps + (size_t)t * (size_t)tap_row + (size_t)slot * (size_t)embd;
+    for (int i = (int)threadIdx.x; i < embd; i += (int)blockDim.x) dst[i] = src[i];
+}
+
 __global__ void probe_kernel(float* out) { *out = 1.0f; }
 
 int ilaunch_dim(int64_t n) { return (int)std::min<int64_t>((n + 255) / 256, 65535); }
@@ -1144,12 +1340,15 @@ public:
         fg_ = alloc_f32(ffd);
         fu_ = alloc_f32(ffd);
         ffn_ = alloc_f32(ffd);
-        final_h_ = alloc_f32((size_t)view_.n_embd);
+        final_h_ = alloc_f32((size_t)max_batch * view_.n_embd);
         cuda_check(cudaMalloc(&scratch_h_, (size_t)max_batch * 19968 * sizeof(__half)), "cudaMalloc f16 scratch");
         const int64_t max_k = std::max<int64_t>(view_.n_embd, std::max<int64_t>(view_.n_ff, (int64_t)view_.n_head * view_.head_dim));
-        cuda_check(cudaMalloc(&xq_, (size_t)max_k), "cudaMalloc int8 x scratch");
-        cuda_check(cudaMalloc(&xi_, (size_t)(max_k / 16) * sizeof(float2)), "cudaMalloc x summary");
+        cuda_check(cudaMalloc(&xq_, (size_t)max_batch * (size_t)max_k), "cudaMalloc int8 x scratch");
+        cuda_check(cudaMalloc(&xi_, (size_t)max_batch * (size_t)(max_k / 16) * sizeof(float2)),
+                   "cudaMalloc x summary");
         logits_d_ = alloc_f32((size_t)view_.n_vocab);
+        logits_multi_d_ = alloc_f32((size_t)max_batch * (size_t)view_.n_vocab);
+        argmax_d_ = alloc_i32((size_t)max_batch);
         logits_.assign((size_t)view_.n_vocab, 0.0f);
 
         // Probe: run one kernel and sync.  Catches a missing gfx code object before the first token.
@@ -1217,11 +1416,120 @@ public:
             xi_ = nullptr;
         }
         fr(logits_d_);
+        fr(logits_multi_d_);
+        fr(argmax_d_);
+        fr(taps_);
     }
 
     void reset() override {}
 
+    bool set_taps(const int* layers, int n, std::string* err) override {
+        if (n <= 0 || layers == nullptr) {
+            tap_slot_.clear();
+            tap_layers_.clear();
+            n_taps_ = 0;
+            return true;
+        }
+        std::vector<int> slot((size_t)view_.n_layers, -1);
+        for (int i = 0; i < n; ++i) {
+            const int l = layers[i];
+            if (l < 0 || l >= view_.n_layers) {
+                if (err) *err = "muse-gpu: taps layer out of range";
+                return false;
+            }
+            if (slot[(size_t)l] >= 0) {
+                if (err) *err = "muse-gpu: duplicate taps layer";
+                return false;
+            }
+            slot[(size_t)l] = i;
+        }
+        const int max_batch = 32;
+        const size_t row = (size_t)n * (size_t)view_.n_embd;
+        if (taps_ == nullptr || tap_row_ != row) {
+            if (taps_) {
+                (void)cudaDeviceSynchronize();
+                (void)cudaFree(taps_);
+                taps_ = nullptr;
+            }
+            taps_ = alloc_f32((size_t)max_batch * row);
+        }
+        tap_slot_ = std::move(slot);
+        tap_row_ = row;
+        n_taps_ = n;
+        return true;
+    }
+
+    const float* taps_device() const override { return taps_; }
+
+    void copy_taps_row(int dst_row, int src_row) override {
+        if (!taps_ || tap_row_ == 0) return;
+        cuda_check(cudaMemcpy(taps_ + (size_t)dst_row * tap_row_, taps_ + (size_t)src_row * tap_row_,
+                              tap_row_ * sizeof(float), cudaMemcpyDeviceToDevice),
+                   "copy taps row");
+    }
+
+    const void* output_weights_device() const override { return output_.d; }
+    int output_weight_type() const override { return (int)output_.type; }
+
+    void embed_dev(const int32_t* tokens_dev, int n, float* out, void* stream) override {
+        const cudaStream_t cs = (cudaStream_t)stream;
+        embed_kernel<<<n, 256, 0, cs>>>(embd_.d, embd_.type, embd_.row_bytes, view_.n_embd, tokens_dev, out);
+        // Muse applies a weightless RMSNorm to the token embeddings before layer 0 (as its forward does).
+        rmsnorm_kernel<<<n, 256, 0, cs>>>(out, nullptr, view_.n_embd, view_.rms_eps, out);
+    }
+
+    void sync() override { cuda_check(cudaStreamSynchronize(0), "stream sync"); }
+
     void forward(const int32_t* tokens, int nt, int pos, bool want_logits) override {
+        run_layers(tokens, nt, pos);
+        if (want_logits) {
+            const int embd = view_.n_embd;
+            const float eps = view_.rms_eps;
+            const int64_t nv = view_.n_vocab;
+            const float* last = x_ + (size_t)(nt - 1) * (size_t)embd;
+            rmsnorm_kernel<<<1, 256>>>(last, output_norm_, embd, eps, final_h_);
+            launch_matmul(output_.d, output_.type, output_.k, output_.n, output_.row_bytes, final_h_, 1, embd,
+                          logits_d_, (int)nv, scratch_h_, xq_, xi_);
+            logits_finalize_kernel<<<ilaunch_dim(nv), 256>>>(logits_d_, nv, view_.logit_scale, view_.softcap);
+            cuda_check(cudaMemcpy(logits_.data(), logits_d_, (size_t)nv * 4, cudaMemcpyDeviceToHost), "copy logits");
+        }
+    }
+
+    void verify(const int32_t* tokens, int nt, int pos, int32_t* out_tokens, bool want_logits) override {
+        const bool sdot = nt >= 2 && nt <= 16 && (view_.n_embd % 256) == 0;
+        run_layers(tokens, nt, pos, sdot);
+        const int embd = view_.n_embd;
+        const float eps = view_.rms_eps;
+        const int64_t nv = view_.n_vocab;
+        rmsnorm_kernel<<<nt, 256>>>(x_, output_norm_, embd, eps, final_h_);
+        if (nt == 1) {
+            launch_matmul(output_.d, output_.type, output_.k, output_.n, output_.row_bytes, final_h_, 1, embd,
+                          logits_d_, (int)nv, scratch_h_, xq_, xi_);
+            logits_finalize_kernel<<<ilaunch_dim(nv), 256>>>(logits_d_, nv, view_.logit_scale, view_.softcap);
+            argmax_rows_kernel<<<1, 256>>>(logits_d_, nv, argmax_d_);
+            if (want_logits)
+                cuda_check(cudaMemcpy(logits_.data(), logits_d_, (size_t)nv * 4, cudaMemcpyDeviceToHost),
+                           "copy logits");
+            cuda_check(cudaMemcpy(out_tokens, argmax_d_, 4, cudaMemcpyDeviceToHost), "copy argmax");
+            return;
+        }
+        launch_matmul(output_.d, output_.type, output_.k, output_.n, output_.row_bytes, final_h_, nt, embd,
+                      logits_multi_d_, (int)nv, scratch_h_, xq_, xi_, false, sdot);
+        logits_finalize_kernel<<<ilaunch_dim((int64_t)nt * nv), 256>>>(logits_multi_d_, (int64_t)nt * nv,
+                                                                       view_.logit_scale, view_.softcap);
+        argmax_rows_kernel<<<nt, 256>>>(logits_multi_d_, nv, argmax_d_);
+        if (want_logits)
+            cuda_check(cudaMemcpy(logits_.data(), logits_multi_d_ + (size_t)(nt - 1) * (size_t)nv,
+                                  (size_t)nv * 4, cudaMemcpyDeviceToHost),
+                       "copy logits");
+        cuda_check(cudaMemcpy(out_tokens, argmax_d_, (size_t)nt * 4, cudaMemcpyDeviceToHost), "copy argmax");
+    }
+
+    const std::vector<float>& logits() const override { return logits_; }
+    const std::string& device_name() const override { return dev_name_; }
+
+private:
+    void run_layers(const int32_t* tokens, int nt, int pos, bool sdot_multi = false) {
         const int embd = view_.n_embd, ff = view_.n_ff, nh = view_.n_head, nkv = view_.n_head_kv, hd = view_.head_dim;
         const int q_dim = nh * hd, kv_dim = nkv * hd;
         const float eps = view_.rms_eps;
@@ -1239,7 +1547,9 @@ public:
             // wq/wk/wv/wgate share h_: quantize/cvt the activation once for the group.
             const bool h_prep = (embd % 256) == 0;
             if (h_prep) {
-                if (nt == 1) {
+                if (sdot_multi) {
+                    launch_quantize_multi(h_, xq_, xi_, embd, embd, nt);
+                } else if (nt == 1) {
                     const unsigned qgrid = (unsigned)((embd + 255) / 256);
                     quantize_x_kernel<<<qgrid, 256>>>(h_, xq_, xi_, embd);
                 } else {
@@ -1248,11 +1558,11 @@ public:
                     convert_f16_kernel<<<cgrid, 256>>>(h_, scratch_h_, embd, embd, embd, nt, pad);
                 }
             }
-            launch_matmul(L.wq.d, L.wq.type, L.wq.k, L.wq.n, L.wq.row_bytes, h_, nt, embd, q_, q_dim, scratch_h_, xq_, xi_, h_prep);
-            launch_matmul(L.wk.d, L.wk.type, L.wk.k, L.wk.n, L.wk.row_bytes, h_, nt, embd, k_, kv_dim, scratch_h_, xq_, xi_, h_prep);
-            launch_matmul(L.wv.d, L.wv.type, L.wv.k, L.wv.n, L.wv.row_bytes, h_, nt, embd, v_, kv_dim, scratch_h_, xq_, xi_, h_prep);
+            launch_matmul(L.wq.d, L.wq.type, L.wq.k, L.wq.n, L.wq.row_bytes, h_, nt, embd, q_, q_dim, scratch_h_, xq_, xi_, h_prep, sdot_multi);
+            launch_matmul(L.wk.d, L.wk.type, L.wk.k, L.wk.n, L.wk.row_bytes, h_, nt, embd, k_, kv_dim, scratch_h_, xq_, xi_, h_prep, sdot_multi);
+            launch_matmul(L.wv.d, L.wv.type, L.wv.k, L.wv.n, L.wv.row_bytes, h_, nt, embd, v_, kv_dim, scratch_h_, xq_, xi_, h_prep, sdot_multi);
             launch_matmul(L.wgate.d, L.wgate.type, L.wgate.k, L.wgate.n, L.wgate.row_bytes, h_, nt, embd, gate_,
-                          q_dim, scratch_h_, xq_, xi_, h_prep);
+                          q_dim, scratch_h_, xq_, xi_, h_prep, sdot_multi);
 
             const int slide = L.sliding ? 1 : 0;
             q_prep_kernel<<<nt * nh, hd, (size_t)2 * hd * sizeof(float)>>>(
@@ -1266,13 +1576,15 @@ public:
                 attention_kernel<<<nt * nh, hd, (size_t)(hd + ATTN_CHUNK) * sizeof(float)>>>(
                     q_, L.k_cache, L.v_cache, gate_, attn_, pos, nh, nkv, hd, kv_dim, view_.swa, slide);
 
-            launch_matmul(L.wo.d, L.wo.type, L.wo.k, L.wo.n, L.wo.row_bytes, attn_, nt, q_dim, o_, embd, scratch_h_, xq_, xi_);
+            launch_matmul(L.wo.d, L.wo.type, L.wo.k, L.wo.n, L.wo.row_bytes, attn_, nt, q_dim, o_, embd, scratch_h_, xq_, xi_, false, sdot_multi);
             rmsnorm_add_kernel<<<nt, 256>>>(o_, L.post_attention_norm, embd, 1e-8f, x_);
 
             rmsnorm_kernel<<<nt, 256>>>(x_, L.ffn_norm, embd, eps, h2_);
             // ffn_gate/ffn_up share h2_: quantize/cvt the activation once for both.
             if (h_prep) {
-                if (nt == 1) {
+                if (sdot_multi) {
+                    launch_quantize_multi(h2_, xq_, xi_, embd, embd, nt);
+                } else if (nt == 1) {
                     const unsigned qgrid = (unsigned)((embd + 255) / 256);
                     quantize_x_kernel<<<qgrid, 256>>>(h2_, xq_, xi_, embd);
                 } else {
@@ -1282,31 +1594,21 @@ public:
                 }
             }
             launch_matmul(L.ffn_gate.d, L.ffn_gate.type, L.ffn_gate.k, L.ffn_gate.n, L.ffn_gate.row_bytes, h2_, nt,
-                          embd, fg_, ff, scratch_h_, xq_, xi_, h_prep);
+                          embd, fg_, ff, scratch_h_, xq_, xi_, h_prep, sdot_multi);
             launch_matmul(L.ffn_up.d, L.ffn_up.type, L.ffn_up.k, L.ffn_up.n, L.ffn_up.row_bytes, h2_, nt, embd, fu_,
-                          ff, scratch_h_, xq_, xi_, h_prep);
+                          ff, scratch_h_, xq_, xi_, h_prep, sdot_multi);
             silu_mul_kernel<<<ilaunch_dim((int64_t)nt * ff), 256>>>(fg_, fu_, ffn_, (int64_t)nt * ff);
             launch_matmul(L.ffn_down.d, L.ffn_down.type, L.ffn_down.k, L.ffn_down.n, L.ffn_down.row_bytes, ffn_, nt,
-                          ff, fd_, embd, scratch_h_, xq_, xi_);
+                          ff, fd_, embd, scratch_h_, xq_, xi_, false, sdot_multi);
             rmsnorm_add_kernel<<<nt, 256>>>(fd_, L.post_ffw_norm, embd, 1e-8f, x_);
-        }
-
-        if (want_logits) {
-            const float* last = x_ + (size_t)(nt - 1) * embd;
-            rmsnorm_kernel<<<1, 256>>>(last, output_norm_, embd, eps, final_h_);
-            launch_matmul(output_.d, output_.type, output_.k, output_.n, output_.row_bytes, final_h_, 1, embd,
-                          logits_d_, (int)view_.n_vocab, scratch_h_, xq_, xi_);
-            logits_finalize_kernel<<<ilaunch_dim(view_.n_vocab), 256>>>(logits_d_, view_.n_vocab, view_.logit_scale,
-                                                                     view_.softcap);
-            cuda_check(cudaMemcpy(logits_.data(), logits_d_, (size_t)view_.n_vocab * 4, cudaMemcpyDeviceToHost),
-                      "copy logits");
+            if (taps_ != nullptr && !tap_slot_.empty()) {
+                const int slot = tap_slot_[(size_t)l];
+                if (slot >= 0)
+                    write_taps_kernel<<<nt, 256>>>(x_, taps_, nt, embd, (int)tap_row_, slot);
+            }
         }
     }
 
-    const std::vector<float>& logits() const override { return logits_; }
-    const std::string& device_name() const override { return dev_name_; }
-
-private:
     float* alloc_f32(size_t n) {
         float* p = nullptr;
         cuda_check(cudaMalloc(&p, n * sizeof(float)), "cudaMalloc activation");
@@ -1374,6 +1676,13 @@ private:
     float2* xi_ = nullptr;
     int32_t* tok_d_ = nullptr;
     float* probe_d_ = nullptr;
+    float* logits_multi_d_ = nullptr;
+    int32_t* argmax_d_ = nullptr;
+    float* taps_ = nullptr;
+    std::vector<int> tap_layers_;
+    std::vector<int> tap_slot_;
+    int n_taps_ = 0;
+    size_t tap_row_ = 0;
     std::vector<float> logits_;
 };
 

@@ -57,6 +57,26 @@ public:
     virtual ~GpuRunner() = default;
     virtual void reset() = 0;
     virtual void forward(const int32_t* tokens, int nt, int pos, bool want_logits) = 0;
+    /// Runs the forward pass like forward(), then the output head for every row and writes each row's
+    /// argmax token id to `out_tokens[0..nt)`.  When `want_logits` is true, logits() gets the last row.
+    virtual void verify(const int32_t* tokens, int nt, int pos, int32_t* out_tokens, bool want_logits) = 0;
+    /// Fixed device buffer [max_rows][n_taps * n_embd] filled at the layer outputs named by `layers`
+    /// (the order of `layers` is the tap order).  Call once before any forward; null/0 disables taps.
+    virtual bool set_taps(const int* layers, int n, std::string* err) {
+        (void)layers; (void)n;
+        if (err) *err = "muse-gpu: taps unsupported";
+        return false;
+    }
+    virtual const float* taps_device() const { return nullptr; }
+    /// Copies one row of the fixed taps buffer to another row (device to device).
+    virtual void copy_taps_row(int dst_row, int src_row) { (void)dst_row; (void)src_row; }
+    /// Device copy of the output-head weights and their GGUF type (for the DFlash drafter).
+    virtual const void* output_weights_device() const = 0;
+    virtual int output_weight_type() const = 0;
+    /// Embedding lookup from a device token-id array on `stream` (a cudaStream_t / hipStream_t).
+    virtual void embed_dev(const int32_t* tokens_dev, int n, float* out, void* stream) = 0;
+    /// Waits for the runner's work stream to finish.
+    virtual void sync() = 0;
     virtual const std::vector<float>& logits() const = 0;
     virtual const std::string& device_name() const = 0;
 };

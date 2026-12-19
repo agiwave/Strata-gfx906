@@ -22,6 +22,9 @@
 #include "own/act_format.hpp"
 #ifdef STRATA_MUSE_GPU
 #include "strata/muse_glimmer/gpu_backend.hpp"
+#if defined(STRATA_HAVE_DFLASH2)
+#include "strata/core/dflash2.hpp"
+#endif
 #endif
 
 #include <algorithm>
@@ -48,6 +51,12 @@
 
 #ifdef _OPENMP
 #include <omp.h>
+#endif
+
+#if defined(STRATA_MUSE_GPU) && defined(STRATA_HAVE_DFLASH2)
+#define STRATA_MUSE_HAS_DF2 1
+#else
+#define STRATA_MUSE_HAS_DF2 0
 #endif
 
 namespace strata::muse_glimmer {
@@ -316,12 +325,41 @@ public:
     void reset() {
 #ifdef STRATA_MUSE_GPU
         if (gpu_) gpu_->reset();
+#if defined(STRATA_HAVE_DFLASH2)
+        if (df2_) df2_->reset();
+        spec_rounds_ = spec_drafted_ = spec_accepted_ = 0;
+        spec_draft_ms_ = spec_verify_ms_ = 0;
+#endif
 #endif
         for (auto& L : layers_) {
             L.k_cache.clear();
             L.v_cache.clear();
         }
     }
+
+#if defined(STRATA_MUSE_GPU) && defined(STRATA_HAVE_DFLASH2)
+    bool draft_active() const { return draft_on_; }
+    int draft_max() const { return draft_max_; }
+    void set_draft_conf(float p) { draft_conf_ = p; }
+    double draft_conf() const { return draft_conf_; }
+    bool enable_draft(const std::string& pack, int max_drafts, std::string& err);
+    bool prompt_context(const int32_t* ids, int n, int pos, bool last, std::string& err);
+    int draft_round(int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    bool verify_window(const int32_t* window, int nt, int pos, int32_t* out, std::string& err);
+    void note_window(const int32_t* toks, int n, int pos);
+    void spec_record(int drafted, int accepted, double draft_ms, double verify_ms) {
+        ++spec_rounds_;
+        spec_drafted_ += drafted;
+        spec_accepted_ += accepted;
+        spec_draft_ms_ += draft_ms;
+        spec_verify_ms_ += verify_ms;
+    }
+    long long spec_rounds() const { return spec_rounds_; }
+    long long spec_drafted() const { return spec_drafted_; }
+    long long spec_accepted() const { return spec_accepted_; }
+    double spec_draft_ms() const { return spec_draft_ms_; }
+    double spec_verify_ms() const { return spec_verify_ms_; }
+#endif
 
     /// Process `nt` tokens at positions [pos, pos+nt).  Leaves logits for the last token in `logits_`
     /// when `want_logits` is true.
@@ -577,6 +615,14 @@ private:
     std::unique_ptr<GgufFile> g_;
 #ifdef STRATA_MUSE_GPU
     std::unique_ptr<GpuRunner> gpu_;
+#if defined(STRATA_HAVE_DFLASH2)
+    std::unique_ptr<strata::core::Dflash2Drafter> df2_;
+    bool draft_on_ = false;
+    int draft_max_ = 0;
+    double draft_conf_ = 0.5;
+    long long spec_rounds_ = 0, spec_drafted_ = 0, spec_accepted_ = 0;
+    double spec_draft_ms_ = 0, spec_verify_ms_ = 0;
+#endif
 #endif
     std::string device_desc_ = "cpu";
     int ctx_ = 4096;
@@ -589,6 +635,78 @@ private:
     std::vector<float> x_, h_, h2_, o_, fd_, q_, k_, v_, attn_, gate_, fg_, fu_, ffn_, final_h_, logits_, scores_;
     std::vector<uint8_t> act_;
 };
+
+#if defined(STRATA_MUSE_GPU) && defined(STRATA_HAVE_DFLASH2)
+bool Engine::enable_draft(const std::string& pack, int max_drafts, std::string& err) {
+    if (!gpu_) { err = "GPU backend unavailable"; return false; }
+    const char* mode = std::getenv("STRATA_DF2_ATTN_MODE");
+    if (mode == nullptr || mode[0] == '\0') {
+#ifdef _WIN32
+        _putenv_s("STRATA_DF2_ATTN_MODE", "noncausal");
+#else
+        setenv("STRATA_DF2_ATTN_MODE", "noncausal", 1);
+#endif
+    }
+    auto d = std::make_unique<strata::core::Dflash2Drafter>();
+    if (!d->load(pack, 0, err)) return false;
+    int md = d->max_drafts();
+    if (max_drafts > 0 && max_drafts < md) md = max_drafts;
+    else if (max_drafts <= 0) md = std::min(md, 8);
+    d->set_max_drafts(md);
+    const std::vector<int> tl = d->tap_layers();
+    if (!gpu_->set_taps(tl.data(), (int)tl.size(), &err)) return false;
+    strata::core::Dflash2Drafter::EmbedFn embed = [this](const int32_t* toks, int n, float* out, cudaStream_t cs) {
+        gpu_->embed_dev(toks, n, out, (void*)cs);
+    };
+    if (!d->bind_raw(embed, gpu_->output_weights_device(), gpu_->output_weight_type(), n_vocab_, {}, err))
+        return false;
+    if (!d->prepare(gpu_->taps_device(), err)) return false;
+    df2_ = std::move(d);
+    draft_max_ = md;
+    draft_on_ = true;
+    return true;
+}
+
+bool Engine::prompt_context(const int32_t* ids, int n, int pos, bool last, std::string& err) {
+    if (!draft_on_) return true;
+    const float* taps = gpu_->taps_device();
+    const int nctx = last ? n - 1 : n;
+    if (nctx > 0) {
+        gpu_->sync();
+        if (!df2_->context(taps, nctx, pos, err)) return false;
+    }
+    if (last && n > 0) gpu_->copy_taps_row(0, n - 1);
+    if (n > 0) df2_->note_rows(ids, n, pos);
+    return true;
+}
+
+int Engine::draft_round(int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+    int32_t d[16] = {};
+    float pr[16] = {};
+    const int rows = std::min(draft_max_, 15);
+    gpu_->sync();
+    if (!df2_->draft(gpu_->taps_device(), n_new, pos0, anchor, d, pr, err)) return -1;
+    for (int i = 0; i < rows; ++i) {
+        drafts[i] = d[i];
+        if (probs) probs[i] = pr[i];
+    }
+    return rows;
+}
+
+bool Engine::verify_window(const int32_t* window, int nt, int pos, int32_t* out, std::string& err) {
+    try {
+        gpu_->verify(window, nt, pos, out, false);
+    } catch (const std::exception& ex) {
+        err = ex.what();
+        return false;
+    }
+    return true;
+}
+
+void Engine::note_window(const int32_t* toks, int n, int pos) {
+    if (draft_on_ && n > 0) df2_->note_rows(toks, n, pos);
+}
+#endif
 
 // ---------------------------------------------------------------------------------------------------------
 // Sampling
@@ -713,6 +831,138 @@ std::vector<std::string> split_fields(const std::string& line) {
     return f;
 }
 
+#if STRATA_MUSE_HAS_DF2
+// Greedy decode with DFlash2 block drafts.  `first` was sampled from the logits of the last prompt row and
+// is emitted first; `pos` is the position where `first` is fed (prompt length).  `emit` returns true to keep
+// generating and handles EOS / length / cancel.  The drafter's context rows for the prompt were committed by
+// prompt_context(), with the last prompt row left in the taps base for the first draft round.
+//
+// Each round drafts up to draft_max() tokens from the anchor; the confidence product of the selector's
+// pick truncates the verify window where it falls below draft_conf().  A round whose drafts keep failing
+// (a prompt where the drafter has no signal, e.g. arbitrary token ids) falls back to plain one-token
+// decode after a few rounds instead of paying the draft cost for every token.
+inline int32_t greedy_argmax(const std::vector<float>& lg) {
+    int32_t best = 0;
+    float bv = lg.empty() ? 0.0f : lg[0];
+    for (size_t i = 1; i < lg.size(); ++i) {
+        if (lg[(size_t)i] > bv) { bv = lg[(size_t)i]; best = (int32_t)i; }
+    }
+    return best;
+}
+
+template <class Emit>
+bool spec_decode(Engine& e, int32_t first, int pos, int max_out, Emit&& emit, std::string& err) {
+    int produced = 0;
+    if (!emit(first)) return true;
+    ++produced;
+    int32_t anchor = first;
+    int p = pos;
+    int pend_n = 1;
+    int64_t pend_pos0 = (int64_t)pos - 1;
+    const int maxd = e.draft_max();
+    const double conf = e.draft_conf();
+    int32_t drafts[16] = {}, outv[16] = {}, window[16] = {};
+    float pr[16] = {};
+    long long rounds = 0, accepted_sum = 0;
+    bool fallback = false;
+    while (produced < max_out) {
+        if (fallback) {
+            while (produced < max_out) {
+                if (p + 1 > e.ctx()) return true;
+                e.forward(&anchor, 1, p, true);
+                const int32_t nx = greedy_argmax(e.logits());
+                if (!emit(nx)) return true;
+                ++produced;
+                anchor = nx;
+                ++p;
+            }
+            return true;
+        }
+        if (p >= e.ctx()) break;
+        if ((rounds >= 2 && accepted_sum == 0) || (rounds >= 6 && accepted_sum * 2 < rounds)) {
+            fallback = true;
+            continue;
+        }
+        const int remaining = max_out - produced;
+        const int room = e.ctx() - p;
+        int T = std::min(std::min(1 + maxd, room), remaining);
+        if (T <= 0) break;
+        if (T == 1) {
+            if (!e.verify_window(&anchor, 1, p, outv, err)) return false;
+            if (!emit(outv[0])) return true;
+            ++produced;
+            if (produced >= max_out) return true;
+            e.note_window(&anchor, 1, p);
+            anchor = outv[0];
+            pend_n = 1;
+            pend_pos0 = p;
+            ++p;
+            ++rounds;
+            continue;
+        }
+        const auto td0 = Clock::now();
+        const int nd = e.draft_round(pend_n, pend_pos0, anchor, drafts, pr, err);
+        const double draft_ms = ms_since(td0);
+        if (nd < 0) return false;
+        if (nd + 1 < T) T = nd + 1;
+        if (conf > 0.0) {
+            double chain = 1.0;
+            int lim = 1;
+            while (lim < T && (chain *= (double) pr[lim - 1]) >= conf) ++lim;
+            T = lim;
+        }
+        if (T == 1) {
+            const auto tv0 = Clock::now();
+            if (!e.verify_window(&anchor, 1, p, outv, err)) return false;
+            const double verify_ms = ms_since(tv0);
+            e.spec_record(0, 0, draft_ms, verify_ms);
+            if (!emit(outv[0])) return true;
+            ++produced;
+            ++rounds;
+            if (produced >= max_out) return true;
+            e.note_window(&anchor, 1, p);
+            anchor = outv[0];
+            pend_n = 1;
+            pend_pos0 = p;
+            ++p;
+            continue;
+        }
+        window[0] = anchor;
+        for (int i = 0; i < T - 1; ++i) window[i + 1] = drafts[i];
+        const auto tv0 = Clock::now();
+        if (!e.verify_window(window, T, p, outv, err)) return false;
+        const double verify_ms = ms_since(tv0);
+        int a = 0;
+        while (a < T - 1 && window[a + 1] == outv[a]) ++a;
+        e.spec_record(T - 1, a, draft_ms, verify_ms);
+        ++rounds;
+        accepted_sum += a;
+        for (int i = 0; i <= a; ++i) {
+            if (!emit(outv[i])) return true;
+            ++produced;
+            if (produced >= max_out) return true;
+        }
+        e.note_window(window, a + 1, p);
+        const int p_next = p + a + 1;
+        if (produced >= max_out || p_next >= e.ctx()) break;
+        anchor = outv[a];
+        pend_n = a + 1;
+        pend_pos0 = p;
+        p = p_next;
+    }
+    return true;
+}
+
+void report_spec_stats(const Engine& e, const char* tag) {
+    const char* env = std::getenv("STRATA_MUSE_SPEC_STATS");
+    if (env == nullptr || env[0] == '0') return;
+    const long long r = e.spec_rounds(), dr = e.spec_drafted(), ac = e.spec_accepted();
+    std::fprintf(stderr, "strata-muse spec%s: rounds %lld drafts %lld accepted %lld (%.1f%%) draft %.1f ms verify %.1f ms\n",
+                 tag, r, dr, ac, dr > 0 ? 100.0 * (double)ac / (double)dr : 0.0, e.spec_draft_ms(),
+                 e.spec_verify_ms());
+}
+#endif
+
 // ---------------------------------------------------------------------------------------------------------
 // serve mode (serve/server.py protocol)
 // ---------------------------------------------------------------------------------------------------------
@@ -808,6 +1058,11 @@ int serve(Engine& e) {
         rng.seed(s.seed);
 
         e.reset();
+#if STRATA_MUSE_HAS_DF2
+        const bool spec_req = e.draft_active() && s.temperature <= 0.0f;
+#else
+        const bool spec_req = false;
+#endif
         const auto t0 = Clock::now();
         int pos = 0;
         const int chunk = 32;
@@ -817,6 +1072,15 @@ int serve(Engine& e) {
             const bool last = pos + n == (int)ids.size();
             try {
                 e.forward(ids.data() + pos, n, pos, last);
+#if STRATA_MUSE_HAS_DF2
+                if (spec_req) {
+                    std::string derr;
+                    if (!e.prompt_context(ids.data() + pos, n, pos, last, derr))
+                        throw std::runtime_error(derr);
+                }
+#else
+                (void)spec_req;
+#endif
             } catch (const std::exception& ex) {
                 std::printf("ERR %s\n", ex.what());
                 std::fflush(stdout);
@@ -844,23 +1108,55 @@ int serve(Engine& e) {
         std::string finish = "length";
         const auto d0 = Clock::now();
         int next = sample_token(e.logits(), history, s, rng);
-        for (;;) {
-            std::printf("T %d\n", next);
-            std::fflush(stdout);
-            ++produced;
-            history.push_back(next);
-            if (!s.ignore_eos && (next == eos1 || next == eos2)) { finish = "stop"; break; }
-            if (produced >= max_new) { finish = "length"; break; }
-            if (rd.stop.load()) { finish = "cancel"; break; }
-            if (pos + 1 > e.ctx()) { finish = "length"; break; }
-            e.forward(&next, 1, pos, true);
-            ++pos;
-            next = sample_token(e.logits(), history, s, rng);
+#if STRATA_MUSE_HAS_DF2
+        if (spec_req) {
+            auto emit = [&](int32_t tok) -> bool {
+                std::printf("T %d\n", tok);
+                std::fflush(stdout);
+                ++produced;
+                history.push_back(tok);
+                if (!s.ignore_eos && (tok == eos1 || tok == eos2)) { finish = "stop"; return false; }
+                if (produced >= max_new) { finish = "length"; return false; }
+                if (rd.stop.load()) { finish = "cancel"; return false; }
+                return true;
+            };
+            std::string derr;
+            bool ok = true;
+            try {
+                ok = spec_decode(e, next, pos, max_new, emit, derr);
+            } catch (const std::exception& ex) {
+                derr = ex.what();
+                ok = false;
+            }
+            if (!ok) {
+                std::printf("ERR %s\n", derr.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+        } else
+#endif
+        {
+            for (;;) {
+                std::printf("T %d\n", next);
+                std::fflush(stdout);
+                ++produced;
+                history.push_back(next);
+                if (!s.ignore_eos && (next == eos1 || next == eos2)) { finish = "stop"; break; }
+                if (produced >= max_new) { finish = "length"; break; }
+                if (rd.stop.load()) { finish = "cancel"; break; }
+                if (pos + 1 > e.ctx()) { finish = "length"; break; }
+                e.forward(&next, 1, pos, true);
+                ++pos;
+                next = sample_token(e.logits(), history, s, rng);
+            }
         }
         const double decode_ms = ms_since(d0);
         std::printf("DONE %lld %zu %.1f %.1f %s 0 0 0 0 0 0 0 0.0 %zu 0\n", produced, ids.size(), prompt_ms,
                     decode_ms, finish.c_str(), ids.size());
         std::fflush(stdout);
+#if STRATA_MUSE_HAS_DF2
+        if (spec_req) report_spec_stats(e, " serve");
+#endif
     }
     reader.detach();
     return 0;
@@ -912,7 +1208,45 @@ int run_cli(int argc, char** argv) {
     }
     if (const char* v = flag_value(argc, argv, "--gpu")) use_gpu = std::atoi(v) != 0;
 
+    std::string draft_pack;
+    if (const char* v = flag_value(argc, argv, "--draft-model")) draft_pack = v;
+    if (const char* v = flag_value(argc, argv, "--draft")) {
+        const std::string d(v);
+        if (d == "dflash2" || d == "df2") {
+            // enabled; --draft-model supplies the pack
+        } else if (d == "none" || d == "off" || d == "0") {
+            draft_pack.clear();
+        } else {
+            std::fprintf(stderr, "strata-muse: --draft takes dflash2 or none\n");
+            return 2;
+        }
+    }
+    int draft_max = 0;
+    if (const char* v = flag_value(argc, argv, "--draft-max")) draft_max = std::atoi(v);
+    float draft_conf = -1.0f;
+    if (const char* v = flag_value(argc, argv, "--draft-conf")) draft_conf = (float)std::atof(v);
+
     Engine e(path, ctx, use_gpu);
+    if (!draft_pack.empty()) {
+#if STRATA_MUSE_HAS_DF2
+        if (!use_gpu) {
+            std::fprintf(stderr, "strata-muse: --draft-model needs the GPU backend\n");
+            return 2;
+        }
+        std::string derr;
+        const auto td0 = Clock::now();
+        if (!e.enable_draft(draft_pack, draft_max, derr)) {
+            std::fprintf(stderr, "strata-muse: cannot load draft pack %s: %s\n", draft_pack.c_str(), derr.c_str());
+            return 2;
+        }
+        if (draft_conf >= 0.0f) e.set_draft_conf(std::clamp((double)draft_conf, 0.0, 1.0));
+        std::fprintf(stderr, "strata-muse: dflash2 draft loaded in %.1f ms (max drafts %d, conf %.2f)\n", ms_since(td0),
+                     e.draft_max(), e.draft_conf());
+#else
+        std::fprintf(stderr, "strata-muse: --draft-model is not available in this build\n");
+        return 2;
+#endif
+    }
     if (has_flag(argc, argv, "--serve")) return serve(e);
 
     const char* tok_arg = flag_value(argc, argv, "--tokens");
@@ -920,7 +1254,8 @@ int run_cli(int argc, char** argv) {
         std::fprintf(stderr,
                      "strata-muse: Muse-Glimmer 1.5 is loaded (device %s, ctx %d, %d layers, dense, vocab %lld)\n",
                      e.device().c_str(), e.ctx(), e.n_layers(), (long long)e.n_vocab());
-        std::fprintf(stderr, "usage: strata-muse --model FILE [--serve | --tokens IDS [--n N] ...] [--device auto|gpu|cpu]\n");
+        std::fprintf(stderr, "usage: strata-muse --model FILE [--serve | --tokens IDS [--n N] ...] [--device auto|gpu|cpu]\n"
+                             "                   [--draft dflash2 --draft-model PACK [--draft-max N] [--draft-conf P]]\n");
         return 0;
     }
     bool ok = false;
@@ -945,6 +1280,11 @@ int run_cli(int argc, char** argv) {
     }
     std::mt19937_64 rng(s.seed ? s.seed : 1234567);
     e.reset();
+#if STRATA_MUSE_HAS_DF2
+    const bool spec_req = e.draft_active() && s.temperature <= 0.0f;
+#else
+    const bool spec_req = false;
+#endif
     const auto t0 = Clock::now();
     const int chunk = 32;
     int pos = 0;
@@ -952,6 +1292,17 @@ int run_cli(int argc, char** argv) {
         const int m = std::min(chunk, (int)ids.size() - pos);
         const bool last = pos + m == (int)ids.size();
         e.forward(ids.data() + pos, m, pos, last);
+#if STRATA_MUSE_HAS_DF2
+        if (spec_req) {
+            std::string derr;
+            if (!e.prompt_context(ids.data() + pos, m, pos, last, derr)) {
+                std::fprintf(stderr, "strata-muse: draft context: %s\n", derr.c_str());
+                return 2;
+            }
+        }
+#else
+        (void)spec_req;
+#endif
         pos += m;
     }
     const double prompt_ms = ms_since(t0);
@@ -970,22 +1321,45 @@ int run_cli(int argc, char** argv) {
     long long produced = 0;
     int next = sample_token(e.logits(), history, s, rng);
     std::vector<int32_t> out_ids;
-    for (;;) {
-        std::printf("T %d\n", next);
-        out_ids.push_back(next);
-        ++produced;
-        history.push_back(next);
-        if (!s.ignore_eos && (next == 200001 || next == 200008)) break;
-        if (produced >= n) break;
-        if (pos + 1 > e.ctx()) break;
-        e.forward(&next, 1, pos, true);
-        ++pos;
-        next = sample_token(e.logits(), history, s, rng);
+#if STRATA_MUSE_HAS_DF2
+    if (spec_req) {
+        auto emit = [&](int32_t tok) -> bool {
+            std::printf("T %d\n", tok);
+            out_ids.push_back(tok);
+            ++produced;
+            history.push_back(tok);
+            if (!s.ignore_eos && (tok == 200001 || tok == 200008)) return false;
+            if (produced >= n) return false;
+            return true;
+        };
+        std::string derr;
+        if (!spec_decode(e, next, pos, n, emit, derr)) {
+            std::fprintf(stderr, "strata-muse: draft decode: %s\n", derr.c_str());
+            return 2;
+        }
+    } else
+#endif
+    {
+        for (;;) {
+            std::printf("T %d\n", next);
+            out_ids.push_back(next);
+            ++produced;
+            history.push_back(next);
+            if (!s.ignore_eos && (next == 200001 || next == 200008)) break;
+            if (produced >= n) break;
+            if (pos + 1 > e.ctx()) break;
+            e.forward(&next, 1, pos, true);
+            ++pos;
+            next = sample_token(e.logits(), history, s, rng);
+        }
     }
     const double decode_ms = ms_since(d0);
     std::printf("DONE %lld %zu %.1f %.1f %s 0 0 0 0 0 0 0 0.0 %zu 0\n", produced, ids.size(), prompt_ms, decode_ms,
                 produced >= n ? "length" : "stop", ids.size());
     std::fflush(stdout);
+#if STRATA_MUSE_HAS_DF2
+    if (spec_req) report_spec_stats(e, "");
+#endif
     return 0;
 }
 
