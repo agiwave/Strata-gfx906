@@ -418,6 +418,26 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
         return false;
     }
+    // 0.2.x fast path: the verify-window dispatch (expert_pool_dispatch_multi) pre-classifies every entry into
+    // kind[] (0 = VRAM/PCIe hit, 1 = PCIe share, 2 = peer GPU, -1 = CPU candidate, -2 = tail-skipped) BEFORE calling
+    // begin().  When every entry is already classified (no -1) there is nothing for a helper to claim -- begin() only
+    // takes entries whose kind says CPU candidate (-1) or null.  The zeroing still runs, so owns() reads 0 as before
+    // and finish() stays consistent.  Skips the n_tok*H fill + kind scan + per-entry slot lookup per layer window.
+    //
+    // Guard: only the verify window (kind + primary_res both set -- the graph's residency table) may take this path.
+    // The one-token path (expert_hit_run) also passes a non-null kind but NOT primary_res, and its kind[] may hold
+    // -1 entries whose expert a helper holds; those must still be claimed, so the guard excludes it.  When the window
+    // does route CPU candidates (kind[] holds -1) the scan below falls through to the full path, which claims exactly
+    // those -- the fast path is a pure optimisation, never a behaviour change.
+    if (kind != nullptr && primary_res != nullptr) {
+        bool any_cpu = false;
+        for (int64_t i = 0; i < n; ++i)
+            if (kind[i] == -1) { any_cpu = true; break; }
+        if (!any_cpu) {
+            std::fill(owned_.begin(), owned_.begin() + n, 0);
+            return true;
+        }
+    }
     if (peer_helper_) {
         std::fill(owned_.begin(), owned_.begin() + n, 0);
         peer_n_ = n;
