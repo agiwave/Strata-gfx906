@@ -16,7 +16,7 @@
 
 set -uo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG_DIR="$ROOT/logs"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="$LOG_DIR/muse-window-$STAMP"
@@ -72,10 +72,10 @@ restart_qwen() {
   # systemd-run --user 让 start-chat.sh 挂到独立的 systemd 单元上，与调用者进程树彻底解耦。
   local unit="strata-qwen4-restart-$(date +%s)"
   systemd-run --user --collect --unit="$unit" -p LimitRTTIME=infinity \
-    bash -c "cd '$ROOT' && STRATA_NO_BROWSER=1 ./start-chat.sh >> '$ROOT/logs/chat.log' 2>&1" \
+    bash -c "cd '$ROOT' && STRATA_NO_BROWSER=1 ./tools/start-chat.sh >> '$ROOT/logs/chat.log' 2>&1" \
     >> "$LOG_DIR/chat-restart.log" 2>&1 || log "  systemd-run 启动失败（退出 $?），尝试直接 nohup 兜底"
   if ! systemctl --user is-active "$unit" >/dev/null 2>&1 && ! pgrep -f "serve.server" >/dev/null 2>&1; then
-    ( cd "$ROOT" && STRATA_NO_BROWSER=1 nohup ./start-chat.sh >> "$LOG_DIR/chat-restart.log" 2>&1 & )
+    ( cd "$ROOT" && STRATA_NO_BROWSER=1 nohup ./tools/start-chat.sh >> "$LOG_DIR/chat-restart.log" 2>&1 & )
   fi
   local ok=0
   for i in $(seq 1 150); do   # 最长 5 分钟

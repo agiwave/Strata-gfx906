@@ -43,7 +43,7 @@ start_service() {
   local args=()
   if [ -n "$tuning" ] && [ "$tuning" != "-" ]; then args=(--tuning "$ROOT/tuning/$tuning.json"); fi
   echo "[svc] starting (tuning: ${tuning:-default})"
-  STRATA_NO_BROWSER=1 nohup "$ROOT/start-chat.sh" "${args[@]}" >"$ROOT/logs/ab-run.log" 2>&1 &
+  STRATA_NO_BROWSER=1 nohup "$ROOT/tools/start-chat.sh" "${args[@]}" >"$ROOT/logs/ab-run.log" 2>&1 &
   if ! wait_ready "${2:-600}"; then echo "[svc] ERROR: not ready in time" >&2; tail -20 "$ROOT/logs/ab-run.log" >&2; return 1; fi
   if [ -n "$tuning" ] && [ "$tuning" != "-" ]; then
     local svcpid

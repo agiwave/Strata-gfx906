@@ -41,7 +41,7 @@ wait_ready() {
 for g in "${AB_GROUPS[@]}"; do
   echo "=== $g ==="
   stop_service || continue
-  STRATA_NO_BROWSER=1 nohup "$ROOT/start-chat.sh" --tuning "$ROOT/tuning/$g.json" >"$ROOT/logs/budget-$g.log" 2>&1 &
+  STRATA_NO_BROWSER=1 nohup "$ROOT/tools/start-chat.sh" --tuning "$ROOT/tuning/$g.json" >"$ROOT/logs/budget-$g.log" 2>&1 &
   if ! wait_ready 600; then echo "[budget] $g not ready"; tail -20 "$ROOT/logs/budget-$g.log"; continue; fi
   echo "[budget] $g ready"
   grep -E "HIP helper VRAM budget|HIP peer helper: loaded|HIP peer helper ready|device policy hot=" "$ROOT/logs/engine.log" | tail -4

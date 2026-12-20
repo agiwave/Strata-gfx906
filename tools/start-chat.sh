@@ -39,7 +39,7 @@ set -uo pipefail
 
 HOST=127.0.0.1
 PORT="${STRATA_PORT:-8080}"
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TERMINAL="$ROOT/terminal"
 PY="$ROOT/.venv-strata/bin/python"
 CFG="${STRATA_CONFIG:-$ROOT/strata-cuda-hip-qwen4.json}"

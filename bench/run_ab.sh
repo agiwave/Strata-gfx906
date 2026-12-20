@@ -86,7 +86,7 @@ start_group() {
   local args=()
   [ -n "$tuning" ] && [ "$tuning" != "-" ] && args=(--tuning "$ROOT/tuning/$tuning.json")
   echo "[ab] 启动引擎（调优: ${tuning:-无}）..."
-  STRATA_NO_BROWSER=1 nohup "$ROOT/start-chat.sh" "${args[@]}" >"$ROOT/logs/ab-run.log" 2>&1 &
+  STRATA_NO_BROWSER=1 nohup "$ROOT/tools/start-chat.sh" "${args[@]}" >"$ROOT/logs/ab-run.log" 2>&1 &
   if ! wait_ready 600; then
     echo "[ab] 引擎 600s 内未就绪，跳过本组。见 $ROOT/logs/ab-run.log" >&2
     return 1
@@ -126,5 +126,5 @@ echo "[ab] 全部完成，汇总对比："
 "$PY" "$ROOT/bench/compare.py" "$RESULTS"
 echo
 echo "[ab] 引擎已停止；要继续使用请启动："
-echo "     $ROOT/start-chat.sh --tuning tuning/baseline.json   # 回到基线"
-echo "     $ROOT/start-chat.sh --tuning tuning/<最佳组>.json    # 用最佳调优"
+echo "     $ROOT/tools/start-chat.sh --tuning tuning/baseline.json   # 回到基线"
+echo "     $ROOT/tools/start-chat.sh --tuning tuning/<最佳组>.json    # 用最佳调优"

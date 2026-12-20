@@ -10,7 +10,7 @@
 #    正是因为服务是本单元脚本的子进程。
 # 3. 开头 sleep 10：给派发方（agent 回合）的收尾输出留出落盘时间。
 set -u
-ROOT="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TUNING="${1:-}"
 LOG="$ROOT/logs/restart.log"
 log(){ echo "[$(date '+%F %T')] restart-flow: $*" >> "$LOG"; }

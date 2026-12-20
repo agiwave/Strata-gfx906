@@ -34,7 +34,7 @@
 
 1. 停掉当前服务（Ctrl+C），用某调优组重启：
    ```bash
-   /home/bing/strata/start-chat.sh --tuning tuning/baseline.json
+   /home/bing/strata/tools/start-chat.sh --tuning tuning/baseline.json
    ```
    等模型加载完成（`ready:` 行出现）。
 2. 跑基准（服务必须空闲）：

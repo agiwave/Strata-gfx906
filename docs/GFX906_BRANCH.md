@@ -83,7 +83,7 @@ cmake -S engine -B build-906-merged -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-906-merged --target strata -j 8
 
 # 服务（自动叠加 tuning/best.json；模型路径在 strata-gfx906-qwen4.json 中按机器修改）
-STRATA_NO_BROWSER=1 ./start-chat.sh
+STRATA_NO_BROWSER=1 ./tools/start-chat.sh
 ```
 
 A/B 基准：`bench/run_ab.sh`（逐组重启引擎对比）或

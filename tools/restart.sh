@@ -24,7 +24,7 @@
 # 自动叠加）；--tuning 传入的额外 tuning 与默认叠加串联合并（EXTRA_TUNING 机制）。
 set -u
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG="$ROOT/logs/restart.log"
 PORT="${STRATA_PORT:-8080}"
 HOST=127.0.0.1
@@ -56,7 +56,7 @@ fi
 
 # ---------- 前置检查 ----------
 for f in "$ROOT/build-cuda13/strata" "$ROOT/build-906-merged/strata-hip-helper" \
-         "$ROOT/start-chat.sh" "$ROOT/restart-flow.sh"; do
+         "$ROOT/tools/start-chat.sh" "$ROOT/tools/restart-flow.sh"; do
   [ -x "$f" ] || { echo "缺少可执行文件: $f" >&2; exit 1; }
 done
 
@@ -72,7 +72,7 @@ echo "[$(date '+%F %T')] dispatch: 派发重启流程（tuning=${TUNING_ARG:-默
 systemd-run --user --unit="strata-restart-$TS" --collect \
   --setenv=PATH="$PATH" \
   --setenv=XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
-  "$ROOT/restart-flow.sh" "$TUNING_ARG" >/dev/null 2>&1
+  "$ROOT/tools/restart-flow.sh" "$TUNING_ARG" >/dev/null 2>&1
 
 echo "[$(date '+%F %T')] 重启已派发（unit: strata-restart-$TS）。" | tee -a "$LOG"
 echo "模型约 10 秒后停止、60-120 秒后重新就绪；期间会话会短暂 502，等它自己回来即可。"
