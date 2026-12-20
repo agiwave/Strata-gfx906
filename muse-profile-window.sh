@@ -122,6 +122,7 @@ run_decode() {  # $1=标签 $2=二进制 $3=设备(hip|gpu) $4..=额外 flag
   local rc=$?
   log "  exit=$rc  A3000clk=$(gpu_clk 2>/dev/null || echo '?')MHz  MI50clk=$(mi50_mhz 2>/dev/null || echo '?')"
   log "  $(grep -E '^DONE' "$OUT/$tag.log" | tail -1)"
+  log "  tokens_hash=$(grep -E '^T ' "$OUT/$tag.log" | awk '{printf "%s ", $2}' | md5sum | cut -c1-8)"
   summarize_gemm "$OUT/$tag.log" gemv | tee -a "$OUT/summary.txt"
 }
 
@@ -135,6 +136,7 @@ run_prefill() {  # $1=标签 $2=二进制 $3=设备(hip|gpu) $4=prompt token 数
   local rc=$?
   log "  exit=$rc  A3000clk=$(gpu_clk 2>/dev/null || echo '?')MHz  MI50clk=$(mi50_mhz 2>/dev/null || echo '?')"
   log "  $(grep -E '^PP' "$OUT/$tag.log" | tail -1)"
+  log "  tokens_hash=$(grep -E '^T ' "$OUT/$tag.log" | awk '{printf "%s ", $2}' | md5sum | cut -c1-8)"
   summarize_gemm "$OUT/$tag.log" gemm | tee -a "$OUT/summary.txt"
 }
 
@@ -173,6 +175,7 @@ run_split_decode() {  # $1=标签 $2=layer-split $3..=额外环境变量
   local rc=$?
   log "  exit=$rc"
   log "  $(grep -E '^DONE' "$OUT/$tag.log" | tail -1)"
+  log "  tokens_hash=$(grep -E '^T ' "$OUT/$tag.log" | awk '{printf "%s ", $2}' | md5sum | cut -c1-8)"
   for dev in $(grep -o 'dev=[A-Za-z0-9_]*' "$OUT/$tag.log" | sort -u | cut -d= -f2); do
     summarize_gemm_dev "$OUT/$tag.log" gemv "$dev" | tee -a "$OUT/summary.txt"
   done
@@ -188,6 +191,7 @@ run_split_prefill() {  # $1=标签 $2=layer-split $3=prompt token 数 $4..=额�
   local rc=$?
   log "  exit=$rc"
   log "  $(grep -E '^PP' "$OUT/$tag.log" | tail -1)"
+  log "  tokens_hash=$(grep -E '^T ' "$OUT/$tag.log" | awk '{printf "%s ", $2}' | md5sum | cut -c1-8)"
   for dev in $(grep -o 'dev=[A-Za-z0-9_]*' "$OUT/$tag.log" | sort -u | cut -d= -f2); do
     summarize_gemm_dev "$OUT/$tag.log" gemm "$dev" | tee -a "$OUT/summary.txt"
   done
@@ -241,7 +245,15 @@ run_split_prefill s2-split-prefill256 26 256
 run_split_decode s3-split-decode-cfg-8-2  26 STRATA_MUSE_GEMV_CFG=-1,8,2
 run_split_decode s4-split-decode-cfg-16-2 26 STRATA_MUSE_GEMV_CFG=-1,16,2
 run_split_decode s5-split-decode-cfg-8-4  26 STRATA_MUSE_GEMV_CFG=-1,8,4
-run_split_prefill s6-split-prefill-hfma2 26 256 STRATA_MUSE_FDOT2_HFMA2=1
+run_split_prefill s6-split-prefill-f32w  26 256 STRATA_MUSE_GEMM_F32W=1
+run_prefill     p3-native-prefill-f32w  "$NATIVE" hip 256 STRATA_MUSE_GEMM_F32W=1
+
+# --- ⑦ layer-split 配平：MI50 每层约 18ms、A3000 每层约 73ms（4× 慢），
+#        26/14 的切分让 A3000 成为瓶颈；按每层耗时配平应让 MI50 拿约 32 层。---
+run_split_decode  s7-split-decode-ls32  32
+run_split_prefill s8-split-prefill-ls32 32 256
+run_split_decode  s9-split-decode-ls34  34
+run_split_prefill s10-split-prefill-ls34 34 256
 
 # --- ⑤ DFlash2 逐轮 trace（置信度 / 提议 / target argmax）---
 run_df2_trace df2-trace-default --draft-max 8

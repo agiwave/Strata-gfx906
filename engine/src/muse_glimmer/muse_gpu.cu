@@ -65,32 +65,42 @@ __device__ __forceinline__ float fp16_to_f32(uint16_t h) {
 typedef __half2 hv2;
 // fp16 pair dot-accumulate.
 //
-// Two variants, selected at kernel launch through the template parameter:
-//   - generic (default): convert both half2 to fp32 and accumulate with two FMAs.  Bitwise stable.
-//   - HFMA2 (STRATA_MUSE_FDOT2_HFMA2=1, CUDA only): one native HFMA2 instruction per pair instead of
-//     two half2->float converts plus two FMAs.  The pair product is rounded to fp16 and the pair sum
-//     is rounded to fp16, so it is NOT bitwise equal to the generic form (and a product of two fp16
-//     values can overflow fp16 where the fp32 path cannot) -- it is an opt-in performance experiment,
-//     never the default.  HIP keeps its native fdot2, which has the fp32-accumulate semantics.
-template <bool HFMA2 = false>
+// The generic CUDA path converts both half2 to fp32 and accumulates with two FMAs; HIP keeps its
+// native fdot2, which has the fp32-accumulate semantics in one instruction.  A native HFMA2
+// variant was tried on sm_86 and measured 37% slower than this form (the pair product then rounds
+// in fp16 and the conversion count does not fall as much as the instruction count suggests), so it
+// is not kept.
+//
+// The batched GEMM can also hoist the conversions out of the token loop (PRECONV, see fdot2_f32);
+// the results are bitwise equal to this function.
 __device__ __forceinline__ float fdot2_h2(uint32_t a, uint32_t b, float c) {
 #if defined(__HIP_PLATFORM_AMD__)
-    (void)HFMA2;
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(hv2, a), __builtin_bit_cast(hv2, b), c, false);
 #else
     uint32_t ua = a, ub = b;
     hv2 ha, hb;
     memcpy(&ha, &ua, sizeof(ha));
     memcpy(&hb, &ub, sizeof(hb));
-    if (HFMA2) {
-        const hv2 p = __hfma2(ha, hb, __float2half2_rn(0.0f));
-        const float2 f = __half22float2(p);
-        return c + f.x + f.y;
-    }
     const float2 fa = __half22float2(ha);
     const float2 fb = __half22float2(hb);
     return c + fa.x * fb.x + fa.y * fb.y;
 #endif
+}
+
+// One packed fp16 pair (two halfs in a uint32) to two floats.  Same conversion as the one inside
+// fdot2_h2, hoisted out of the token loop: the weights of a K block are converted once per block
+// instead of once per token, and an X pair once per token instead of once per token and row.
+__device__ __forceinline__ float2 hpair2f(uint32_t v) {
+    hv2 h;
+    memcpy(&h, &v, sizeof(h));
+    return __half22float2(h);
+}
+
+// fp32 pair dot-accumulate with the operands already widened.  Same expression shape as fdot2_h2's
+// generic path (c + a.x*b.x + a.y*b.y), so the compiler contracts it the same way and the result is
+// bitwise equal to the fdot2_h2 form.
+__device__ __forceinline__ float fdot2_f32(float2 a, float2 b, float c) {
+    return c + a.x * b.x + a.y * b.y;
 }
 
 __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
@@ -447,7 +457,7 @@ __global__ void q4k_gemv_kernel(const uint8_t* __restrict__ W, int64_t K, int64_
 // Q4_K batched matmul with fp16 X and fp16-dot accumulation.  Each 32-lane group handles one output
 // row (two groups share a 64-lane wave, one group fills a 32-lane wave); the block shares the fp16 X
 // block across all groups.  X is converted once per call by convert_f16_kernel.
-template <int NT, int WAVES, bool HFMA2 = false>
+template <int NT, int WAVES, bool PRECONV = false>
 __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16(const uint8_t* __restrict__ W, int64_t K, int64_t N,
                                                           size_t row_bytes, const __half* __restrict__ X, int ldx,
                                                           float* __restrict__ Y, int ldy) {
@@ -502,6 +512,11 @@ __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16(const uint8_t* __rest
                 __half2 wj = __hfma2(qpair[j], ah, bh);
                 wh[j] = *reinterpret_cast<uint32_t*>(&wj);
             }
+            float2 wf[4];
+            if (PRECONV) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) wf[i] = hpair2f(wh[i]);
+            }
             uint4 xv0 = sxu[0 * 32 + t];
             uint4 xv1 = sxu[1 * 32 + t];
 #pragma unroll
@@ -509,14 +524,27 @@ __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16(const uint8_t* __rest
                 const uint4 xa = xv0, xb = xv1;
                 if (tok + 2 < NT) xv0 = sxu[(tok + 2) * 32 + t];
                 float sa = acc[tok], sb = acc[tok + 1];
-                sa = fdot2_h2<HFMA2>(wh[0], xa.x, sa);
-                sb = fdot2_h2<HFMA2>(wh[0], xb.x, sb);
-                sa = fdot2_h2<HFMA2>(wh[1], xa.y, sa);
-                sb = fdot2_h2<HFMA2>(wh[1], xb.y, sb);
-                sa = fdot2_h2<HFMA2>(wh[2], xa.z, sa);
-                sb = fdot2_h2<HFMA2>(wh[2], xb.z, sb);
-                sa = fdot2_h2<HFMA2>(wh[3], xa.w, sa);
-                sb = fdot2_h2<HFMA2>(wh[3], xb.w, sb);
+                if (PRECONV) {
+                    const float2 x0 = hpair2f(xa.x), x1 = hpair2f(xa.y), x2 = hpair2f(xa.z), x3 = hpair2f(xa.w);
+                    const float2 y0 = hpair2f(xb.x), y1 = hpair2f(xb.y), y2 = hpair2f(xb.z), y3 = hpair2f(xb.w);
+                    sa = fdot2_f32(wf[0], x0, sa);
+                    sb = fdot2_f32(wf[0], y0, sb);
+                    sa = fdot2_f32(wf[1], x1, sa);
+                    sb = fdot2_f32(wf[1], y1, sb);
+                    sa = fdot2_f32(wf[2], x2, sa);
+                    sb = fdot2_f32(wf[2], y2, sb);
+                    sa = fdot2_f32(wf[3], x3, sa);
+                    sb = fdot2_f32(wf[3], y3, sb);
+                } else {
+                    sa = fdot2_h2(wh[0], xa.x, sa);
+                    sb = fdot2_h2(wh[0], xb.x, sb);
+                    sa = fdot2_h2(wh[1], xa.y, sa);
+                    sb = fdot2_h2(wh[1], xb.y, sb);
+                    sa = fdot2_h2(wh[2], xa.z, sa);
+                    sb = fdot2_h2(wh[2], xb.z, sb);
+                    sa = fdot2_h2(wh[3], xa.w, sa);
+                    sb = fdot2_h2(wh[3], xb.w, sb);
+                }
                 if (tok + 2 < NT) xv1 = sxu[(tok + 3) * 32 + t];
                 acc[tok] = sa;
                 acc[tok + 1] = sb;
@@ -583,7 +611,7 @@ __device__ __forceinline__ void q4k_gemm_wh_decode(uint4 h, uint2 wv, int hshift
 // once per token and reused for both rows, halving the LDS traffic that bounds the one-row kernel (all row
 // groups read the same xv).  Per (row, token) the block order, weight decode and fdot2 accumulation order are
 // identical to q4k_gemm_f16, so the outputs are bitwise equal.  Blocks cover WAVES * 4 rows.
-template <int NT, int WAVES, bool HFMA2 = false>
+template <int NT, int WAVES, bool PRECONV = false>
 __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16_x2(const uint8_t* __restrict__ W, int64_t K, int64_t N,
                                                              size_t row_bytes, const __half* __restrict__ X, int ldx,
                                                              float* __restrict__ Y, int ldy) {
@@ -636,6 +664,14 @@ __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16_x2(const uint8_t* __r
             p0 += 144;
             p1 += 144;
         }
+        float2 w0[4], w1[4];
+        if (PRECONV) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                w0[i] = hpair2f(wh0[i]);
+                w1[i] = hpair2f(wh1[i]);
+            }
+        }
         uint4 xv0 = sxu[0 * 32 + t];
         uint4 xv1 = sxu[1 * 32 + t];
 #pragma unroll
@@ -644,22 +680,43 @@ __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16_x2(const uint8_t* __r
             if (tok + 2 < NT) xv0 = sxu[(tok + 2) * 32 + t];
             float sa0 = acc0[tok], sb0 = acc0[tok + 1];
             float sa1 = acc1[tok], sb1 = acc1[tok + 1];
-            sa0 = fdot2_h2<HFMA2>(wh0[0], xa.x, sa0);
-            sb0 = fdot2_h2<HFMA2>(wh0[0], xb.x, sb0);
-            sa1 = fdot2_h2<HFMA2>(wh1[0], xa.x, sa1);
-            sb1 = fdot2_h2<HFMA2>(wh1[0], xb.x, sb1);
-            sa0 = fdot2_h2<HFMA2>(wh0[1], xa.y, sa0);
-            sb0 = fdot2_h2<HFMA2>(wh0[1], xb.y, sb0);
-            sa1 = fdot2_h2<HFMA2>(wh1[1], xa.y, sa1);
-            sb1 = fdot2_h2<HFMA2>(wh1[1], xb.y, sb1);
-            sa0 = fdot2_h2<HFMA2>(wh0[2], xa.z, sa0);
-            sb0 = fdot2_h2<HFMA2>(wh0[2], xb.z, sb0);
-            sa1 = fdot2_h2<HFMA2>(wh1[2], xa.z, sa1);
-            sb1 = fdot2_h2<HFMA2>(wh1[2], xb.z, sb1);
-            sa0 = fdot2_h2<HFMA2>(wh0[3], xa.w, sa0);
-            sb0 = fdot2_h2<HFMA2>(wh0[3], xb.w, sb0);
-            sa1 = fdot2_h2<HFMA2>(wh1[3], xa.w, sa1);
-            sb1 = fdot2_h2<HFMA2>(wh1[3], xb.w, sb1);
+            if (PRECONV) {
+                const float2 x0 = hpair2f(xa.x), x1 = hpair2f(xa.y), x2 = hpair2f(xa.z), x3 = hpair2f(xa.w);
+                const float2 y0 = hpair2f(xb.x), y1 = hpair2f(xb.y), y2 = hpair2f(xb.z), y3 = hpair2f(xb.w);
+                sa0 = fdot2_f32(w0[0], x0, sa0);
+                sb0 = fdot2_f32(w0[0], y0, sb0);
+                sa1 = fdot2_f32(w1[0], x0, sa1);
+                sb1 = fdot2_f32(w1[0], y0, sb1);
+                sa0 = fdot2_f32(w0[1], x1, sa0);
+                sb0 = fdot2_f32(w0[1], y1, sb0);
+                sa1 = fdot2_f32(w1[1], x1, sa1);
+                sb1 = fdot2_f32(w1[1], y1, sb1);
+                sa0 = fdot2_f32(w0[2], x2, sa0);
+                sb0 = fdot2_f32(w0[2], y2, sb0);
+                sa1 = fdot2_f32(w1[2], x2, sa1);
+                sb1 = fdot2_f32(w1[2], y2, sb1);
+                sa0 = fdot2_f32(w0[3], x3, sa0);
+                sb0 = fdot2_f32(w0[3], y3, sb0);
+                sa1 = fdot2_f32(w1[3], x3, sa1);
+                sb1 = fdot2_f32(w1[3], y3, sb1);
+            } else {
+                sa0 = fdot2_h2(wh0[0], xa.x, sa0);
+                sb0 = fdot2_h2(wh0[0], xb.x, sb0);
+                sa1 = fdot2_h2(wh1[0], xa.x, sa1);
+                sb1 = fdot2_h2(wh1[0], xb.x, sb1);
+                sa0 = fdot2_h2(wh0[1], xa.y, sa0);
+                sb0 = fdot2_h2(wh0[1], xb.y, sb0);
+                sa1 = fdot2_h2(wh1[1], xa.y, sa1);
+                sb1 = fdot2_h2(wh1[1], xb.y, sb1);
+                sa0 = fdot2_h2(wh0[2], xa.z, sa0);
+                sb0 = fdot2_h2(wh0[2], xb.z, sb0);
+                sa1 = fdot2_h2(wh1[2], xa.z, sa1);
+                sb1 = fdot2_h2(wh1[2], xb.z, sb1);
+                sa0 = fdot2_h2(wh0[3], xa.w, sa0);
+                sb0 = fdot2_h2(wh0[3], xb.w, sb0);
+                sa1 = fdot2_h2(wh1[3], xa.w, sa1);
+                sb1 = fdot2_h2(wh1[3], xb.w, sb1);
+            }
             if (tok + 2 < NT) xv1 = sxu[(tok + 3) * 32 + t];
             acc0[tok] = sa0;
             acc0[tok + 1] = sb0;
@@ -999,16 +1056,29 @@ void muse_gemm_time(const char* kind, double ms, int64_t N, int64_t K, int nt, s
 }
 }  // namespace
 
-// STRATA_MUSE_FDOT2_HFMA2=1: the batched (prefill) GEMM uses the native HFMA2 fp16 pair dot instead
-// of the generic convert-and-FMA form.  CUDA only; the HIP path keeps its native fdot2.  Opt-in
-// because the fp16 rounding is not bitwise equal to the default path.
-bool muse_fdot2_hfma2() {
+// STRATA_MUSE_GEMM_F32W=1: the batched (prefill) GEMM hoists the fp16->fp32 conversions out of the
+// token loop - the weights of a K block are widened once per block and each X pair once per token,
+// both reused across the two output rows.  The arithmetic stays fp32 and keeps the operand order,
+// so the results are bitwise equal to the default path.
+//
+// Measured on the RTX A3000 Laptop (sm_86): the default path spent most of its issue slots on
+// half->float conversions (the weights were converted again for every token), which left the GEMM
+// at 3.68 TFLOP/s against an 11.5 TFLOP/s fp32 peak.  HIP keeps its native fdot2 and does not use
+// this path.
+bool muse_gemm_f32w() {
+#if defined(__HIP_PLATFORM_AMD__)
+    // gfx906 has a native fdot2: one instruction with fp32 accumulate, so there is nothing to hoist
+    // and widening the operands by hand would only add work.
+    (void)std::getenv("STRATA_MUSE_GEMM_F32W");
+    return false;
+#else
     static int v = -1;
     if (v < 0) {
-        const char* e = std::getenv("STRATA_MUSE_FDOT2_HFMA2");
+        const char* e = std::getenv("STRATA_MUSE_GEMM_F32W");
         v = (e != nullptr && e[0] == '1') ? 1 : 0;
     }
     return v == 1;
+#endif
 }
 
 // STRATA_MUSE_GEMV_CFG="shape,waves,unroll": override the decode GEMV launch geometry.
@@ -1123,14 +1193,14 @@ void launch_matmul(const uint8_t* W, uint32_t type, int64_t K, int64_t N, size_t
             const dim3 grid((unsigned)((N + kRowsPerBlock - 1) / kRowsPerBlock));
             MuseGemmTimer& timer = muse_gemm_timer();
             if (timer.on) cudaEventRecord(timer.e0, 0);
-            const bool hfma2 = muse_fdot2_hfma2();
+            const bool f32w = muse_gemm_f32w();
             if (pad == 8) {
-                if (hfma2)
+                if (f32w)
                     q4k_gemm_f16<8, 4, true><<<grid, 256>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
                 else
                     q4k_gemm_f16<8, 4><<<grid, 256>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
             } else if (pad == 16) {
-                if (hfma2)
+                if (f32w)
                     q4k_gemm_f16<16, 8, true><<<grid, 512>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
                 else
                     q4k_gemm_f16<16, 8><<<grid, 512>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
@@ -1140,7 +1210,7 @@ void launch_matmul(const uint8_t* W, uint32_t type, int64_t K, int64_t N, size_t
                 // faster than 8 waves (register pressure / occupancy), and stays bitwise equal to the
                 // one-row kernel because weight decode and fdot2 accumulation order are unchanged.
                 const dim3 g2((unsigned)((N + 15) / 16));
-                if (hfma2)
+                if (f32w)
                     q4k_gemm_f16_x2<32, 4, true><<<g2, 256>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
                 else
                     q4k_gemm_f16_x2<32, 4><<<g2, 256>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
