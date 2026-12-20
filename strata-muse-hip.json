@@ -1,6 +1,6 @@
 {
  "model_name": "Muse-Glimmer-1.5-30B",
- "exe": "/home/bing/Strata-gfx906/build-cuda13/strata-muse",
+ "exe": "/home/bing/Strata-gfx906/build-906-merged/strata-muse",
  "tokenizer": "/home/bing/.lmstudio/models/unsloth/Muse-Glimmer-1.5-30B-GGUF/tokenizer",
  "args": [
   "--serve",
@@ -8,5 +8,7 @@
   "--context", "32768",
   "--device", "hip"
  ],
- "env": {}
+ "env": {
+  "LD_LIBRARY_PATH": "/opt/rocm/lib"
+ }
 }
