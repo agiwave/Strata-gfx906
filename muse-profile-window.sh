@@ -16,6 +16,7 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export ROOT
 LOG_DIR="$ROOT/logs"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 OUT="$LOG_DIR/muse-profile-$STAMP"
@@ -149,7 +150,69 @@ run_df2() {  # $1=标签 $2..=额外 flag
       --context 4096 --device hip --draft dflash2 --draft-model "$DF2P" "$@" ) > "$OUT/$tag.log" 2>&1
   local rc=$?
   log "  exit=$rc"
+  log "  tokens_hash=$(grep -E '^T ' "$OUT/$tag.log" | awk '{printf "%s ", $2}' | md5sum | cut -c1-8)"
   grep -E "^PP|^DONE|spec" "$OUT/$tag.log" | tail -4 | sed 's/^/  /' | tee -a "$OUT/summary.txt"
+}
+
+# DFlash2 接受率诊断（2026-12-20 下午）：prompt 类型 A/B。
+# 12-19 记的 67.2% 接受率来自"结构化 prompt"；12-20 全部 0% 的用例都是任意 token id
+# （seq 100..131），drafter 在任意 id 上没有信号（spec_decode 注释原话），0% 可能是
+# prompt 类型而非回归。A/B：同一模型/draft/seed 下分别跑
+#   a) 真实文本（模型 tokenizer o200k 编码的重复句式，drafter 应有强信号）
+#   b) 任意 token id（对照，预期 0%）
+# 并各跑一遍无 draft 普通 greedy 验证生成 token 序列一致（greedy 与 draft 无关）。
+TEXT_PROMPT="The capital of France is Paris. The capital of Germany is Berlin. The capital of Italy is Rome. The capital of Spain is Madrid. The capital of France is Paris. The capital of Germany is Berlin. The capital of Italy is Rome. The capital of Spain is Madrid."
+
+run_df2_text() {  # $1=标签 $2=n $3=prompt 文本 $4..=额外 flag
+  local tag="$1" n="$2" text="$3"; shift 3
+  log "--- T $tag: DFlash2 n=$n 文本结构化 prompt（MI50）$* ---"
+  local ids
+  ids="$(STRATA_TEXT_PROMPT="$text" "$ROOT/.venv-strata/bin/python" - <<'PYEOF'
+import os, sys
+sys.path.insert(0, os.path.join(os.environ["ROOT"], "terminal/tools"))
+from strata_tokenizer import Tokenizer
+tokdir = "/home/bing/.lmstudio/models/unsloth/Muse-Glimmer-1.5-30B-GGUF/tokenizer"
+vocab = __import__("json").loads(open(tokdir + "/vocab.json", encoding="utf-8").read())
+merges = [l for l in open(tokdir + "/merges.txt", encoding="utf-8").read().splitlines() if l and not l.startswith("#")]
+tt = __import__("json").loads(open(tokdir + "/token_type.json", encoding="utf-8").read())
+tj = __import__("json").loads(open(tokdir + "/tokenizer.json", encoding="utf-8").read())
+tk = Tokenizer(list(vocab.keys()), merges, None, tj.get("pre", "gpt2"), tj.get("special_ids", {}))
+print(",".join(str(x) for x in tk.encode(os.environ["STRATA_TEXT_PROMPT"])))
+PYEOF
+)" || { log "  tokenizer 编码失败（跳过）"; return 0; }
+  local ntok; ntok="$(echo "$ids" | tr ',' '\n' | wc -l)"
+  log "  prompt tokens=$ntok（$text）"
+  { echo "GEN $n temperature=0 ignore_eos=1 $ids"; } | \
+    ( env "$ROCM_ENV" STRATA_MUSE_SPEC_STATS=1 timeout 900 "$NATIVE" --serve --model "$MUSE_MODEL" \
+      --context 4096 --device hip --draft dflash2 --draft-model "$DF2P" "$@" ) > "$OUT/$tag.log" 2>&1
+  local rc=$?
+  log "  exit=$rc"
+  grep -E "^PP|^DONE|spec" "$OUT/$tag.log" | tail -4 | sed 's/^/  /' | tee -a "$OUT/summary.txt"
+}
+
+run_plain_text() {  # $1=标签 $2=n $3=prompt 文本（无 draft 对照，验证 greedy 一致性）
+  local tag="$1" n="$2" text="$3"
+  log "--- T $tag: 无 draft 同文本 n=$n（greedy 一致性对照）---"
+  local ids
+  ids="$(STRATA_TEXT_PROMPT="$text" "$ROOT/.venv-strata/bin/python" - <<'PYEOF'
+import os, sys
+sys.path.insert(0, os.path.join(os.environ["ROOT"], "terminal/tools"))
+from strata_tokenizer import Tokenizer
+tokdir = "/home/bing/.lmstudio/models/unsloth/Muse-Glimmer-1.5-30B-GGUF/tokenizer"
+vocab = __import__("json").loads(open(tokdir + "/vocab.json", encoding="utf-8").read())
+merges = [l for l in open(tokdir + "/merges.txt", encoding="utf-8").read().splitlines() if l and not l.startswith("#")]
+tj = __import__("json").loads(open(tokdir + "/tokenizer.json", encoding="utf-8").read())
+tk = Tokenizer(list(vocab.keys()), merges, None, tj.get("pre", "gpt2"), tj.get("special_ids", {}))
+print(",".join(str(x) for x in tk.encode(os.environ["STRATA_TEXT_PROMPT"])))
+PYEOF
+)" || { log "  tokenizer 编码失败（跳过）"; return 0; }
+  { echo "GEN $n temperature=0 ignore_eos=1 $ids"; } | \
+    ( env "$ROCM_ENV" timeout 900 "$NATIVE" --serve --model "$MUSE_MODEL" \
+      --context 4096 --device hip ) > "$OUT/$tag.log" 2>&1
+  local rc=$?
+  log "  exit=$rc"
+  log "  tokens_hash=$(grep -E '^T ' "$OUT/$tag.log" | awk '{printf "%s ", $2}' | md5sum | cut -c1-8)"
+  grep -E "^PP|^DONE" "$OUT/$tag.log" | tail -3 | sed 's/^/  /' | tee -a "$OUT/summary.txt"
 }
 
 # DFlash2 逐轮 trace（置信度 / 提议 token / target argmax）
@@ -258,6 +321,11 @@ run_split_prefill s10-split-prefill-ls34 34 256
 # --- ⑤ DFlash2 逐轮 trace（置信度 / 提议 / target argmax）---
 run_df2_trace df2-trace-default --draft-max 8
 run_df2_trace df2-trace-zero   --draft-max 8 --draft-conf 0
+
+# --- ⑧ DFlash2 接受率诊断：prompt 类型 A/B（文本结构化 vs 任意 token id）---
+run_plain_text x1-plain-text  64 "$TEXT_PROMPT"
+run_df2_text   x2-df2-text    64 "$TEXT_PROMPT"
+run_df2_text   x3-df2-text-tr 64 "$TEXT_PROMPT" --draft-max 8
 
 log "=== Muse 内核剖析窗口结束 ==="
 log "详细日志: $OUT/"
