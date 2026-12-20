@@ -22,7 +22,7 @@
 | DFlash2 源 | `dflash2-src/` | pack 的构建源（config.json + parts） |
 | MTP | `mtp-bf16/` | MTP 回退用张量 |
 | 专家 profile | `expert-profile-learned.bin` / `expert-profile-40x256.bin` | 运行时学习/静态 |
-| 视觉 | `mmproj-BF16.gguf` | 多模态投影 |
+| 视觉 | `mmproj-BF16.gguf` | 多模态投影（861 MB；配置 `vision` 段的 `mmproj` 指向这里） |
 
 **draft vocab**（共享资产，留仓库）：`terminal/data/draft_vocab.bin`
 —— 由 serve 的 drafting 模块按语言自动选择，属引擎组件而非模型私有。
@@ -34,7 +34,13 @@
 - 调优叠加：`tuning/cuda-hip-best.json` 等（进 git）
 
 **引擎二进制**（仓库 build 目录，构建产物）：`build-cuda13/strata`（CUDA）、
-`build-906-merged/strata`（HIP）。
+`build-906-merged/strata`（HIP）、`build-vision/bin/strata-vision`（CPU 图片读取器，
+`cmake -S terminal/tools/vision -B build-vision && cmake --build build-vision`）。
+
+**图片（vision）配置**：`strata-cuda-hip-qwen4.json` 的 args 带 `--vision`，
+并含 `vision` 段（exe=`build-vision/bin/strata-vision`，mmproj=上述文件，
+gpu=false 走 CPU 读取器，max_tokens=1024）。serve 启动时报
+"images on" 并常驻 strata-vision 进程（约 900 MB 内存）。
 
 ---
 
