@@ -63,14 +63,30 @@ __device__ __forceinline__ float fp16_to_f32(uint16_t h) {
 }
 
 typedef __half2 hv2;
+// fp16 pair dot-accumulate.
+//
+// Two variants, selected at kernel launch through the template parameter:
+//   - generic (default): convert both half2 to fp32 and accumulate with two FMAs.  Bitwise stable.
+//   - HFMA2 (STRATA_MUSE_FDOT2_HFMA2=1, CUDA only): one native HFMA2 instruction per pair instead of
+//     two half2->float converts plus two FMAs.  The pair product is rounded to fp16 and the pair sum
+//     is rounded to fp16, so it is NOT bitwise equal to the generic form (and a product of two fp16
+//     values can overflow fp16 where the fp32 path cannot) -- it is an opt-in performance experiment,
+//     never the default.  HIP keeps its native fdot2, which has the fp32-accumulate semantics.
+template <bool HFMA2 = false>
 __device__ __forceinline__ float fdot2_h2(uint32_t a, uint32_t b, float c) {
 #if defined(__HIP_PLATFORM_AMD__)
+    (void)HFMA2;
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(hv2, a), __builtin_bit_cast(hv2, b), c, false);
 #else
     uint32_t ua = a, ub = b;
     hv2 ha, hb;
     memcpy(&ha, &ua, sizeof(ha));
     memcpy(&hb, &ub, sizeof(hb));
+    if (HFMA2) {
+        const hv2 p = __hfma2(ha, hb, __float2half2_rn(0.0f));
+        const float2 f = __half22float2(p);
+        return c + f.x + f.y;
+    }
     const float2 fa = __half22float2(ha);
     const float2 fb = __half22float2(hb);
     return c + fa.x * fb.x + fa.y * fb.y;
@@ -431,7 +447,7 @@ __global__ void q4k_gemv_kernel(const uint8_t* __restrict__ W, int64_t K, int64_
 // Q4_K batched matmul with fp16 X and fp16-dot accumulation.  Each 32-lane group handles one output
 // row (two groups share a 64-lane wave, one group fills a 32-lane wave); the block shares the fp16 X
 // block across all groups.  X is converted once per call by convert_f16_kernel.
-template <int NT, int WAVES>
+template <int NT, int WAVES, bool HFMA2 = false>
 __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16(const uint8_t* __restrict__ W, int64_t K, int64_t N,
                                                           size_t row_bytes, const __half* __restrict__ X, int ldx,
                                                           float* __restrict__ Y, int ldy) {
@@ -493,14 +509,14 @@ __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16(const uint8_t* __rest
                 const uint4 xa = xv0, xb = xv1;
                 if (tok + 2 < NT) xv0 = sxu[(tok + 2) * 32 + t];
                 float sa = acc[tok], sb = acc[tok + 1];
-                sa = fdot2_h2(wh[0], xa.x, sa);
-                sb = fdot2_h2(wh[0], xb.x, sb);
-                sa = fdot2_h2(wh[1], xa.y, sa);
-                sb = fdot2_h2(wh[1], xb.y, sb);
-                sa = fdot2_h2(wh[2], xa.z, sa);
-                sb = fdot2_h2(wh[2], xb.z, sb);
-                sa = fdot2_h2(wh[3], xa.w, sa);
-                sb = fdot2_h2(wh[3], xb.w, sb);
+                sa = fdot2_h2<HFMA2>(wh[0], xa.x, sa);
+                sb = fdot2_h2<HFMA2>(wh[0], xb.x, sb);
+                sa = fdot2_h2<HFMA2>(wh[1], xa.y, sa);
+                sb = fdot2_h2<HFMA2>(wh[1], xb.y, sb);
+                sa = fdot2_h2<HFMA2>(wh[2], xa.z, sa);
+                sb = fdot2_h2<HFMA2>(wh[2], xb.z, sb);
+                sa = fdot2_h2<HFMA2>(wh[3], xa.w, sa);
+                sb = fdot2_h2<HFMA2>(wh[3], xb.w, sb);
                 if (tok + 2 < NT) xv1 = sxu[(tok + 3) * 32 + t];
                 acc[tok] = sa;
                 acc[tok + 1] = sb;
@@ -567,7 +583,7 @@ __device__ __forceinline__ void q4k_gemm_wh_decode(uint4 h, uint2 wv, int hshift
 // once per token and reused for both rows, halving the LDS traffic that bounds the one-row kernel (all row
 // groups read the same xv).  Per (row, token) the block order, weight decode and fdot2 accumulation order are
 // identical to q4k_gemm_f16, so the outputs are bitwise equal.  Blocks cover WAVES * 4 rows.
-template <int NT, int WAVES>
+template <int NT, int WAVES, bool HFMA2 = false>
 __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16_x2(const uint8_t* __restrict__ W, int64_t K, int64_t N,
                                                              size_t row_bytes, const __half* __restrict__ X, int ldx,
                                                              float* __restrict__ Y, int ldy) {
@@ -628,22 +644,22 @@ __global__ void __launch_bounds__(WAVES * 64) q4k_gemm_f16_x2(const uint8_t* __r
             if (tok + 2 < NT) xv0 = sxu[(tok + 2) * 32 + t];
             float sa0 = acc0[tok], sb0 = acc0[tok + 1];
             float sa1 = acc1[tok], sb1 = acc1[tok + 1];
-            sa0 = fdot2_h2(wh0[0], xa.x, sa0);
-            sb0 = fdot2_h2(wh0[0], xb.x, sb0);
-            sa1 = fdot2_h2(wh1[0], xa.x, sa1);
-            sb1 = fdot2_h2(wh1[0], xb.x, sb1);
-            sa0 = fdot2_h2(wh0[1], xa.y, sa0);
-            sb0 = fdot2_h2(wh0[1], xb.y, sb0);
-            sa1 = fdot2_h2(wh1[1], xa.y, sa1);
-            sb1 = fdot2_h2(wh1[1], xb.y, sb1);
-            sa0 = fdot2_h2(wh0[2], xa.z, sa0);
-            sb0 = fdot2_h2(wh0[2], xb.z, sb0);
-            sa1 = fdot2_h2(wh1[2], xa.z, sa1);
-            sb1 = fdot2_h2(wh1[2], xb.z, sb1);
-            sa0 = fdot2_h2(wh0[3], xa.w, sa0);
-            sb0 = fdot2_h2(wh0[3], xb.w, sb0);
-            sa1 = fdot2_h2(wh1[3], xa.w, sa1);
-            sb1 = fdot2_h2(wh1[3], xb.w, sb1);
+            sa0 = fdot2_h2<HFMA2>(wh0[0], xa.x, sa0);
+            sb0 = fdot2_h2<HFMA2>(wh0[0], xb.x, sb0);
+            sa1 = fdot2_h2<HFMA2>(wh1[0], xa.x, sa1);
+            sb1 = fdot2_h2<HFMA2>(wh1[0], xb.x, sb1);
+            sa0 = fdot2_h2<HFMA2>(wh0[1], xa.y, sa0);
+            sb0 = fdot2_h2<HFMA2>(wh0[1], xb.y, sb0);
+            sa1 = fdot2_h2<HFMA2>(wh1[1], xa.y, sa1);
+            sb1 = fdot2_h2<HFMA2>(wh1[1], xb.y, sb1);
+            sa0 = fdot2_h2<HFMA2>(wh0[2], xa.z, sa0);
+            sb0 = fdot2_h2<HFMA2>(wh0[2], xb.z, sb0);
+            sa1 = fdot2_h2<HFMA2>(wh1[2], xa.z, sa1);
+            sb1 = fdot2_h2<HFMA2>(wh1[2], xb.z, sb1);
+            sa0 = fdot2_h2<HFMA2>(wh0[3], xa.w, sa0);
+            sb0 = fdot2_h2<HFMA2>(wh0[3], xb.w, sb0);
+            sa1 = fdot2_h2<HFMA2>(wh1[3], xa.w, sa1);
+            sb1 = fdot2_h2<HFMA2>(wh1[3], xb.w, sb1);
             if (tok + 2 < NT) xv1 = sxu[(tok + 3) * 32 + t];
             acc0[tok] = sa0;
             acc0[tok + 1] = sb0;
@@ -924,6 +940,105 @@ int device_warp_size() {
     return ws;
 }
 
+// ---------------------------------------------------------------------------
+// Optional kernel-level timing for the Muse matmul kernels (default off).
+//
+// STRATA_MUSE_GEMM_TIMING=1 makes every GEMV/GEMM launch time itself with device events and print
+// one line per launch:
+//     MUSE-GEMM kind=gemm|gemv ms=... N=... K=... NT=... TFLOPs=... GBps=...
+// The point is to tell a bandwidth-bound launch (GBps near the card's peak) from an
+// instruction-bound one (TFLOPs far below the card's fp16 peak), which is the difference
+// between "the kernel is fine, the model needs fewer bytes" and "the kernel needs tensor cores".
+// It syncs after every launch, so it changes the pipeline behaviour; it is a measurement tool.
+// ---------------------------------------------------------------------------
+namespace {
+struct MuseGemmTimer {
+    bool on = false;
+    cudaEvent_t e0 = nullptr;
+    cudaEvent_t e1 = nullptr;
+    char dev[24] = {0};
+    double total_ms = 0.0;
+    double total_flops = 0.0;
+    double total_bytes = 0.0;
+    long long calls = 0;
+};
+
+MuseGemmTimer& muse_gemm_timer() {
+    static MuseGemmTimer t;
+    if (t.e0 == nullptr) {
+        const char* e = std::getenv("STRATA_MUSE_GEMM_TIMING");
+        t.on = (e != nullptr && e[0] != '0');
+        if (t.on) {
+            cudaEventCreate(&t.e0);
+            cudaEventCreate(&t.e1);
+            // Device tag: in split mode both processes log into the same file, so the lines have to
+            // say which card they came from ("sm_86", "gfx906", ...).
+            cudaDeviceProp prop{};
+            if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+                std::snprintf(t.dev, sizeof(t.dev), "%s", prop.name);
+                for (char* p = t.dev; *p != '\0'; ++p) {
+                    if (*p == ' ') *p = '_';
+                }
+            } else {
+                std::snprintf(t.dev, sizeof(t.dev), "dev0");
+            }
+        }
+    }
+    return t;
+}
+
+// One timed launch.  `kind` names the kernel family, the rest describes the shape.
+void muse_gemm_time(const char* kind, double ms, int64_t N, int64_t K, int nt, size_t row_bytes) {
+    const double flops = 2.0 * (double)N * (double)K * (double)nt;
+    const double bytes = (double)N * (double)row_bytes + (double)nt * (double)K * 2.0;
+    std::fprintf(stderr,
+                 "MUSE-GEMM dev=%s kind=%s ms=%.3f N=%lld K=%lld NT=%d flops=%.4g bytes=%.4g TFLOPs=%.3f GBps=%.1f\n",
+                 muse_gemm_timer().dev, kind, ms, (long long)N, (long long)K, nt, flops, bytes,
+                 flops / (ms * 1e-3) / 1e12, bytes / (ms * 1e-3) / 1e9);
+    std::fflush(stderr);
+}
+}  // namespace
+
+// STRATA_MUSE_FDOT2_HFMA2=1: the batched (prefill) GEMM uses the native HFMA2 fp16 pair dot instead
+// of the generic convert-and-FMA form.  CUDA only; the HIP path keeps its native fdot2.  Opt-in
+// because the fp16 rounding is not bitwise equal to the default path.
+bool muse_fdot2_hfma2() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = std::getenv("STRATA_MUSE_FDOT2_HFMA2");
+        v = (e != nullptr && e[0] == '1') ? 1 : 0;
+    }
+    return v == 1;
+}
+
+// STRATA_MUSE_GEMV_CFG="shape,waves,unroll": override the decode GEMV launch geometry.
+// shape selects which of the four shape branches it applies to (-1 = all), waves is the number of
+// 64-lane groups per block (4/8/16) and unroll the prefetch depth (1..4).  The defaults come from
+// the gfx906 sweep; this knob exists so the same shape can be swept on another card (sm_86) without
+// a rebuild.  Example: STRATA_MUSE_GEMV_CFG="-1,8,2" forces 8 waves / unroll 2 on every branch.
+struct MuseGemvCfg {
+    int shape = -2;   // -2 = not set
+    int waves = 0;
+    int unroll = 0;
+};
+
+MuseGemvCfg muse_gemv_cfg() {
+    static MuseGemvCfg c;
+    if (c.shape == -2) {
+        c.shape = -1;
+        const char* e = std::getenv("STRATA_MUSE_GEMV_CFG");
+        if (e != nullptr && e[0] != '\0') {
+            int s = -1, w = 0, u = 0;
+            if (std::sscanf(e, "%d,%d,%d", &s, &w, &u) == 3) {
+                c.shape = s;
+                c.waves = w;
+                c.unroll = u;
+            }
+        }
+    }
+    return c;
+}
+
 // F32 or quantized row matmul launcher.  X and Y hold nt token rows with strides ldx / ldy.
 // x_prepared: the caller already ran quantize_x_kernel (nt == 1) / convert_f16_kernel (nt > 1) for this
 // exact X and K, so the shared-input group (wq/wk/wv/wgate share h_; ffn_gate/ffn_up share h2_) does not
@@ -944,7 +1059,35 @@ void launch_matmul(const uint8_t* W, uint32_t type, int64_t K, int64_t N, size_t
             const size_t smem = (size_t)K + (size_t)(K / 256) * 128;
             // Prefetch depth and waves picked per shape from the gfx906 sweep: narrow outputs (wk/wv) need
             // more blocks, long-K rows (ffn_down) and wide FFN rows want deeper in-flight reads.
-            if (N <= 2048) {
+            MuseGemmTimer& timer = muse_gemm_timer();
+            if (timer.on) cudaEventRecord(timer.e0, 0);
+            // STRATA_MUSE_GEMV_CFG can force a geometry for the A/B sweep; the shape index follows
+            // the branch order below (0: N<=2048, 1: K>=8192, 2: N>=12288, 3: the rest).
+            const int shape_id = (N <= 2048) ? 0 : (K >= 8192) ? 1 : (N >= 12288) ? 2 : 3;
+            const MuseGemvCfg gcfg = muse_gemv_cfg();
+            const bool forced = (gcfg.shape == -1 || gcfg.shape == shape_id) && gcfg.waves >= 4 && gcfg.waves <= 16 &&
+                                (gcfg.waves & (gcfg.waves - 1)) == 0 && gcfg.unroll >= 1 && gcfg.unroll <= 4;
+#define STRATA_MUSE_GEMV_LAUNCH(WV, UR)                                                                    \
+    do {                                                                                                   \
+        const dim3 grid((unsigned)((N + (WV) * 4 - 1) / ((WV) * 4)));                                      \
+        q4k_gemv16_sdot_sh<(WV), (UR)><<<grid, (WV) * 64, smem>>>(W, K, N, row_bytes, xq, xi, Y);           \
+    } while (0)
+            if (forced) {
+                switch (gcfg.waves * 16 + gcfg.unroll) {
+                    case 4 * 16 + 1: STRATA_MUSE_GEMV_LAUNCH(4, 1); break;
+                    case 4 * 16 + 2: STRATA_MUSE_GEMV_LAUNCH(4, 2); break;
+                    case 4 * 16 + 3: STRATA_MUSE_GEMV_LAUNCH(4, 3); break;
+                    case 4 * 16 + 4: STRATA_MUSE_GEMV_LAUNCH(4, 4); break;
+                    case 8 * 16 + 1: STRATA_MUSE_GEMV_LAUNCH(8, 1); break;
+                    case 8 * 16 + 2: STRATA_MUSE_GEMV_LAUNCH(8, 2); break;
+                    case 8 * 16 + 3: STRATA_MUSE_GEMV_LAUNCH(8, 3); break;
+                    case 8 * 16 + 4: STRATA_MUSE_GEMV_LAUNCH(8, 4); break;
+                    case 16 * 16 + 1: STRATA_MUSE_GEMV_LAUNCH(16, 1); break;
+                    case 16 * 16 + 2: STRATA_MUSE_GEMV_LAUNCH(16, 2); break;
+                    case 16 * 16 + 3: STRATA_MUSE_GEMV_LAUNCH(16, 3); break;
+                    case 16 * 16 + 4: STRATA_MUSE_GEMV_LAUNCH(16, 4); break;
+                }
+            } else if (N <= 2048) {
                 const dim3 grid((unsigned)((N + 15) / 16));
                 q4k_gemv16_sdot_sh<4, 3><<<grid, 256, smem>>>(W, K, N, row_bytes, xq, xi, Y);
             } else if (K >= 8192) {
@@ -956,6 +1099,14 @@ void launch_matmul(const uint8_t* W, uint32_t type, int64_t K, int64_t N, size_t
             } else {
                 const dim3 grid((unsigned)((N + 31) / 32));
                 q4k_gemv16_sdot_sh<8, 3><<<grid, 512, smem>>>(W, K, N, row_bytes, xq, xi, Y);
+            }
+#undef STRATA_MUSE_GEMV_LAUNCH
+            if (timer.on) {
+                cudaEventRecord(timer.e1, 0);
+                cudaEventSynchronize(timer.e1);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, timer.e0, timer.e1);
+                muse_gemm_time("gemv", (double)ms, N, K, 1, row_bytes);
             }
             return;
         }
@@ -970,17 +1121,36 @@ void launch_matmul(const uint8_t* W, uint32_t type, int64_t K, int64_t N, size_t
             }
             const int kRowsPerBlock = waves * 2;
             const dim3 grid((unsigned)((N + kRowsPerBlock - 1) / kRowsPerBlock));
+            MuseGemmTimer& timer = muse_gemm_timer();
+            if (timer.on) cudaEventRecord(timer.e0, 0);
+            const bool hfma2 = muse_fdot2_hfma2();
             if (pad == 8) {
-                q4k_gemm_f16<8, 4><<<grid, 256>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
+                if (hfma2)
+                    q4k_gemm_f16<8, 4, true><<<grid, 256>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
+                else
+                    q4k_gemm_f16<8, 4><<<grid, 256>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
             } else if (pad == 16) {
-                q4k_gemm_f16<16, 8><<<grid, 512>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
+                if (hfma2)
+                    q4k_gemm_f16<16, 8, true><<<grid, 512>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
+                else
+                    q4k_gemm_f16<16, 8><<<grid, 512>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
             } else {
                 // Two rows per 32-lane group: the shared X slice is loaded into registers once per token
                 // and reused for both rows, cutting LDS traffic in half.  4 waves (16 rows/block) measured
                 // faster than 8 waves (register pressure / occupancy), and stays bitwise equal to the
                 // one-row kernel because weight decode and fdot2 accumulation order are unchanged.
                 const dim3 g2((unsigned)((N + 15) / 16));
-                q4k_gemm_f16_x2<32, 4><<<g2, 256>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
+                if (hfma2)
+                    q4k_gemm_f16_x2<32, 4, true><<<g2, 256>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
+                else
+                    q4k_gemm_f16_x2<32, 4><<<g2, 256>>>(W, K, N, row_bytes, scratch_h, ldx, Y, ldy);
+            }
+            if (timer.on) {
+                cudaEventRecord(timer.e1, 0);
+                cudaEventSynchronize(timer.e1);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, timer.e0, timer.e1);
+                muse_gemm_time("gemm", (double)ms, N, K, nt, row_bytes);
             }
             return;
         }

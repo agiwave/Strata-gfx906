@@ -67,8 +67,16 @@ stop_qwen() {
 }
 
 restart_qwen() {
-  log "重启 Qwen4 服务 ..."
-  ( cd "$ROOT" && STRATA_NO_BROWSER=1 nohup ./start-chat.sh >> "$LOG_DIR/chat-restart.log" 2>&1 & )
+  log "重启 Qwen4 服务 ...（systemd-run 脱离会话树，即使本脚本被杀服务也能存活）"
+  # nohup 只防 SIGHUP，防不了后台任务会话回收时的整树清理（本次窗口实测被杀）。
+  # systemd-run --user 让 start-chat.sh 挂到独立的 systemd 单元上，与调用者进程树彻底解耦。
+  local unit="strata-qwen4-restart-$(date +%s)"
+  systemd-run --user --collect --unit="$unit" -p LimitRTTIME=infinity \
+    bash -c "cd '$ROOT' && STRATA_NO_BROWSER=1 ./start-chat.sh >> '$ROOT/logs/chat.log' 2>&1" \
+    >> "$LOG_DIR/chat-restart.log" 2>&1 || log "  systemd-run 启动失败（退出 $?），尝试直接 nohup 兜底"
+  if ! systemctl --user is-active "$unit" >/dev/null 2>&1 && ! pgrep -f "serve.server" >/dev/null 2>&1; then
+    ( cd "$ROOT" && STRATA_NO_BROWSER=1 nohup ./start-chat.sh >> "$LOG_DIR/chat-restart.log" 2>&1 & )
+  fi
   local ok=0
   for i in $(seq 1 150); do   # 最长 5 分钟
     if curl -fsS --max-time 2 "$QWEN_HEALTH" >/dev/null 2>&1; then ok=1; break; fi

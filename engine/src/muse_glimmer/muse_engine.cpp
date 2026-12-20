@@ -864,6 +864,13 @@ inline int32_t greedy_argmax(const std::vector<float>& lg) {
 
 template <class Emit>
 bool spec_decode(Engine& e, int32_t first, int pos, int max_out, Emit&& emit, std::string& err) {
+    // STRATA_MUSE_SPEC_TRACE=1 prints one line per speculative round: the draft confidences, the
+    // proposed tokens and the target's own argmax for the same positions.  It is the only way to
+    // tell "the drafter proposes noise" from "the drafter is right but one position off".
+    static const bool trace = []() {
+        const char* v = std::getenv("STRATA_MUSE_SPEC_TRACE");
+        return v != nullptr && v[0] != '0';
+    }();
     int produced = 0;
     if (!emit(first)) return true;
     ++produced;
@@ -927,6 +934,12 @@ bool spec_decode(Engine& e, int32_t first, int pos, int max_out, Emit&& emit, st
             const auto tv0 = Clock::now();
             if (!e.verify_window(&anchor, 1, p, outv, err)) return false;
             const double verify_ms = ms_since(tv0);
+            if (trace) {
+                std::fprintf(stderr,
+                             "R pos=%d anchor=%d maxd=%d nd=%d acc=0 draft_ms=%.1f verify_ms=%.1f | conf0=%.4f | | | %d\n",
+                             p, (int)anchor, maxd, nd, draft_ms, verify_ms, nd > 0 ? (double)pr[0] : 0.0, (int)outv[0]);
+                std::fflush(stderr);
+            }
             e.spec_record(0, 0, draft_ms, verify_ms);
             if (!emit(outv[0])) return true;
             ++produced;
@@ -946,6 +959,18 @@ bool spec_decode(Engine& e, int32_t first, int pos, int max_out, Emit&& emit, st
         const double verify_ms = ms_since(tv0);
         int a = 0;
         while (a < T - 1 && window[a + 1] == outv[a]) ++a;
+        if (trace) {
+            std::fprintf(stderr,
+                         "R pos=%d anchor=%d maxd=%d nd=%d acc=%d draft_ms=%.1f verify_ms=%.1f | ", p, (int)anchor,
+                         maxd, T - 1, a, draft_ms, verify_ms);
+            for (int i = 0; i < T - 1 && i < 8; ++i) std::fprintf(stderr, "%.4f ", (double)pr[i]);
+            std::fprintf(stderr, "| ");
+            for (int i = 0; i < T - 1 && i < 8; ++i) std::fprintf(stderr, "%d ", (int)window[i + 1]);
+            std::fprintf(stderr, "| | ");
+            for (int i = 0; i < T && i < 8; ++i) std::fprintf(stderr, "%d ", (int)outv[i]);
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+        }
         e.spec_record(T - 1, a, draft_ms, verify_ms);
         ++rounds;
         accepted_sum += a;
