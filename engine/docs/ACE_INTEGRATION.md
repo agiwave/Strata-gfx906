@@ -16,6 +16,57 @@ STRATA_USE_ACE=1 ACE_BACKEND_DIR=/home/bing/agierCompute/build/lib \
 Strata 的内核和 ace 的内置内核跑。引擎源码、默认路径、发布产物都没有改动。
 ace 是 ASAN 构建时，运行时需要 `LD_PRELOAD` ASAN 运行库（见 ace 仓库的 bench 说明）。
 
+## 第五次实测：MoE 专家 FFN（MI50 gfx906 60 CU，2026-12-23，同一次运行）
+
+decode 的阶段消融里专家段占 37%（ace 侧 `bench_qwen4_decode`），之前一直没进这个 A/B。
+现在加进来了：**一个 token、一层、top-8、H=2048 / I=512**（Qwen4-35B-A3B 的专家几何），
+8 个专家各 1 个 entry，slot→专家的映射故意打乱（5,0,7,2,6,1,4,3）以验证 gather 语义。
+两边吃**同一批 int8 权重值、同一个缩放**：
+
+- Strata：GGUF Q8_0 块（每 32 值 34 字节，fp16 d + 32 int8），一个专家一个
+  `[gate | up | down]` blob。`native_expert_grouped` 一次调用跑完所有专家的 gate/up、
+  SwiGLU、h 的 q8_1 量化与 down，输出每个 entry 一行；加权聚合是第二个调用
+  `native_moe_combine`（k=8）。所以 Strata 的合计是这两个调用。
+- ace：Q8_PACKED（行主序 int8 + 每 32 一个 float 缩放）。`ace_llm_moe_gu`
+  （gate/up + SwiGLU 一个内核）、`ace_llm_moe_down`（down + 加权聚合一个内核）。
+- 激活：Strata 吃 q8_1（输入量化在内核外，单独计时，不计入任何一边），ace 吃 F16。
+
+| 侧 | 专家权重格式 | 每层权重字节 | 时间 | GB/s |
+| --- | --- | --- | --- | --- |
+| Strata `native_expert_grouped` + `native_moe_combine` | Q8_0 / Q8_0 | 26.74 MB | **70.4 us** | 380 |
+| Strata 同上 | Q4_K / Q5_K（Qwen4 的 UD-Q4_K_M 专家正是这组类型） | 15.20 MB | **62.4 us** | 244 |
+| ace `moe_gu` + `moe_down`（默认路径：每次调用同步） | int8 | 28.31 MB | 69.3 us（净 69.0） | 408 |
+| ace 同上，两次调用入同一条流、一批一次 sync | int8 | 28.31 MB | **61.9 us** | 458 |
+| Strata 的输入激活量化 `native_quantize_q8_1`（1 token） | — | 0.07 MB | 10.7 us | — |
+
+结论：
+
+1. **同精度（int8）、同几何：ace 快 1.14 倍**（61.9 对 70.4 us）。把 Strata 还必须做的
+   输入 q8_1 量化也算上，是 81.1 对 61.9，**1.31 倍**。ace 的权重字节还多 5.9%
+   （float 缩放对 fp16 缩放），所以它是在多读 1.6 MB 的情况下赢的。
+2. **ace 的浪费全在同步**：默认路径每次调用同步，两次调用 69.3 us，入同一条流后
+   61.9 us；差的 7.4 us（每次 3.7 us）与内核大小无关。集成必须走
+   `ace_set_active_stream` + 一批一次 sync。
+3. **但 Strata 在真实量化上更快**：Q4_K/Q5_K 的专家段 62.4 us，比 int8 的 70.4 us 快
+   11%，因为字节少 43%。它只跑到 244 GB/s（4.5 bit 的解包是算力瓶颈，不是带宽）。
+   ace **没有任何 Q4_K/Q5_K 专家内核**，所以「把专家段交给 ace」目前等于「权重必须是
+   int8」，而 int8 比 UD-Q4_K_M 的专家多 74% 字节（26.74 对 15.20 MB）。两层代价叠
+   起来：在真实模型上换 ace 的专家段不是免费的，要么收益被多读的字节吃掉，要么得让
+   ace 补 Q4_K/Q5_K 的专家内核（或让模型换成 Q8_0 专家）。
+4. **Strata 自己还有一块**：T=1 时每个专家只有一行激活，权重完全没有复用，grouped
+   内核只跑到 380 GB/s，而 Strata 的 Q8_0 GEMV 在 4096→2048 上是 167 GB/s、在
+   2048→8192 上是 500~682 GB/s——专家段既没有 GEMV 的发射地板问题，也没有接近带宽
+   上限。这一格与 ace 无关，是 Strata 侧自己的优化点。
+5. **数值**：同一批 int8 权重与同一个缩放，Strata 的聚合输出对 ace 的，最大绝对差
+   2.1e2 / |最大输出| 1.9e4 = **1.1% 相对**。差别只来自 Strata 的 int8 激活量化（输入
+   的 q8_1 与 down 前 h 的 q8_1），ace 用 F16 激活。这不是两条链算错：第一版把
+   slot 与 expert 的对应关系接错时这个数是 69%，按引擎的 grouped 表对齐（group 按专家
+   排序、entry 按 (token, slot) 写行）后才落到 1.1%。
+
+计时口径：Strata 侧事件计时、100 次连续入队；ace 侧墙钟，一次一批（100 次）里每次调用
+同步或一批一次 sync，两个数都列出来。同日两次运行之间重复性 ±2% 内
+（70.42 / 70.66 / 71.10 us 为 Q8_0 那一行的三次读数）。
+
 ## 第四次实测（MI50 gfx906 60 CU，2026-12-23 晚，`ace_gdn_ab` 默认 200 次迭代）
 
 ace 侧这一轮改的是 Q8_0 的 small-M batch（多列）几何：LDS 激活分块 + lane 在 K 上
@@ -108,12 +159,16 @@ ace 侧这一轮改的是 Q8_0 的 small-M batch（多列）几何：LDS 激活�
 
 ## 局限
 
-- 只跑了 GDN 与 Q8_0 GEMV 两个候选。MoE 专家 GEMM（ace 的 Q8_PACKED 分组 GEMM 与
-  Strata 的 int8 专家 GEMM）还没进这个 A/B——ace 侧 decode 的消融里 MoE 占 37%，
-  是最值得量的一块。
+- MoE 专家段只测了 **T=1（decode）**。验证窗口 / prompt 的专家段（T≥8，每个专家多行）
+  没测：ace 的 `moe_gu` / `moe_down` 只支持 T=1，多行要走 `ace_llm_moe_ffn_i8` 的
+  分组 GEMM（9 次发射），是另一条链，ace 侧自己测过 M=1 时一层 543 us。
+- Q4_K / Q5_K 那一行只有 Strata 侧：ace 没有这两个格式的专家内核，所以它不能当成
+  「同一精度的对比」，只是「真实模型上 Strata 现在付多少」。
+- MoE 那两格的激活精度不同（Strata int8、ace F16），所以是 1.1% 的相对一致性，不是逐位相等。
 - GDN 的 T=1 行语义不对等（ace 无 out-norm），表里已用「组合」行对齐，不拿 27.37
   直接对 25.54 说事。
-- 计时用调用前后的事件/墙钟，含每次调用的同步开销（ace 侧每次约 0.44 us）。
+- 计时用调用前后的事件/墙钟，含每次调用的同步开销（ace 侧每次约 0.26 us；但默认路径
+  每次调用是一次完整同步，见 MoE 那一节的第 2 条）。
 - 单卡，同日两次运行之间的重复性在 ±5% 内，没有跨日复测。
 - Q8_0 的多列数字里 6 列 4096→2048 取自同日另一次运行（46.7/190.8 与 148.2/60.1），
   因为那次输出被截断。
@@ -128,8 +183,13 @@ ace 侧这一轮改的是 Q8_0 的 small-M batch（多列）几何：LDS 激活�
 2. **小形状（2048→512）的发射地板**：ace 异步 23.4 us、A/B 里同步调用 28.1 us，
    Strata 5.3 us。差的不是带宽而是每次调用的固定开销（hsa 加载/参数打包/同步），
    要让集成走异步接口 + 常驻 kernel 句柄再测。
-3. MoE 专家 GEMM 进同一个 A/B（decode 的 rows=64 与 prefill 的 rows=4096 两个形状）。
-4. GDN 单 token 那一档：ace 的 step 没有 out-norm，T=1 用 Strata 的
-   `fused_gdn_step_norm`、T≥8 用 ace 的 scan 仍是当前最优组合（第四次实测
-   T=8 组合 55.15 对 48.84 us，Strata 反而更快——这轮没有改 GDN，第三次的
-   「ace 快 1.4 倍」已不成立，需要用同日数据重判）。
+3. ~~MoE 专家 GEMM 进同一个 A/B~~ —— 第五次实测已完成（T=1）。
+   **剩下的是窗口（T≥8）的专家段**：ace 只有 T=1 的两个内核，多行要先用
+   `ace_llm_moe_ffn_i8` 的分组 GEMM，而它自己在 M=1 时一层 543 us；
+   在它把 T=8 的几何做好之前，**decode 的专家段可以交给 ace，窗口留给 Strata**。
+4. **专家段的权重格式**（第五次实测新增的最大一块）：ace 的专家内核只有 int8，
+   而 Qwen4 的 UD-Q4_K_M 专家是 Q4_K / Q5_K，字节少 43%。要么 ace 补 Q4_K/Q5_K
+   专家内核，要么集成时只对 Q8_0 专家权重的模型开放。
+5. GDN 单 token 那一档：ace 的 step 没有 out-norm，T=1 用 Strata 的
+   `fused_gdn_step_norm`、T≥8 用 ace 的 scan 仍是当前最优组合（同一天数据
+   T=1 20.76 对 36.77、T=8 46.78 对 53.04 us，Strata 两侧都快）。
