@@ -1072,6 +1072,7 @@ static void test_swiglu_quant_info(uint64_t seed) {
 
 /* ===========================================================================
  * N. native_q8_0_packed_wave_kernel<NC,1,false> x 16（迁移表第三批，R=1）
+ *    + native_q8_0_packed_wave_smem_kernel<NC,1,L> x 14（迁移表第五批，R=1，NC 2..8）
  * Q8_PACKED（int8 行主序权重 + 每 32 元素 fp16 缩放）x Q8_1 激活的 ncols 列 GEMV。
  * 合成输入：qs / x.qs 为随机 int8；dpl 与 x.ds 低位为有限随机 fp16 位模式
  * （exp != 0x1F），回避 __half2float 与 k_f16_to_f32 在 NaN quiet 位上的
@@ -1080,13 +1081,18 @@ static void test_swiglu_quant_info(uint64_t seed) {
  * 启动参数与生产一致：block=256（4 个 64-lane wave）、row_stride=n_in
  * （另有加 padding 的形态覆盖 stride 处理）、grid_blocks 取小值以覆盖
  * grid-stride 循环与 n_out 非 4 倍数的尾组。
+ * smem 变体（第五批）：生产 STRATA_Q8P_SMEM=1 下 NCOLS>1 走
+ * native_q8_0_packed_wave_smem_kernel——激活块经 __shared__ 中转，
+ * 但 lane/blk0/sub 分工、STRATA_DP4A 累加链与 shfl_xor 归约同 plain 主体，
+ * 源码注释保证与 plain 逐位相等；ACE 侧复用同一 q8p_wave helper。
  * =========================================================================== */
 struct Q81BlkHost {
     unsigned short ds[2];   /* ds[0] = 缩放（__low2float 只读低位）；ds[1] 不被读取 */
     signed char qs[32];
 } __attribute__((aligned(4)));
 
-static void test_q8p_wave(int ncols, int L, int n_out, int row_pad, uint64_t seed) {
+static void test_q8p_wave_impl(int ncols, int L, int n_out, int row_pad, bool smem,
+                               uint64_t seed) {
     const int nb = 48;                       /* n_in = 1536：L=2 时 48/32 跨两步、L=4 时 48/16 跨三步 */
     const int n_in = nb * 32;
     const int row_stride = n_in + row_pad;
@@ -1119,14 +1125,20 @@ static void test_q8p_wave(int ncols, int L, int n_out, int row_pad, uint64_t see
     dwrite(d_x, x.data(), x.size() * sizeof(Q81BlkHost));
 
     char sym[192];
-    std::snprintf(sym, sizeof(sym),
-        "_ZN6strata7kernels12_GLOBAL__N_130native_q8_0_packed_wave_kernelILi%dELi1ELi%dELb0EEEv"
-        "PKaPK6__halfPKNS1_8Q81BlockEPfiiii", ncols, L);
+    if (smem) {
+        std::snprintf(sym, sizeof(sym),
+            "_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi%dELi1ELi%dEEEv"
+            "PKaPK6__halfPKNS1_8Q81BlockEPfiiii", ncols, L);
+    } else {
+        std::snprintf(sym, sizeof(sym),
+            "_ZN6strata7kernels12_GLOBAL__N_130native_q8_0_packed_wave_kernelILi%dELi1ELi%dELb0EEEv"
+            "PKaPK6__halfPKNS1_8Q81BlockEPfiiii", ncols, L);
+    }
     const void* native_fn = symresolve::by_name(sym);
-    ace_kernel_t ace_fn = q8p_wave_get(ncols, L);
+    ace_kernel_t ace_fn = q8p_wave_get(ncols, L);   /* smem/plain 共用同一 ACE helper */
     if (!native_fn || !ace_fn) {
-        std::printf("[ SKIP ] q8p_wave_nc%d_l%d  符号解析失败（native=%p ace=%p）\n",
-                    ncols, L, native_fn, reinterpret_cast<void*>(ace_fn));
+        std::printf("[ SKIP ] %sq8p_wave_nc%d_l%d  符号解析失败（native=%p ace=%p）\n",
+                    smem ? "smem_" : "", ncols, L, native_fn, reinterpret_cast<void*>(ace_fn));
         ++g_fail;   /* 迁移表内核符号缺失 = 迁移环境不完整，计入失败 */
         dfree(d_qs); dfree(d_dpl); dfree(d_x); dfree(d_yn); dfree(d_ya);
         return;
@@ -1159,14 +1171,26 @@ static void test_q8p_wave(int ncols, int L, int n_out, int row_pad, uint64_t see
     dread(yn.data(), d_yn, ybytes);
     dread(ya.data(), d_ya, ybytes);
     char name[64], shape[96];
-    std::snprintf(name, sizeof(name), "q8p_wave_nc%d_l%d", ncols, L);
+    std::snprintf(name, sizeof(name), "%sq8p_wave_nc%d_l%d", smem ? "smem_" : "", ncols, L);
     std::snprintf(shape, sizeof(shape), "ncols=%d L=%d n_in=%d n_out=%d stride=%d grid=%d",
                   ncols, L, n_in, n_out, row_stride, grid_blocks);
     CmpResult R = cmp_f32(yn.data(), ya.data(), yn.size());
-    report(name, shape, R, row_pad
-        ? "row_stride 含 padding（+64B），覆盖 stride 处理与 n_out 尾组"
-        : "与迁移表登记参数一致（R=1、STREAM=false、row_stride=n_in）");
+    report(name, shape, R,
+        smem
+            ? (row_pad
+                   ? "smem 变体（生产 Q8P_SMEM=1 路径）；row_stride 含 padding（+64B）"
+                   : "smem 变体（生产 Q8P_SMEM=1 路径，NCOLS>1）；R=1、row_stride=n_in")
+            : (row_pad
+                   ? "row_stride 含 padding（+64B），覆盖 stride 处理与 n_out 尾组"
+                   : "与迁移表登记参数一致（R=1、STREAM=false、row_stride=n_in）"));
     dfree(d_qs); dfree(d_dpl); dfree(d_x); dfree(d_yn); dfree(d_ya);
+}
+
+static void test_q8p_wave(int ncols, int L, int n_out, int row_pad, uint64_t seed) {
+    test_q8p_wave_impl(ncols, L, n_out, row_pad, false, seed);
+}
+static void test_q8p_wave_smem(int ncols, int L, int n_out, int row_pad, uint64_t seed) {
+    test_q8p_wave_impl(ncols, L, n_out, row_pad, true, seed);
 }
 
 /* ===========================================================================
@@ -1378,6 +1402,25 @@ int main() {
     /* row_stride 加 padding 的形态 */
     test_q8p_wave(2, 2, 61, 64, 0x0AA10011ull);
     test_q8p_wave(7, 4, 37, 64, 0x0AA20012ull);
+    /* 第五批：q8p smem 变体 x14（生产 Q8P_SMEM=1 下 NCOLS>1 的实际路径，
+     * NC 2..8 x L 2/4，R=1；NC=1 需 STRATA_Q8P_SMEM1=1 才走 smem，生产未启用） */
+    test_q8p_wave_smem(2, 2, 66, 0, 0x0C820014ull);
+    test_q8p_wave_smem(3, 2, 66, 0, 0x0C830015ull);
+    test_q8p_wave_smem(4, 2, 66, 0, 0x0C840016ull);
+    test_q8p_wave_smem(5, 2, 66, 0, 0x0C850017ull);
+    test_q8p_wave_smem(6, 2, 66, 0, 0x0C860018ull);
+    test_q8p_wave_smem(7, 2, 66, 0, 0x0C870019ull);
+    test_q8p_wave_smem(8, 2, 66, 0, 0x0C88001Aull);
+    test_q8p_wave_smem(2, 4, 66, 0, 0x0C92001Bull);
+    test_q8p_wave_smem(3, 4, 66, 0, 0x0C93001Cull);
+    test_q8p_wave_smem(4, 4, 66, 0, 0x0C94001Dull);
+    test_q8p_wave_smem(5, 4, 66, 0, 0x0C95001Eull);
+    test_q8p_wave_smem(6, 4, 66, 0, 0x0C96001Full);
+    test_q8p_wave_smem(7, 4, 66, 0, 0x0C970020ull);
+    test_q8p_wave_smem(8, 4, 66, 0, 0x0C980021ull);
+    /* smem + padding 形态（与标准条目同符号，不需额外迁移表条目） */
+    test_q8p_wave_smem(3, 2, 61, 64, 0x0CA10022ull);
+    test_q8p_wave_smem(8, 4, 37, 64, 0x0CA20023ull);
 
     /* 第四批：GR postops（down_silu / pre_gated x2 / post_multi） */
     test_gr_postops(0x0B1C0013ull);
