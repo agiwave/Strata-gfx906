@@ -1046,7 +1046,7 @@ ACE_KERNEL(ace_gr_up_fast,
             }
             slo[k * 512 + r] = lv;
         }
-        if (m.fuse && m.w_inject != NULL && BID_X == 0) {
+        if (m.fuse && m.w_inject != 0 && BID_X == 0) {
             for (int i = t; i < nt * HC; i += 256) {
                 const int k = i / HC;
                 const int r = i - k * HC;
@@ -1133,7 +1133,7 @@ ACE_KERNEL(ace_gr_down_split,
         const int D = m.N * m.HC;
         const int row = BID_X * WAVES + wave;
         const bool inject = row >= m.LR;
-        const bool active = row < GS_ROWS && (!inject || m.w_inject != NULL);
+        const bool active = row < GS_ROWS && (!inject || m.w_inject != 0);
         const unsigned short* wrow = active
             ? ((inject ? m.w_inject : m.w_down) +
                (size_t)(inject ? row - m.LR : row) * (size_t)D)
@@ -1195,7 +1195,7 @@ ACE_KERNEL(ace_gr_down_finish,
         const int r = i - k * GS_ROWS;
         if (k >= m.ntok) return;
         const bool inject = r >= m.LR;
-        if (inject && m.w_inject == NULL) return;
+        if (inject && m.w_inject == 0) return;
         float s = 0.0f;
         for (int sl = 0; sl < GS_S; ++sl)
             s += m.part[((size_t)sl * 8 + k) * GS_ROWS + r];
