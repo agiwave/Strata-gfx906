@@ -38,6 +38,41 @@ ACE_DEVICE_LIB(strata_ace_common,
         int LR;
         float* part;
     } strata_ace_gr_t;
+    /* 第六批：GDN groups 路径打包参数（宿主侧由 ace_gateway 适配层逐字段填充，
+     * 与宿主 AceGdnStepArgs 布局逐字段一致）。原生 gdn_step_norm_multi_kernel
+     * 的模板常量 ALL_OUT/Q 不在运行期参数里，由 all_out/qout 字段承载，
+     * 4 个模板实例共享同一份内核体（运行期分支与模板版数值等价）。
+     * grp_* 为 GdnGroups 展平（kGdnGroupsMax=8 构建；grp_n=0 为非 groups
+     * 单槽形态）。xq 与原生 GdnQ81 同布局（36B/块：4B ds + 32B int8）。 */
+    typedef struct {
+        float* state;
+        const float* hbuf;
+        int C;
+        const float* gate;
+        const float* beta;
+        const float* z;
+        const float* gamma;
+        float eps;
+        float* y;
+        int h_k;
+        int h_v;
+        int ntok;                /* 原生 T（token 数）；T/T2 为 ACE #define 保留泛型宏，不可作标识符 */
+        const int* n_keep;
+        int t_out_begin;
+        void* xq;
+        int all_out;
+        int qout;
+        int grp_n;
+        float* grp_state[8];
+        const int* grp_keep[8];
+        int grp_first[8];
+        int grp_ntok[8];
+    } strata_ace_gdn_t;
+    /* GdnQ81 镜像：ds 与 half2 位级一致（低半 d、高半 sum），qs 为 32 个 int8 */
+    typedef struct {
+        unsigned int ds;
+        signed char qs[32];
+    } strata_ace_gdn_q81_t;
     float strata_ace_u32_as_f32(unsigned int u) {
         union { unsigned int u; float f; } v;
         v.u = u;
@@ -526,6 +561,151 @@ ACE_KERNEL(ace_gdn_step_norm_multi,
         /* 与原生 gdn_step_norm_multi_kernel<true,false> 一致：ALL_OUT 路径不写回 state，
          * state 由 gdn_step_commit 单独提交，避免破坏窗口/并行提交语义。 */
         (void)base;
+    }
+)
+
+/* ============================================================================
+ * 第六批：GDN groups 路径（原生 gdn_step_norm_multi_kernel<ALL_OUT,Q> 逐位移植）
+ *
+ * 生产 batch decode（STRATA_BATCH_GDN_GROUPS=1 默认开启）走 groups 路径：
+ * grid=(h_v, n_groups)、block=(S,4)，第 1 参 state=nullptr，每组从
+ * grp.state[gi] 重指派、T/n_keep 取 grp.ntok/keep（verify_kernels.cu:589-600
+ * 的 groups 分支）。4 个模板实例（ALL_OUT x Q）共享本内核：all_out/qout
+ * 运行期分支与模板版数值等价——
+ *   all_out=1 窗口形态（n=T、只写 y、不写回 state）；
+ *   all_out=0 commit 形态（n=*n_keep、写回 state、y 可为 scratch）；
+ *   qout=1 融合 q8_1 输出（gdn_q8_1_store：XOR 树 amax/sum、d=amax/127、
+ *          roundf(xi/d) 量化、ds=(d,sum) fp16 对）。
+ * q8_1 的 sum 累加链经 strata_ace_fadd_rn（contract(off)）阻断 fma 融合，
+ * 与原生 gdn_q8_1_store 的 #pragma clang fp contract(off) 区逐位等价
+ * （原生注释：xi 为乘积时 fma(a,b,shfl) 会让首个和舍入不同）。
+ * state 写回恒为 FP32：STRATA_GDN_STATE_ROUND（质量探针）由网关 filter 拒绝。
+ * ============================================================================ */
+ACE_KERNEL(ace_gdn_step_norm_groups,
+    void ace_gdn_step_norm_groups(strata_ace_gdn_t a) {
+        const int S = 128;
+        const int RPG = 32;              /* S / RG，RG=4 row-group */
+        float* state = a.state;
+        const float* hbuf = a.hbuf;
+        const float* gate = a.gate;
+        const float* beta = a.beta;
+        const float* z = a.z;
+        const float* gamma = a.gamma;
+        float* y = a.y;
+        strata_ace_gdn_q81_t* xq = (strata_ace_gdn_q81_t*)a.xq;
+        const int C = a.C;
+        const int h_k = a.h_k;
+        const int h_v = a.h_v;
+        int ntok = a.ntok;
+        const int* n_keep = a.n_keep;
+        const int t_out_begin = a.t_out_begin;
+        const int all_out = a.all_out;
+        const int qout = a.qout;
+        if (a.grp_n > 0) {               /* groups 形态：blockIdx.y = 组号 */
+            const int gi = BID_Y;
+            const int f = a.grp_first[gi];
+            state = a.grp_state[gi];
+            hbuf += (size_t) f * C;
+            gate += (size_t) f * h_v;
+            beta += (size_t) f * h_v;
+            z += (size_t) f * S * h_v;
+            y += (size_t) f * S * h_v;
+            if (qout && xq) xq += (size_t) f * (size_t) (S * h_v / 32);
+            ntok = a.grp_ntok[gi];
+            n_keep = a.grp_keep[gi];
+        }
+        ACE_SHARED(float, sk, 256);      /* sk[2][S] 双缓冲预取 */
+        ACE_SHARED(float, sq, 256);
+        ACE_SHARED(float, red_kv, 512);
+        ACE_SHARED(float, red_o, 512);
+        ACE_SHARED(float, wsum, 4);
+        const int head = BID_X;
+        const int col = LID_X;
+        const int rg = LID_Y;
+        const int qh = head % h_k;       /* STRATA_GDN_PAIR_GROUPED 关闭时的默认 head 配对 */
+        const int qk = S * h_k;          /* q at [0, qk), k at [qk, 2qk), v at [2qk, ...) */
+        const int value_dim = S * h_v;
+        const int n = all_out ? ntok : (n_keep ? *n_keep : ntok);
+        if (n > 0) {
+            if (rg == 0) sk[col] = hbuf[qk + qh * S + col];
+            else if (rg == 1 && (all_out || 0 >= t_out_begin)) sq[col] = hbuf[qh * S + col];
+        }
+        const float gam = (rg == 0) ? gamma[col] : 0.0f;
+        float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+        const size_t row_stride = (size_t) h_v * S;
+        float s[32];
+        for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+        for (int t = 0; t < n; ++t) {
+            /* ACE_KERNEL 宏实参内花括号不保护逗号（clang 预处理按参数分隔），
+             * 内核体内禁止多声明符/顶层逗号——拆成独立语句 */
+            const int cur = t & 1;
+            const int nxt = (t + 1) & 1;
+            const float* ht = hbuf + (size_t) t * C;
+            const int need_out = all_out || (t >= t_out_begin);
+            BARRIER();
+            if (t + 1 < n) {
+                const float* ht_next = ht + C;
+                const int need_next = all_out || (t + 1 >= t_out_begin);
+                if (rg == 0) sk[nxt * 128 + col] = ht_next[qk + qh * S + col];
+                else if (rg == 1 && need_next) sq[nxt * 128 + col] = ht_next[qh * S + col];
+            }
+            const float g = strata_ace_exp_fast(gate[(size_t) t * h_v + head]);
+            float kv = 0.0f;
+            for (int r = 0; r < RPG; ++r) kv = k_fma(s[r], sk[cur * 128 + rg * RPG + r], kv);
+            red_kv[rg * 128 + col] = kv;
+            BARRIER();
+            const float kv_col = red_kv[col] + red_kv[128 + col] +
+                                 red_kv[256 + col] + red_kv[384 + col];
+            const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
+            if (!need_out) {
+                for (int r = 0; r < RPG; ++r) s[r] = k_fma(g, s[r], sk[cur * 128 + rg * RPG + r] * delta);
+                continue;
+            }
+            float o = 0.0f;
+            for (int r = 0; r < RPG; ++r) {
+                s[r] = k_fma(g, s[r], sk[cur * 128 + rg * RPG + r] * delta);
+                o = k_fma(s[r], sq[cur * 128 + rg * RPG + r], o);
+            }
+            red_o[rg * 128 + col] = o;
+            BARRIER();
+            float oc = 0.0f;
+            float sq_part = 0.0f;
+            if (rg == 0) {
+                oc = (red_o[col] + red_o[128 + col] + red_o[256 + col] + red_o[384 + col]) * krsqrt((float) S);
+                sq_part = oc * oc;
+            }
+            /* 所有线程都参与 shuffle（原生注释：放进 rg==0 分支内曾在
+             * gfx1151 的 hipcc 上给 3% 输出带来另一种舍入） */
+            for (int o2 = 16; o2 > 0; o2 >>= 1)
+                sq_part += strata_ace_shfl_xor(sq_part, o2);
+            if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
+            BARRIER();
+            if (rg == 0) {
+                const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+                const float scale = krsqrt(ss / (float) S + a.eps);
+                const float zz = z[(size_t) t * value_dim + head * S + col];
+                const float yv = oc * scale * gam * strata_ace_sigmoid(zz);
+                y[(size_t) t * value_dim + head * S + col] = yv;
+                if (qout) {
+                    /* gdn_q8_1_store：原生 contract(off) 区——amax 为 32-lane
+                     * XOR 树最大（与原生 warp_max 同，有限值下序无关），
+                     * sum 累加链逐位镜像原生 o=16..1 顺序且不得融合 */
+                    const size_t idx = (size_t) (t - t_out_begin) * value_dim + head * S + col;
+                    const float amax = strata_ace_warp_max_xor(kabs(yv));
+                    float sum = yv;
+                    for (int o = 16; o > 0; o >>= 1)
+                        sum = strata_ace_fadd_rn(sum, strata_ace_shfl_xor(sum, o));
+                    const float d = strata_ace_q8_1_finite(amax / 127.0f);
+                    const int q = strata_ace_q8_1_quant(yv, d, amax);
+                    xq[idx / 32].qs[idx % 32] = (signed char) q;
+                    if (idx % 32 == 0) xq[idx / 32].ds = strata_ace_q8_1_ds(d, sum);
+                }
+            }
+        }
+        if (!all_out && n_keep && n > 0) {
+            /* commit 形态写回 state（FP32 直接存储；round 探针已由 filter 拒绝） */
+            for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        }
     }
 )
 
@@ -1425,6 +1605,8 @@ ACE_KERNEL(ace_native_down_lds_kq,
 )
 
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void) { return _ace_get_ace_gdn_step_norm_multi(); }
+/* 第六批：GDN groups 路径（4 个模板实例共享，all_out/qout 运行期分支） */
+ace_kernel_t strata_ace_get_gdn_step_norm_groups(void) { return _ace_get_ace_gdn_step_norm_groups(); }
 ace_kernel_t strata_ace_get_mmvq_q8_0_q8_1(void) { return _ace_get_ace_mmvq_q8_0_q8_1(); }
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void) { return _ace_get_ace_rdna2_f16_to_f32(); }
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void) { return _ace_get_ace_rdna2_bf16_to_f32(); }

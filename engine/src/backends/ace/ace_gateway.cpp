@@ -20,6 +20,7 @@
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/verify_kernels.hpp"  // GdnGroups（第六批 GDN groups 适配器的第 16 参布局）
 #include <hip/hip_runtime.h>
 
 #include <string>
@@ -43,6 +44,7 @@
 extern "C" {
 const void* strata_ace_gdn_native_func(int all_out);
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void);
+ace_kernel_t strata_ace_get_gdn_step_norm_groups(void);
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void);
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void);
 ace_kernel_t strata_ace_get_swiglu_entries(void);
@@ -694,23 +696,116 @@ int swiglu_q8_1_entries_filter(const void*, const size_t grid[3], const size_t b
     return 1;
 }
 
-/* GDN 热算子兼容性判定：仅当形状与 ABI 与 ace_gdn_step_norm_multi 完全一致时放行，
- * 其余（含 groups 窗口、q8 融合输出、n_keep/t_out_begin 变体）交回原生内核。 */
-int gdn_filter(const void*, const size_t grid[3], const size_t block[3],
-               void** args, size_t shared_mem, void*) {
-    if (grid[1] != 1 || block[0] != 128 || block[1] != 4 || block[2] != 1 || shared_mem != 0)
-        return 0;
-    float* state = *(float**)args[0];
-    int C = *(int*)args[2];
-    int h_k = *(int*)args[9];
-    int h_v = *(int*)args[10];
-    int n_tok = *(int*)args[11];
-    const int32_t* n_keep = *(const int32_t**)args[12];
-    int t_out_begin = *(int*)args[13];
-    void* xq = *(void**)args[14];
-    if (!state || n_keep || xq || t_out_begin != 0 || grid[0] != (size_t)h_v) return 0;
-    if (h_k <= 0 || h_v <= 0 || (h_v % h_k) || n_tok < 1 || n_tok > 8) return 0;
+/* ============================================================================
+ * 第六批：GDN groups 路径适配（原生 gdn_step_norm_multi_kernel<ALL_OUT,Q>
+ * 16 参 -> 按值打包结构 strata_ace_gdn_t，与 ace_kernels.c 设备侧布局逐字段一致）。
+ *
+ * 模板常量（ALL_OUT/Q）不在运行期参数中，直通 16 参无法注入：4 个模板实例
+ * 各绑一个薄适配器写入常量（tt=窗口 / ff=commit / ttq=窗口+q8 / fq=commit+q8），
+ * 内核体共享一份（运行期 all_out/qout 分支，数值与模板版等价）。
+ * groups 形态（grp.n>0，生产 STRATA_BATCH_GDN_GROUPS=1 默认路径）与非 groups
+ * 形态（grp.n=0，单槽窗口/commit）共用同一组条目；grp 数组按 [8] 展平
+ * （kGdnGroupsMax=8 构建），filter 拒绝 grp.n>8 的启动。
+ * ============================================================================ */
+struct AceGdnStepArgs {
+    float* state;
+    const float* hbuf;
+    int C;
+    const float* gate;
+    const float* beta;
+    const float* z;
+    const float* gamma;
+    float eps;
+    float* y;
+    int h_k;
+    int h_v;
+    int ntok;
+    const int* n_keep;
+    int t_out_begin;
+    void* xq;
+    int all_out;
+    int qout;
+    int grp_n;
+    float* grp_state[8];
+    const int* grp_keep[8];
+    int grp_first[8];
+    int grp_ntok[8];
+};
+/* 适配器 scratch 复用网关的 AceGrArgs（gr_scratch，~800B）：必须放得下 */
+static_assert(sizeof(AceGdnStepArgs) <= sizeof(AceGrArgs),
+              "GDN packed args must fit in the gateway scratch (AceGrArgs)");
+
+void adapt_gdn_core(void** args, void* scratch, int all_out, int qout) {
+    AceGdnStepArgs* d = (AceGdnStepArgs*)scratch;
+    d->state = *(float**)args[0];
+    d->hbuf = *(const float**)args[1];
+    d->C = *(const int*)args[2];
+    d->gate = *(const float**)args[3];
+    d->beta = *(const float**)args[4];
+    d->z = *(const float**)args[5];
+    d->gamma = *(const float**)args[6];
+    d->eps = *(const float*)args[7];
+    d->y = *(float**)args[8];
+    d->h_k = *(const int*)args[9];
+    d->h_v = *(const int*)args[10];
+    d->ntok = *(const int*)args[11];
+    d->n_keep = *(const int* const*)args[12];
+    d->t_out_begin = *(const int*)args[13];
+    d->xq = *(void* const*)args[14];
+    const strata::kernels::GdnGroups* grp = (const strata::kernels::GdnGroups*)args[15];
+    d->grp_n = grp->n;
+    for (int i = 0; i < 8; ++i) {
+        d->grp_state[i] = grp->state[i];
+        d->grp_keep[i] = grp->keep[i];
+        d->grp_first[i] = grp->first[i];
+        d->grp_ntok[i] = grp->ntok[i];
+    }
+    d->all_out = all_out;
+    d->qout = qout;
+    args[0] = scratch;   /* 仅覆盖 args[0]，wrapper 返回后由 __wrap 恢复 */
+}
+/* 4 个模板实例的薄适配器：写入各自的模板常量 */
+void adapt_gdn_tt(void** args, void* scratch)  { adapt_gdn_core(args, scratch, 1, 0); }  /* <true,false>  窗口 */
+void adapt_gdn_ff(void** args, void* scratch)  { adapt_gdn_core(args, scratch, 0, 0); }  /* <false,false> commit */
+void adapt_gdn_ttq(void** args, void* scratch) { adapt_gdn_core(args, scratch, 1, 1); }  /* <true,true>   窗口+q8 */
+void adapt_gdn_fq(void** args, void* scratch)  { adapt_gdn_core(args, scratch, 0, 1); }  /* <false,true>  commit+q8 */
+
+/* GDN groups 路径兼容性判定：block=(128,4,1)、shared=0、grid=(h_v, grp.n 或 1)；
+ * C/h_k/h_v 几何校验；STRATA_GDN_STATE_ROUND 启用（FP16/BF16 舍入写回的质量探针）
+ * 必须回退原生——ACE 写回恒为 FP32。非 groups 形态要求 state 非空（内核无条件
+ * 读 state）；groups 形态每组 state 非空、ntok 1..8。xq 形状由符号的 Q 常量决定：
+ * 分发点保证 Q=false 符号不带 xq、Q=true 符号必带（verify_kernels.cu:2868-2878、
+ * 2548-2578），内核 qout=0 时不读 xq，无需额外校验。 */
+int gdn_groups_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (block[0] != 128 || block[1] != 4 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[2] != 1) return 0;
+    if (const char* rd = std::getenv("STRATA_GDN_STATE_ROUND")) {
+        const char c = rd[0];
+        if (c == '1' || c == 'f' || c == 'F' || c == '2' || c == 'b' || c == 'B') return 0;
+    }
+    const int C = *(const int*)args[2];
+    const int h_k = *(const int*)args[9];
+    const int h_v = *(const int*)args[10];
+    const int t_out_begin = *(const int*)args[13];
+    if (h_k <= 0 || h_v <= 0 || (h_v % h_k)) return 0;
     if (C != 2 * 128 * h_k + 128 * h_v) return 0;
+    if (t_out_begin < 0) return 0;
+    if (grid[0] != (size_t)h_v) return 0;
+    const strata::kernels::GdnGroups* grp = (const strata::kernels::GdnGroups*)args[15];
+    if (grp->n == 0) {
+        /* 非 groups 单槽形态：state 必须非空 */
+        if (grid[1] != 1 || !*(const void* const*)args[0]) return 0;
+        const int n_tok = *(const int*)args[11];
+        return (n_tok >= 1 && n_tok <= 8) ? 1 : 0;
+    }
+    /* groups 形态 */
+    if (grp->n > 8 || grid[1] != (size_t)grp->n) return 0;
+    for (int i = 0; i < grp->n; ++i) {
+        if (!grp->state[i]) return 0;
+        if (grp->ntok[i] < 1 || grp->ntok[i] > 8) return 0;
+    }
     return 1;
 }
 
@@ -778,10 +873,8 @@ struct migration_entry_t {
 };
 
 void register_migrations() {
-    static const int gdn_args[14] = {
-        0, 0, (int)sizeof(int), 0, 0, 0, 0, (int)sizeof(float),
-        0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int), 0, (int)sizeof(int)
-    };
+    /* 第六批：GDN groups 路径 4 条目共用单参数（按值打包结构） */
+    static const int gdn_step_args[1] = {(int)sizeof(AceGdnStepArgs)};
     static const int widen_args[3] = {0, 0, (int)sizeof(long long)};
     static const int swiglu_args[4] = {0, 0, 0, (int)sizeof(long long)};
     static const int q8_1_ll_args[3] = {0, 0, (int)sizeof(long long)};
@@ -810,8 +903,23 @@ void register_migrations() {
                                                (int)sizeof(float), 8, 8, 8};
 
     const migration_entry_t table[] = {
+        /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
+         * 默认开启）的实际路径。旧 <true,false> 14 参直通条目只覆盖非 groups
+         * 窗口形态（旧 gdn_filter 要求 grid[1]==1 且 state 非空，groups 启动
+         * state=nullptr 全部被拒），生产 GDN 每 decode 步 100% 原生回退。
+         * 现 4 个模板实例（ALL_OUT x Q）共用 ACE 内核 ace_gdn_step_norm_groups
+         * （运行期 all_out/qout 分支），各绑薄适配器写入模板常量；groups 与
+         * 非 groups 形态、窗口与 commit、无 q8 与 q8 融合全部覆盖。
+         * filter 在进网关前判定（is_migrated），adapt 条目向网关注册时 filter
+         * 传 nullptr（args 已被适配器改写，网关侧不得再校验原 16 参表）。 */
         {"_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb1ELb0EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
-         strata_ace_get_gdn_step_norm_multi, ACE_DTYPE_FLOAT32, gdn_args, 14, gdn_filter},
+         strata_ace_get_gdn_step_norm_groups, ACE_DTYPE_FLOAT32, gdn_step_args, 1, gdn_groups_filter, adapt_gdn_tt},
+        {"_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb0ELb0EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
+         strata_ace_get_gdn_step_norm_groups, ACE_DTYPE_FLOAT32, gdn_step_args, 1, gdn_groups_filter, adapt_gdn_ff},
+        {"_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb1ELb1EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
+         strata_ace_get_gdn_step_norm_groups, ACE_DTYPE_FLOAT32, gdn_step_args, 1, gdn_groups_filter, adapt_gdn_ttq},
+        {"_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb0ELb1EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
+         strata_ace_get_gdn_step_norm_groups, ACE_DTYPE_FLOAT32, gdn_step_args, 1, gdn_groups_filter, adapt_gdn_fq},
         {"_ZN6strata7prefill12_GLOBAL__N_123rdna2_f16_to_f32_kernelEPK6__halfPfl",
          strata_ace_get_rdna2_f16_to_f32, ACE_DTYPE_FLOAT32, widen_args, 3, nullptr},
         {"_ZN6strata7prefill12_GLOBAL__N_124rdna2_bf16_to_f32_kernelEPKtPfl",

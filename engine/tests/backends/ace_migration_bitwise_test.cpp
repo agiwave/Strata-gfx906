@@ -59,6 +59,7 @@ extern "C" {
 hipError_t __real_hipLaunchKernel(const void* function_address, dim3 numBlocks, dim3 dimBlocks,
                                   void** args, size_t sharedMemBytes, hipStream_t stream);
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void);
+ace_kernel_t strata_ace_get_gdn_step_norm_groups(void);
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void);
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void);
 ace_kernel_t strata_ace_get_swiglu_entries(void);
@@ -539,6 +540,209 @@ static void test_gdn(int h_k, int h_v, int T, uint64_t seed) {
 
     dfree(d_state); dfree(d_h); dfree(d_gate); dfree(d_beta); dfree(d_z); dfree(d_gamma);
     dfree(d_yn); dfree(d_ya);
+}
+
+/* ===========================================================================
+ * 1b. gdn_step_norm_multi_kernel<ALL_OUT,Q> groups 路径（第六批，适配器模式）
+ *
+ * 多组 gg.n=3（ntok 1/2/3、first 0/1/3），覆盖 4 个模板实例：
+ *   mode 0: <true,false>  窗口（n=T、只写 y、不写回 state）
+ *   mode 1: <false,false> commit（n=*keep、写回 state；keep 1/2/2，
+ *                          第 2 组 3 个 token 只 commit 前 2 个）
+ *   mode 2: <true,true>   窗口 + 融合 q8_1 输出（xq）
+ *   mode 3: <false,true>  commit + 融合 q8_1 输出
+ * 原生侧按 16 参直启（state=nullptr、第 16 参 GdnGroups 按值，与生产
+ * gdn_step_norm_groups / _q8 启动点同形）；ACE 侧单参数：测试侧镜像结构
+ * AceGdnStepArgsMirror（与网关 AceGdnStepArgs / 设备侧 strata_ace_gdn_t
+ * 布局逐字段一致），all_out/qout 常量由测试写入。
+ * =========================================================================== */
+struct AceGdnStepArgsMirror {
+    float* state;
+    const float* hbuf;
+    int C;
+    const float* gate;
+    const float* beta;
+    const float* z;
+    const float* gamma;
+    float eps;
+    float* y;
+    int h_k;
+    int h_v;
+    int ntok;
+    const int* n_keep;
+    int t_out_begin;
+    void* xq;
+    int all_out;
+    int qout;
+    int grp_n;
+    float* grp_state[8];
+    const int* grp_keep[8];
+    int grp_first[8];
+    int grp_ntok[8];
+};
+
+static void test_gdn_groups(int h_k, int h_v, int mode, uint64_t seed) {
+    static const char* syms[4] = {
+        "_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb1ELb0EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
+        "_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb0ELb0EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
+        "_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb1ELb1EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
+        "_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb0ELb1EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
+    };
+    static const char* tagn[4] = {"tt", "ff", "ttq", "fq"};
+    const bool commit = (mode == 1 || mode == 3);
+    const bool q8 = (mode == 2 || mode == 3);
+    const void* fn = symresolve::by_name(syms[mode]);
+    if (!fn) { std::printf("[ERROR] gdn_groups: symbol not resolved (mode=%d)\n", mode); ++g_fail; return; }
+
+    const int S = 128;
+    const int C = 2 * S * h_k + S * h_v;
+    const int NG = 3;                    // 组数
+    const int ntok[3] = {1, 2, 3};
+    const int first[3] = {0, 1, 3};
+    const int total = 6;                 // sum(ntok)：窗口缓冲总行数
+    const int keep[3] = {1, 2, 2};       // commit 形态每组提交行数（<= ntok）
+    const size_t state_stride = (size_t)S * S * h_v;   // 每组 state 元素数
+
+    Rng r(seed);
+    std::vector<float> state_init(3 * state_stride),
+        hbuf((size_t)total * C), gate((size_t)total * h_v), beta((size_t)total * h_v),
+        z((size_t)total * S * h_v), gamma(S);
+    for (auto& x : state_init) x = r.uni(-1.0f, 1.0f);
+    for (auto& x : hbuf) x = r.uni(-1.0f, 1.0f);
+    for (auto& x : gate) x = r.uni(-2.0f, 2.0f);      // exp(gate) 温和
+    for (auto& x : beta) x = r.uni(-0.5f, 0.5f);
+    for (auto& x : z) x = r.uni(-3.0f, 3.0f);
+    for (auto& x : gamma) x = r.uni(0.5f, 1.5f);
+    float eps = 1e-6f;
+    const size_t y_elems = (size_t)total * S * h_v;
+    const size_t xq_blocks = (size_t)total * S * h_v / 32;
+    const size_t xq_bytes = xq_blocks * 36;           // GdnQ81：36B/块
+
+    /* state 两侧独立（commit 写回）；y/xq 两侧独立输出；输入共享只读 */
+    Dbf d_state_n = dalloc(3 * state_stride * 4), d_state_a = dalloc(3 * state_stride * 4),
+        d_h = dalloc(hbuf.size() * 4), d_gate = dalloc(gate.size() * 4),
+        d_beta = dalloc(beta.size() * 4), d_z = dalloc(z.size() * 4),
+        d_gamma = dalloc(gamma.size() * 4), d_yn = dalloc(y_elems * 4),
+        d_ya = dalloc(y_elems * 4), d_keep = dalloc(3 * 4);
+    Dbf d_xqn {}, d_xqa {};
+    if (q8) { d_xqn = dalloc(xq_bytes); d_xqa = dalloc(xq_bytes); }
+    dwrite(d_state_n, state_init.data(), state_init.size() * 4);
+    dwrite(d_state_a, state_init.data(), state_init.size() * 4);
+    dwrite(d_h, hbuf.data(), hbuf.size() * 4);
+    dwrite(d_gate, gate.data(), gate.size() * 4);
+    dwrite(d_beta, beta.data(), beta.size() * 4);
+    dwrite(d_z, z.data(), z.size() * 4);
+    dwrite(d_gamma, gamma.data(), gamma.size() * 4);
+    int keep_h[3] = {keep[0], keep[1], keep[2]};
+    dwrite(d_keep, keep_h, sizeof(keep_h));
+
+    /* GdnGroups（原生第 16 参，按值）：两组各指向自己的 state 区 */
+    strata::kernels::GdnGroups grp_n {}, grp_a {};
+    grp_n.n = NG; grp_a.n = NG;
+    for (int i = 0; i < NG; ++i) {
+        grp_n.state[i] = (float*)d_state_n.p + i * state_stride;
+        grp_a.state[i] = (float*)d_state_a.p + i * state_stride;
+        grp_n.keep[i] = (const int32_t*)((const int*)d_keep.p + i);
+        grp_a.keep[i] = (const int32_t*)((const int*)d_keep.p + i);
+        grp_n.first[i] = first[i]; grp_a.first[i] = first[i];
+        grp_n.ntok[i] = ntok[i];   grp_a.ntok[i] = ntok[i];
+    }
+
+    /* 原生 16 参（groups 形态：state=nullptr、T=0、n_keep 取自 grp.keep[gi]，
+     * 与 verify_kernels.cu:2548-2552 / 2574-2578 启动点同形） */
+    int Cv = C, h_kv = h_k, h_vv = h_v, T0 = 0, t0 = 0;
+    const int32_t* n_keep = nullptr;
+    float* st_null = nullptr;
+    void* xq_np = q8 ? (void*)d_xqn.p : nullptr;
+    void* xq_ap = q8 ? (void*)d_xqa.p : nullptr;
+    void* n_args[16] = {&st_null, &d_h.p, &Cv, &d_gate.p, &d_beta.p, &d_z.p, &d_gamma.p,
+                        &eps, &d_yn.p, &h_kv, &h_vv, &T0, &n_keep, &t0, &xq_np, &grp_n};
+
+    /* ACE 单参数：镜像结构（all_out/qout 模板常量由测试写入） */
+    AceGdnStepArgsMirror m {};
+    m.state = nullptr;
+    m.hbuf = (const float*)d_h.p;
+    m.C = C;
+    m.gate = (const float*)d_gate.p;
+    m.beta = (const float*)d_beta.p;
+    m.z = (const float*)d_z.p;
+    m.gamma = (const float*)d_gamma.p;
+    m.eps = eps;
+    m.y = (float*)d_ya.p;
+    m.h_k = h_k; m.h_v = h_v; m.ntok = 0;
+    m.n_keep = nullptr; m.t_out_begin = 0;
+    m.xq = xq_ap;
+    m.all_out = commit ? 0 : 1;
+    m.qout = q8 ? 1 : 0;
+    m.grp_n = NG;
+    for (int i = 0; i < NG; ++i) {
+        m.grp_state[i] = (float*)d_state_a.p + i * state_stride;
+        m.grp_keep[i] = (const int*)d_keep.p + i;
+        m.grp_first[i] = first[i];
+        m.grp_ntok[i] = ntok[i];
+    }
+    /* 按值参数约定（与网关一致）：ace_args[0] 直接指向主机侧结构体值 */
+    void* a_args[1] = {&m};
+    const int a_sizes[1] = {(int)sizeof(AceGdnStepArgsMirror)};
+
+    LaunchSpec spec {};
+    spec.native_fn = fn;
+    spec.ace_fn = strata_ace_get_gdn_step_norm_groups();
+    spec.grid[0] = static_cast<size_t>(h_v); spec.grid[1] = static_cast<size_t>(NG); spec.grid[2] = 1;
+    spec.block[0] = 128; spec.block[1] = 4; spec.block[2] = 1;
+    spec.native_args = n_args; spec.ace_args = a_args; spec.ace_sizes = a_sizes; spec.nargs = 1;
+    launch_native(spec);
+    launch_ace(spec);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+
+    std::vector<float> yn(y_elems), ya(y_elems);
+    std::vector<float> state_an(3 * state_stride), state_aa(state_an.size());
+    dread(yn.data(), d_yn, y_elems * 4);
+    dread(ya.data(), d_ya, y_elems * 4);
+    dread(state_an.data(), d_state_n, state_an.size() * 4);
+    dread(state_aa.data(), d_state_a, state_aa.size() * 4);
+
+    char shape[128];
+    std::snprintf(shape, sizeof(shape),
+                  "h_k=%d h_v=%d NG=3 ntok={1,2,3} first={0,1,3} keep={1,2,2} grid=(%d,3,1)",
+                  h_k, h_v, h_v);
+    char name[64], note[160];
+
+    /* y：窗口形态全部行；commit 形态每组前 keep[i] 行（其余保持 0） */
+    std::snprintf(name, sizeof(name), "gdn_groups_%s/y", tagn[mode]);
+    std::snprintf(note, sizeof(note), "%s 形态 y 逐位", commit ? "commit" : "窗口");
+    CmpResult Ry = cmp_f32(yn.data(), ya.data(), y_elems);
+    report(name, shape, Ry, note);
+
+    /* xq（q8 形态）：36B/块逐位（ds 含 d/sum 的 fp16 位模式） */
+    if (q8) {
+        std::vector<unsigned char> xqn(xq_bytes), xqa(xq_bytes);
+        dread(xqn.data(), d_xqn, xq_bytes);
+        dread(xqa.data(), d_xqa, xq_bytes);
+        std::snprintf(name, sizeof(name), "gdn_groups_%s/xq", tagn[mode]);
+        std::snprintf(note, sizeof(note), "融合 q8_1 输出 %zu 块逐位（含 ds/d/sum）", xq_blocks);
+        report(name, shape, cmp_bytes(xqn.data(), xqa.data(), xq_bytes), note);
+    }
+
+    /* state：commit 形态两侧写回逐位；窗口形态两侧都不得写回 */
+    if (commit) {
+        std::snprintf(name, sizeof(name), "gdn_groups_%s/state", tagn[mode]);
+        std::snprintf(note, sizeof(note), "commit 形态 state 写回逐位");
+        report(name, shape, cmp_f32(state_an.data(), state_aa.data(), state_an.size()), note);
+    } else {
+        bool st_ok = std::memcmp(state_an.data(), state_init.data(), state_an.size() * 4) == 0 &&
+                     std::memcmp(state_aa.data(), state_init.data(), state_aa.size() * 4) == 0;
+        std::snprintf(note, sizeof(note), "窗口形态 state 不写回：%s", st_ok ? "确认" : "异常（state 被修改）");
+        if (!st_ok) {
+            std::printf("[ FAIL ] gdn_groups_%s/state  (%s)\n", tagn[mode], shape);
+            std::printf("        注：%s\n", note);
+            --g_pass; ++g_fail;
+        }
+    }
+
+    dfree(d_state_n); dfree(d_state_a); dfree(d_h); dfree(d_gate); dfree(d_beta);
+    dfree(d_z); dfree(d_gamma); dfree(d_yn); dfree(d_ya); dfree(d_keep);
+    dfree(d_xqn); dfree(d_xqa);
 }
 
 /* ===========================================================================
@@ -1370,6 +1574,12 @@ int main() {
     /* 迁移表 12 内核 */
     test_gdn(1, 1, 4, 0x60D10001ull);
     test_gdn(2, 4, 8, 0x60D20002ull);
+    /* 第六批：GDN groups 路径 x4（窗口/commit × 无q8/q8，多组 gg.n=3，
+     * ntok 1/2/3、keep 1/2/2；原生 16 参直启 vs ACE 单参数镜像结构） */
+    test_gdn_groups(1, 1, 0, 0x0D610024ull);
+    test_gdn_groups(2, 4, 1, 0x0D620025ull);
+    test_gdn_groups(1, 2, 2, 0x0D630026ull);
+    test_gdn_groups(2, 2, 3, 0x0D640027ull);
     test_widen(false, 0xF1610001ull);
     test_widen(true, 0xBF160002ull);
     test_swiglu_entries(0x5A160003ull);
