@@ -1422,7 +1422,39 @@ ace_kernel_t strata_ace_get_sigmoid_scale_rows_vec4(void) { return _ace_get_ace_
 ace_kernel_t strata_ace_get_broadcast(void) { return _ace_get_ace_broadcast(); }
 ace_kernel_t strata_ace_get_post(void) { return _ace_get_ace_post(); }
 ace_kernel_t strata_ace_get_swiglu_il(void) { return _ace_get_ace_swiglu_il(); }
+/* swiglu_q8_1_entries_kernel (iq_kernels.cu:3727)：SwiGLU + q8_1 量化，仅处理
+ * [grp_start[0], grp_start[*n_groups]) 范围。SwiGLU 乘积独立舍入、q8_1_store 逐位一致；
+ * n_ff 为 32 倍数且 lo/hi 为 n_ff 倍数、stride=GRID_X*BSIZE_X 为 32 倍数，
+ * 故同一 warp 的 32 lane 恒落在同一 32 元素块，XOR 归约与原生 warp_sum/warp_max 一致。 */
+ACE_KERNEL(ace_swiglu_q8_1_entries,
+    void ace_swiglu_q8_1_entries(const float* gate, const float* up, const int* grp_start,
+                                 const int* n_groups, int n_ff, unsigned char* hq) {
+        const long long lo = (long long)grp_start[0] * n_ff;
+        const long long hi = (long long)grp_start[*n_groups] * n_ff;
+        const long long stride = (long long)GRID_X * BSIZE_X;
+        for (long long i = lo + (long long)BID_X * BSIZE_X + LID_X; i < hi; i += stride) {
+            const float xi = strata_ace_swiglu_q8_1(gate[i], up[i]);
+            const float amax = strata_ace_warp_max_xor(kabs(xi));
+            const float sum = strata_ace_warp_sum_xor(xi);
+            const float d = strata_ace_q8_1_finite(amax / 127.0f);
+            const int q = strata_ace_q8_1_quant(xi, d, amax);
+            const long long ib = i >> 5;
+            const long long iqs = i & 31;
+            unsigned char* blk = hq + ib * 36;
+            blk[4 + iqs] = (unsigned char)(signed char)q;
+            if (iqs == 0) {
+                const unsigned int ds = strata_ace_q8_1_ds(d, sum);
+                blk[0] = (unsigned char)(ds & 0xffu);
+                blk[1] = (unsigned char)((ds >> 8) & 0xffu);
+                blk[2] = (unsigned char)((ds >> 16) & 0xffu);
+                blk[3] = (unsigned char)((ds >> 24) & 0xffu);
+            }
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_native_swiglu_quantize_q8_1(void) { return _ace_get_ace_native_swiglu_quantize_q8_1(); }
+ace_kernel_t strata_ace_get_swiglu_q8_1_entries(void) { return _ace_get_ace_swiglu_q8_1_entries(); }
 ace_kernel_t strata_ace_get_dequant_q8_0_packed_h16(void) { return _ace_get_ace_dequant_q8_0_packed_h16(); }
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc1_l2(void) { return _ace_get_ace_q8p_wave_nc1_l2(); }
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc2_l2(void) { return _ace_get_ace_q8p_wave_nc2_l2(); }

@@ -55,6 +55,7 @@ ace_kernel_t strata_ace_get_broadcast(void);
 ace_kernel_t strata_ace_get_post(void);
 ace_kernel_t strata_ace_get_swiglu_il(void);
 ace_kernel_t strata_ace_get_native_swiglu_quantize_q8_1(void);
+ace_kernel_t strata_ace_get_swiglu_q8_1_entries(void);
 ace_kernel_t strata_ace_get_dequant_q8_0_packed_h16(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc1_l2(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc2_l2(void);
@@ -676,6 +677,19 @@ int moe_down_lds_kq_filter(const void*, const size_t grid[3], const size_t block
     return 1;
 }
 
+/* swiglu_q8_1_entries_kernel(gate, up, grp_start, n_groups, n_ff, hq)：
+ * 几何与按值 n_ff 校验；grp_start/n_groups 为设备指针，宿主侧仅校验非空。 */
+int swiglu_q8_1_entries_filter(const void*, const size_t grid[3], const size_t block[3],
+                               void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[4] || !args[5])
+        return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[0] < 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    const int n_ff = *(const int*)args[4];
+    if (n_ff <= 0 || n_ff % 32 != 0) return 0;
+    return 1;
+}
+
 /* GDN 热算子兼容性判定：仅当形状与 ABI 与 ace_gdn_step_norm_multi 完全一致时放行，
  * 其余（含 groups 窗口、q8 融合输出、n_keep/t_out_begin 变体）交回原生内核。 */
 int gdn_filter(const void*, const size_t grid[3], const size_t block[3],
@@ -748,6 +762,7 @@ void register_migrations() {
     static const int q8p_wave_args[8] = {0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int),
                                          (int)sizeof(int), (int)sizeof(int)};
     static const int swiglu_quantize_args[4] = {0, 0, 0, (int)sizeof(int)};
+    static const int swiglu_q8_1_entries_args[6] = {0, 0, 0, 0, (int)sizeof(int), 0};
     static const int gr_args[1] = {(int)sizeof(AceGrArgs)};
     static const int moe_gu_args[1] = {(int)sizeof(AceGuArgs)};
     static const int moe_dn_args[1] = {(int)sizeof(AceDnArgs)};
@@ -786,6 +801,9 @@ void register_migrations() {
          * 逐位对齐（见 ace_kernels.c strata_ace_swiglu_q8_1），启用迁移。 */
         {"_ZN6strata7kernels12_GLOBAL__N_134native_swiglu_quantize_q8_1_kernelEPKfS3_PNS1_8Q81BlockEi",
          strata_ace_get_native_swiglu_quantize_q8_1, ACE_DTYPE_FLOAT32, swiglu_quantize_args, 4, nullptr},
+        /* swiglu_q8_1_entries_kernel：与 native_swiglu_quantize_q8_1 共用 SwiGLU+q8_1 位级主体 */
+        {"_ZN6strata7kernels12_GLOBAL__N_126swiglu_q8_1_entries_kernelEPKfS3_PKiS5_iP10block_q8_1",
+         strata_ace_get_swiglu_q8_1_entries, ACE_DTYPE_FLOAT32, swiglu_q8_1_entries_args, 6, swiglu_q8_1_entries_filter},
         {"_ZN6strata7kernels12_GLOBAL__N_130native_q8_0_packed_wave_kernelILi1ELi1ELi2ELb0EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
          strata_ace_get_ace_q8p_wave_nc1_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_130native_q8_0_packed_wave_kernelILi2ELi1ELi2ELb0EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
