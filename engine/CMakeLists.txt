@@ -21,7 +21,9 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/clean_p2.cmake)    # the clea
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/clean_p2_neon.cmake)   # arm64: the NEON tier tests
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/cuda.cmake)        # NVIDIA: toolchain, Strata's prompt kernels (strata_pf_own)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/hip.cmake)         # AMD: gfx906 compat, Strata's prompt kernels on HIP
-option(STRATA_ENABLE_ACE "Build the AgierCompute (ace) compute backend (opt-in)" OFF)
+# ACE 为默认统一计算后端：Qwen4 等推理的全部 GPU 内核启动经 ACE 执行层发射。
+# 仅在检测到 HIP/CUDA 后端时生效（纯 CPU 构建自动跳过，见 cmake/backends/ace.cmake）。
+option(STRATA_ENABLE_ACE "Build with AgierCompute (ACE) as the unified compute backend" ON)
 if(STRATA_ENABLE_ACE)
   # 统一计算接管：必须在所有目标创建前注入编译宏与 hipLaunchKernel 链接网关选项
   add_compile_definitions(STRATA_WITH_ACE=1)

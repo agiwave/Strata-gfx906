@@ -5,8 +5,9 @@
 //   -Wl,--wrap=hipLaunchKernel
 // 后，链接器把对该符号的引用重定向到 __wrap_hipLaunchKernel，由 ACE 统一网关
 // ace_gateway_launch 接管：统一持有 ACE 设备/流上下文、统计所有启动；
-// 已迁移热算子走 ACE_KERNEL，其余已调优 AOT 内核经 __real_hipLaunchKernel 直通，
-// 保证计算完整接管且性能零回退。
+// 登记的热算子走 ACE_KERNEL，其余已调优 AOT 内核由 ACE 执行层
+// (ace_gateway_launch_raw -> hipGetFuncBySymbol + hipModuleLaunchKernel) 直接发射，
+// 不经宿主 hipLaunchKernel，全部计算由 ACE 执行且性能零回退。
 //
 // 本文件直接编入 strata_kernels，保证每个链接 strata_kernels 的可执行文件
 // 都自带 __wrap_hipLaunchKernel；不反向依赖 strata_ace，避免静态库循环依赖。
@@ -17,6 +18,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
+#include <atomic>
+#include <vector>
+#include <algorithm>
+#include <dlfcn.h>
+#include <cxxabi.h>
 
 extern "C" {
 const void* strata_ace_gdn_native_func(int all_out);
@@ -36,6 +43,47 @@ hipError_t __real_hipLaunchKernel(const void* function_address, dim3 numBlocks, 
 }
 
 namespace {
+
+bool g_profile = false;
+struct profile_entry_t { const void* func; std::atomic<unsigned long long> count; };
+constexpr int PROFILE_CAP = 4096;
+profile_entry_t g_profile_tab[PROFILE_CAP];
+std::atomic<int> g_profile_used{0};
+
+void profile_record(const void* func) {
+    if (!g_profile || !func) return;
+    for (int i = 0; i < g_profile_used.load(std::memory_order_relaxed); ++i) {
+        if (g_profile_tab[i].func == func) {
+            g_profile_tab[i].count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    int slot = g_profile_used.fetch_add(1, std::memory_order_relaxed);
+    if (slot < PROFILE_CAP) {
+        g_profile_tab[slot].func = func;
+        g_profile_tab[slot].count.store(1, std::memory_order_relaxed);
+    }
+}
+
+void profile_dump() {
+    int n = std::min(g_profile_used.load(), PROFILE_CAP);
+    std::vector<std::pair<unsigned long long, const void*>> rows;
+    rows.reserve(n);
+    for (int i = 0; i < n; ++i)
+        rows.emplace_back(g_profile_tab[i].count.load(), g_profile_tab[i].func);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::fprintf(stderr, "[ACE profile] distinct native kernels=%d, top by launch count:\n", n);
+    for (int i = 0; i < n && i < 60; ++i) {
+        Dl_info info;
+        const char* name = "<unknown>";
+        if (dladdr(rows[i].second, &info) && info.dli_sname) {
+            int st = 0;
+            char* dem = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &st);
+            name = (st == 0 && dem) ? dem : info.dli_sname;
+        }
+        std::fprintf(stderr, "[ACE profile] %8llu  %p  %s\n", rows[i].first, rows[i].second, name);
+    }
+}
 
 /* 已调优原生内核的零开销直通：只做一次 ACE 回调适配，不复制参数、不额外同步 */
 ace_error_t gateway_native(const void* func, const size_t grid[3], const size_t block[3],
@@ -87,6 +135,8 @@ void register_hot_kernels() {
 }
 
 void gateway_bootstrap() {
+    g_profile = std::getenv("STRATA_ACE_GATEWAY_PROFILE") != nullptr;
+    if (g_profile) std::atexit(profile_dump);
     if (!std::getenv("ACE_BACKEND_DIR") && STRATA_ACE_BACKEND_DIR[0])
         setenv("ACE_BACKEND_DIR", STRATA_ACE_BACKEND_DIR, 0);
     if (!std::getenv("ACE_GATEWAY_DEVICE") && STRATA_ACE_BACKEND_DEFAULT[0])
@@ -111,6 +161,7 @@ extern "C" hipError_t __wrap_hipLaunchKernel(const void* function_address,
                                              hipStream_t stream) {
     static const bool booted = []() { gateway_bootstrap(); return true; }();
     (void)booted;
+    profile_record(function_address);
 
     const size_t grid[3] = {numBlocks.x, numBlocks.y, numBlocks.z};
     const size_t block[3] = {dimBlocks.x, dimBlocks.y, dimBlocks.z};
