@@ -128,6 +128,26 @@ if(STRATA_BUILD_TESTS)
   target_link_libraries(ace_backend_parity_test PRIVATE strata_ace strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ace_backend_parity COMMAND ace_backend_parity_test)
   set_tests_properties(ace_backend_parity PROPERTIES TIMEOUT 120)
+
+  # 逐内核逐位迁移验证：原生内核（__real_hipLaunchKernel）与 ACE_KERNEL 在
+  # 同一合成输入下输出 memcmp 逐位对比。链接 strata_prefill 以拉入
+  # rdna2 widen / copy_i32 / swiglu_il 所在对象（符号在 libstrata_prefill.a）。
+  add_executable(ace_migration_bitwise_test tests/backends/ace_migration_bitwise_test.cpp)
+  if(_strata_ace_hip_inc)
+    target_include_directories(ace_migration_bitwise_test PRIVATE ${_strata_ace_hip_inc})
+    target_compile_definitions(ace_migration_bitwise_test PRIVATE __HIP_PLATFORM_AMD__=1)
+    find_library(_strata_ace_mbt_amdhip64 amdhip64 HINTS /opt/rocm/lib /usr/lib)
+    if(_strata_ace_mbt_amdhip64)
+      target_link_libraries(ace_migration_bitwise_test PRIVATE ${_strata_ace_mbt_amdhip64})
+    endif()
+  endif()
+  target_compile_definitions(ace_migration_bitwise_test PRIVATE
+    STRATA_ACE_BACKEND_DEFAULT="${STRATA_ACE_BACKEND_DEFAULT}"
+    STRATA_ACE_BACKEND_DIR="${_strata_ace_lib_dir}")
+  target_link_libraries(ace_migration_bitwise_test PRIVATE
+    strata_ace strata_kernels strata_prefill ${_strata_gpu_runtime_target})
+  add_test(NAME ace_migration_bitwise COMMAND ace_migration_bitwise_test)
+  set_tests_properties(ace_migration_bitwise PROPERTIES TIMEOUT 300)
 endif()
 
 message(STATUS "Strata: ACE backend enabled (root ${STRATA_ACE_ROOT}, backend ${STRATA_ACE_BACKEND_DEFAULT}, lib ${_strata_ace_lib_dir})")
