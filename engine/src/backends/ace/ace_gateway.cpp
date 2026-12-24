@@ -46,6 +46,10 @@ const void* strata_ace_gdn_native_func(int all_out);
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void);
 ace_kernel_t strata_ace_get_gdn_step_norm_groups(void);
 ace_kernel_t strata_ace_get_gdn_conv_l2(void);
+ace_kernel_t strata_ace_get_gdn_ab(void);
+ace_kernel_t strata_ace_get_gdn_gates4(void);
+ace_kernel_t strata_ace_get_gdn_conv_pre(void);
+ace_kernel_t strata_ace_get_gdn_l2_pre(void);
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void);
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void);
 ace_kernel_t strata_ace_get_swiglu_entries(void);
@@ -920,6 +924,122 @@ int conv_groups_filter(const void*, const size_t grid[3], const size_t block[3],
     return 1;
 }
 
+/* ============================================================================
+ * 第八批：GDN ab 投影 + prefill GDN 小内核族适配（Qwen4 实测启动清单收敛：
+ * 只迁 Qwen4 实际启动的内核）。
+ *
+ * gdn_ab_multi_kernel<NARROW,true> 11 参直通，模板常量 NARROW 由两个薄适配器
+ * 写入 max_t（与第六批 step_norm 模板常量注入同范式）；原生三条读取路径按位
+ * 一致，ACE 内核仅通用循环路径（见 ace_kernels.c ace_gdn_ab 注释）。
+ * prefill 三内核（gates4/conv/l2）编译期几何烘入 q4_lite（S=128、HK=16、
+ * HV=32、C=2*128*16+128*32=8192，geometry_checks static_assert 强制），filter 校验
+ * kCompiledGeometry 一致，不一致回退原生（broadcast 先例）。
+ * ============================================================================ */
+struct AceAbArgs {
+    const float* x;
+    const unsigned short* wa;
+    const unsigned short* wb;
+    const float* dt;
+    const float* ssm_a;
+    float* gate;
+    float* beta;
+    int n;
+    int h_v;
+    int t_n;
+    int fast;
+    int max_t;
+};
+static_assert(sizeof(AceAbArgs) <= sizeof(AceGrArgs),
+              "GDN ab args must fit in the gateway scratch (AceGrArgs)");
+
+void adapt_ab_core(void** args, void* scratch, int max_t) {
+    AceAbArgs* d = (AceAbArgs*)scratch;
+    d->x = *(const float* const*)args[0];
+    d->wa = *(const unsigned short* const*)args[1];
+    d->wb = *(const unsigned short* const*)args[2];
+    d->dt = *(const float* const*)args[3];
+    d->ssm_a = *(const float* const*)args[4];
+    d->gate = *(float* const*)args[5];
+    d->beta = *(float* const*)args[6];
+    d->n = *(const int*)args[7];
+    d->h_v = *(const int*)args[8];
+    d->t_n = *(const int*)args[9];
+    d->fast = *(const int*)args[10];
+    d->max_t = max_t;
+    args[0] = scratch;   /* 仅覆盖 args[0]，wrapper 返回后由 __wrap 恢复 */
+}
+void adapt_ab_n1(void** args, void* scratch) { adapt_ab_core(args, scratch, 1); }  /* <1,true>  */
+void adapt_ab_n2(void** args, void* scratch) { adapt_ab_core(args, scratch, 2); }  /* <2,true>  */
+
+/* ab filter（两个 NARROW 实例各一）：block=(64,1,1)、grid=((2*h_v+1)/2,1,1)、
+ * n % 8 == 0（通用循环 n/8 语义；Qwen4 n=2048）、T == NARROW（原生 switch
+ * 分发保证 case N 启动 <N,true> 符号，此处双重校验）。 */
+int ab_n1_filter(const void*, const size_t grid[3], const size_t block[3],
+                 void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (block[0] != 64 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    for (int i = 0; i < 7; ++i)
+        if (!*(const void* const*)args[i]) return 0;
+    const int n = *(const int*)args[7];
+    const int h_v = *(const int*)args[8];
+    const int t_n = *(const int*)args[9];
+    if (n <= 0 || (n % 8) != 0 || h_v < 1) return 0;
+    if (grid[0] != (size_t)((2 * h_v + 1) / 2)) return 0;
+    return t_n == 1 ? 1 : 0;
+}
+int ab_n2_filter(const void*, const size_t grid[3], const size_t block[3],
+                 void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (block[0] != 64 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    for (int i = 0; i < 7; ++i)
+        if (!*(const void* const*)args[i]) return 0;
+    const int n = *(const int*)args[7];
+    const int h_v = *(const int*)args[8];
+    const int t_n = *(const int*)args[9];
+    if (n <= 0 || (n % 8) != 0 || h_v < 1) return 0;
+    if (grid[0] != (size_t)((2 * h_v + 1) / 2)) return 0;
+    return t_n == 2 ? 1 : 0;
+}
+
+/* prefill gates4：block=(256,1,1)、HV=32 烘焙校验（ACE 内核烘入 HV4=8） */
+int gdn_gates4_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    if (strata::core::kCompiledGeometry.ssm_v_heads != 32) return 0;
+    for (int i = 0; i < 5; ++i)
+        if (!*(const void* const*)args[i]) return 0;
+    return 1;
+}
+
+/* prefill conv：C=8192 烘焙校验；grid=(C/128,1,1) */
+int gdn_conv_pre_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    if (strata::core::kCompiledGeometry.ssm_conv_channels != 8192) return 0;
+    if (grid[0] != 8192 / 128) return 0;
+    for (int i = 0; i < 4; ++i)
+        if (!*(const void* const*)args[i]) return 0;
+    return 1;
+}
+
+/* prefill l2：C/S 烘焙校验；grid=(2*HK=32, T, 1) */
+int gdn_l2_pre_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[2] != 1) return 0;
+    if (strata::core::kCompiledGeometry.ssm_k_heads != 16) return 0;
+    if (grid[0] != 32) return 0;
+    if (!*(const void* const*)args[0]) return 0;
+    return 1;
+}
+
 /* broadcast_kernel 无运行时几何参数：ACE 内核烘入 q4_lite 编译几何（N=2048, H=4, D=8192）。
  * 仅当宿主编译几何与该启动配置（D/256 x 256，原生唯一启动点 native_ple_postops.cu:369）
  * 完全一致时放行，其余几何回退原生。 */
@@ -992,6 +1112,11 @@ void register_migrations() {
     static const int conv_groups_args[8] = {(int)sizeof(strata::kernels::GdnConvGroups), 0, 0, 0,
                                             (int)sizeof(int), (int)sizeof(int),
                                             (int)sizeof(float), (int)sizeof(bool)};
+    /* 第八批：GDN ab（按值打包）+ prefill 三内核（直通） */
+    static const int ab_args[1] = {(int)sizeof(AceAbArgs)};
+    static const int gates4_args[6] = {0, 0, 0, 0, 0, (int)sizeof(long long)};
+    static const int conv_pre_args[5] = {0, 0, 0, 0, (int)sizeof(long long)};
+    static const int l2_pre_args[2] = {0, (int)sizeof(float)};
     static const int widen_args[3] = {0, 0, (int)sizeof(long long)};
     static const int swiglu_args[4] = {0, 0, 0, (int)sizeof(long long)};
     static const int q8_1_ll_args[3] = {0, 0, (int)sizeof(long long)};
@@ -1044,6 +1169,19 @@ void register_migrations() {
          strata_ace_get_gdn_conv_l2, ACE_DTYPE_FLOAT32, conv_multi_args, 9, conv_multi_filter, adapt_conv_multi},
         {"_ZN6strata7kernels12_GLOBAL__N_125gdn_conv_l2_groups_kernelENS0_13GdnConvGroupsEPKfS4_Pfiifb",
          strata_ace_get_gdn_conv_l2, ACE_DTYPE_FLOAT32, conv_groups_args, 8, conv_groups_filter, adapt_conv_groups},
+        /* 第八批：GDN ab 投影 <1,true>/<2,true>（decode 热路径；NARROW 模板常量
+         * 由薄适配器写入 max_t）+ prefill GDN 三内核（q4_lite 几何烘焙 + filter
+         * 校验；Qwen4 实测启动清单收敛批次） */
+        {"_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi1ELb1EEEvPKfPKtS6_S4_S4_PfS7_iiii",
+         strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n1_filter, adapt_ab_n1},
+        {"_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi2ELb1EEEvPKfPKtS6_S4_S4_PfS7_iiii",
+         strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n2_filter, adapt_ab_n2},
+        {"_ZN6strata7prefill12_GLOBAL__N_117gdn_gates4_kernelEPK15HIP_vector_typeIfLj4EES5_S5_PS3_S6_l",
+         strata_ace_get_gdn_gates4, ACE_DTYPE_FLOAT32, gates4_args, 6, gdn_gates4_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_115gdn_conv_kernelEPfPKfS4_S2_l",
+         strata_ace_get_gdn_conv_pre, ACE_DTYPE_FLOAT32, conv_pre_args, 5, gdn_conv_pre_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_113gdn_l2_kernelEPff",
+         strata_ace_get_gdn_l2_pre, ACE_DTYPE_FLOAT32, l2_pre_args, 2, gdn_l2_pre_filter},
         {"_ZN6strata7prefill12_GLOBAL__N_123rdna2_f16_to_f32_kernelEPK6__halfPfl",
          strata_ace_get_rdna2_f16_to_f32, ACE_DTYPE_FLOAT32, widen_args, 3, nullptr},
         {"_ZN6strata7prefill12_GLOBAL__N_124rdna2_bf16_to_f32_kernelEPKtPfl",

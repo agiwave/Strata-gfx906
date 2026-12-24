@@ -61,6 +61,10 @@ hipError_t __real_hipLaunchKernel(const void* function_address, dim3 numBlocks, 
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void);
 ace_kernel_t strata_ace_get_gdn_step_norm_groups(void);
 ace_kernel_t strata_ace_get_gdn_conv_l2(void);
+ace_kernel_t strata_ace_get_gdn_ab(void);
+ace_kernel_t strata_ace_get_gdn_gates4(void);
+ace_kernel_t strata_ace_get_gdn_conv_pre(void);
+ace_kernel_t strata_ace_get_gdn_l2_pre(void);
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void);
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void);
 ace_kernel_t strata_ace_get_swiglu_entries(void);
@@ -973,6 +977,261 @@ static void test_gdn_conv_groups(int h_k, int h_v, bool commit, uint64_t seed) {
 }
 
 /* ===========================================================================
+ * 第八批：GDN ab 投影 + prefill GDN 小内核族（Qwen4 实测启动清单收敛批次：
+ * 只迁 Qwen4 实际启动的内核）。
+ * gdn_ab_multi<NARROW,true>：原生 11 参直启 vs ACE 打包镜像（max_t 模板常量）；
+ * 原生三条读取路径按位一致，fast=0/3 均须与 ACE 通用循环逐位相等。
+ * prefill 三内核：q4_lite 几何（S=128、HK=16、HV=32、C=2*128*16+128*32=8192）直启对比。
+ * =========================================================================== */
+struct AceAbArgsMirror {
+    const float* x;
+    const unsigned short* wa;
+    const unsigned short* wb;
+    const float* dt;
+    const float* ssm_a;
+    float* gate;
+    float* beta;
+    int n;
+    int h_v;
+    int t_n;
+    int fast;
+    int max_t;
+};
+
+static void test_gdn_ab(int max_t, int fast, uint64_t seed) {
+    const char* sym = max_t == 1
+        ? "_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi1ELb1EEEvPKfPKtS6_S4_S4_PfS7_iiii"
+        : "_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi2ELb1EEEvPKfPKtS6_S4_S4_PfS7_iiii";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gdn_ab: symbol not resolved (max_t=%d)\n", max_t); ++g_fail; return; }
+
+    const int n = 2048;          /* Qwen4 q4_lite n_embd */
+    const int h_v = 32;          /* Qwen4 ssm_v_heads */
+    Rng r(seed);
+    std::vector<float> x((size_t)max_t * n), dt(h_v), ssm_a(h_v);
+    std::vector<unsigned short> wa((size_t)h_v * n), wb((size_t)h_v * n);
+    for (auto& v : x) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : dt) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : ssm_a) v = r.uni(-2.0f, 2.0f);
+    /* 温和 bf16 权重：float uniform 截断高 16 位（避免随机 ushort 的 inf/NaN 位模式——
+     * 原生内核对这类输入本身近 UB，两侧 NaN 传播路径不同会掩盖真实逐位差异） */
+    for (auto& v : wa) { float f = r.uni(-1.0f, 1.0f); unsigned int u; std::memcpy(&u, &f, 4); v = (unsigned short)(u >> 16); }
+    for (auto& v : wb) { float f = r.uni(-1.0f, 1.0f); unsigned int u; std::memcpy(&u, &f, 4); v = (unsigned short)(u >> 16); }
+    const size_t out_elems = (size_t)max_t * h_v;
+
+    Dbf d_x = dalloc(x.size() * 4), d_wa = dalloc(wa.size() * 2), d_wb = dalloc(wb.size() * 2),
+        d_dt = dalloc(dt.size() * 4), d_sa = dalloc(ssm_a.size() * 4),
+        d_gn = dalloc(out_elems * 4), d_ga = dalloc(out_elems * 4),
+        d_bn = dalloc(out_elems * 4), d_ba = dalloc(out_elems * 4);
+    dwrite(d_x, x.data(), x.size() * 4);
+    dwrite(d_wa, wa.data(), wa.size() * 2);
+    dwrite(d_wb, wb.data(), wb.size() * 2);
+    dwrite(d_dt, dt.data(), dt.size() * 4);
+    dwrite(d_sa, ssm_a.data(), ssm_a.size() * 4);
+
+    int nv = n, hv = h_v, tv = max_t, fv = fast;
+    void* args_n[11] = {&d_x.p, &d_wa.p, &d_wb.p, &d_dt.p, &d_sa.p, &d_gn.p, &d_bn.p, &nv, &hv, &tv, &fv};
+
+    AceAbArgsMirror m {};
+    m.x = (const float*)d_x.p;
+    m.wa = (const unsigned short*)d_wa.p;
+    m.wb = (const unsigned short*)d_wb.p;
+    m.dt = (const float*)d_dt.p;
+    m.ssm_a = (const float*)d_sa.p;
+    m.gate = (float*)d_ga.p;
+    m.beta = (float*)d_ba.p;
+    m.n = n; m.h_v = h_v; m.t_n = max_t; m.fast = fast; m.max_t = max_t;
+    void* a_args[1] = {&m};
+    const int a_sizes[1] = {(int)sizeof(AceAbArgsMirror)};
+
+    LaunchSpec spec {};
+    spec.native_fn = fn;
+    spec.ace_fn = strata_ace_get_gdn_ab();
+    spec.grid[0] = (size_t)((2 * h_v + 1) / 2); spec.grid[1] = 1; spec.grid[2] = 1;
+    spec.block[0] = 64; spec.block[1] = 1; spec.block[2] = 1;
+    spec.native_args = args_n; spec.ace_args = a_args; spec.ace_sizes = a_sizes; spec.nargs = 1;
+    launch_native(spec);
+    launch_ace(spec);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+
+    std::vector<float> gn(out_elems), ga(out_elems), bn(out_elems), ba(out_elems);
+    dread(gn.data(), d_gn, out_elems * 4);
+    dread(ga.data(), d_ga, out_elems * 4);
+    dread(bn.data(), d_bn, out_elems * 4);
+    dread(ba.data(), d_ba, out_elems * 4);
+
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "n=%d h_v=%d max_t=%d fast=%d grid=(%d,1,1)",
+                  n, h_v, max_t, fast, (2 * h_v + 1) / 2);
+    char name[64], note[160];
+    std::snprintf(name, sizeof(name), "gdn_ab_n%d/gate", max_t);
+    std::snprintf(note, sizeof(note), "softplus(a+dt)*ssm_a（log1pf 路径）%zu 元素逐位", out_elems);
+    report(name, shape, cmp_f32(gn.data(), ga.data(), out_elems), note);
+    std::snprintf(name, sizeof(name), "gdn_ab_n%d/beta", max_t);
+    std::snprintf(note, sizeof(note), "sigmoid（除法形式）%zu 元素逐位", out_elems);
+    report(name, shape, cmp_f32(bn.data(), ba.data(), out_elems), note);
+
+    dfree(d_x); dfree(d_wa); dfree(d_wb); dfree(d_dt); dfree(d_sa);
+    dfree(d_gn); dfree(d_ga); dfree(d_bn); dfree(d_ba);
+}
+
+static void test_gdn_gates4_pre(uint64_t seed) {
+    const char* sym = "_ZN6strata7prefill12_GLOBAL__N_117gdn_gates4_kernelEPK15HIP_vector_typeIfLj4EES5_S5_PS3_S6_l";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gdn_gates4: symbol not resolved\n"); ++g_fail; return; }
+
+    const int T = 300;            /* grid 多块（300*8=2400 线程 -> 10 块） */
+    const int HV = 32;            /* q4_lite 烘焙几何 */
+    Rng r(seed);
+    std::vector<float> ab((size_t)T * 2 * HV), dt(HV), ssm_a(HV);
+    for (auto& v : ab) v = r.uni(-3.0f, 3.0f);
+    for (auto& v : dt) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : ssm_a) v = r.uni(-2.0f, 2.0f);
+    const size_t out_elems = (size_t)T * HV;
+
+    Dbf d_ab = dalloc(ab.size() * 4), d_dt = dalloc(dt.size() * 4), d_sa = dalloc(ssm_a.size() * 4),
+        d_gn = dalloc(out_elems * 4), d_ga = dalloc(out_elems * 4),
+        d_bn = dalloc(out_elems * 4), d_ba = dalloc(out_elems * 4);
+    dwrite(d_ab, ab.data(), ab.size() * 4);
+    dwrite(d_dt, dt.data(), dt.size() * 4);
+    dwrite(d_sa, ssm_a.data(), ssm_a.size() * 4);
+
+    long long tv = T;
+    void* args_n[6] = {&d_ab.p, &d_dt.p, &d_sa.p, &d_gn.p, &d_bn.p, &tv};
+    void* args_a[6] = {&d_ab.p, &d_dt.p, &d_sa.p, &d_ga.p, &d_ba.p, &tv};
+    static const int a_sizes[6] = {0, 0, 0, 0, 0, (int)sizeof(long long)};
+
+    LaunchSpec spec {};
+    spec.native_fn = fn;
+    spec.ace_fn = strata_ace_get_gdn_gates4();
+    spec.grid[0] = (size_t)((T * (HV / 4) + 255) / 256); spec.grid[1] = 1; spec.grid[2] = 1;
+    spec.block[0] = 256; spec.block[1] = 1; spec.block[2] = 1;
+    spec.native_args = args_n; spec.ace_args = args_a; spec.ace_sizes = a_sizes; spec.nargs = 6;
+    launch_native(spec);
+    launch_ace(spec);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+
+    std::vector<float> gn(out_elems), ga(out_elems), bn(out_elems), ba(out_elems);
+    dread(gn.data(), d_gn, out_elems * 4);
+    dread(ga.data(), d_ga, out_elems * 4);
+    dread(bn.data(), d_bn, out_elems * 4);
+    dread(ba.data(), d_ba, out_elems * 4);
+
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "T=%d HV=%d grid=(%d,1,1)", T, HV, (T * 8 + 255) / 256);
+    char name[64], note[160];
+    std::snprintf(name, sizeof(name), "gdn_gates4_pre/gate");
+    std::snprintf(note, sizeof(note), "softplus*ssm_a（log1pf）%zu 元素逐位", out_elems);
+    report(name, shape, cmp_f32(gn.data(), ga.data(), out_elems), note);
+    std::snprintf(name, sizeof(name), "gdn_gates4_pre/beta");
+    std::snprintf(note, sizeof(note), "sigmoid（除法形式）%zu 元素逐位", out_elems);
+    report(name, shape, cmp_f32(bn.data(), ba.data(), out_elems), note);
+
+    dfree(d_ab); dfree(d_dt); dfree(d_sa); dfree(d_gn); dfree(d_ga); dfree(d_bn); dfree(d_ba);
+}
+
+static void test_gdn_conv_pre(uint64_t seed) {
+    const char* sym = "_ZN6strata7prefill12_GLOBAL__N_115gdn_conv_kernelEPfPKfS4_S2_l";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gdn_conv_pre: symbol not resolved\n"); ++g_fail; return; }
+
+    const int C = 8192;           /* q4_lite 烘焙几何：C=2*128*16+128*32 */
+    const int T = 17;
+    Rng r(seed);
+    std::vector<float> hist_init(3 * C), qkv((size_t)T * C), w(4 * C);
+    for (auto& v : hist_init) v = r.uni(-1.0f, 1.0f);
+    for (auto& v : qkv) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : w) v = r.uni(-0.5f, 0.5f);
+    const size_t h_elems = (size_t)T * C;
+
+    Dbf d_hist_n = dalloc(3 * C * 4), d_hist_a = dalloc(3 * C * 4),
+        d_qkv = dalloc(qkv.size() * 4), d_w = dalloc(w.size() * 4),
+        d_hn = dalloc(h_elems * 4), d_ha = dalloc(h_elems * 4);
+    dwrite(d_hist_n, hist_init.data(), hist_init.size() * 4);
+    dwrite(d_hist_a, hist_init.data(), hist_init.size() * 4);
+    dwrite(d_qkv, qkv.data(), qkv.size() * 4);
+    dwrite(d_w, w.data(), w.size() * 4);
+
+    long long tv = T;
+    void* args_n[5] = {&d_hist_n.p, &d_qkv.p, &d_w.p, &d_hn.p, &tv};
+    void* args_a[5] = {&d_hist_a.p, &d_qkv.p, &d_w.p, &d_ha.p, &tv};
+    static const int a_sizes[5] = {0, 0, 0, 0, (int)sizeof(long long)};
+
+    LaunchSpec spec {};
+    spec.native_fn = fn;
+    spec.ace_fn = strata_ace_get_gdn_conv_pre();
+    spec.grid[0] = (size_t)(C / 128); spec.grid[1] = 1; spec.grid[2] = 1;
+    spec.block[0] = 128; spec.block[1] = 1; spec.block[2] = 1;
+    spec.native_args = args_n; spec.ace_args = args_a; spec.ace_sizes = a_sizes; spec.nargs = 5;
+    launch_native(spec);
+    launch_ace(spec);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+
+    std::vector<float> hn(h_elems), ha(h_elems), histn(3 * C), hista(3 * C);
+    dread(hn.data(), d_hn, h_elems * 4);
+    dread(ha.data(), d_ha, h_elems * 4);
+    dread(histn.data(), d_hist_n, histn.size() * 4);
+    dread(hista.data(), d_hist_a, hista.size() * 4);
+
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "C=%d T=%d grid=(%d,1,1)", C, T, C / 128);
+    char name[64], note[160];
+    std::snprintf(name, sizeof(name), "gdn_conv_pre/h");
+    std::snprintf(note, sizeof(note), "逐通道串行 4-tap conv + SiLU（除法）%zu 元素逐位", h_elems);
+    report(name, shape, cmp_f32(hn.data(), ha.data(), h_elems), note);
+    std::snprintf(name, sizeof(name), "gdn_conv_pre/hist");
+    std::snprintf(note, sizeof(note), "无条件 hist 写回（末 3 帧滚动）逐位");
+    report(name, shape, cmp_f32(histn.data(), hista.data(), histn.size()), note);
+
+    dfree(d_hist_n); dfree(d_hist_a); dfree(d_qkv); dfree(d_w); dfree(d_hn); dfree(d_ha);
+}
+
+static void test_gdn_l2_pre(uint64_t seed) {
+    const char* sym = "_ZN6strata7prefill12_GLOBAL__N_113gdn_l2_kernelEPff";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gdn_l2_pre: symbol not resolved\n"); ++g_fail; return; }
+
+    const int C = 8192;           /* q4_lite 烘焙几何：S=128、HK=16 -> 2*HK=32 块；C=2*128*16+128*32 */
+    const int T = 4;
+    const size_t h_elems = (size_t)T * C;
+    Rng r(seed);
+    std::vector<float> hbuf(h_elems);
+    for (auto& v : hbuf) v = r.uni(-2.0f, 2.0f);
+    float eps = 1e-6f;
+
+    Dbf d_hn = dalloc(h_elems * 4), d_ha = dalloc(h_elems * 4);
+    dwrite(d_hn, hbuf.data(), h_elems * 4);
+    dwrite(d_ha, hbuf.data(), h_elems * 4);
+
+    void* args_n[2] = {&d_hn.p, &eps};
+    void* args_a[2] = {&d_ha.p, &eps};
+    static const int a_sizes[2] = {0, (int)sizeof(float)};
+
+    LaunchSpec spec {};
+    spec.native_fn = fn;
+    spec.ace_fn = strata_ace_get_gdn_l2_pre();
+    spec.grid[0] = 32; spec.grid[1] = (size_t)T; spec.grid[2] = 1;
+    spec.block[0] = 128; spec.block[1] = 1; spec.block[2] = 1;
+    spec.native_args = args_n; spec.ace_args = args_a; spec.ace_sizes = a_sizes; spec.nargs = 2;
+    launch_native(spec);
+    launch_ace(spec);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+
+    std::vector<float> hn(h_elems), ha(h_elems);
+    dread(hn.data(), d_hn, h_elems * 4);
+    dread(ha.data(), d_ha, h_elems * 4);
+
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "C=%d T=%d grid=(32,%d,1)", C, T, T);
+    char name[64], note[160];
+    std::snprintf(name, sizeof(name), "gdn_l2_pre/h");
+    std::snprintf(note, sizeof(note), "q/k 头 128 维 L2 归一化（warp_sum+part[4]）%zu 元素逐位", h_elems);
+    report(name, shape, cmp_f32(hn.data(), ha.data(), h_elems), note);
+
+    dfree(d_hn); dfree(d_ha);
+}
+
+/* ===========================================================================
  * 2/3. rdna2_f16_to_f32 / rdna2_bf16_to_f32（含 half 边界位模式）
  * =========================================================================== */
 static void test_widen(bool bf16, uint64_t seed) {
@@ -1813,6 +2072,14 @@ int main() {
     test_gdn_conv_multi(2, 4, true, 0x0C020029ull);
     test_gdn_conv_groups(1, 2, false, 0x0C03002Aull);
     test_gdn_conv_groups(2, 2, true, 0x0C04002Bull);
+    /* 第八批：GDN ab x2 实例（fast=0 通用循环 / fast=3 Q4W 位一致路径，
+     * Qwen4 真实几何 n=2048 h_v=32、随机 bf16 位模式权重）+ prefill 三内核
+     * （gates4 T=300 多块、conv T=17 含 hist 写回、l2 grid=(32,4)） */
+    test_gdn_ab(1, 0, 0x0B81002Cull);
+    test_gdn_ab(2, 3, 0x0B82002Dull);
+    test_gdn_gates4_pre(0x0B83002Eull);
+    test_gdn_conv_pre(0x0B84002Full);
+    test_gdn_l2_pre(0x0B850030ull);
     test_widen(false, 0xF1610001ull);
     test_widen(true, 0xBF160002ull);
     test_swiglu_entries(0x5A160003ull);

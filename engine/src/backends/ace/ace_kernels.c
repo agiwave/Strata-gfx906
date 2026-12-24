@@ -95,6 +95,26 @@ ACE_DEVICE_LIB(strata_ace_common,
         int grp_first[8];
         int grp_ntok[8];
     } strata_ace_conv_t;
+    /* 第八批：GDN ab 投影打包参数（gdn_ab_multi_kernel<NARROW,true> 11 参直通，
+     * 模板常量 NARROW 由 max_t 字段承载——2 个薄适配器按符号写入 1/2）。
+     * 原生三条读取路径（Q4W n==2048 / BW-DENSE n==2560 / 通用循环）经源码
+     * 注释保证按位一致（"same FMAs in the same order ... bitwise the loop
+     * below"），ACE 侧仅实现通用循环路径即可对任意 fast/n 逐位一致。
+     * t_n 为原生 T（EXACT_T=true 实例忽略之，仅 filter 校验用）。 */
+    typedef struct {
+        const float* x;
+        const unsigned short* wa;
+        const unsigned short* wb;
+        const float* dt;
+        const float* ssm_a;
+        float* gate;
+        float* beta;
+        int n;
+        int h_v;
+        int t_n;
+        int fast;
+        int max_t;
+    } strata_ace_ab_t;
     float strata_ace_u32_as_f32(unsigned int u) {
         union { unsigned int u; float f; } v;
         v.u = u;
@@ -816,6 +836,140 @@ ACE_KERNEL(ace_gdn_conv_l2,
         }
 
         h[(size_t) t * a.C + c] = y;
+    }
+)
+
+/* ============================================================================
+ * 第八批：GDN ab 投影 + prefill GDN 小内核族（Qwen4 实测启动清单收敛：
+ * 只迁 Qwen4 实际启动的内核，迁移表其余实例不启动、无需迁移）。
+ *
+ * ace_gdn_ab：gdn_ab_multi_kernel<NARROW,true> 的逐位镜像（通用循环路径，
+ * 三条原生路径按位一致故单路径承载全部实例；NARROW 由 max_t 承载）。
+ *   row = bx*2 + warp（0..2*h_v-1，前 h_v 为 alpha、后 h_v 为 beta）；
+ *   bf16 权重左移 16 位还原 fp32，与 x 的 8-fma 链逐 token 累加（k_fma）；
+ *   32-lane XOR 树（o=16..1 裸加，与原生 += shfl 一致）；
+ *   beta = 1/(1+expf(-a))（除法形式）；gate = softplus(a+dt)*ssm_a，
+ *   softplus = v>20 ? v : log1pf(expf(v))。
+ *
+ * ace_gdn_gates4 / ace_gdn_conv_pre / ace_gdn_l2_pre：strata::prefill 的
+ * prefill GDN 三内核，编译期几何烘入 q4_lite（static_assert 强制：
+ * S=128、HK=16、HV=32 -> HV4=8、C=2*128*16+128*32=8192），filter 校验
+ * kCompiledGeometry 与烘焙值一致，不一致回退原生（broadcast 先例）。
+ * 注意：ACE_KERNEL 宏实参内花括号不保护顶层逗号；T/T2 为保留泛型宏。
+ * ============================================================================ */
+ACE_KERNEL(ace_gdn_ab,
+
+    void ace_gdn_ab(strata_ace_ab_t a) {
+        const int row = BID_X * 2 + (LID_X >> 5);
+        const int lane = LID_X & 31;
+        if (row >= 2 * a.h_v) return;
+        const int is_beta = row >= a.h_v;
+        const int r = is_beta ? row - a.h_v : row;
+        const unsigned int* wu = (const unsigned int*)((const unsigned short*)(is_beta ? a.wb : a.wa) + (size_t) r * a.n);
+        float acc[8];
+        for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+        /* 通用循环路径：j = lane, lane+32, ... < n/8，每步 16B 权重（8 个 bf16）
+         * 与两个 float4 激活，8-fma 链（pass 升序、token 内层——与原生一致） */
+        /* uint32 视角下 8 个 bf16 = 4 个字：wu[j*4 .. j*4+3]（= 原生 uint4 w4[j]
+         * 的 16 字节）。注意不是 j*2——word w 只含元素 2w/2w+1，j*2 会错位到 4j。 */
+        for (int j = lane; j < a.n / 8; j += 32) {
+            const unsigned int w0 = wu[j * 4];
+            const unsigned int w1 = wu[j * 4 + 1];
+            const unsigned int w2 = wu[j * 4 + 2];
+            const unsigned int w3 = wu[j * 4 + 3];
+            for (int t = 0; t < a.max_t; ++t) {
+                const float* xt = a.x + (size_t) t * a.n + j * 8;
+                float av = acc[t];
+                av = k_fma(strata_ace_u32_as_f32(w0 << 16), xt[0], av);
+                av = k_fma(strata_ace_u32_as_f32(w0 & 0xffff0000u), xt[1], av);
+                av = k_fma(strata_ace_u32_as_f32(w1 << 16), xt[2], av);
+                av = k_fma(strata_ace_u32_as_f32(w1 & 0xffff0000u), xt[3], av);
+                av = k_fma(strata_ace_u32_as_f32(w2 << 16), xt[4], av);
+                av = k_fma(strata_ace_u32_as_f32(w2 & 0xffff0000u), xt[5], av);
+                av = k_fma(strata_ace_u32_as_f32(w3 << 16), xt[6], av);
+                av = k_fma(strata_ace_u32_as_f32(w3 & 0xffff0000u), xt[7], av);
+                acc[t] = av;
+            }
+        }
+        for (int t = 0; t < a.max_t; ++t) {
+            float v = acc[t];
+            for (int o = 16; o > 0; o >>= 1)
+                v += strata_ace_shfl_xor(v, o);
+            if (lane != 0) continue;
+            if (is_beta) {
+                a.beta[(size_t) t * a.h_v + r] = 1.0f / (1.0f + strata_ace_exp_fast(-v));
+            } else {
+                const float vv = v + a.dt[r];
+                const float sp = vv > 20.0f ? vv : log1pf(strata_ace_exp_fast(vv));
+                a.gate[(size_t) t * a.h_v + r] = sp * a.ssm_a[r];
+            }
+        }
+    }
+)
+
+ACE_KERNEL(ace_gdn_gates4,
+
+    void ace_gdn_gates4(const float* ab, const float* dt, const float* ssm_a,
+                        float* gate, float* beta, long long tn) {
+        /* HV=32 烘入（q4_lite）：HV4=8，float4 视角等价于连续 4 个 float */
+        const long long i = (long long) BID_X * 256 + LID_X;
+        if (i >= tn * 8) return;
+        const long long t = i / 8;
+        const int h = (int) (i % 8) * 4;
+        /* ab 为 (T, 2, HV) float：原生 float4 下标 ab[t*2*HV4+h4] 的 float
+         * 偏移 = (t*16+h4)*4 = 64t + h（h=4*h4）；beta 段再 +HV=32 */
+        const float* a4 = ab + t * 64 + h;
+        const float* b4 = ab + t * 64 + 32 + h;
+        for (int q = 0; q < 4; ++q) {
+            const float v = a4[q] + dt[h + q];
+            const float g = (v > 20.0f ? v : log1pf(strata_ace_exp_fast(v))) * ssm_a[h + q];
+            gate[i * 4 + q] = g;
+            beta[i * 4 + q] = 1.0f / (1.0f + strata_ace_exp_fast(-b4[q]));
+        }
+    }
+)
+
+ACE_KERNEL(ace_gdn_conv_pre,
+
+    void ace_gdn_conv_pre(float* hist, const float* qkv, const float* w, float* h, long long tn) {
+        /* C=8192 烘入（q4_lite）；单线程逐通道走 T，4-tap 裸乘加 + SiLU 除法 */
+        const int c = BID_X * 128 + LID_X;
+        if (c >= 8192) return;
+        float v0 = hist[c * 3];
+        float v1 = hist[c * 3 + 1];
+        float v2 = hist[c * 3 + 2];
+        const float w0 = w[c * 4];
+        const float w1 = w[c * 4 + 1];
+        const float w2 = w[c * 4 + 2];
+        const float w3 = w[c * 4 + 3];
+        for (long long t = 0; t < tn; ++t) {
+            const float x = qkv[(size_t) t * 8192 + c];
+            const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+            h[(size_t) t * 8192 + c] = s / (1.0f + strata_ace_exp_fast(-s));
+            v0 = v1;
+            v1 = v2;
+            v2 = x;
+        }
+        hist[c * 3] = v0;
+        hist[c * 3 + 1] = v1;
+        hist[c * 3 + 2] = v2;
+    }
+)
+
+ACE_KERNEL(ace_gdn_l2_pre,
+
+    void ace_gdn_l2_pre(float* h, float eps) {
+        /* C=8192、S=128 烘入（q4_lite）；block (t, head)，q/k 头 2*HK=32 块 */
+        ACE_SHARED(float, part, 4);
+        float* x = h + (size_t) BID_Y * 8192 + BID_X * 128;
+        const float v = x[LID_X];
+        float sq = v * v;
+        for (int o = 16; o > 0; o >>= 1)
+            sq += strata_ace_shfl_xor(sq, o);
+        if ((LID_X & 31) == 0) part[LID_X >> 5] = sq;
+        BARRIER();
+        const float ss = part[0] + part[1] + part[2] + part[3];
+        x[LID_X] = v * krsqrt(ss + eps);
     }
 )
 
@@ -1719,6 +1873,11 @@ ace_kernel_t strata_ace_get_gdn_step_norm_multi(void) { return _ace_get_ace_gdn_
 ace_kernel_t strata_ace_get_gdn_step_norm_groups(void) { return _ace_get_ace_gdn_step_norm_groups(); }
 /* 第七批：GDN conv_l2 族（multi/groups 共享，grp_n 运行期分支） */
 ace_kernel_t strata_ace_get_gdn_conv_l2(void) { return _ace_get_ace_gdn_conv_l2(); }
+/* 第八批：GDN ab 投影 + prefill GDN 小内核族 */
+ace_kernel_t strata_ace_get_gdn_ab(void) { return _ace_get_ace_gdn_ab(); }
+ace_kernel_t strata_ace_get_gdn_gates4(void) { return _ace_get_ace_gdn_gates4(); }
+ace_kernel_t strata_ace_get_gdn_conv_pre(void) { return _ace_get_ace_gdn_conv_pre(); }
+ace_kernel_t strata_ace_get_gdn_l2_pre(void) { return _ace_get_ace_gdn_l2_pre(); }
 ace_kernel_t strata_ace_get_mmvq_q8_0_q8_1(void) { return _ace_get_ace_mmvq_q8_0_q8_1(); }
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void) { return _ace_get_ace_rdna2_f16_to_f32(); }
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void) { return _ace_get_ace_rdna2_bf16_to_f32(); }
