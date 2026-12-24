@@ -19,6 +19,7 @@
 #include "ace_runtime.h"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include <hip/hip_runtime.h>
 
 #include <string>
@@ -75,6 +76,9 @@ ace_kernel_t strata_ace_get_gr_norm_split_fast(void);
 ace_kernel_t strata_ace_get_gr_up_fast(void);
 ace_kernel_t strata_ace_get_gr_down_split(void);
 ace_kernel_t strata_ace_get_gr_down_finish(void);
+ace_kernel_t strata_ace_get_native_gu_kq(void);
+ace_kernel_t strata_ace_get_native_down_kq(void);
+ace_kernel_t strata_ace_get_native_down_multi_kq(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -450,6 +454,135 @@ const adapter_entry_t* find_adapter(const void* func) {
     return nullptr;
 }
 
+/* ============================================================================
+ * MoE 专家 K-quant 参数适配（native_gu_kernel / native_down_kernel /
+ * native_down_multi_kernel -> 按值接收单个参数结构体的 ACE_KERNEL）
+ *
+ * 原生参数列表：gu 为 (grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up)，
+ * down/down_multi 为 (grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)；
+ * L 按值传递（args[5] 指向宿主结构体）。适配器先读出全部源参数，最后才改写
+ * args[0] 指向栈上参数结构体（只覆盖 args[0]，由 wrapper 恢复原指针）。
+ * ============================================================================ */
+struct AceNelArgs {
+    int gu_type, d_type;
+    long long n_embd, n_ff;
+    unsigned long long gu_row, d_row, up_off, down_off, bytes, tail_off;
+    int had_block, gu_nib;
+    const float* d_signs;
+};
+struct AceGuArgs {
+    const unsigned long long* grp_ptr;
+    const int* grp_start;
+    const int* n_groups;
+    const int* ent_tok;
+    const unsigned char* xq;
+    float* gate;
+    float* up;
+    AceNelArgs L;
+    int tg;
+};
+struct AceDnArgs {
+    const unsigned long long* grp_ptr;
+    const int* grp_start;
+    const int* n_groups;
+    const int* ent_dst;
+    const unsigned char* hq;
+    float* out;
+    AceNelArgs L;
+    int td;
+};
+using strata::kernels::NativeExpertLayout;
+static_assert(sizeof(AceNelArgs) == sizeof(NativeExpertLayout), "nel size");
+static_assert(offsetof(AceNelArgs, gu_row) == offsetof(NativeExpertLayout, gu_row), "nel off gu_row");
+static_assert(offsetof(AceNelArgs, tail_off) == offsetof(NativeExpertLayout, tail_off), "nel off tail");
+static_assert(offsetof(AceNelArgs, gu_nib) == offsetof(NativeExpertLayout, gu_nib), "nel off gu_nib");
+static_assert(offsetof(AceNelArgs, d_signs) == offsetof(NativeExpertLayout, d_signs), "nel off d_signs");
+
+void fill_nel(AceNelArgs* d, const NativeExpertLayout* s) {
+    d->gu_type = s->gu_type; d->d_type = s->d_type;
+    d->n_embd = s->n_embd; d->n_ff = s->n_ff;
+    d->gu_row = (unsigned long long)s->gu_row; d->d_row = (unsigned long long)s->d_row;
+    d->up_off = (unsigned long long)s->up_off; d->down_off = (unsigned long long)s->down_off;
+    d->bytes = (unsigned long long)s->bytes; d->tail_off = (unsigned long long)s->tail_off;
+    d->had_block = s->had_block; d->gu_nib = s->gu_nib ? 1 : 0; d->d_signs = s->d_signs;
+}
+
+void adapt_gu_kq(void** args, void* scratch) {
+    AceGuArgs* d = (AceGuArgs*)scratch;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    const unsigned long long* grp_ptr = (const unsigned long long*)args[0];
+    const int* grp_start = (const int*)args[1];
+    const int* n_groups = (const int*)args[2];
+    const int* ent_tok = (const int*)args[3];
+    const unsigned char* xq = (const unsigned char*)args[4];
+    float* gate = (float*)args[6];
+    float* up = (float*)args[7];
+    d->grp_ptr = grp_ptr; d->grp_start = grp_start; d->n_groups = n_groups;
+    d->ent_tok = ent_tok; d->xq = xq; d->gate = gate; d->up = up;
+    fill_nel(&d->L, L);
+    d->tg = L->gu_type;
+    args[0] = scratch;
+}
+
+void adapt_dn_kq(void** args, void* scratch) {
+    AceDnArgs* d = (AceDnArgs*)scratch;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    const unsigned long long* grp_ptr = (const unsigned long long*)args[0];
+    const int* grp_start = (const int*)args[1];
+    const int* n_groups = (const int*)args[2];
+    const int* ent_dst = (const int*)args[3];
+    const unsigned char* hq = (const unsigned char*)args[4];
+    float* out = (float*)args[6];
+    d->grp_ptr = grp_ptr; d->grp_start = grp_start; d->n_groups = n_groups;
+    d->ent_dst = ent_dst; d->hq = hq; d->out = out;
+    fill_nel(&d->L, L);
+    d->td = L->d_type;
+    args[0] = scratch;
+}
+
+/* K-quant 专家内核的共用检查：原生 grid/block/参数数组完整、按值 L 在 args[5] */
+bool moe_common_ok(const size_t grid[3], const size_t block[3], void** args,
+                   size_t shared_mem) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[4] || !args[5] || !args[6])
+        return false;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return false;
+    if (grid[2] != 1 || grid[1] < 1) return false;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    if (L->gu_nib || L->n_embd <= 0 || L->n_ff <= 0) return false;
+    return true;
+}
+
+int moe_gu_kq_filter(const void*, const size_t grid[3], const size_t block[3],
+                     void** args, size_t shared_mem, void*) {
+    if (!moe_common_ok(grid, block, args, shared_mem)) return 0;
+    if (!args[7]) return 0;   /* up */
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    if (L->gu_type != 12 && L->gu_type != 13) return 0;
+    if (L->n_embd % 256 != 0) return 0;
+    if (grid[0] != (size_t)((2 * L->n_ff + 7) / 8)) return 0;
+    return 1;
+}
+
+int moe_down_kq_filter(const void*, const size_t grid[3], const size_t block[3],
+                       void** args, size_t shared_mem, void*) {
+    if (!moe_common_ok(grid, block, args, shared_mem)) return 0;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    if (L->d_type != 12 && L->d_type != 13) return 0;
+    if (L->n_ff % 256 != 0) return 0;
+    if (grid[0] != (size_t)((L->n_embd + 7) / 8)) return 0;
+    return 1;
+}
+
+int moe_down_multi_kq_filter(const void*, const size_t grid[3], const size_t block[3],
+                             void** args, size_t shared_mem, void*) {
+    if (!moe_common_ok(grid, block, args, shared_mem)) return 0;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    if (L->d_type != 12 && L->d_type != 13 && L->d_type != 14) return 0;
+    if (L->n_ff % 256 != 0) return 0;
+    if (grid[0] != (size_t)((L->n_embd + 7) / 8)) return 0;
+    return 1;
+}
+
 /* GDN 热算子兼容性判定：仅当形状与 ABI 与 ace_gdn_step_norm_multi 完全一致时放行，
  * 其余（含 groups 窗口、q8 融合输出、n_keep/t_out_begin 变体）交回原生内核。 */
 int gdn_filter(const void*, const size_t grid[3], const size_t block[3],
@@ -523,6 +656,8 @@ void register_migrations() {
                                          (int)sizeof(int), (int)sizeof(int)};
     static const int swiglu_quantize_args[4] = {0, 0, 0, (int)sizeof(int)};
     static const int gr_args[1] = {(int)sizeof(AceGrArgs)};
+    static const int moe_gu_args[1] = {(int)sizeof(AceGuArgs)};
+    static const int moe_dn_args[1] = {(int)sizeof(AceDnArgs)};
 
     const migration_entry_t table[] = {
         {"_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb1ELb0EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
@@ -603,6 +738,23 @@ void register_migrations() {
          strata_ace_get_gr_up_fast, ACE_DTYPE_FLOAT32, gr_args, 1, gr_up_filter, adapt_gr},
         {"_ZN6strata7kernels12_GLOBAL__N_121gr_down_finish_kernelENS1_7GrMultiE",
          strata_ace_get_gr_down_finish, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_finish_filter, adapt_gr},
+        /* 第三批 MoE 专家：Q4_K(12)/Q5_K(13) gate/up、Q4_K/Q5_K row_dot down 与通用 multi down（含 Q6_K 14） */
+        {"_ZN6strata7kernels12_GLOBAL__N_116native_gu_kernelILi12EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPfSB_",
+         strata_ace_get_native_gu_kq, ACE_DTYPE_FLOAT32, moe_gu_args, 1, moe_gu_kq_filter, adapt_gu_kq},
+        {"_ZN6strata7kernels12_GLOBAL__N_116native_gu_kernelILi13EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPfSB_",
+         strata_ace_get_native_gu_kq, ACE_DTYPE_FLOAT32, moe_gu_args, 1, moe_gu_kq_filter, adapt_gu_kq},
+        {"_ZN6strata7kernels12_GLOBAL__N_118native_down_kernelILi13EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+         strata_ace_get_native_down_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_kq_filter, adapt_dn_kq},
+        {"_ZN6strata7kernels12_GLOBAL__N_118native_down_kernelILi12EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+         strata_ace_get_native_down_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_kq_filter, adapt_dn_kq},
+        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi14ELb1ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+         strata_ace_get_native_down_multi_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_multi_kq_filter, adapt_dn_kq},
+        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi14ELb0ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+         strata_ace_get_native_down_multi_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_multi_kq_filter, adapt_dn_kq},
+        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi13ELb1ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+         strata_ace_get_native_down_multi_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_multi_kq_filter, adapt_dn_kq},
+        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi13ELb0ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+         strata_ace_get_native_down_multi_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_multi_kq_filter, adapt_dn_kq},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;
