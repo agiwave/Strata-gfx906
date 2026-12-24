@@ -88,6 +88,11 @@ ace_kernel_t strata_ace_get_ace_q8p_wave_nc5_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc6_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc7_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc8_l4(void);
+/* 第四批：GR postops */
+ace_kernel_t strata_ace_get_gr_down_silu(void);
+ace_kernel_t strata_ace_get_gr_pre_gated_fused(void);
+ace_kernel_t strata_ace_get_gr_pre_gated_plain(void);
+ace_kernel_t strata_ace_get_gr_post_multi(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -1165,6 +1170,144 @@ static void test_q8p_wave(int ncols, int L, int n_out, int row_pad, uint64_t see
 }
 
 /* ===========================================================================
+ * O. 第四批：GR postops（native_gr_postops.cu:42/49/85）
+ *    down_silu / pre_gated<true> / pre_gated<false> / post_multi。
+ *    与已迁移 post 同族公式（expf/kexp、__fmaf_rn/k_fma、IEEE 除法），预期逐位相等。
+ *    pre_gated 就地改写 gate：原生/ACE 使用内容相同的独立 gate 缓冲并分别对比。
+ * =========================================================================== */
+static void test_gr_postops(uint64_t seed) {
+    const int n_embd = static_cast<int>(strata::core::kCompiledGeometry.n_embd);
+    const int hc = static_cast<int>(strata::core::kCompiledGeometry.hc);
+    float scale = 1.0f / static_cast<float>(hc);   /* 非 const：&scale 需进 void* 参数表 */
+    Rng r(seed);
+
+    /* ---- down_silu(lo*, count, scale)：grid=(blocks(count),1,1) ---- */
+    {
+        const char* sym = "_ZN6strata7kernels12_GLOBAL__N_19down_siluEPfif";
+        const void* fn = symresolve::by_name(sym);
+        if (!fn) { std::printf("[ERROR] down_silu: symbol not resolved\n"); ++g_fail; return; }
+        const int count = 257;   /* 非 256 倍数：覆盖尾块越界线程 */
+        std::vector<float> lo = rand_vec(r, (size_t)count, -8.0f, 8.0f);
+        lo[0] = 0.0f; lo[1] = -0.0f; lo[2] = 1e30f; lo[3] = -1e30f;
+        lo[4] = std::numeric_limits<float>::quiet_NaN();
+        Dbf d_ln = dalloc((size_t)count * 4), d_la = dalloc((size_t)count * 4);
+        dwrite(d_ln, lo.data(), (size_t)count * 4);
+        dwrite(d_la, lo.data(), (size_t)count * 4);
+        int cnt = count;
+        void* args_n[3] = {&d_ln.p, &cnt, &scale};
+        void* args_a[3] = {&d_la.p, &cnt, &scale};
+        static const int a_sizes[3] = {0, 4, 4};
+        LaunchSpec S {};
+        S.native_fn = fn; S.ace_fn = strata_ace_get_gr_down_silu();
+        S.grid[0] = (size_t)((count + 255) / 256); S.block[0] = 256;
+        S.native_args = args_n; S.ace_args = args_a; S.ace_sizes = a_sizes; S.nargs = 3;
+        launch_native(S); launch_ace(S);
+        HIP_CHECK(hipStreamSynchronize(g_stream));
+        std::vector<float> on((size_t)count), oa((size_t)count);
+        dread(on.data(), d_ln, (size_t)count * 4);
+        dread(oa.data(), d_la, (size_t)count * 4);
+        char shape[64];
+        std::snprintf(shape, sizeof(shape), "count=%d scale=1/%d", count, hc);
+        report("gr_down_silu", shape, cmp_f32(on.data(), oa.data(), (size_t)count),
+               "含 ±0 / ±1e30（exp 饱和）/ NaN 输入；就地内核双侧独立缓冲");
+        dfree(d_ln); dfree(d_la);
+    }
+
+    /* ---- pre_gated<true/false>(xn*, gate*, mixed*, n_embd, hc, scale)：grid=(blocks(n_embd),n_tok) ---- */
+    for (int fused = 1; fused >= 0; --fused) {
+        const char* sym = fused
+            ? "_ZN6strata7kernels12_GLOBAL__N_19pre_gatedILb1EEEvPKfPfS5_iif"
+            : "_ZN6strata7kernels12_GLOBAL__N_19pre_gatedILb0EEEvPKfPfS5_iif";
+        const void* fn = symresolve::by_name(sym);
+        if (!fn) { std::printf("[ERROR] pre_gated<%d>: symbol not resolved\n", fused); ++g_fail; continue; }
+        const int n_tok = 3;
+        const size_t xn_sz = (size_t)n_embd * hc * n_tok;
+        const size_t mx_sz = (size_t)n_embd * n_tok;
+        std::vector<float> xn = rand_vec(r, xn_sz, -2.0f, 2.0f);
+        std::vector<float> gt = rand_vec(r, xn_sz, -20.0f, 20.0f);
+        gt[0] = 1e30f; gt[1] = -1e30f; gt[2] = 0.0f;   /* sigmoid 饱和边界 */
+        Dbf d_xn = dalloc(xn_sz * 4);
+        dwrite(d_xn, xn.data(), xn_sz * 4);
+        Dbf d_gn = dalloc(xn_sz * 4), d_ga = dalloc(xn_sz * 4);
+        Dbf d_mn = dalloc(mx_sz * 4), d_ma = dalloc(mx_sz * 4);
+        dwrite(d_gn, gt.data(), xn_sz * 4);
+        dwrite(d_ga, gt.data(), xn_sz * 4);
+        int ne = n_embd, hcv = hc;
+        void* args_n[6] = {&d_xn.p, &d_gn.p, &d_mn.p, &ne, &hcv, &scale};
+        void* args_a[6] = {&d_xn.p, &d_ga.p, &d_ma.p, &ne, &hcv, &scale};
+        static const int a_sizes[6] = {0, 0, 0, 4, 4, 4};
+        LaunchSpec S {};
+        S.native_fn = fn;
+        S.ace_fn = fused ? strata_ace_get_gr_pre_gated_fused() : strata_ace_get_gr_pre_gated_plain();
+        S.grid[0] = (size_t)((n_embd + 255) / 256); S.grid[1] = (size_t)n_tok; S.block[0] = 256;
+        S.native_args = args_n; S.ace_args = args_a; S.ace_sizes = a_sizes; S.nargs = 6;
+        launch_native(S); launch_ace(S);
+        HIP_CHECK(hipStreamSynchronize(g_stream));
+        std::vector<float> gn(xn_sz), ga(xn_sz), mn(mx_sz), ma(mx_sz);
+        dread(gn.data(), d_gn, xn_sz * 4);
+        dread(ga.data(), d_ga, xn_sz * 4);
+        dread(mn.data(), d_mn, mx_sz * 4);
+        dread(ma.data(), d_ma, mx_sz * 4);
+        char name[64], shape[80];
+        std::snprintf(name, sizeof(name), "gr_pre_gated_%s", fused ? "fused" : "plain");
+        std::snprintf(shape, sizeof(shape), "n_embd=%d hc=%d n_tok=%d", n_embd, hc, n_tok);
+        CmpResult Rg = cmp_f32(gn.data(), ga.data(), xn_sz);
+        CmpResult Rm = cmp_f32(mn.data(), ma.data(), mx_sz);
+        /* gate（就地改写）与 mixed 任一失配即 FAIL */
+        CmpResult R = Rg.ok() ? Rm : Rg;
+        report(name, shape, R, fused
+            ? "sum=__fmaf_rn 链、mixed=scale*sum（普通乘）；对比就地 gate 与 mixed"
+            : "sum 首项 product、后续 __fadd_rn；mixed=fma(scale,sum,0)；对比就地 gate 与 mixed");
+        dfree(d_xn); dfree(d_gn); dfree(d_ga); dfree(d_mn); dfree(d_ma);
+    }
+
+    /* ---- post_multi(res*, bout*, inj*, out*, n_embd, hc, scale, r/b/i_stride) ---- */
+    {
+        const char* sym = "_ZN6strata7kernels12_GLOBAL__N_110post_multiEPKfS3_S3_Pfiifxxx";
+        const void* fn = symresolve::by_name(sym);
+        if (!fn) { std::printf("[ERROR] post_multi: symbol not resolved\n"); ++g_fail; return; }
+        const int n_tok = 3;
+        /* stride 加 padding：覆盖 token 步长与紧凑布局的差异 */
+        const long long r_stride = (long long)n_embd * hc + 64;
+        const long long b_stride = (long long)n_embd + 32;
+        const long long i_stride = hc + 8;
+        const size_t res_sz = (size_t)(n_tok - 1) * r_stride + (size_t)n_embd * hc;
+        const size_t bout_sz = (size_t)(n_tok - 1) * b_stride + n_embd;
+        const size_t inj_sz = (size_t)(n_tok - 1) * i_stride + hc;
+        std::vector<float> res = rand_vec(r, res_sz, -1.0f, 1.0f);
+        std::vector<float> bout = rand_vec(r, bout_sz, -1.0f, 1.0f);
+        std::vector<float> inj = rand_vec(r, inj_sz, -100.0f, 100.0f);
+        inj[0] = 0.0f; inj[1] = 1e30f; inj[2] = -1e30f;
+        Dbf d_r = dalloc(res_sz * 4), d_b = dalloc(bout_sz * 4), d_i = dalloc(inj_sz * 4);
+        Dbf d_on = dalloc(res_sz * 4), d_oa = dalloc(res_sz * 4);
+        dwrite(d_r, res.data(), res_sz * 4);
+        dwrite(d_b, bout.data(), bout_sz * 4);
+        dwrite(d_i, inj.data(), inj_sz * 4);
+        int ne = n_embd, hcv = hc;
+        long long rs = r_stride, bs = b_stride, is_ = i_stride;
+        void* args_n[10] = {&d_r.p, &d_b.p, &d_i.p, &d_on.p, &ne, &hcv, &scale, &rs, &bs, &is_};
+        void* args_a[10] = {&d_r.p, &d_b.p, &d_i.p, &d_oa.p, &ne, &hcv, &scale, &rs, &bs, &is_};
+        static const int a_sizes[10] = {0, 0, 0, 0, 4, 4, 4, 8, 8, 8};
+        LaunchSpec S {};
+        S.native_fn = fn; S.ace_fn = strata_ace_get_gr_post_multi();
+        S.grid[0] = (size_t)(((long long)n_embd * hc + 255) / 256); S.grid[1] = (size_t)n_tok;
+        S.block[0] = 256;
+        S.native_args = args_n; S.ace_args = args_a; S.ace_sizes = a_sizes; S.nargs = 10;
+        launch_native(S); launch_ace(S);
+        HIP_CHECK(hipStreamSynchronize(g_stream));
+        std::vector<float> on(res_sz), oa(res_sz);
+        dread(on.data(), d_on, res_sz * 4);
+        dread(oa.data(), d_oa, res_sz * 4);
+        char shape[128];
+        std::snprintf(shape, sizeof(shape), "n_embd=%d hc=%d n_tok=%d strides=(%lld,%lld,%lld) 含 padding",
+                      n_embd, hc, n_tok, r_stride, b_stride, is_);
+        report("gr_post_multi", shape, cmp_f32(on.data(), oa.data(), res_sz),
+               "post 的 stride 版；对比全部输出缓冲（padding 区不参与对比语义但双侧同写）");
+        dfree(d_r); dfree(d_b); dfree(d_i); dfree(d_on); dfree(d_oa);
+    }
+}
+
+/* ===========================================================================
  * main
  * =========================================================================== */
 int main() {
@@ -1235,6 +1378,9 @@ int main() {
     /* row_stride 加 padding 的形态 */
     test_q8p_wave(2, 2, 61, 64, 0x0AA10011ull);
     test_q8p_wave(7, 4, 37, 64, 0x0AA20012ull);
+
+    /* 第四批：GR postops（down_silu / pre_gated x2 / post_multi） */
+    test_gr_postops(0x0B1C0013ull);
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");

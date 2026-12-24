@@ -82,6 +82,10 @@ ace_kernel_t strata_ace_get_native_down_kq(void);
 ace_kernel_t strata_ace_get_native_down_multi_kq(void);
 ace_kernel_t strata_ace_get_native_gu_iq4xs(void);
 ace_kernel_t strata_ace_get_native_down_lds_kq(void);
+ace_kernel_t strata_ace_get_gr_down_silu(void);
+ace_kernel_t strata_ace_get_gr_pre_gated_fused(void);
+ace_kernel_t strata_ace_get_gr_pre_gated_plain(void);
+ace_kernel_t strata_ace_get_gr_post_multi(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -799,6 +803,11 @@ void register_migrations() {
     static const int moe_dn_args[1] = {(int)sizeof(AceDnArgs)};
     static const int moe_gu_iq_args[1] = {(int)sizeof(AceGuIqArgs)};
     static const int moe_dn_lds_args[1] = {(int)sizeof(AceDnLdsArgs)};
+    /* 第四批：GR postops（down_silu / pre_gated / post_multi） */
+    static const int gr_down_silu_args[3] = {0, (int)sizeof(int), (int)sizeof(float)};
+    static const int gr_pre_gated_args[6] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(float)};
+    static const int gr_post_multi_args[10] = {0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int),
+                                               (int)sizeof(float), 8, 8, 8};
 
     const migration_entry_t table[] = {
         {"_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb1ELb0EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
@@ -912,6 +921,15 @@ void register_migrations() {
          strata_ace_get_native_down_lds_kq, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
         {"_ZN6strata7kernels12_GLOBAL__N_122native_down_lds_kernelILi14ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfS6_",
          strata_ace_get_native_down_lds_kq, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
+        /* 第四批：GR postops（native_gr_postops.cu，elementwise，几何全参数传入） */
+        {"_ZN6strata7kernels12_GLOBAL__N_19down_siluEPfif",
+         strata_ace_get_gr_down_silu, ACE_DTYPE_FLOAT32, gr_down_silu_args, 3, nullptr},
+        {"_ZN6strata7kernels12_GLOBAL__N_19pre_gatedILb1EEEvPKfPfS5_iif",
+         strata_ace_get_gr_pre_gated_fused, ACE_DTYPE_FLOAT32, gr_pre_gated_args, 6, nullptr},
+        {"_ZN6strata7kernels12_GLOBAL__N_19pre_gatedILb0EEEvPKfPfS5_iif",
+         strata_ace_get_gr_pre_gated_plain, ACE_DTYPE_FLOAT32, gr_pre_gated_args, 6, nullptr},
+        {"_ZN6strata7kernels12_GLOBAL__N_110post_multiEPKfS3_S3_Pfiifxxx",
+         strata_ace_get_gr_post_multi, ACE_DTYPE_FLOAT32, gr_post_multi_args, 10, nullptr},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

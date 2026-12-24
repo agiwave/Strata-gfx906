@@ -1496,3 +1496,117 @@ ace_kernel_t strata_ace_get_native_down_kq(void) { return _ace_get_ace_native_do
 ace_kernel_t strata_ace_get_native_down_multi_kq(void) { return _ace_get_ace_native_down_multi_kq(); }
 ace_kernel_t strata_ace_get_native_gu_iq4xs(void) { return _ace_get_ace_native_gu_iq4xs(); }
 ace_kernel_t strata_ace_get_native_down_lds_kq(void) { return _ace_get_ace_native_down_lds_kq(); }
+
+/* ============================================================================
+ * 防 FMA 收缩辅助 strata_ace_fadd_rn（宏外定义 + 手工注册设备库）
+ *
+ * 背景：clang HIP 语言模式默认按 -ffp-contract=fast-honor-pragmas 编译，
+ * 所有 fmul/fadd 携带 contract 标志，LLVM 会把 sum + (x*w) 融合成
+ * fma(x,w,sum)——gr_pre_gated_plain 的 1-ULP 逐位失配即此根因（原生侧
+ * __fadd_rn 经 hip_compat 垫片的 contract(off) pragma 保证独立舍入）。
+ * 与 strata/platform/hip_compat/strata_hip.h 的 strata_fadd_rn 同法修复。
+ *
+ * 为何不能放进 ACE_DEVICE_LIB：#pragma 指令不允许出现在宏实参内（会被
+ * #code 字符串化拒绝，clang 报 "embedding a #pragma directive within macro
+ * arguments is not supported"）。故在此定义真实 C 函数，并把同一份源码
+ * 字符串经 ace_device_lib_register 注册：GPU 后端翻译任何内核时注入该
+ * helper（与 ACE_DEVICE_LIB 等效），CPU/宿主路径直接使用真实函数。
+ * 凡需与原生 __fadd_rn 逐位对齐的累加链必须经此辅助，不得写普通 +。
+ * ============================================================================ */
+static const char strata_ace_fadd_rn_src[] =
+    "float strata_ace_fadd_rn(float a, float b) {\n"
+    "#pragma clang fp contract(off)\n"
+    "    return a + b;\n"
+    "}\n";
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((constructor)) static void strata_ace_fadd_rn_register(void) {
+    ace_device_lib_register(strata_ace_fadd_rn_src);
+}
+#endif
+float strata_ace_fadd_rn(float a, float b) {
+#pragma clang fp contract(off)
+    return a + b;
+}
+
+/* ============================================================================
+ * 第四批：GR postops（native_gr_postops.cu:42/49/85，匿名命名空间）
+ * down_silu / pre_gated<true,false> / post_multi。与已迁移 ace_post 同族：
+ * sigmoid 用精确 expf（ACE kexp 在 gfx906 与原生 expf 逐位一致，ace_post
+ * 逐位验证已证实），scale_zero_bias(x,s) = __fmaf_rn(s,x,0) => k_fma(s,x,0)。
+ * 注意：__fmul_rn 对应普通 *（无加数、不收缩），但 __fadd_rn 不能对应普通 + ——
+ * clang HIP 默认 contract 标志会把 sum + (x*w) 融合成 fma；plain 变体的累加链
+ * 必须经 strata_ace_fadd_rn（contract(off) pragma）阻断融合，见该辅助函数注释。
+ * ============================================================================ */
+ACE_KERNEL(ace_gr_down_silu,
+    void ace_gr_down_silu(float* lo, int count, float scale) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= (long long)count) return;
+        const float x = k_fma(scale, lo[i], 0.0f);
+        lo[i] = x / (1.0f + kexp(-x));
+    }
+)
+/* pre_gated<Fused=true>：sum 用 __fmaf_rn 链，mixed = scale * sum（普通乘） */
+ACE_KERNEL(ace_gr_pre_gated_fused,
+    void ace_gr_pre_gated_fused(const float* xn, float* gate, float* mixed,
+                                int n_embd, int hc, float scale) {
+        const long long d = (long long)BID_X * BSIZE_X + LID_X;
+        if (d >= (long long)n_embd) return;
+        const long long t = BID_Y;
+        const long long nE = n_embd;
+        const long long base = t * nE * hc;
+        float sum = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            const long long i = base + (long long)c * nE + d;
+            const float x = xn[i];
+            const float w = 1.0f / (1.0f + kexp(-gate[i]));
+            const float product = x * w;
+            gate[i] = product;
+            sum = k_fma(x, w, sum);
+        }
+        mixed[t * nE + d] = scale * sum;
+    }
+)
+/* pre_gated<Fused=false>：sum 首项取 product、后续 __fadd_rn；mixed = fma(scale,sum,0) */
+ACE_KERNEL(ace_gr_pre_gated_plain,
+    void ace_gr_pre_gated_plain(const float* xn, float* gate, float* mixed,
+                                int n_embd, int hc, float scale) {
+        const long long d = (long long)BID_X * BSIZE_X + LID_X;
+        if (d >= (long long)n_embd) return;
+        const long long t = BID_Y;
+        const long long nE = n_embd;
+        const long long base = t * nE * hc;
+        float sum = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            const long long i = base + (long long)c * nE + d;
+            const float x = xn[i];
+            const float w = 1.0f / (1.0f + kexp(-gate[i]));
+            const float product = x * w;
+            gate[i] = product;
+            sum = c == 0 ? product : strata_ace_fadd_rn(sum, product);
+        }
+        mixed[t * nE + d] = k_fma(scale, sum, 0.0f);
+    }
+)
+/* post_multi（native_gr_postops.cu:85）：post 的 stride 版（r/b/i 各自 token 步长） */
+ACE_KERNEL(ace_gr_post_multi,
+    void ace_gr_post_multi(const float* residual, const float* block_out, const float* inject,
+                           float* output, int n_embd, int hc, float scale,
+                           long long r_stride, long long b_stride, long long i_stride) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= (long long)n_embd * hc) return;
+        const long long t = BID_Y;
+        residual += t * r_stride;
+        output += t * r_stride;
+        block_out += t * b_stride;
+        inject += t * i_stride;
+        const long long c = i / n_embd;
+        const long long d = i % n_embd;
+        const float z = k_fma(scale, inject[c], 0.0f);
+        const float weight = k_fma(2.0f, 1.0f / (1.0f + kexp(-z)), 0.0f);
+        output[i] = k_fma(block_out[d], weight, residual[i]);
+    }
+)
+ace_kernel_t strata_ace_get_gr_down_silu(void) { return _ace_get_ace_gr_down_silu(); }
+ace_kernel_t strata_ace_get_gr_pre_gated_fused(void) { return _ace_get_ace_gr_pre_gated_fused(); }
+ace_kernel_t strata_ace_get_gr_pre_gated_plain(void) { return _ace_get_ace_gr_pre_gated_plain(); }
+ace_kernel_t strata_ace_get_gr_post_multi(void) { return _ace_get_ace_gr_post_multi(); }
