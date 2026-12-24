@@ -49,7 +49,7 @@ int main() {
     CHECK(low_vram_pin_slots(1400, kTotal, "0.5") == 700);         // explicit 50%
     CHECK(low_vram_pin_slots(1400, kTotal, "0.99") == 1050);       // clamped to 75%
 
-    // 4. Auto STRATA_L3_PF=1 (<= 13 GiB, > 50% host experts, >= 8 workers, helpers do not hold the non-residents)
+    // 4. Auto STRATA_L3_PF=1 (<= 13 GiB, > 50% host experts, >= 8 homogeneous workers)
     CHECK(l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 9, 0));       // 12 GB + 9 workers: ON
     CHECK(l3_pf_auto_default(nullptr, 8 * GiB, 1400, kTotal, 8, 0));        // 8 GB + 8 workers: ON
     CHECK(!l3_pf_auto_default(nullptr, 8 * GiB, 1400, kTotal, 5, 0));       // 5 workers: OFF (static slice hurts)
@@ -58,6 +58,11 @@ int main() {
     CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 13000, kTotal, 16, 0));    // >= 50% VRAM resident: OFF
     CHECK(l3_pf_auto_default("1", 24 * GiB, 24000, kTotal, 4, 0));          // explicit =1 wins
     CHECK(!l3_pf_auto_default("0", 12 * GiB, 2560, kTotal, 16, 0));         // explicit =0 wins
+
+    // 4a. mixed hybrid P+E worker pools: OFF (static equal-row slices stall P-cores behind E-cores)
+    CHECK(!l3_pf_auto_default(nullptr, 8 * GiB, 2670, kTotal, 9, 0, true));
+    CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 15, 0, true));
+    CHECK(l3_pf_auto_default("1", 8 * GiB, 2670, kTotal, 9, 0, true));      // explicit =1 still overrides hybrid guard
 
     // 4b. peer helpers (cuda-hip) holding the non-resident experts: auto OFF (nothing left for the pool to compute)
     CHECK(!l3_pf_auto_default(nullptr, 12 * GiB, 2560, kTotal, 13, 11008)); // exactly half of non-residents: OFF
@@ -110,6 +115,13 @@ int main() {
     CHECK(wddm_late_alloc_mib(true, false) <= wddm_late_alloc_mib(false, false));   // never more than the plain rule's price (#6836)
     CHECK(wddm_late_alloc_mib(false, false) == 256);
     CHECK(wddm_late_alloc_mib(true, true) == 0);
+
+    // #10531: never suggest a --vram-reserve-mib that exceeds free VRAM at sizing time or when cache has 0 slots.
+    CHECK(!vram_reserve_advice_safe(812, 540, 151));
+    CHECK(!vram_reserve_advice_safe(540, 540, 151));
+    CHECK(!vram_reserve_advice_safe(400, 1200, 0));
+    CHECK(vram_reserve_advice_safe(912, 4096, 1200));
+    CHECK(vram_reserve_advice_safe(912, -1, 1200));
 
     if (fails == 0) std::printf("low_vram_rules_test: ok\n");
     return fails ? 1 : 0;

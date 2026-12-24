@@ -25,6 +25,19 @@ macro(strata_hip_gfx906_toolchain)
   include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
   add_compile_definitions(STRATA_HIP_GFX906=1)
   message(STATUS "Strata: HIP (gfx906 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
+  # ROCm 10.4 (AMD clang 24) on gfx906: two LLVM 24 codegen crashes on upstream 0.2.41's Qwen4 kernels.
+  # 1) ld.lld's slp-vectorizer segfaults during fatbinary LTO codegen of b6_mmvq_rows_kernel<IQ4XSTraits,7,8>
+  #    in native_mmvq.cu; -mllvm -vectorize-slp=false on the offload linker avoids it with no kernel change.
+  # 2) clang's instcombine (simplifyGEPInst) segfaults on native_gu_fused_kernel<21,...> in iq_kernels.cu at -O3;
+  #    -O2 on that one TU avoids it (the rest of the engine stays at -O3).
+  if(CMAKE_HIP_COMPILER_VERSION VERSION_GREATER_EQUAL 24)
+    if(NOT CMAKE_HIP_FLAGS MATCHES "vectorize-slp=false")
+      string(APPEND CMAKE_HIP_FLAGS " -Xoffload-linker -mllvm -Xoffload-linker -vectorize-slp=false")
+    endif()
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/iq_kernels.cu"
+      PROPERTIES COMPILE_OPTIONS "-O2")
+    message(STATUS "Strata: ROCm ${CMAKE_HIP_COMPILER_VERSION} gfx906 LLVM 24 workarounds enabled (no-SLP device LTO, iq_kernels -O2)")
+  endif()
   set(_strata_gpu_runtime_target CUDA::cudart)
   set(_strata_gpu_blas_target CUDA::cublas)
   set(_strata_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -50,6 +63,13 @@ macro(strata_hip_pf_own)
     # library.  A build without gfx1150 in its list compiles the same translation units as before.
     if("gfx1150" IN_LIST STRATA_HIP_ARCH_LIST)
       target_compile_definitions(strata_pf_own PRIVATE STRATA_HIP_GFX1150=1)
+    endif()
+    # STRATA_HIP_PP890_GFX1103=ON (local, opt-in): the same PP890 sections in a build for the Radeon 780M (gfx1103), and the device check lets
+    # STRATA_PP890_MOE=1 take a gfx1103 too (PP890_ALLOW_GFX1103).  Off: the same translation units as before.
+    option(STRATA_HIP_PP890_GFX1103 "PP890 prompt-expert kernels on gfx1103 (opt-in)" OFF)
+    if(STRATA_HIP_PP890_GFX1103)
+      target_compile_definitions(strata_pf_own PRIVATE STRATA_HIP_GFX1150=1 PP890_ALLOW_GFX1103=1)
+      message(STATUS "Strata: PP890 prompt-expert kernels compiled for gfx1103 (STRATA_HIP_PP890_GFX1103)")
     endif()
     target_link_libraries(strata_pf_own PUBLIC strata_quant hip::host roc::hipblas)
     target_link_libraries(strata_prefill PUBLIC strata_pf_own)
