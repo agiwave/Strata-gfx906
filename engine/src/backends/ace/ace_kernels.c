@@ -223,6 +223,14 @@ ACE_DEVICE_LIB(strata_ace_common,
         strata_ace_nel_t L;
         int td;
     } strata_ace_dn_t;
+    typedef struct {
+        strata_ace_gu_t base;
+        int rpb;
+    } strata_ace_gu_iq_t;
+    typedef struct {
+        strata_ace_dn_t base;
+        int rpb;
+    } strata_ace_dn_lds_t;
     int strata_ace_dp4a(int a, int b, int acc) {
         int r = acc;
         for (int i = 0; i < 4; ++i) {
@@ -367,6 +375,60 @@ ACE_DEVICE_LIB(strata_ace_common,
             sumf += d8 * (strata_ace_dp4a(vi[i], u, 0) * sc[i]);
         }
         return k_f16_to_f32(strata_ace_ld_u16(b + 208)) * sumf;
+    }
+    /* IQ4_XS（block_iq4_xs 136B：d@0, scales_h@2, scales_l@4, qs@8；
+     * 256 值为 8 个 32 值子块，每子块 16B qs + 6-bit scale）。
+     * kvalues_iq4nl 与 get_int_from_table_16 的偶/奇半字节查表逐位一致。 */
+    int strata_ace_iq4nl_val(int idx) {
+        switch (idx) {
+            case 0: return -127;
+            case 1: return -104;
+            case 2: return -83;
+            case 3: return -65;
+            case 4: return -49;
+            case 5: return -35;
+            case 6: return -22;
+            case 7: return -10;
+            case 8: return 1;
+            case 9: return 13;
+            case 10: return 25;
+            case 11: return 38;
+            case 12: return 53;
+            case 13: return 69;
+            case 14: return 89;
+            default: return 113;
+        }
+    }
+    int strata_ace_iq4xs_pack(unsigned int a, int odd) {
+        unsigned int r = 0u;
+        for (int k = 0; k < 4; ++k) {
+            const int byte = (int)((a >> (8 * k)) & 0xffu);
+            const int idx = odd ? ((byte >> 4) & 15) : (byte & 15);
+            r |= ((unsigned int)(strata_ace_iq4nl_val(idx) & 0xff)) << (8 * k);
+        }
+        return (int)r;
+    }
+    float strata_ace_dot_iq4xs(const unsigned char* row, const unsigned char* xq,
+                               int kbx, int iqs) {
+        const unsigned char* b = row + (size_t)kbx * 136;
+        const unsigned char* q = b + 8 + 4 * iqs;
+        const unsigned char* q8blk = xq + (size_t)(kbx * 8 + iqs / 4) * 36;
+        int sumi = 0;
+        for (int j = 0; j < 4; ++j) {
+            const unsigned int a = strata_ace_ld_u32(q + 4 * j);
+            const int vx = strata_ace_iq4xs_pack(a, 0);
+            const int vy = strata_ace_iq4xs_pack(a, 1);
+            const int u0 = (int)strata_ace_ld_u32(q8blk + 4 + 4 * j);
+            const int u1 = (int)strata_ace_ld_u32(q8blk + 4 + 4 * (j + 4));
+            sumi = strata_ace_dp4a(vx, u0, sumi);
+            sumi = strata_ace_dp4a(vy, u1, sumi);
+        }
+        const int scales_h = (int)strata_ace_ld_u16(b + 2);
+        const int ls = (((int)b[4 + iqs / 8] >> (iqs & 4)) & 15) | (((scales_h >> (iqs / 2)) & 3) << 4);
+        sumi *= ls - 32;
+        const float d = k_f16_to_f32(strata_ace_ld_u16(b)) *
+                        k_f16_to_f32(strata_ace_ld_u16(q8blk));
+        return d * (float)sumi;
     }
 )
 
@@ -1254,6 +1316,99 @@ ACE_KERNEL(ace_native_down_multi_kq,
     }
 )
 
+/* ============================================================================
+ * MoE 路由专家 LDS 布局（gfx906 默认 STRATA_EXP_MODE=7）：
+ * native_gu_lds_kernel<23,1,0/1> / native_gu_kernel<23> 与
+ * native_down_lds_kernel<12/13/14,256,...>。
+ * 原生把激活暂存到动态共享内存后按 (row, entry) 做 lane 步长 32 的逐 k 累加
+ * 与 32-lane XOR 归约；暂存不改变浮点累加顺序，故 ACE 直接全局直读，
+ * 并按行块 rpb（native_gu_kernel 为 8，native_gu_lds_kernel 为 64，
+ * native_down_lds_kernel 为 64）做网格步进，逐位等价。
+ * ============================================================================ */
+ACE_KERNEL(ace_native_gu_iq4xs,
+    void ace_native_gu_iq4xs(strata_ace_gu_iq_t m) {
+        const int lane = LID & 31;
+        const int warp = LID >> 5;
+        const int nw = BSIZE >> 5;
+        const long long nff = m.base.L.n_ff;
+        const int nb = (int)(m.base.L.n_embd / 256);
+        const size_t xstride = (size_t)(m.base.L.n_embd / 32) * 36;
+        const int ng = *m.base.n_groups;
+        const int rpb = m.rpb;
+        for (int g = BID_Y; g < ng; g += GRID_Y) {
+            const int e0 = m.base.grp_start[g];
+            const int e1 = m.base.grp_start[g + 1];
+            if (e0 >= e1) continue;
+            const unsigned char* blob = (const unsigned char*)(size_t)m.base.grp_ptr[g];
+            for (int rr = warp; rr < rpb; rr += nw) {
+                const int row = (int)BID_X * rpb + rr;
+                if (row >= 2 * nff) continue;
+                const bool is_up = row >= nff;
+                const int r = is_up ? row - (int)nff : row;
+                const size_t off = (size_t)(is_up ? m.base.L.up_off : 0ULL) +
+                                   (size_t)r * (size_t)m.base.L.gu_row;
+                const unsigned char* wr = blob + off;
+                for (int e = e0; e < e1; ++e) {
+                    const unsigned char* x = m.base.xq + (size_t)m.base.ent_tok[e] * xstride;
+                    float s = 0.0f;
+                    for (int k = lane; k < nb * 8; k += 32) {
+                        const int kbx = k / 8;
+                        const int iqs = 4 * (k % 8);
+                        s += strata_ace_dot_iq4xs(wr, x, kbx, iqs);
+                    }
+                    s = strata_ace_warp_sum_xor(s);
+                    if (lane == 0) {
+                        if (is_up) m.base.up[(size_t)e * nff + r] = s;
+                        else m.base.gate[(size_t)e * nff + r] = s;
+                    }
+                }
+            }
+        }
+    }
+)
+
+ACE_KERNEL(ace_native_down_lds_kq,
+    void ace_native_down_lds_kq(strata_ace_dn_lds_t m) {
+        const int lane = LID & 31;
+        const int warp = LID >> 5;
+        const int nw = BSIZE >> 5;
+        const long long nembd = m.base.L.n_embd;
+        const int nb = (int)(m.base.L.n_ff / 256);
+        const int ipb = (m.base.td == 14) ? 32 : 16;
+        const int step = (m.base.td == 14) ? 1 : 2;
+        const int n_items = nb * ipb;
+        const size_t hstride = (size_t)(m.base.L.n_ff / 32) * 36;
+        const int ng = *m.base.n_groups;
+        const int rpb = m.rpb;
+        if (BID_Y >= ng) return;
+        for (int ci = (int)BID_Y; ci < ng; ci += (int)GRID_Y) {
+            const int e0 = m.base.grp_start[ci];
+            const int e1 = m.base.grp_start[ci + 1];
+            if (e0 >= e1) continue;
+            const unsigned char* blob = (const unsigned char*)(size_t)m.base.grp_ptr[ci];
+            for (int rr = warp; rr < rpb; rr += nw) {
+                const int r = (int)BID_X * rpb + rr;
+                if (r >= nembd) continue;
+                const unsigned char* wr = blob + (size_t)m.base.L.down_off +
+                                          (size_t)r * (size_t)m.base.L.d_row;
+                for (int e = e0; e < e1; ++e) {
+                    const unsigned char* x = m.base.hq + (size_t)e * hstride;
+                    float s = 0.0f;
+                    for (int k = lane; k < n_items; k += 32) {
+                        const int kbx = k / ipb;
+                        const int iqs = step * (k % ipb);
+                        if (m.base.td == 14) s += strata_ace_dot_q6k(wr, x, kbx, iqs);
+                        else if (m.base.td == 13) s += strata_ace_dot_q5k(wr, x, kbx, iqs);
+                        else s += strata_ace_dot_q4k(wr, x, kbx, iqs);
+                    }
+                    s = strata_ace_warp_sum_xor(s);
+                    if (lane == 0) m.base.out[(size_t)m.base.ent_dst[e] * (size_t)nembd + r] = s;
+                }
+            }
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void) { return _ace_get_ace_gdn_step_norm_multi(); }
 ace_kernel_t strata_ace_get_mmvq_q8_0_q8_1(void) { return _ace_get_ace_mmvq_q8_0_q8_1(); }
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void) { return _ace_get_ace_rdna2_f16_to_f32(); }
@@ -1292,3 +1447,5 @@ ace_kernel_t strata_ace_get_gr_down_finish(void) { return _ace_get_ace_gr_down_f
 ace_kernel_t strata_ace_get_native_gu_kq(void) { return _ace_get_ace_native_gu_kq(); }
 ace_kernel_t strata_ace_get_native_down_kq(void) { return _ace_get_ace_native_down_kq(); }
 ace_kernel_t strata_ace_get_native_down_multi_kq(void) { return _ace_get_ace_native_down_multi_kq(); }
+ace_kernel_t strata_ace_get_native_gu_iq4xs(void) { return _ace_get_ace_native_gu_iq4xs(); }
+ace_kernel_t strata_ace_get_native_down_lds_kq(void) { return _ace_get_ace_native_down_lds_kq(); }

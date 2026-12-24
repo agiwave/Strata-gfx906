@@ -79,6 +79,8 @@ ace_kernel_t strata_ace_get_gr_down_finish(void);
 ace_kernel_t strata_ace_get_native_gu_kq(void);
 ace_kernel_t strata_ace_get_native_down_kq(void);
 ace_kernel_t strata_ace_get_native_down_multi_kq(void);
+ace_kernel_t strata_ace_get_native_gu_iq4xs(void);
+ace_kernel_t strata_ace_get_native_down_lds_kq(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -491,6 +493,12 @@ struct AceDnArgs {
     AceNelArgs L;
     int td;
 };
+/* 镜像内核 strata_ace_gu_iq_t / strata_ace_dn_lds_t 的嵌套布局：rpb 落在内层 base 的
+ * sizeof 处（base 尾部 int 后有 4B 对齐空隙），而非扁平结构里 tg/td 后的 4B 空隙。 */
+struct AceGuIqArgs { AceGuArgs base; int rpb; };
+struct AceDnLdsArgs { AceDnArgs base; int rpb; };
+static_assert(sizeof(AceGuArgs) == 152 && sizeof(AceGuIqArgs) == 160, "gu_iq ABI");
+static_assert(sizeof(AceDnArgs) == 144 && sizeof(AceDnLdsArgs) == 152, "dn_lds ABI");
 using strata::kernels::NativeExpertLayout;
 static_assert(sizeof(AceNelArgs) == sizeof(NativeExpertLayout), "nel size");
 static_assert(offsetof(AceNelArgs, gu_row) == offsetof(NativeExpertLayout, gu_row), "nel off gu_row");
@@ -540,6 +548,40 @@ void adapt_dn_kq(void** args, void* scratch) {
     args[0] = scratch;
 }
 
+/* IQ4_XS / LDS 布局：先完整读出源参数到嵌套 base，最后写 rpb 与 args[0] */
+void adapt_gu_iq(void** args, void* scratch, int rpb) {
+    AceGuIqArgs* d = (AceGuIqArgs*)scratch;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    d->base.grp_ptr = (const unsigned long long*)args[0];
+    d->base.grp_start = (const int*)args[1];
+    d->base.n_groups = (const int*)args[2];
+    d->base.ent_tok = (const int*)args[3];
+    d->base.xq = (const unsigned char*)args[4];
+    d->base.gate = (float*)args[6];
+    d->base.up = (float*)args[7];
+    fill_nel(&d->base.L, L);
+    d->base.tg = L->gu_type;
+    d->rpb = rpb;
+    args[0] = scratch;
+}
+void adapt_gu_iq8(void** args, void* scratch) { adapt_gu_iq(args, scratch, 8); }
+void adapt_gu_iq64(void** args, void* scratch) { adapt_gu_iq(args, scratch, 64); }
+
+void adapt_dn_lds(void** args, void* scratch) {
+    AceDnLdsArgs* d = (AceDnLdsArgs*)scratch;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    d->base.grp_ptr = (const unsigned long long*)args[0];
+    d->base.grp_start = (const int*)args[1];
+    d->base.n_groups = (const int*)args[2];
+    d->base.ent_dst = (const int*)args[3];
+    d->base.hq = (const unsigned char*)args[4];
+    d->base.out = (float*)args[6];
+    fill_nel(&d->base.L, L);
+    d->base.td = L->d_type;
+    d->rpb = 64;
+    args[0] = scratch;
+}
+
 /* K-quant 专家内核的共用检查：原生 grid/block/参数数组完整、按值 L 在 args[5] */
 bool moe_common_ok(const size_t grid[3], const size_t block[3], void** args,
                    size_t shared_mem) {
@@ -580,6 +622,57 @@ int moe_down_multi_kq_filter(const void*, const size_t grid[3], const size_t blo
     if (L->d_type != 12 && L->d_type != 13 && L->d_type != 14) return 0;
     if (L->n_ff % 256 != 0) return 0;
     if (grid[0] != (size_t)((L->n_embd + 7) / 8)) return 0;
+    return 1;
+}
+
+/* LDS 内核带动态共享内存（原生用于暂存 q8_1 激活），ACE 全局直读并经
+ * drop_shared=true 丢弃该 dsm；此处校验实际几何与期望 shared_mem 以防误匹配。 */
+bool moe_lds_common_ok(const size_t grid[3], const size_t block[3], void** args,
+                       size_t shared_mem, size_t expect_shared) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[4] || !args[5] || !args[6])
+        return false;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return false;
+    if (grid[2] != 1 || grid[1] < 1 || shared_mem != expect_shared) return false;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    if (L->gu_nib || L->n_embd <= 0 || L->n_ff <= 0) return false;
+    return true;
+}
+
+/* native_gu_kernel<23>（IQ4_XS CUDA layout，rpb=8、shared_mem=0） */
+int moe_gu_iq_kernel_filter(const void*, const size_t grid[3], const size_t block[3],
+                            void** args, size_t shared_mem, void*) {
+    if (!moe_common_ok(grid, block, args, shared_mem)) return 0;
+    if (!args[7]) return 0;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    if (L->gu_type != 23 || L->n_embd % 256 != 0) return 0;
+    if (grid[0] != (size_t)((2 * L->n_ff + 7) / 8)) return 0;
+    return 1;
+}
+
+/* native_gu_lds_kernel<23,1,0/1>（LDS_RB=64、LDS_NT=4，rpb=64） */
+int moe_gu_lds_iq_filter(const void*, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (!args || !args[7]) return 0;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    if (!L || L->gu_nib || L->n_embd <= 0 || L->n_ff <= 0) return 0;
+    if (L->gu_type != 23 || L->n_embd % 256 != 0) return 0;
+    const size_t expect_sh = (size_t)4 * (size_t)(L->n_embd / 32) * 36;
+    if (!moe_lds_common_ok(grid, block, args, shared_mem, expect_sh)) return 0;
+    if (grid[0] != (size_t)((2 * L->n_ff + 63) / 64)) return 0;
+    return 1;
+}
+
+/* native_down_lds_kernel<12/13/14,256,...>（LDS_RB=64、LDS_NT=4，rpb=64） */
+int moe_down_lds_kq_filter(const void*, const size_t grid[3], const size_t block[3],
+                           void** args, size_t shared_mem, void*) {
+    if (!args || !args[5]) return 0;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    if (!L || L->gu_nib || L->n_embd <= 0 || L->n_ff <= 0) return 0;
+    if (L->d_type != 12 && L->d_type != 13 && L->d_type != 14) return 0;
+    if (L->n_ff % 256 != 0) return 0;
+    const size_t expect_sh = (size_t)4 * (size_t)(L->n_ff / 32) * 36;
+    if (!moe_lds_common_ok(grid, block, args, shared_mem, expect_sh)) return 0;
+    if (grid[0] != (size_t)((L->n_embd + 63) / 64)) return 0;
     return 1;
 }
 
@@ -658,6 +751,8 @@ void register_migrations() {
     static const int gr_args[1] = {(int)sizeof(AceGrArgs)};
     static const int moe_gu_args[1] = {(int)sizeof(AceGuArgs)};
     static const int moe_dn_args[1] = {(int)sizeof(AceDnArgs)};
+    static const int moe_gu_iq_args[1] = {(int)sizeof(AceGuIqArgs)};
+    static const int moe_dn_lds_args[1] = {(int)sizeof(AceDnLdsArgs)};
 
     const migration_entry_t table[] = {
         {"_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb1ELb0EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
@@ -739,22 +834,35 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_121gr_down_finish_kernelENS1_7GrMultiE",
          strata_ace_get_gr_down_finish, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_finish_filter, adapt_gr},
         /* 第三批 MoE 专家：Q4_K(12)/Q5_K(13) gate/up、Q4_K/Q5_K row_dot down 与通用 multi down（含 Q6_K 14） */
-        {"_ZN6strata7kernels12_GLOBAL__N_116native_gu_kernelILi12EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPfSB_",
+        {"_ZN6strata7kernels12_GLOBAL__N_116native_gu_kernelILi12EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfSB_",
          strata_ace_get_native_gu_kq, ACE_DTYPE_FLOAT32, moe_gu_args, 1, moe_gu_kq_filter, adapt_gu_kq},
-        {"_ZN6strata7kernels12_GLOBAL__N_116native_gu_kernelILi13EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPfSB_",
+        {"_ZN6strata7kernels12_GLOBAL__N_116native_gu_kernelILi13EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfSB_",
          strata_ace_get_native_gu_kq, ACE_DTYPE_FLOAT32, moe_gu_args, 1, moe_gu_kq_filter, adapt_gu_kq},
-        {"_ZN6strata7kernels12_GLOBAL__N_118native_down_kernelILi13EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+        {"_ZN6strata7kernels12_GLOBAL__N_118native_down_kernelILi13EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf",
          strata_ace_get_native_down_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_kq_filter, adapt_dn_kq},
-        {"_ZN6strata7kernels12_GLOBAL__N_118native_down_kernelILi12EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+        {"_ZN6strata7kernels12_GLOBAL__N_118native_down_kernelILi12EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf",
          strata_ace_get_native_down_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_kq_filter, adapt_dn_kq},
-        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi14ELb1ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi14ELb1ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf",
          strata_ace_get_native_down_multi_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_multi_kq_filter, adapt_dn_kq},
-        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi14ELb0ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi14ELb0ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf",
          strata_ace_get_native_down_multi_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_multi_kq_filter, adapt_dn_kq},
-        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi13ELb1ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi13ELb1ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf",
          strata_ace_get_native_down_multi_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_multi_kq_filter, adapt_dn_kq},
-        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi13ELb0ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1ENS0_18NativeExpertLayoutEPf",
+        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi13ELb0ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf",
          strata_ace_get_native_down_multi_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_multi_kq_filter, adapt_dn_kq},
+        /* 第三批补充：IQ4_XS(23) gate/up 与 gfx906 默认 LDS 布局（em0=7，rpb=64） */
+        {"_ZN6strata7kernels12_GLOBAL__N_116native_gu_kernelILi23EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfSB_",
+         strata_ace_get_native_gu_iq4xs, ACE_DTYPE_FLOAT32, moe_gu_iq_args, 1, moe_gu_iq_kernel_filter, adapt_gu_iq8},
+        {"_ZN6strata7kernels12_GLOBAL__N_120native_gu_lds_kernelILi23ELi1ELb1EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfSB_",
+         strata_ace_get_native_gu_iq4xs, ACE_DTYPE_FLOAT32, moe_gu_iq_args, 1, moe_gu_lds_iq_filter, adapt_gu_iq64, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_120native_gu_lds_kernelILi23ELi1ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfSB_",
+         strata_ace_get_native_gu_iq4xs, ACE_DTYPE_FLOAT32, moe_gu_iq_args, 1, moe_gu_lds_iq_filter, adapt_gu_iq64, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_122native_down_lds_kernelILi12ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfS6_",
+         strata_ace_get_native_down_lds_kq, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_122native_down_lds_kernelILi13ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfS6_",
+         strata_ace_get_native_down_lds_kq, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_122native_down_lds_kernelILi14ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfS6_",
+         strata_ace_get_native_down_lds_kq, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

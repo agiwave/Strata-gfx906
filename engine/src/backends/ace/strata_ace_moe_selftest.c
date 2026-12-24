@@ -4,6 +4,8 @@
  *   ace_native_gu_kq        native_gu_kernel<12/13>（Q4_K / Q5_K gate/up）
  *   ace_native_down_kq      native_down_kernel<13/12>（row_dot 路径）
  *   ace_native_down_multi_kq native_down_multi_kernel<14/13,...> 通用分支（Q6_K 等）
+ *   ace_native_gu_iq4xs     native_gu_kernel<23> / native_gu_lds_kernel<23,1,*>（IQ4_XS）
+ *   ace_native_down_lds_kq  native_down_lds_kernel<12/13/14>（gfx906 默认 LDS 布局）
  * 宿主参考严格按原生的点积表达式、lane 分块（k = lane; k += 32）与 32-lane XOR
  * 树归约顺序计算，并使用 fmaf 对应 NVRTC 默认的 FMA 收缩。判定按相对误差 <= 1e-6
  * 且最大 ULP 差 <= 4。另用多余哨兵行检查内核不越界写输出。 */
@@ -14,10 +16,14 @@
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
 
 extern ace_kernel_t strata_ace_get_native_gu_kq(void);
 extern ace_kernel_t strata_ace_get_native_down_kq(void);
 extern ace_kernel_t strata_ace_get_native_down_multi_kq(void);
+extern ace_kernel_t strata_ace_get_native_gu_iq4xs(void);
+extern ace_kernel_t strata_ace_get_native_down_lds_kq(void);
 
 typedef struct {
     int gu_type, d_type;
@@ -27,6 +33,9 @@ typedef struct {
     const float* d_signs;
 } nel_t;
 
+/* 镜像内核 strata_ace_gu_iq_t / strata_ace_dn_lds_t 的嵌套布局：
+ * 内层 base 与 strata_ace_gu_t / strata_ace_dn_t 同构（尾部 int 后有 4B 对齐空隙），
+ * rpb 必须落在内层 base 的 sizeof 处，而非扁平结构里 tg/td 后的 4B 空隙。 */
 typedef struct {
     const unsigned long long* grp_ptr;
     const int* grp_start;
@@ -37,7 +46,10 @@ typedef struct {
     float* up;
     nel_t L;
     int tg;
-} gu_args_t;
+} gu_base_t;
+typedef struct { gu_base_t base; int rpb; } gu_args_t;
+_Static_assert(sizeof(gu_base_t) == 152 && sizeof(gu_args_t) == 160,
+               "gu_args_t must mirror strata_ace_gu_iq_t ABI");
 
 typedef struct {
     const unsigned long long* grp_ptr;
@@ -48,7 +60,10 @@ typedef struct {
     float* out;
     nel_t L;
     int td;
-} dn_args_t;
+} dn_base_t;
+typedef struct { dn_base_t base; int rpb; } dn_args_t;
+_Static_assert(sizeof(dn_base_t) == 144 && sizeof(dn_args_t) == 152,
+               "dn_args_t must mirror strata_ace_dn_lds_t ABI");
 
 static unsigned int lcg_state = 12345u;
 static unsigned int rnd_u32(void) {
@@ -245,6 +260,57 @@ static float ref_row_dot(const unsigned char* row, const unsigned char* x, int n
     return ref_warp_sum32(a);
 }
 
+/* IQ4_XS：block_iq4_xs 136B（d@0, scales_h@2, scales_l@4, qs@8）独立 CPU 参考，
+ * 依 strata/artifact/dequant.hpp 的布局与 kvalues_iq4nl 查表，逐位对应
+ * vec_dot_iq4_xs_q8_1 的 dp4a 顺序。 */
+static const int ref_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                  1, 13, 25, 38, 53, 69, 89, 113};
+static int ref_pack_iq4xs(unsigned int a, int odd) {
+    int r = 0;
+    for (int k = 0; k < 4; ++k) {
+        int byte = (int)((a >> (8 * k)) & 0xffu);
+        int idx = odd ? ((byte >> 4) & 15) : (byte & 15);
+        r |= (ref_iq4nl[idx] & 0xff) << (8 * k);
+    }
+    return r;
+}
+/* 依原生 vec_dot_iq4_xs_q8_1 + nvcc 默认 --fmad=true：外层 s += d * (float)sumi
+ * 会被融合为 fmaf(d, (float)sumi, s)，故参考以 fmaf 累加器形式逐项模拟。 */
+static void ref_dot_iq4xs(const unsigned char* row, const unsigned char* xq,
+                          int kbx, int iqs, float* acc) {
+    const unsigned char* b = row + (size_t)kbx * 136;
+    const unsigned char* q = b + 8 + 4 * iqs;
+    const unsigned char* q8blk = xq + (size_t)(kbx * 8 + iqs / 4) * 36;
+    int sumi = 0;
+    for (int j = 0; j < 4; ++j) {
+        unsigned int a = (unsigned int)ld_u32(q + 4 * j);
+        int vx = ref_pack_iq4xs(a, 0);
+        int vy = ref_pack_iq4xs(a, 1);
+        int u0 = (int)ld_u32(q8blk + 4 + 4 * j);
+        int u1 = (int)ld_u32(q8blk + 4 + 4 * (j + 4));
+        sumi = ref_dp4a(vx, u0, sumi);
+        sumi = ref_dp4a(vy, u1, sumi);
+    }
+    int scales_h = (int)ld_u16(b + 2);
+    int ls = (((int)b[4 + iqs / 8] >> (iqs & 4)) & 15) | (((scales_h >> (iqs / 2)) & 3) << 4);
+    sumi *= ls - 32;
+    float d = half_to_f32((unsigned short)ld_u16(b)) * half_to_f32((unsigned short)ld_u16(q8blk));
+    *acc = fmaf(d, (float)sumi, *acc);
+}
+
+static float ref_row_dot_iq4xs(const unsigned char* row, const unsigned char* x, int nb) {
+    float a[32];
+    for (int lane = 0; lane < 32; ++lane) {
+        float s = 0.0f;
+        for (int k = lane; k < nb * 8; k += 32) {
+            const int kbx = k / 8, iqs = 4 * (k % 8);
+            ref_dot_iq4xs(row, x, kbx, iqs, &s);
+        }
+        a[lane] = s;
+    }
+    return ref_warp_sum32(a);
+}
+
 static void fill_weights(unsigned char* p, size_t bytes, int block_bytes, int ty) {
     for (size_t i = 0; i < bytes; ++i) p[i] = (unsigned char)(rnd_u32() & 0xffu);
     size_t nb = bytes / (size_t)block_bytes;
@@ -257,6 +323,11 @@ static void fill_weights(unsigned char* p, size_t bytes, int block_bytes, int ty
         } else if (ty == 14) {
             unsigned short d = f32_to_half(0.005f + 0.00001f * (float)(rnd_u32() % 200u));
             memcpy(q + 208, &d, 2);
+        } else if (ty == 23) {
+            unsigned short d = f32_to_half(0.004f + 0.00001f * (float)(rnd_u32() % 200u));
+            unsigned short sh = (unsigned short)(rnd_u32() % 4096u);
+            memcpy(q, &d, 2); memcpy(q + 2, &sh, 2);
+            for (int i = 0; i < 4; ++i) q[4 + i] = (unsigned char)(rnd_u32() % 64u);
         }
     }
 }
@@ -312,7 +383,8 @@ static int cmp_vals(const float* got, const float* ref, size_t n, float tol, flo
     return bad;
 }
 
-/* mode: 0 = native_gu_kernel, 1 = native_down_kernel, 2 = native_down_multi_kernel */
+/* mode: 0 = native_gu_kernel, 1 = native_down_kernel, 2 = native_down_multi_kernel,
+ *       3 = native_gu_iq4xs (rpb=64), 4 = native_down_lds_kq (rpb=64) */
 static int run_case(ace_device_t dev, int mode, int ty, long long N, long long nff, int gy, float tol, float* worst_rel) {
     const int ng = 7;
     const int counts[7] = {1, 3, 7, 2, 5, 4, 6};
@@ -334,30 +406,32 @@ static int run_case(ace_device_t dev, int mode, int ty, long long N, long long n
         int t = ent_dst[e]; ent_dst[e] = ent_dst[j]; ent_dst[j] = t;
     }
 
-    const int gu_block = (int)((N / 256) * (ty == 12 ? 144 : 176));
+    const int gu_wblk = (ty == 23) ? 136 : (ty == 12 ? 144 : 176);
+    const int gu_block = (int)((N / 256) * gu_wblk);
     const size_t gu_row = (size_t)gu_block;
     const size_t d_row = (size_t)(nff / 256) * (size_t)(ty == 14 ? 210 : (ty == 13 ? 176 : 144));
     const size_t up_off = (size_t)nff * gu_row;
     const size_t down_off = up_off + (size_t)nff * gu_row;
-    const size_t blob_bytes = (mode == 0) ? (up_off + (size_t)nff * gu_row) : (down_off + (size_t)N * d_row);
+    const bool gu_mode = (mode == 0 || mode == 3);
+    const size_t blob_bytes = gu_mode ? (up_off + (size_t)nff * gu_row) : (down_off + (size_t)N * d_row);
 
     unsigned char* blob_h[7];
     devbuf_t blobs[7];
     unsigned long long blob_ptrs[7];
     for (int g = 0; g < ng; ++g) {
         blob_h[g] = (unsigned char*)calloc(1, blob_bytes);
-        const int wblk = (mode == 0) ? (ty == 12 ? 144 : 176) : (ty == 14 ? 210 : (ty == 13 ? 176 : 144));
-        if (mode == 0) {
-            fill_weights(blob_h[g], (size_t)nff * gu_row, wblk, ty);
-            fill_weights(blob_h[g] + up_off, (size_t)nff * gu_row, wblk, ty);
+        if (gu_mode) {
+            fill_weights(blob_h[g], (size_t)nff * gu_row, gu_wblk, ty);
+            fill_weights(blob_h[g] + up_off, (size_t)nff * gu_row, gu_wblk, ty);
         } else {
+            const int wblk = (ty == 14) ? 210 : (ty == 13 ? 176 : 144);
             fill_weights(blob_h[g] + down_off, (size_t)N * d_row, wblk, ty);
         }
         blobs[g] = db_alloc(dev, blob_h[g], blob_bytes);
         blob_ptrs[g] = (unsigned long long)(size_t)blobs[g].dev;
     }
 
-    const size_t x_blocks = (size_t)(mode == 0 ? (N / 32) : (nff / 32));
+    const size_t x_blocks = (size_t)(gu_mode ? (N / 32) : (nff / 32));
     const size_t xrow_bytes = x_blocks * 36;
     unsigned char* x_h = (unsigned char*)malloc(xrow_bytes * (size_t)cap_entries);
     fill_q81(x_h, x_blocks * (size_t)cap_entries);
@@ -366,11 +440,11 @@ static int run_case(ace_device_t dev, int mode, int ty, long long N, long long n
     devbuf_t gs_d = db_alloc(dev, grp_start, sizeof(grp_start));
     int ng_v = ng;
     devbuf_t ng_d = db_alloc(dev, &ng_v, sizeof(int));
-    devbuf_t tok_d = db_alloc(dev, (mode == 0) ? ent_tok : ent_dst, sizeof(int) * (size_t)cap_entries);
+    devbuf_t tok_d = db_alloc(dev, gu_mode ? ent_tok : ent_dst, sizeof(int) * (size_t)cap_entries);
 
     nel_t L; memset(&L, 0, sizeof(L));
-    L.gu_type = (mode == 0) ? ty : 12;
-    L.d_type = (mode == 0) ? 13 : ty;
+    L.gu_type = gu_mode ? ty : 12;
+    L.d_type = gu_mode ? 13 : ty;
     L.n_embd = N; L.n_ff = nff;
     L.gu_row = gu_row; L.d_row = d_row;
     L.up_off = up_off; L.down_off = down_off; L.bytes = blob_bytes;
@@ -379,21 +453,22 @@ static int run_case(ace_device_t dev, int mode, int ty, long long N, long long n
     ace_error_t e = ACE_OK;
     int bad = 0, extra_written = 0, unwritten = 0, max_ulp = 0; float max_rel = 0.0f;
 
-    if (mode == 0) {
+    if (gu_mode) {
         const size_t n = (size_t)cap_entries * (size_t)nff;
         float* h0 = (float*)malloc(n * 4);
         for (size_t i = 0; i < n; ++i) h0[i] = sentinel;
         devbuf_t gate_d = db_alloc(dev, h0, n * 4), up_d = db_alloc(dev, h0, n * 4);
         gu_args_t m; memset(&m, 0, sizeof(m));
-        m.grp_ptr = (const unsigned long long*)ptr_d.dev; m.grp_start = (const int*)gs_d.dev;
-        m.n_groups = (const int*)ng_d.dev; m.ent_tok = (const int*)tok_d.dev;
-        m.xq = (const unsigned char*)x_d.dev; m.gate = (float*)gate_d.dev; m.up = (float*)up_d.dev;
-        m.L = L; m.tg = ty;
+        m.base.grp_ptr = (const unsigned long long*)ptr_d.dev; m.base.grp_start = (const int*)gs_d.dev;
+        m.base.n_groups = (const int*)ng_d.dev; m.base.ent_tok = (const int*)tok_d.dev;
+        m.base.xq = (const unsigned char*)x_d.dev; m.base.gate = (float*)gate_d.dev; m.base.up = (float*)up_d.dev;
+        m.base.L = L; m.base.tg = ty; m.rpb = (mode == 3) ? 64 : 8;
         ace_launch_config_t cfg = {0};
-        cfg.grid[0] = (size_t)((2 * nff + 7) / 8); cfg.grid[1] = (size_t)gy; cfg.grid[2] = 1;
+        cfg.grid[0] = (size_t)((2 * nff + m.rpb - 1) / m.rpb); cfg.grid[1] = (size_t)gy; cfg.grid[2] = 1;
         cfg.block[0] = 256; cfg.block[1] = 1; cfg.block[2] = 1; cfg.dtype2 = ACE_DTYPE_AUTO;
         void* args[] = {&m}; int sizes[] = {(int)sizeof(m)};
-        e = ace_kernel_launch(dev, strata_ace_get_native_gu_kq(), ACE_DTYPE_FLOAT32, &cfg, args, sizes, 1);
+        ace_kernel_t k = (mode == 3) ? strata_ace_get_native_gu_iq4xs() : strata_ace_get_native_gu_kq();
+        e = ace_kernel_launch(dev, k, ACE_DTYPE_FLOAT32, &cfg, args, sizes, 1);
         if (e != ACE_OK) { printf("gu launch err: %s\n", ace_error_string(e)); bad = 1; }
         float *gate = (float*)malloc(n * 4), *up = (float*)malloc(n * 4);
         float *gate_ref = (float*)malloc(n * 4), *up_ref = (float*)malloc(n * 4);
@@ -402,6 +477,7 @@ static int run_case(ace_device_t dev, int mode, int ty, long long N, long long n
         ace_buffer_read(up_d.buf, up, n * 4);
         const size_t nb = (size_t)(N / 256);
         const size_t xstride_b = (size_t)(N / 32) * 36;
+        const int ipb = (ty == 23) ? 8 : 16, step = (ty == 23) ? 4 : 2;
         for (int g = 0; g < ng; ++g)
             for (int ei = grp_start[g]; ei < grp_start[g + 1]; ++ei) {
                 const unsigned char* x = x_h + (size_t)ent_tok[ei] * xstride_b;
@@ -411,10 +487,18 @@ static int run_case(ace_device_t dev, int mode, int ty, long long N, long long n
                     float pg[32], pu[32];
                     for (int lane = 0; lane < 32; ++lane) {
                         float sg = 0.0f, su = 0.0f;
-                        for (int k = lane; k < (int)(nb * 16); k += 32) {
-                            const int kbx = k / 16, iqs = 2 * (k % 16);
-                            if (ty == 12) { sg += ref_dot_q4k(wrg, x, kbx, iqs); su += ref_dot_q4k(wru, x, kbx, iqs); }
-                            else { sg += ref_dot_q5k(wrg, x, kbx, iqs); su += ref_dot_q5k(wru, x, kbx, iqs); }
+                        for (int k = lane; k < (int)(nb * ipb); k += 32) {
+                            const int kbx = k / ipb, iqs = step * (k % ipb);
+                            if (ty == 23) {
+                                ref_dot_iq4xs(wrg, x, kbx, iqs, &sg);
+                                ref_dot_iq4xs(wru, x, kbx, iqs, &su);
+                            } else if (ty == 12) {
+                                sg += ref_dot_q4k(wrg, x, kbx, iqs);
+                                su += ref_dot_q4k(wru, x, kbx, iqs);
+                            } else {
+                                sg += ref_dot_q5k(wrg, x, kbx, iqs);
+                                su += ref_dot_q5k(wru, x, kbx, iqs);
+                            }
                         }
                         pg[lane] = sg; pu[lane] = su;
                     }
@@ -452,15 +536,16 @@ static int run_case(ace_device_t dev, int mode, int ty, long long N, long long n
         for (size_t i = 0; i < n; ++i) h0[i] = sentinel;
         devbuf_t out_d = db_alloc(dev, h0, n * 4);
         dn_args_t m; memset(&m, 0, sizeof(m));
-        m.grp_ptr = (const unsigned long long*)ptr_d.dev; m.grp_start = (const int*)gs_d.dev;
-        m.n_groups = (const int*)ng_d.dev; m.ent_dst = (const int*)tok_d.dev;
-        m.hq = (const unsigned char*)x_d.dev; m.out = (float*)out_d.dev;
-        m.L = L; m.td = ty;
+        m.base.grp_ptr = (const unsigned long long*)ptr_d.dev; m.base.grp_start = (const int*)gs_d.dev;
+        m.base.n_groups = (const int*)ng_d.dev; m.base.ent_dst = (const int*)tok_d.dev;
+        m.base.hq = (const unsigned char*)x_d.dev; m.base.out = (float*)out_d.dev;
+        m.base.L = L; m.base.td = ty; m.rpb = (mode == 4) ? 64 : 8;
         ace_launch_config_t cfg = {0};
-        cfg.grid[0] = (size_t)((N + 7) / 8); cfg.grid[1] = (size_t)gy; cfg.grid[2] = 1;
+        cfg.grid[0] = (size_t)((N + m.rpb - 1) / m.rpb); cfg.grid[1] = (size_t)gy; cfg.grid[2] = 1;
         cfg.block[0] = 256; cfg.block[1] = 1; cfg.block[2] = 1; cfg.dtype2 = ACE_DTYPE_AUTO;
         void* args[] = {&m}; int sizes[] = {(int)sizeof(m)};
-        ace_kernel_t k = (mode == 1) ? strata_ace_get_native_down_kq() : strata_ace_get_native_down_multi_kq();
+        ace_kernel_t k = (mode == 4) ? strata_ace_get_native_down_lds_kq()
+                       : ((mode == 1) ? strata_ace_get_native_down_kq() : strata_ace_get_native_down_multi_kq());
         e = ace_kernel_launch(dev, k, ACE_DTYPE_FLOAT32, &cfg, args, sizes, 1);
         if (e != ACE_OK) { printf("down launch err: %s\n", ace_error_string(e)); bad = 1; }
         float* out = (float*)malloc(n * 4);
@@ -491,8 +576,8 @@ static int run_case(ace_device_t dev, int mode, int ty, long long N, long long n
                 }
             }
         int mu; bad += cmp_vals(s_out, s_ref, nv, tol, &max_rel, &mu, &nd); max_ulp = mu;
-                printf("moe_down%s ty=%d N=%lld nff=%lld gy=%d: %s max_rel=%.3e max_ulp=%d nonbit=%zu/%zu unwritten=%d extra=%d\n",
-               mode == 1 ? "   " : "_m", ty, N, nff, gy, (bad || extra_written || unwritten) ? "FAIL" : "PASS",
+        printf("moe_down%s ty=%d N=%lld nff=%lld gy=%d: %s max_rel=%.3e max_ulp=%d nonbit=%zu/%zu unwritten=%d extra=%d\n",
+               mode == 1 ? "   " : (mode == 4 ? "_lds" : "_m"), ty, N, nff, gy, (bad || extra_written || unwritten) ? "FAIL" : "PASS",
                (double)max_rel, max_ulp, nd, nv, unwritten, extra_written);
         free(s_out); free(s_ref); free(h0); free(out); free(ref);
         db_free(&out_d);
@@ -501,6 +586,7 @@ static int run_case(ace_device_t dev, int mode, int ty, long long N, long long n
     for (int g = 0; g < ng; ++g) { db_free(&blobs[g]); free(blob_h[g]); }
     db_free(&x_d); db_free(&ptr_d); db_free(&gs_d); db_free(&ng_d); db_free(&tok_d);
     free(x_h);
+    if (max_rel > *worst_rel) *worst_rel = max_rel;
     if (max_ulp > 4) bad++;
     return bad != 0;
 }
@@ -521,6 +607,11 @@ int main(void) {
     bad |= run_case(dev, 2, 14, 2048, 512, 7, tol, &worst_rel);
     bad |= run_case(dev, 2, 14, 2048, 512, 3, tol, &worst_rel);
     bad |= run_case(dev, 2, 13, 2048, 512, 7, tol, &worst_rel);
+    bad |= run_case(dev, 3, 23, 2048, 512, 7, tol, &worst_rel);
+    bad |= run_case(dev, 3, 23, 2048, 512, 2, tol, &worst_rel);
+    bad |= run_case(dev, 4, 12, 2048, 512, 7, tol, &worst_rel);
+    bad |= run_case(dev, 4, 13, 2048, 512, 3, tol, &worst_rel);
+    bad |= run_case(dev, 4, 14, 2048, 512, 7, tol, &worst_rel);
     printf("worst rel diff over all cases: %.3e -> %s\n", (double)worst_rel, (bad || worst_rel > 1e-6f) ? "FAIL" : "PASS");
     return (bad || worst_rel > 1e-6f) ? 1 : 0;
 }
