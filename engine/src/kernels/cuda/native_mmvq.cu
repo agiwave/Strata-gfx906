@@ -3878,6 +3878,21 @@ int q8_inplace_min_out() {
 #else
 #define STRATA_Q8P_LOAD(p) __ldcs(p)
 #endif
+#if defined(__HIPCC__)
+typedef unsigned int q8p_u32x4 __attribute__((ext_vector_type(4)));
+typedef unsigned int q8p_u32x2 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ int2 q8p_ntload2(const void* p) {
+    const q8p_u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const q8p_u32x2*>(p));
+    int2 r; r.x = (int) v.x; r.y = (int) v.y; return r;
+}
+__device__ __forceinline__ int4 q8p_ntload4(const void* p) {
+    const q8p_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const q8p_u32x4*>(p));
+    int4 r; r.x = (int) v.x; r.y = (int) v.y; r.z = (int) v.z; r.w = (int) v.w; return r;
+}
+#else
+__device__ __forceinline__ int2 q8p_ntload2(const void* p) { return __ldcs(reinterpret_cast<const int2*>(p)); }
+__device__ __forceinline__ int4 q8p_ntload4(const void* p) { return __ldcs(reinterpret_cast<const int4*>(p)); }
+#endif
 constexpr int Q8P_PERSIST_GRID = 640;
 constexpr int Q8P_PERSIST_MAX_IN = 4096;
 
@@ -3955,18 +3970,20 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
 int q8p_wave_r() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_Q8P_R");
-        const int n = e ? std::atoi(e) : 2;
+        const int n = e ? std::atoi(e) : 1;
         return n == 1 ? 1 : (n == 4 ? 4 : 2);
     }();
     return v;
 }
 int q8p_wave_lanes(int nb) {
     // lanes per 32-value block: L=4 covers 16 blocks per wave pass with all 64 lanes (a 512-value row is 16 blocks),
-    // L=2 covers 32 (a 2048-value row is 64 blocks, two passes); L=2 loads int4 (16 B) per lane per block, L=4 int2.
+    // L=2 covers 32 (a 2048-value row is 64 blocks, two passes); L=2 loads int4 (16 B) per lane per block, L=4 int2;
+    // L=1 covers 64 blocks (2048 values) in one pass, 32 B per lane per block.  L=1 halves the loop trip count of the
+    // 4096-value rows and doubles the independent loads per lane per iteration.
     static const int v = [] {
         const char* e = std::getenv("STRATA_Q8P_LANES");
         const int n = e ? std::atoi(e) : 0;
-        return n == 4 ? 4 : (n == 2 ? 2 : 0);
+        return n == 4 ? 4 : (n == 1 ? 1 : (n == 2 ? 2 : 0));
     }();
     if (v != 0) return v;
     return nb <= 16 ? 4 : 2;
@@ -3986,7 +4003,7 @@ __launch_bounds__(256)
 __global__ void native_q8_0_packed_wave_smem_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
                                                     const Q81Block* __restrict__ x, float* __restrict__ y,
                                                     int n_in, int n_out, int row_stride, int grid_blocks) {
-    static_assert(L == 2 || L == 4, "lanes per block");
+    static_assert(L == 1 || L == 2 || L == 4, "lanes per block");
     constexpr int BPIW = 64 / L;
     constexpr int NI = 8 / L;
     constexpr int NT = 256;
@@ -4056,12 +4073,17 @@ __global__ void native_q8_0_packed_wave_smem_kernel(const int8_t* __restrict__ q
                             const int2 v = *reinterpret_cast<const int2*>(p);
                             wv[r][0] = v.x;
                             wv[r][1] = v.y;
-                        } else {
+                        } else if constexpr (L == 2) {
                             const int4 v = *reinterpret_cast<const int4*>(p);
                             wv[r][0] = v.x;
                             wv[r][1] = v.y;
                             wv[r][2] = v.z;
                             wv[r][3] = v.w;
+                        } else {
+                            const int4 v0 = *reinterpret_cast<const int4*>(p);
+                            const int4 v1 = *reinterpret_cast<const int4*>(p + 16);
+                            wv[r][0] = v0.x; wv[r][1] = v0.y; wv[r][2] = v0.z; wv[r][3] = v0.w;
+                            wv[r][4] = v1.x; wv[r][5] = v1.y; wv[r][6] = v1.z; wv[r][7] = v1.w;
                         }
                         d0[r] = __half2float(dpl[std::size_t(row0 + r) * nb + (kb0 + blk0)]);
                     } else {
@@ -4076,10 +4098,14 @@ __global__ void native_q8_0_packed_wave_smem_kernel(const int8_t* __restrict__ q
                     if constexpr (L == 2) {
                         const int4 v = s_q[j][blk0][sub];
                         uv[0] = v.x; uv[1] = v.y; uv[2] = v.z; uv[3] = v.w;
-                    } else {
+                    } else if constexpr (L == 4) {
                         const int* su = reinterpret_cast<const int*>(&s_q[j][blk0][0]);
                         const int2 v = *reinterpret_cast<const int2*>(su + 2 * sub);
                         uv[0] = v.x; uv[1] = v.y;
+                    } else {
+                        const int* su = reinterpret_cast<const int*>(&s_q[j][blk0][0]);
+#pragma unroll
+                        for (int i = 0; i < NI; ++i) uv[i] = su[i];
                     }
                     const float d1 = s_d[j][blk0];
 #pragma unroll
@@ -4109,12 +4135,22 @@ __global__ void native_q8_0_packed_wave_smem_kernel(const int8_t* __restrict__ q
         }
     }
 }
-template<int NCOLS, int R, int L>
+template<bool STREAM>
+__device__ __forceinline__ int2 q8p_load2(const int8_t* p) {
+    if constexpr (STREAM) return q8p_ntload2(p);
+    else return *reinterpret_cast<const int2*>(p);
+}
+template<bool STREAM>
+__device__ __forceinline__ int4 q8p_load4(const int8_t* p) {
+    if constexpr (STREAM) return q8p_ntload4(p);
+    else return *reinterpret_cast<const int4*>(p);
+}
+template<int NCOLS, int R, int L, bool STREAM = false>
 __launch_bounds__(256)
 __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, const half* __restrict__ dpl,
                                                const Q81Block* __restrict__ x, float* __restrict__ y,
                                                int n_in, int n_out, int row_stride, int grid_blocks) {
-    static_assert(L == 2 || L == 4, "lanes per block");
+    static_assert(L == 1 || L == 2 || L == 4, "lanes per block");
     constexpr int BPIW = 64 / L;
     constexpr int NI = 8 / L;   // ints (4 q8 values each) per lane per 32-value block
     const int lane = int(threadIdx.x) & 63;
@@ -4123,6 +4159,202 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
     const int sub = lane & (L - 1);
     const int blk0 = lane / L;
     const int total_groups = (n_out + 4 * R - 1) / (4 * R);
+    if constexpr (NCOLS == 1 && R == 2) {
+        // two rows per warp, one k step at a time: the two rows' weight loads are issued together and share the
+        // activation block in registers (halves the total warp count, so a 2048-row matrix fits one wave of blocks).
+        // Same lane/block ownership and per-output accumulation order as the generic body: bitwise equal to it.
+        for (int g = int(blockIdx.x); g < total_groups; g += grid_blocks) {
+            const int row0 = (g * 4 + (int(threadIdx.x) >> 6)) * 2;
+            if (row0 >= n_out) continue;
+            const bool has1 = row0 + 1 < n_out;
+            const int r1 = has1 ? row0 + 1 : row0;
+            const int8_t* wp0 = qs + std::size_t(row0) * row_stride + blk0 * 32 + (32 / L) * sub;
+            const int8_t* wp1 = qs + std::size_t(r1) * row_stride + blk0 * 32 + (32 / L) * sub;
+            const half* dp0 = dpl + std::size_t(row0) * nb + blk0;
+            const half* dp1 = dpl + std::size_t(r1) * nb + blk0;
+            const Q81Block* xp = x + blk0;
+            float tmp0 = 0.0f, tmp1 = 0.0f;
+            for (int k = blk0; k < nb; k += BPIW) {
+                int wv0[NI], wv1[NI];
+                if constexpr (L == 4) {
+                    const int2 a = q8p_load2<STREAM>(wp0);
+                    const int2 b = q8p_load2<STREAM>(wp1);
+                    wv0[0] = a.x; wv0[1] = a.y; wv1[0] = b.x; wv1[1] = b.y;
+                } else if constexpr (L == 2) {
+                    const int4 a = q8p_load4<STREAM>(wp0);
+                    const int4 b = q8p_load4<STREAM>(wp1);
+                    wv0[0] = a.x; wv0[1] = a.y; wv0[2] = a.z; wv0[3] = a.w;
+                    wv1[0] = b.x; wv1[1] = b.y; wv1[2] = b.z; wv1[3] = b.w;
+                } else {
+                    const int4 a0 = q8p_load4<STREAM>(wp0);
+                    const int4 a1 = q8p_load4<STREAM>(wp0 + 16);
+                    const int4 b0 = q8p_load4<STREAM>(wp1);
+                    const int4 b1 = q8p_load4<STREAM>(wp1 + 16);
+                    wv0[0] = a0.x; wv0[1] = a0.y; wv0[2] = a0.z; wv0[3] = a0.w;
+                    wv0[4] = a1.x; wv0[5] = a1.y; wv0[6] = a1.z; wv0[7] = a1.w;
+                    wv1[0] = b0.x; wv1[1] = b0.y; wv1[2] = b0.z; wv1[3] = b0.w;
+                    wv1[4] = b1.x; wv1[5] = b1.y; wv1[6] = b1.z; wv1[7] = b1.w;
+                }
+                const float d00 = __half2float(*dp0);
+                const float d01 = __half2float(*dp1);
+                int uv[NI];
+                const int* u = reinterpret_cast<const int*>(xp->qs) + NI * sub;
+#pragma unroll
+                for (int i = 0; i < NI; ++i) uv[i] = u[i];
+                const float d1 = __low2float(xp->ds);
+                int s0 = 0, s1 = 0;
+#pragma unroll
+                for (int i = 0; i < NI; ++i) {
+                    s0 = STRATA_DP4A(wv0[i], uv[i], s0);
+                    s1 = STRATA_DP4A(wv1[i], uv[i], s1);
+                }
+                tmp0 += d00 * d1 * float(s0);
+                tmp1 += d01 * d1 * float(s1);
+                wp0 += BPIW * 32;
+                wp1 += BPIW * 32;
+                dp0 += BPIW;
+                dp1 += BPIW;
+                xp += BPIW;
+            }
+#pragma unroll
+            for (int off = 32; off > 0; off >>= 1) {
+                tmp0 += __shfl_xor(tmp0, off, 64);
+                tmp1 += __shfl_xor(tmp1, off, 64);
+            }
+            if (lane == 0) {
+                y[row0] = tmp0;
+                if (has1) y[r1] = tmp1;
+            }
+        }
+        return;
+    }
+    if constexpr (NCOLS == 1 && R == 1) {
+        // T=1 decode fast path: one row per warp, plain pointer stepping (no 64-bit index rebuilds and no per-step
+        // row-bound masks inside the k loop) and two k steps in flight per iteration (two independent weight loads
+        // issued before the dot products).  Same lane/block ownership, same per-block arithmetic and the same
+        // accumulation order per output as the generic body below: bitwise equal to it.
+        for (int g = int(blockIdx.x); g < total_groups; g += grid_blocks) {
+            const int row = g * 4 + (int(threadIdx.x) >> 6);
+            if (row >= n_out) continue;
+            const int8_t* wp = qs + std::size_t(row) * row_stride + blk0 * 32 + (32 / L) * sub;
+            const half* dp = dpl + std::size_t(row) * nb + blk0;
+            const Q81Block* xp = x + blk0;
+            float tmp = 0.0f;
+            int k = blk0;
+            if constexpr (L == 2 || L == 4) {
+                for (; k + 3 * BPIW < nb; k += 4 * BPIW) {
+                    int wv4[4][NI];
+                    float d0v[4];
+                    if constexpr (L == 2) {
+                        const int4 wa = q8p_load4<STREAM>(wp);
+                        const int4 wb = q8p_load4<STREAM>(wp + BPIW * 32);
+                        const int4 wc = q8p_load4<STREAM>(wp + 2 * BPIW * 32);
+                        const int4 wd = q8p_load4<STREAM>(wp + 3 * BPIW * 32);
+                        wv4[0][0] = wa.x; wv4[0][1] = wa.y; wv4[0][2] = wa.z; wv4[0][3] = wa.w;
+                        wv4[1][0] = wb.x; wv4[1][1] = wb.y; wv4[1][2] = wb.z; wv4[1][3] = wb.w;
+                        wv4[2][0] = wc.x; wv4[2][1] = wc.y; wv4[2][2] = wc.z; wv4[2][3] = wc.w;
+                        wv4[3][0] = wd.x; wv4[3][1] = wd.y; wv4[3][2] = wd.z; wv4[3][3] = wd.w;
+                    } else {
+                        const int2 wa = q8p_load2<STREAM>(wp);
+                        const int2 wb = q8p_load2<STREAM>(wp + BPIW * 32);
+                        const int2 wc = q8p_load2<STREAM>(wp + 2 * BPIW * 32);
+                        const int2 wd = q8p_load2<STREAM>(wp + 3 * BPIW * 32);
+                        wv4[0][0] = wa.x; wv4[0][1] = wa.y;
+                        wv4[1][0] = wb.x; wv4[1][1] = wb.y;
+                        wv4[2][0] = wc.x; wv4[2][1] = wc.y;
+                        wv4[3][0] = wd.x; wv4[3][1] = wd.y;
+                    }
+                    d0v[0] = __half2float(dp[0]);
+                    d0v[1] = __half2float(dp[BPIW]);
+                    d0v[2] = __half2float(dp[2 * BPIW]);
+                    d0v[3] = __half2float(dp[3 * BPIW]);
+#pragma unroll
+                    for (int st = 0; st < 4; ++st) {
+                        const Q81Block* xq = xp + st * BPIW;
+                        const int* u = reinterpret_cast<const int*>(xq->qs) + NI * sub;
+                        int sumi = 0;
+#pragma unroll
+                        for (int i = 0; i < NI; ++i) sumi = STRATA_DP4A(wv4[st][i], u[i], sumi);
+                        tmp += d0v[st] * __low2float(xq->ds) * float(sumi);
+                    }
+                    wp += 4 * BPIW * 32;
+                    dp += 4 * BPIW;
+                    xp += 4 * BPIW;
+                }
+            }
+            for (; k + BPIW < nb; k += 2 * BPIW) {
+                int wva[NI], wvb[NI];
+                if constexpr (L == 4) {
+                    const int2 va = q8p_load2<STREAM>(wp);
+                    const int2 vb = q8p_load2<STREAM>(wp + BPIW * 32);
+                    wva[0] = va.x; wva[1] = va.y; wvb[0] = vb.x; wvb[1] = vb.y;
+                } else if constexpr (L == 2) {
+                    const int4 va = q8p_load4<STREAM>(wp);
+                    const int4 vb = q8p_load4<STREAM>(wp + BPIW * 32);
+                    wva[0] = va.x; wva[1] = va.y; wva[2] = va.z; wva[3] = va.w;
+                    wvb[0] = vb.x; wvb[1] = vb.y; wvb[2] = vb.z; wvb[3] = vb.w;
+                } else {
+                    const int4 va0 = q8p_load4<STREAM>(wp);
+                    const int4 va1 = q8p_load4<STREAM>(wp + 16);
+                    const int4 vb0 = q8p_load4<STREAM>(wp + BPIW * 32);
+                    const int4 vb1 = q8p_load4<STREAM>(wp + BPIW * 32 + 16);
+                    wva[0] = va0.x; wva[1] = va0.y; wva[2] = va0.z; wva[3] = va0.w;
+                    wva[4] = va1.x; wva[5] = va1.y; wva[6] = va1.z; wva[7] = va1.w;
+                    wvb[0] = vb0.x; wvb[1] = vb0.y; wvb[2] = vb0.z; wvb[3] = vb0.w;
+                    wvb[4] = vb1.x; wvb[5] = vb1.y; wvb[6] = vb1.z; wvb[7] = vb1.w;
+                }
+                const float d0a = __half2float(dp[0]);
+                const float d0b = __half2float(dp[BPIW]);
+                int uva[NI], uvb[NI];
+                const int* ua = reinterpret_cast<const int*>(xp->qs) + NI * sub;
+                const int* ub = reinterpret_cast<const int*>(xp[BPIW].qs) + NI * sub;
+#pragma unroll
+                for (int i = 0; i < NI; ++i) { uva[i] = ua[i]; uvb[i] = ub[i]; }
+                const float d1a = __low2float(xp->ds);
+                const float d1b = __low2float(xp[BPIW].ds);
+                int suma = 0, sumb = 0;
+#pragma unroll
+                for (int i = 0; i < NI; ++i) {
+                    suma = STRATA_DP4A(wva[i], uva[i], suma);
+                    sumb = STRATA_DP4A(wvb[i], uvb[i], sumb);
+                }
+                tmp += d0a * d1a * float(suma);
+                tmp += d0b * d1b * float(sumb);
+                wp += 2 * BPIW * 32;
+                dp += 2 * BPIW;
+                xp += 2 * BPIW;
+            }
+            if (k < nb) {
+                int wv[NI];
+                if constexpr (L == 4) {
+                    const int2 v = q8p_load2<STREAM>(wp);
+                    wv[0] = v.x; wv[1] = v.y;
+                } else if constexpr (L == 2) {
+                    const int4 v = q8p_load4<STREAM>(wp);
+                    wv[0] = v.x; wv[1] = v.y; wv[2] = v.z; wv[3] = v.w;
+                } else {
+                    const int4 v0 = q8p_load4<STREAM>(wp);
+                    const int4 v1 = q8p_load4<STREAM>(wp + 16);
+                    wv[0] = v0.x; wv[1] = v0.y; wv[2] = v0.z; wv[3] = v0.w;
+                    wv[4] = v1.x; wv[5] = v1.y; wv[6] = v1.z; wv[7] = v1.w;
+                }
+                const float d0 = __half2float(*dp);
+                int uv[NI];
+                const int* u = reinterpret_cast<const int*>(xp->qs) + NI * sub;
+#pragma unroll
+                for (int i = 0; i < NI; ++i) uv[i] = u[i];
+                const float d1 = __low2float(xp->ds);
+                int sumi = 0;
+#pragma unroll
+                for (int i = 0; i < NI; ++i) sumi = STRATA_DP4A(wv[i], uv[i], sumi);
+                tmp += d0 * d1 * float(sumi);
+            }
+#pragma unroll
+            for (int off = 32; off > 0; off >>= 1) tmp += __shfl_xor(tmp, off, 64);
+            if (lane == 0) y[row] = tmp;
+        }
+        return;
+    }
     for (int g = int(blockIdx.x); g < total_groups; g += grid_blocks) {
         const int row0 = (g * 4 + (int(threadIdx.x) >> 6)) * R;
         if (row0 >= n_out) continue;
@@ -4135,15 +4367,20 @@ __global__ void native_q8_0_packed_wave_kernel(const int8_t* __restrict__ qs, co
                 if (row0 + r < n_out) {
                     const int8_t* p = qs + std::size_t(row0 + r) * row_stride + kbx * 32 + (32 / L) * sub;
                     if constexpr (L == 4) {
-                        const int2 v = *reinterpret_cast<const int2*>(p);
+                        const int2 v = q8p_load2<STREAM>(p);
                         wv[r][0] = v.x;
                         wv[r][1] = v.y;
-                    } else {
-                        const int4 v = *reinterpret_cast<const int4*>(p);
+                    } else if constexpr (L == 2) {
+                        const int4 v = q8p_load4<STREAM>(p);
                         wv[r][0] = v.x;
                         wv[r][1] = v.y;
                         wv[r][2] = v.z;
                         wv[r][3] = v.w;
+                    } else {
+                        const int4 v0 = q8p_load4<STREAM>(p);
+                        const int4 v1 = q8p_load4<STREAM>(p + 16);
+                        wv[r][0] = v0.x; wv[r][1] = v0.y; wv[r][2] = v0.z; wv[r][3] = v0.w;
+                        wv[r][4] = v1.x; wv[r][5] = v1.y; wv[r][6] = v1.z; wv[r][7] = v1.w;
                     }
                     d0[r] = __half2float(dpl[std::size_t(row0 + r) * nb + kbx]);
                 } else {
@@ -4191,28 +4428,61 @@ int q8p_smem_on() {
     }();
     return v;
 }
+bool q8p_stream_on() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_Q8P_STREAM");
+        return e != nullptr && std::atoi(e) != 0 ? 1 : 0;
+    }();
+    return v != 0;
+}
+bool q8p_smem_nc1_on() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_Q8P_SMEM1");
+        return e != nullptr && std::atoi(e) != 0 ? 1 : 0;
+    }();
+    return v != 0;
+}
+int q8p_grid_cap() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_Q8P_GRID");
+        const int n = e ? std::atoi(e) : 0;
+        return n > 0 ? n : 0;
+    }();
+    return v;
+}
 template<int NCOLS, int R, int L>
 void q8p_wave_launch_rl(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
-    const bool smem = q8p_smem_on() && NCOLS > 1 &&
-                      (w.n_in <= 512 ? NCOLS >= 5 : (w.n_out <= 512 ? NCOLS >= 4 : true));
+    const bool smem = L >= 2 && ((q8p_smem_on() && NCOLS > 1 &&
+                      (w.n_in <= 512 ? NCOLS >= 5 : (w.n_out <= 512 ? NCOLS >= 4 : true))) ||
+                      (NCOLS == 1 && q8p_smem_nc1_on()));
     const int total_groups = (w.n_out + 4 * R - 1) / (4 * R);
+    const int cap = q8p_grid_cap();
+    const int grid_blocks = (cap > 0 && cap < total_groups) ? cap : total_groups;
     if (smem)
-        native_q8_0_packed_wave_smem_kernel<NCOLS, R, L><<<unsigned(total_groups), 256, 0, s>>>(
-            w.qs, w.d, x, y, w.n_in, w.n_out, w.n_in, total_groups);
+        native_q8_0_packed_wave_smem_kernel<NCOLS, R, L><<<unsigned(grid_blocks), 256, 0, s>>>(
+            w.qs, w.d, x, y, w.n_in, w.n_out, w.n_in, grid_blocks);
+    else if (q8p_stream_on())
+        native_q8_0_packed_wave_kernel<NCOLS, R, L, true><<<unsigned(grid_blocks), 256, 0, s>>>(
+            w.qs, w.d, x, y, w.n_in, w.n_out, w.n_in, grid_blocks);
     else
-        native_q8_0_packed_wave_kernel<NCOLS, R, L><<<unsigned(total_groups), 256, 0, s>>>(
-            w.qs, w.d, x, y, w.n_in, w.n_out, w.n_in, total_groups);
+        native_q8_0_packed_wave_kernel<NCOLS, R, L><<<unsigned(grid_blocks), 256, 0, s>>>(
+            w.qs, w.d, x, y, w.n_in, w.n_out, w.n_in, grid_blocks);
 }
 template<int NCOLS>
 void q8p_wave_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
-    if (q8p_wave_lanes(w.n_in / 32) == 2) {
+    const int lanes = q8p_wave_lanes(w.n_in / 32);
+    if (lanes == 2) {
         if (q8p_wave_r() == 1) q8p_wave_launch_rl<NCOLS, 1, 2>(w, x, y, s);
         else if (q8p_wave_r() == 4) q8p_wave_launch_rl<NCOLS, 4, 2>(w, x, y, s);
         else q8p_wave_launch_rl<NCOLS, 2, 2>(w, x, y, s);
-    } else {
+    } else if (lanes == 4) {
         if (q8p_wave_r() == 1) q8p_wave_launch_rl<NCOLS, 1, 4>(w, x, y, s);
         else if (q8p_wave_r() == 4) q8p_wave_launch_rl<NCOLS, 4, 4>(w, x, y, s);
         else q8p_wave_launch_rl<NCOLS, 2, 4>(w, x, y, s);
+    } else {
+        if (q8p_wave_r() == 1) q8p_wave_launch_rl<NCOLS, 1, 1>(w, x, y, s);
+        else if (q8p_wave_r() == 4) q8p_wave_launch_rl<NCOLS, 4, 1>(w, x, y, s);
+        else q8p_wave_launch_rl<NCOLS, 2, 1>(w, x, y, s);
     }
 }
 #define STRATA_Q8P_CASE(NC) \
@@ -5375,12 +5645,66 @@ bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const
 }
 
 namespace {
+// GGUF Q8_0 blocks (34 bytes: half d, int8 qs[32]) -> the packed planes the packed Q8_0 kernels read (row-major
+// qs plane, then the d plane): the SAME values, no requantization; every 16-bit load is aligned.  Built on every
+// backend: the output head (any GGUF-layout Q8_0 matrix handed here) gets the packed kernel where STRATA_Q8_PACKED
+// selects it (gfx906's wave kernel, the wave32 generic packed kernel, CUDA's native_q8_0_packed_kernel).
+__global__ void q8p_repack_kernel(const Q80Block* __restrict__ src, int8_t* __restrict__ qs, half* __restrict__ d,
+                                  std::size_t count) {
+    const std::size_t b = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= count) return;
+    const uint8_t* sb = reinterpret_cast<const uint8_t*>(src) + b * 34;
+    const uint16_t* s = reinterpret_cast<const uint16_t*>(sb + 2);
+    uint16_t* o = reinterpret_cast<uint16_t*>(qs + b * 32);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i] = s[i];
+    reinterpret_cast<uint16_t*>(d)[b] = reinterpret_cast<const uint16_t*>(sb)[0];
+}
+bool q8p_pack_register(const void* weights, int n_in, int n_out, const char* what, bool quiet, const char* tag) {
+    if (q8_packed_registry().count(weights)) return true;
+    const std::size_t count = std::size_t(n_in / 32) * std::size_t(n_out);
+    const std::size_t bytes = count * 34;
+    void* packed = nullptr;
+    if (cudaMalloc(&packed, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        std::fprintf(stderr, "strata %s: no VRAM for the packed %s (%.0f MiB); it keeps the GGUF layout\n", tag, what,
+                     double(bytes) / 1048576.0);
+        return false;
+    }
+    auto* qs = static_cast<int8_t*>(packed);
+    auto* d = reinterpret_cast<half*>(qs + std::size_t(n_in) * n_out);
+    q8p_repack_kernel<<<unsigned((count + 255) / 256), 256>>>(static_cast<const Q80Block*>(weights), qs, d, count);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        cudaGetLastError();
+        cudaFree(packed);
+        std::fprintf(stderr, "strata %s: packing the %s failed; it keeps the GGUF layout\n", tag, what);
+        return false;
+    }
+    q8_packed_registry()[weights] = Q8Packed{qs, d, n_in, n_out};
+    q8_sm60_owned()[weights] = packed;
+    if (!quiet)
+        std::fprintf(stderr, "strata %s: packed %s (%d x %d, %.0f MiB more VRAM)\n", tag, what, n_out, n_in,
+                     double(bytes) / 1048576.0);
+    return true;
+}
 bool q8_sm60_pack_impl(const void* weights, int n_in, int n_out, const char* what, bool quiet) {
 #if defined(__HIPCC__)
+    // HIP (gfx906's wave kernel and the generic packed kernel of the wave32 builds): the output head (any
+    // GGUF-layout Q8_0 matrix handed here) gets a packed copy exactly like the dense arena's matrices; the GGUF
+    // copy stays for every other reader.
+    if (native_q8_0_packed_enabled() && weights && native_q8_0_packed_eligible(n_in, n_out))
+        return q8p_pack_register(weights, n_in, n_out, what, quiet, "q8 packed");
     (void) weights; (void) n_in; (void) n_out; (void) what; (void) quiet;
     return false;
 #else
-    if (!q8_sm60_on() || !weights || !native_q8_0_packed_eligible(n_in, n_out)) return false;
+    if (!q8_sm60_on()) {
+        // CUDA: STRATA_Q8_PACKED=1 packs the same Q8_0 matrices (the head included) for
+        // native_q8_0_packed_kernel, which handles one column and the exact multi-column layout.
+        if (native_q8_0_packed_enabled() && weights && native_q8_0_packed_eligible(n_in, n_out))
+            return q8p_pack_register(weights, n_in, n_out, what, quiet, "q8 packed");
+        return false;
+    }
+    if (!weights || !native_q8_0_packed_eligible(n_in, n_out)) return false;
     if (q8_packed_registry().count(weights)) return true;
     const std::size_t count = std::size_t(n_in / 32) * std::size_t(n_out);
     const std::size_t bytes = count * 34;

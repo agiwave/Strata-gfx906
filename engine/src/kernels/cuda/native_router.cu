@@ -209,6 +209,17 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
 // qwen4-opt (alesha-pro/Strata 0d42d69f1a): the 256 / 8 router of the q4_lite shape without the full softmax.  Top-K on the logits (exp is monotonic, the 1 / sum
 // over all experts cancels in the renormalisation), then the softmax of the K selected logits only: 8 expf instead of 256.  The same experts as route_topk, the
 // weights within fp32 rounding of it.  A separate kernel: route_topk (Qwen3.6, the Coder) keeps its bits.
+// order-preserving float -> uint key: the comparison `route_key(a) > route_key(b)` is exactly `a > b` for finite
+// floats and +-INF (and -0.0 == +0.0), so the top-k search is an integer max with one compare instead of a float
+// compare + branch.  NaN is mapped to -FLT_MAX before the key, as the float path did.
+__device__ __forceinline__ unsigned route_key(float x) {
+    if (x == 0.0f) x = 0.0f;
+    const unsigned b = __float_as_uint(x);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+__device__ __forceinline__ float route_unkey(unsigned k) {
+    return __uint_as_float((k & 0x80000000u) ? (k ^ 0x80000000u) : ~k);
+}
 template <int NE, int K>
 __launch_bounds__(256, 1)
 __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
@@ -219,37 +230,43 @@ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __r
     if (tk >= n_tok) return;
     logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
     const int lane = threadIdx.x;
-    float values[V];
+    unsigned key[V];
 #pragma unroll
     for (int i = 0; i < V; ++i) {
-        values[i] = logits[lane + i * 32];
-        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+        float x = logits[lane + i * 32];
+        if (__isnanf(x)) x = -FLT_MAX;
+        key[i] = route_key(x);
     }
     float sel_logit = -FLT_MAX;
     float top0_logit = -FLT_MAX;
 #pragma unroll
     for (int rank = 0; rank < K; ++rank) {
-        float best = values[0];
+        unsigned best = key[0];
         int expert = lane;
 #pragma unroll
         for (int i = 1; i < V; ++i) {
-            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+            const bool b = key[i] > best;
+            best = b ? key[i] : best;
+            expert = b ? (lane + i * 32) : expert;
         }
 #pragma unroll
         for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const unsigned other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
             const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+            const bool b = (other > best) || (other == best && other_id < expert);
+            best = b ? other : best;
+            expert = b ? other_id : expert;
         }
-        if (rank == 0) top0_logit = best;
-        if ((expert & 31) == lane) {
+        const float bestf = route_unkey(best);
+        if (rank == 0) top0_logit = bestf;
+        const bool win = (expert & 31) == lane;
 #pragma unroll
-            for (int i = 0; i < V; ++i) {
-                if (lane + i * 32 == expert) values[i] = -INFINITY;   // unrolled register mask: no dynamic values[expert / 32] local-memory spill
-            }
-            ids[rank] = expert;
+        for (int i = 0; i < V; ++i) {
+            // unrolled register mask: no dynamic key[expert / 32] local-memory spill
+            if (win && lane + i * 32 == expert) key[i] = 0u;
         }
-        if (rank == lane) sel_logit = best;
+        if (win) ids[rank] = expert;
+        if (rank == lane) sel_logit = bestf;
     }
     const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
     float selected_sum = w_raw;
@@ -258,6 +275,66 @@ __global__ void route_topk_logits(const float* __restrict__ logits, int32_t* __r
     selected_sum = max(selected_sum, 6.103515625e-5f);
     if (lane < K) weights[lane] = w_raw / selected_sum;
 }
+#if defined(STRATA_HIP_GFX906)
+// gfx906 (wave64): one wavefront per token, 4 experts a lane and 2 wavefronts a token in a 64 x 4 block.  The
+// selection math is the 32-lane kernel's (key compare, smallest id wins a tie, same expf / sum); verified
+// bitwise equal (ids and fp32 weights, all 256-expert rows, with NaN, -0.0, ties) against the 32-lane kernel:
+// 5.87 us against 8.32 us per 8192-row launch and 2.5x the wavefronts busy on a 1-token decode.
+template <int NE, int K>
+__launch_bounds__(256, 1)
+__global__ void route_topk_logits_w64(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                      float* __restrict__ weights, int n_tok) {
+    static_assert(NE % 64 == 0 && K <= 32, "experts in whole 64-lane wavefronts");
+    constexpr int V = NE / 64;
+    const int tk = (int) blockIdx.x * 4 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
+    const int lane = threadIdx.x;
+    unsigned key[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        float x = logits[lane + i * 64];
+        if (__isnanf(x)) x = -FLT_MAX;
+        key[i] = route_key(x);
+    }
+    float sel_logit = -FLT_MAX;
+    float top0_logit = -FLT_MAX;
+#pragma unroll
+    for (int rank = 0; rank < K; ++rank) {
+        unsigned best = key[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            const bool b = key[i] > best;
+            best = b ? key[i] : best;
+            expert = b ? (lane + i * 64) : expert;
+        }
+#pragma unroll
+        for (int mask = 32; mask; mask >>= 1) {
+            const unsigned other = __shfl_xor_sync(0xffffffffffffffffull, best, mask, 64);
+            const int other_id = __shfl_xor_sync(0xffffffffffffffffull, expert, mask, 64);
+            const bool b = (other > best) || (other == best && other_id < expert);
+            best = b ? other : best;
+            expert = b ? other_id : expert;
+        }
+        const float bestf = route_unkey(best);
+        if (rank == 0) top0_logit = bestf;
+        const bool win = (expert & 63) == lane;
+#pragma unroll
+        for (int i = 0; i < V; ++i) {
+            if (win && lane + i * 64 == expert) key[i] = 0u;
+        }
+        if (win) ids[rank] = expert;
+        if (rank == (lane & 31)) sel_logit = bestf;
+    }
+    const float w_raw = (lane < K) ? expf(sel_logit - top0_logit) : 0.0f;
+    float selected_sum = w_raw;
+#pragma unroll
+    for (int mask = 16; mask; mask >>= 1) selected_sum += __shfl_xor_sync(0xffffffffffffffffull, selected_sum, mask, 64);
+    selected_sum = max(selected_sum, 6.103515625e-5f);
+    if (lane < K) weights[lane] = w_raw / selected_sum;
+}
+#endif
 #endif
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
@@ -308,8 +385,13 @@ void native_router_topk_logits(const float* logits, int32_t* ids, float* weights
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * 8 * 4) ||
         !valid(weights, (size_t) n_tok * 8 * 4))
         throw std::invalid_argument("native_router_topk_logits: a stream and aligned [n,256] / [n,8] buffers");
+#if defined(STRATA_HIP_GFX906)
+    route_topk_logits_w64<256, 8><<<(unsigned) ((n_tok + 3) / 4), dim3(64, n_tok < 4 ? n_tok : 4), 0,
+                                      static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+#else
     route_topk_logits<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, n_tok < 8 ? n_tok : 8), 0, static_cast<cudaStream_t>(stream)>>>(
         logits, ids, weights, n_tok);
+#endif
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

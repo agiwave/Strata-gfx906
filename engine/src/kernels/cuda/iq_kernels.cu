@@ -6928,6 +6928,116 @@ __global__ void __launch_bounds__(256) native_down_amd_kernel(const unsigned lon
         }
     }
 }
+
+// ---- STRATA_EXPDEC_ROW: the T=1 decode expert pair (gfx906; the A/B of ACE_INTEGRATION.md, 2026-12, put the
+// expert segment ~1.14x above the int8 reference at 244 GB/s against 458, with no launch floor and no bandwidth
+// ceiling - the headroom is on this side).  Two kernels replace the segment's four to five launches (gate/up +
+// SwiGLU + quantize + down, or the LDS variants) with two:
+//   gu: one warp per gate/up column pair (gate row c and up row c, the same activation loads), each sum over the
+//       row's nb*ipb calls in the row_dot order (k = lane, step 32, warp_sum) -> the Q4_K / Q5_K gate/up bits are
+//       native_gu_kernel's; SwiGLU and the q8_1 block of the 32 columns land in LDS (one block per warp, the
+//       quantize_q8_1_kernel code on it) and go straight to hq - the gate/up/h float round trips and the two
+//       separate launches disappear.  A block takes 32 consecutive columns of one group (grid.x = n_ff / 32).
+//   dn: one warp per row, the row_dot order over the row's nb*ipb calls (Q5_K down: 32 calls, one per lane;
+//       Q6_K down: 64, two) -> bitwise the full-warp pass of native_down_lds_kernel / native_down_kernel.
+// The group's entries go one at a time (decode T=1: cap_entries <= 8), so no activation staging: each entry's
+// q8_1 rows come straight from global.  Off by default; STRATA_EXPDEC_ROW=1 turns it on.
+#if defined(STRATA_HIP_GFX906)
+bool expdec_row_on() { static const bool v = env_on("STRATA_EXPDEC_ROW"); return v; }
+
+// the SwiGLU product rounded on its own (must not contract into q8_1_store's block sum; as swiglu_q8_1_entries_kernel)
+__device__ __forceinline__ float expdec_row_swiglu(float gg, float uu) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+    return (gg / (1.0f + __expf(-gg))) * uu;
+#else
+    return __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
+#endif
+}
+
+template<int TG, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) native_expdec_row_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                         const int32_t* __restrict__ grp_start,
+                                                                         const int32_t* __restrict__ n_groups,
+                                                                         const int32_t* __restrict__ ent_tok,
+                                                                         const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                                         block_q8_1* __restrict__ hq) {
+    using F = Fmt<TG>;
+    constexpr int COLS = 32 / WARPS;   // gate/up column pairs per warp (one q8_1 block of 32 columns per block)
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int c0 = blockIdx.x * 32;    // this block's 32 gate/up columns (one q8_1 block)
+    const int cbase = c0 + warp * COLS;
+    const int ng = *n_groups;
+    const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
+    __shared__ float sh_h[32];
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const uint8_t* wg[COLS];
+        const uint8_t* wu[COLS];
+#pragma unroll
+        for (int j = 0; j < COLS; ++j) {
+            wg[j] = blob + (size_t) (cbase + j) * L.gu_row;
+            wu[j] = blob + L.up_off + (size_t) (cbase + j) * L.gu_row;
+        }
+        for (int e = e0; e < e1; ++e) {
+            const block_q8_1* x = xq + (size_t) ent_tok[e] * xb;
+            float sg[COLS], su[COLS];
+#pragma unroll
+            for (int j = 0; j < COLS; ++j) { sg[j] = 0.0f; su[j] = 0.0f; }
+            for (int k = lane; k < nb * F::ipb; k += 32) {
+                const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                const block_q8_1* xk = x + kbx * (F::qk / 32);
+#pragma unroll
+                for (int j = 0; j < COLS; ++j) {
+                    sg[j] += F::dot(wg[j], xk, kbx, iqs);
+                    su[j] += F::dot(wu[j], xk, kbx, iqs);
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < COLS; ++j) {
+                const float gs = warp_sum(sg[j]), us = warp_sum(su[j]);
+                if (lane == 0) sh_h[warp * COLS + j] = expdec_row_swiglu(gs, us);
+            }
+            __syncthreads();
+            if (warp == 0)   // one q8_1 block (32 values) per block: quantize_q8_1_kernel's code, lane = value
+                q8_1_store(sh_h[lane], hq + (size_t) e * hb + blockIdx.x, (long long) lane);
+            __syncthreads();
+        }
+    }
+}
+
+template<int TD>
+__global__ void __launch_bounds__(256) native_expdec_row_dn_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                   const int32_t* __restrict__ grp_start,
+                                                                   const int32_t* __restrict__ n_groups,
+                                                                   const int32_t* __restrict__ ent_dst,
+                                                                   const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                                   float* __restrict__ out) {
+    using F = Fmt<TD>;
+    const int lane = threadIdx.x & 31, r = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (r >= L.n_embd) return;
+    const int nb = (int) (L.n_ff / F::qk), hb = (int) (L.n_ff / 32);
+    const int ng = *n_groups;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) r * L.d_row;
+        for (int e = e0; e < e1; ++e) {
+            const block_q8_1* h = hq + (size_t) e * hb;
+            float s = 0.0f;
+            for (int k = lane; k < nb * F::ipb; k += 32) {
+                const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                s += F::dot(wr, h + kbx * (F::qk / 32), kbx, iqs);
+            }
+            s = warp_sum(s);
+            if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s;
+        }
+    }
+}
+#endif   // STRATA_HIP_GFX906
+
 // ---- 5 (LDS): gate/up of the grid formats (IQ2_S, IQ3_XXS, IQ3_S) with the codebook grid and the group's q8_1
 // activations in LDS.  The bench showed gate/up compute-bound, not bandwidth-bound (T = 2 costs ~1.8x T = 1 on the
 // same weights, 110-130 GB/s): each call issues its grid lookups and eight activation loads through the vector
@@ -9545,6 +9655,46 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (L.gu_nib) {   // STRATA_EXPERT_NIBBLE's slots: the switch is refused at start in a build without the kernels
         std::fprintf(stderr, "native_expert_grouped: 4-bit gate/up slots are not built into this engine\n");
         std::exit(1);
+    }
+#endif
+#if defined(STRATA_HIP_GFX906)
+    // STRATA_EXPDEC_ROW=1 (gfx906 only): the T=1 decode expert pair as the two row kernels above - gate/up with
+    // SwiGLU and the q8_1 blocks fused into one launch, the down rows in a second - in place of the segment's
+    // four to five launches (CUDA-layout or LDS gate/up + SwiGLU + quantize + down).  Checked before V2 / V2K:
+    // this build does not carry those layouts for this model's formats anyway.
+    if (expdec_row_on() && !g_grouped_v1 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 &&
+        g_exp_phase == 0 && cap_entries <= 8 && L.n_embd % 32 == 0 && L.n_ff % 32 == 0 &&
+        (L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 23) &&
+        (L.d_type == 13
+#ifdef STRATA_Q6K_EXPERTS
+         || L.d_type == 14
+#endif
+         )) {
+        static const int gw = [] { const char* v = std::getenv("STRATA_EXPDEC_ROW_W"); return v ? std::atoi(v) : 16; }();
+        const dim3 ggu((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
+#define STRATA_EXPDEC_GU_W(W) \
+        switch (L.gu_type) { \
+            case 12: native_expdec_row_gu_kernel<12, W><<<ggu, (W) * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break; \
+            case 13: native_expdec_row_gu_kernel<13, W><<<ggu, (W) * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break; \
+            case 23: native_expdec_row_gu_kernel<23, W><<<ggu, (W) * 32, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break; \
+            default: break; \
+        }
+        if (gw == 8) { STRATA_EXPDEC_GU_W(8); }
+        else if (gw == 32) { STRATA_EXPDEC_GU_W(32); }
+        else { STRATA_EXPDEC_GU_W(16); }
+#undef STRATA_EXPDEC_GU_W
+        check("native_expdec_row/gu");
+        const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
+        switch (L.d_type) {
+            case 13: native_expdec_row_dn_kernel<13><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+#ifdef STRATA_Q6K_EXPERTS
+            case 14: native_expdec_row_dn_kernel<14><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+#endif
+            default: break;
+        }
+        check("native_expdec_row/dn");
+        strata::dispatch::kernel(strata::dispatch::kExpert, 9, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+        return;
     }
 #endif
     // STRATA_EXPERT_NIBBLE (nib_layout): only the gate/up step below takes another kernel (launch_gu_nib, in place of
