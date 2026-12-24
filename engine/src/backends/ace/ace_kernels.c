@@ -10,6 +10,61 @@
  * 与 Strata 原生内核位级一致的快速指数 / warp XOR 归约、sigmoid。
  * 以 ACE_DEVICE_LIB 注入所有内核；GPU 条件分支在注入源码内由后端编译器求值。 */
 ACE_DEVICE_LIB(strata_ace_common,
+    /* gr_* 融合超连接内核的按值参数结构（宿主侧由 ace_gateway 适配层逐字段填充；
+     * 与原生 GrMulti 语义一致，但额外携带运行期几何 N/HC/LR 与切片和缓冲区，
+     * 使同一份 ACE_KERNEL 适配不同编译期几何）。 */
+    typedef struct {
+        const float* R[8];
+        float* R_out[8];
+        const float* bo_prev[8];
+        const float* inj_prev[8];
+        const float* w_norm[8];
+        float* lo[8];
+        float* rs[8];
+        float* inject_out[8];
+        float* mixed[8];
+        unsigned char* q8_mixed[8];
+        unsigned int* q8_cnt[8];
+        int apply[8];
+        float eps;
+        const unsigned short* w_down;
+        const unsigned short* w_up;
+        const unsigned short* w_inject;
+        float* xn;
+        int ntok;
+        int fuse;
+        int N;
+        int HC;
+        int LR;
+        float* part;
+    } strata_ace_gr_t;
+    float strata_ace_u32_as_f32(unsigned int u) {
+        union { unsigned int u; float f; } v;
+        v.u = u;
+        return v.f;
+    }
+    /* 8 个 bf16（打包在一个 uint4 的 4 个 u32）与 8 个 float 的 fma 链，
+     * 顺序与原生 dot8u / unpack8 逐位一致。 */
+    float strata_ace_dot8_u4(unsigned int a, unsigned int b, unsigned int c, unsigned int d,
+                             const float* x) {
+        float acc = 0.0f;
+        acc = k_fma(strata_ace_u32_as_f32(a << 16), x[0], acc);
+        acc = k_fma(strata_ace_u32_as_f32(a & 0xffff0000u), x[1], acc);
+        acc = k_fma(strata_ace_u32_as_f32(b << 16), x[2], acc);
+        acc = k_fma(strata_ace_u32_as_f32(b & 0xffff0000u), x[3], acc);
+        acc = k_fma(strata_ace_u32_as_f32(c << 16), x[4], acc);
+        acc = k_fma(strata_ace_u32_as_f32(c & 0xffff0000u), x[5], acc);
+        acc = k_fma(strata_ace_u32_as_f32(d << 16), x[6], acc);
+        acc = k_fma(strata_ace_u32_as_f32(d & 0xffff0000u), x[7], acc);
+        return acc;
+    }
+    /* 8-lane 子组 XOR 归约（4, 2, 1），与原生 xor8 一致 */
+    float strata_ace_xor8(float v) {
+        v += k_shuffle_xor_w(v, 4, 8);
+        v += k_shuffle_xor_w(v, 2, 8);
+        v += k_shuffle_xor_w(v, 1, 8);
+        return v;
+    }
     unsigned int strata_ace_ld_u32(const unsigned char* p) {
         return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
                ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
@@ -51,6 +106,86 @@ ACE_DEVICE_LIB(strata_ace_common,
     unsigned int strata_ace_q8_1_ds(float d, float sum) {
         return (unsigned int)k_f32_to_f16(strata_ace_q8_1_finite(d)) |
                ((unsigned int)k_f32_to_f16(strata_ace_q8_1_finite(sum)) << 16);
+    }
+    /* SwiGLU 与 native_swiglu_quantize_q8_1_kernel 的逐位表达式：
+     * __fmul_rn(__fdividef(g, __fadd_rn(1.0f, __expf(-g))), u)。
+     * 该路径对 exp / div 的 1-ULP 差异敏感（快除 vs IEEE 除），必须在
+     * GPU 后端显式使用与原生内核相同的 intrinsic 与显式舍入，不能改写为
+     * 普通 `/` 与 `*`（编译器可能重结合或选择不同除法）。 */
+    float strata_ace_swiglu_q8_1(float g, float u) {
+        return (g / (1.0f + kexp(-g))) * u;
+    }
+    /* Q8_PACKED wave64 GEMV 主体（native_q8_0_packed_wave_kernel 的逐位移植）。
+     * 几何：block=256，4 个 64-lane wave；L = 每个 32 元素块占用的 lane 数
+     * （L=4 时 16 块/wave 遍，L=2 时 32 块/wave 遍），R = 每个 wave 并发的行数，
+     * NCOLS = 同时计算的激活列数。归约顺序 32,16,8,4,2,1 与原生
+     * __shfl_xor(v, off, 64) 完全一致。 */
+    void strata_ace_q8p_wave(const signed char* qs, const unsigned short* dpl,
+                             const unsigned char* x, float* y,
+                             int n_in, int n_out, int row_stride, int grid_blocks,
+                             int ncols, int R, int L) {
+        const int tid = LID;
+        const int lane = tid & 63;
+        const int warp = tid >> 6;
+        const int nb = n_in / 32;
+        const int x_stride = n_in / 32;
+        const int sub = lane & (L - 1);
+        const int blk0 = lane / L;
+        const int BPIW = 64 / L;
+        const int NI = 8 / L;
+        const int total_groups = (n_out + 4 * R - 1) / (4 * R);
+        for (int g = BID_X; g < total_groups; g += grid_blocks) {
+            const int row0 = (g * 4 + warp) * R;
+            if (row0 >= n_out) continue;
+            float tmp[4][8];
+            for (int r = 0; r < R; ++r)
+                for (int j = 0; j < ncols; ++j) tmp[r][j] = 0.0f;
+            for (int kbx = blk0; kbx < nb; kbx += BPIW) {
+                int wv[4][8];
+                float d0[4];
+                for (int r = 0; r < R; ++r) {
+                    if (row0 + r < n_out) {
+                        const unsigned char* p = (const unsigned char*)qs +
+                            (long long)(row0 + r) * row_stride + (long long)kbx * 32 + (32 / L) * sub;
+                        for (int i = 0; i < NI; ++i)
+                            wv[r][i] = (int)strata_ace_ld_u32(p + 4 * i);
+                        d0[r] = k_f16_to_f32(dpl[(long long)(row0 + r) * nb + kbx]);
+                    } else {
+                        for (int i = 0; i < NI; ++i) wv[r][i] = 0;
+                        d0[r] = 0.0f;
+                    }
+                }
+                for (int j = 0; j < ncols; ++j) {
+                    const unsigned char* xb = x + ((long long)j * x_stride + kbx) * 36;
+                    const unsigned char* u = xb + 4 + 4 * NI * sub;
+                    int uv[8];
+                    for (int i = 0; i < NI; ++i) uv[i] = (int)strata_ace_ld_u32(u + 4 * i);
+                    const float d1 = k_f16_to_f32((unsigned short)(xb[0] | ((unsigned short)xb[1] << 8)));
+                    for (int r = 0; r < R; ++r) {
+                        if (row0 + r < n_out) {
+                            int sumi = 0;
+                            for (int i = 0; i < NI; ++i) sumi = k_dot4_i8(wv[r][i], uv[i], sumi);
+                            tmp[r][j] += d0[r] * d1 * (float)sumi;
+                        }
+                    }
+                }
+            }
+            for (int r = 0; r < R; ++r) {
+                if (row0 + r >= n_out) continue;
+                for (int j = 0; j < ncols; ++j) {
+                    float v = tmp[r][j];
+                    /* gfx906 wave64 与原生 64-lane XOR 树逐位一致；窄 wave 后端
+                     * （CUDA 32-lane）退化为 32-lane 子组归约，仅作功能验证。 */
+                    if (k_wave_size() >= 64) {
+                        for (int off = 32; off > 0; off >>= 1)
+                            v += k_shuffle_xor_w(v, off, 64);
+                    } else {
+                        v = k_subgroup_reduce_sum(v, 32);
+                    }
+                    if (lane == 0) y[(long long)j * n_out + row0 + r] = v;
+                }
+            }
+        }
     }
 )
 
@@ -297,7 +432,10 @@ ACE_KERNEL(ace_gate,
         const long long head = i / head_dim;
         const long long channel = i % head_dim;
         const float raw = q_full[head * 2 * head_dim + head_dim + channel];
-        output[i] = attn[i] / (1.0f + kexp(-raw));
+        /* 原生 gate：attn[i] * (1.0f / (1.0f + expf(-raw)))；乘法与除法
+         * 末位舍入不同，保持与原生一致的乘法形式。 */
+        const float sigmoid = 1.0f / (1.0f + kexp(-raw));
+        output[i] = attn[i] * sigmoid;
     }
 )
 
@@ -360,7 +498,7 @@ ACE_KERNEL(ace_native_swiglu_quantize_q8_1,
         const long long i = (long long)BID_X * BSIZE_X + LID_X;
         if (i >= n_in) return;
         const float gi = gate[i];
-        const float xi = (gi / (1.0f + strata_ace_exp_fast(-gi))) * up[i];
+        const float xi = strata_ace_swiglu_q8_1(gi, up[i]);
         const float amax = strata_ace_warp_max_xor(kabs(xi));
         const float sum = strata_ace_warp_sum_xor(xi);
         const float d = strata_ace_q8_1_finite(amax / 127.0f);
@@ -379,6 +517,439 @@ ACE_KERNEL(ace_native_swiglu_quantize_q8_1,
     }
 )
 
+
+/* ============================================================================
+ * 第三批（按 profile 启动次数）：dequant_q8_0_packed<H16,true>
+ *
+ * 原生：strata::kernels::{anonymous}::dequant_q8_0_packed_kernel<H16,true>
+ * 参数：qs(int8*), dpl(__half*), row0, rows, cols, groups_per_row, ld (均 int64_t), out(H16*)
+ * 每线程处理 32 元素块中的 8 个值（piece = i & 3），输出 8 个 fp16。
+ * ============================================================================ */
+ACE_KERNEL(ace_dequant_q8_0_packed_h16,
+    void ace_dequant_q8_0_packed_h16(const signed char* qs, const unsigned short* dpl,
+                                     long long row0, long long rows, long long cols,
+                                     long long gpr, long long ld, unsigned short* out) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= rows * gpr * 4) return;
+        const long long g = i >> 2;
+        const long long r = g / gpr;
+        const long long gi = g % gpr;
+        const int piece = (int)(i & 3);
+        const float d = k_f16_to_f32(dpl[(row0 + r) * gpr + gi]);
+        const unsigned char* qp = (const unsigned char*)qs +
+            (row0 + r) * cols + gi * 32 + 8 * piece;
+        unsigned short* dst = out + r * ld + gi * 32 + 8 * piece;
+        for (int k = 0; k < 8; ++k) {
+            const int q = (int)(signed char)qp[k];
+            dst[k] = k_f32_to_f16((float)q * d);
+        }
+    }
+)
+
+/* ============================================================================
+ * 第三批：native_q8_0_packed_wave<NC,1,L>
+ * gfx906 Q8_PACKED（int8 行主序 + fp16 每 32 元素缩放）x Q8_1 激活。
+ * 逐位对齐原生模板实例；按 NCOLS(1..8) 与 L(2/4) 生成薄包装。
+ * ============================================================================ */
+ACE_KERNEL(ace_q8p_wave_nc1_l2,
+    void ace_q8p_wave_nc1_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 1, 1, 2);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc2_l2,
+    void ace_q8p_wave_nc2_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 2, 1, 2);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc3_l2,
+    void ace_q8p_wave_nc3_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 3, 1, 2);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc4_l2,
+    void ace_q8p_wave_nc4_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 4, 1, 2);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc5_l2,
+    void ace_q8p_wave_nc5_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 5, 1, 2);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc6_l2,
+    void ace_q8p_wave_nc6_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 6, 1, 2);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc7_l2,
+    void ace_q8p_wave_nc7_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 7, 1, 2);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc8_l2,
+    void ace_q8p_wave_nc8_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 8, 1, 2);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc1_l4,
+    void ace_q8p_wave_nc1_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 1, 1, 4);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc2_l4,
+    void ace_q8p_wave_nc2_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 2, 1, 4);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc3_l4,
+    void ace_q8p_wave_nc3_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 3, 1, 4);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc4_l4,
+    void ace_q8p_wave_nc4_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 4, 1, 4);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc5_l4,
+    void ace_q8p_wave_nc5_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 5, 1, 4);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc6_l4,
+    void ace_q8p_wave_nc6_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 6, 1, 4);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc7_l4,
+    void ace_q8p_wave_nc7_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 7, 1, 4);
+    }
+)
+ACE_KERNEL(ace_q8p_wave_nc8_l4,
+    void ace_q8p_wave_nc8_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 8, 1, 4);
+    }
+)
+/* ============================================================================
+ * 第三批：融合超连接读（STRATA_GR_SPLIT / GR_FUSE / GR_W9 路径，gfx906 默认）
+ *
+ * 原生内核：
+ *   gr_norm_split_fast_kernel<<<dim3(n_tok, HC), 256>>>        (fused_gr.cu:1251)
+ *   gr_down_split_kernel<9,true><<<dim3(29, GS_S), 576, dsm>>> (fused_gr.cu:2324)
+ *   gr_up_fast_kernel<<<128, 256>>>                            (fused_gr.cu:2196)
+ *   gr_down_finish_kernel                                      (fused_gr.cu:2376)
+ *
+ * 原生按值接收 GrMulti（编译期几何）；这里按值接收 strata_ace_gr_t：语义与
+ * 字段一一对应，并额外携带运行期几何（N/HC/LR）与切片和缓冲区 part，
+ * 同一份 ACE_KERNEL 可适配任意编译期几何。数值运算与累加顺序逐位对齐。
+ *
+ * gr_down_split 的转置 tile（FT=true）只改变共享内存布局；其点积在数学上
+ * 等价于对每个 lane 读取 8 个连续 float 做同一顺序的 8 次 fma，因此这里直接
+ * 从 xn 全局内存读取（免动态共享内存），结果逐位一致。
+ * ============================================================================ */
+ACE_KERNEL(ace_gr_norm_split_fast,
+    void ace_gr_norm_split_fast(strata_ace_gr_t m) {
+        const int tok = BID_X;
+        const int c = BID_Y;
+        const int N = m.N;
+        const int HC = m.HC;
+        const int D = N * HC;
+        const int t = LID;
+        const int lane = t & 31;
+        const int warp = t >> 5;
+        const int WARPS = BSIZE / 32;
+        ACE_SHARED(float, part, 16);
+        ACE_SHARED(float, s_rs_buf, 1);
+        float* xn = m.xn + (size_t)tok * D;
+        const int apply = m.apply[tok];
+        const float gw = apply ? 2.0f * strata_ace_sigmoid(m.inj_prev[tok][c] / (float)HC) : 0.0f;
+        const int KS = 3;
+        int k0 = (c * N - 4 * t + 256 * 4 - 1) / (256 * 4);
+        if (k0 < 0) k0 = 0;
+        float rr[3][4];
+        float gg[3][4];
+        int ok[3];
+        for (int j = 0; j < KS; ++j) {
+            const int i = t * 4 + (k0 + j) * 256 * 4;
+            ok[j] = i < (c + 1) * N;
+            if (ok[j]) {
+                const float* Rp = m.R[tok] + i;
+                const float* Wp = m.w_norm[tok] + i;
+                rr[j][0] = Rp[0]; rr[j][1] = Rp[1]; rr[j][2] = Rp[2]; rr[j][3] = Rp[3];
+                gg[j][0] = Wp[0]; gg[j][1] = Wp[1]; gg[j][2] = Wp[2]; gg[j][3] = Wp[3];
+                if (apply) {
+                    const float* bp = m.bo_prev[tok] + (i - c * N);
+                    rr[j][0] = k_fma(bp[0], gw, rr[j][0]);
+                    rr[j][1] = k_fma(bp[1], gw, rr[j][1]);
+                    rr[j][2] = k_fma(bp[2], gw, rr[j][2]);
+                    rr[j][3] = k_fma(bp[3], gw, rr[j][3]);
+                }
+            }
+        }
+        float ss = 0.0f;
+        for (int j = 0; j < KS; ++j) {
+            if (ok[j]) {
+                const float sq = rr[j][0] * rr[j][0] + rr[j][1] * rr[j][1] +
+                                 rr[j][2] * rr[j][2] + rr[j][3] * rr[j][3];
+                ss += sq;
+                rr[j][0] = rr[j][0] * gg[j][0];
+                rr[j][1] = rr[j][1] * gg[j][1];
+                rr[j][2] = rr[j][2] * gg[j][2];
+                rr[j][3] = rr[j][3] * gg[j][3];
+            }
+        }
+        const float v = strata_ace_warp_sum_xor(ss);
+        if (lane == 0) part[warp] = v;
+        BARRIER();
+        if (t == 0) {
+            float s = 0.0f;
+            for (int w = 0; w < WARPS; ++w) s += part[w];
+            s_rs_buf[0] = krsqrt(s / (float)N + m.eps);
+            m.rs[tok][c] = s_rs_buf[0];
+        }
+        BARRIER();
+        const float rs = s_rs_buf[0];
+        for (int j = 0; j < KS; ++j) {
+            if (ok[j]) {
+                float* xp = xn + t * 4 + (k0 + j) * 256 * 4;
+                xp[0] = rr[j][0] * rs;
+                xp[1] = rr[j][1] * rs;
+                xp[2] = rr[j][2] * rs;
+                xp[3] = rr[j][3] * rs;
+            }
+        }
+    }
+)
+
+ACE_KERNEL(ace_gr_up_fast,
+    void ace_gr_up_fast(strata_ace_gr_t m) {
+        ACE_SHARED(float, slo, 8 * 512);
+        ACE_SHARED(float, sg, 8 * 4 * 16);
+        const int t = LID;
+        const int j = t & 7;
+        const int grp = t >> 3;
+        const int nt = m.ntok;
+        const int N = m.N;
+        const int HC = m.HC;
+        const int LR = m.LR;
+        const int D = N * HC;
+        const int d0 = BID_X * 16;
+        const int TM = (LR / 8 - 32) / 8;
+        const int GS_SL = 2048;
+        const int GS_S = D / GS_SL;
+        const int GS_ROWS = LR + HC;
+        const int apply = (j < nt) && (m.apply[j < nt ? j : 0] != 0);
+        for (int i = t; i < nt * LR; i += 256) {
+            const int k = i / LR;
+            const int r = i - k * LR;
+            float lv;
+            if (m.fuse) {
+                float s = 0.0f;
+                for (int sl = 0; sl < GS_S; ++sl)
+                    s += m.part[((size_t)sl * 8 + k) * GS_ROWS + r];
+                const float x = s / (float)HC;
+                lv = x / (1.0f + strata_ace_exp_fast(-x));
+                if (BID_X == 0) m.lo[k][r] = lv;
+            } else {
+                lv = m.lo[k][r];
+            }
+            slo[k * 512 + r] = lv;
+        }
+        if (m.fuse && m.w_inject != NULL && BID_X == 0) {
+            for (int i = t; i < nt * HC; i += 256) {
+                const int k = i / HC;
+                const int r = i - k * HC;
+                float s = 0.0f;
+                for (int sl = 0; sl < GS_S; ++sl)
+                    s += m.part[((size_t)sl * 8 + k) * GS_ROWS + LR + r];
+                m.inject_out[k][r] = s;
+            }
+        }
+        BARRIER();
+        for (int p = 0; p < 2; ++p) {
+            const int r = grp + 32 * p;
+            const int c = r / 16;
+            const int dd = r - c * 16;
+            const int i = c * N + d0 + dd;
+            const unsigned int* w4 = (const unsigned int*)(m.w_up + (size_t)i * LR);
+            unsigned int wv[8][4];
+            for (int q = 0; q < 4; ++q) {
+                const unsigned int* p4 = w4 + (size_t)(j + 8 * q) * 4;
+                wv[q][0] = p4[0]; wv[q][1] = p4[1]; wv[q][2] = p4[2]; wv[q][3] = p4[3];
+            }
+            for (int mm = 0; mm < TM; ++mm) {
+                const unsigned int* p4 = w4 + (size_t)(32 + j + 8 * mm) * 4;
+                wv[4 + mm][0] = p4[0]; wv[4 + mm][1] = p4[1];
+                wv[4 + mm][2] = p4[2]; wv[4 + mm][3] = p4[3];
+            }
+            float rv = 0.0f;
+            float wn = 0.0f;
+            float rsc = 0.0f;
+            float bo = 0.0f;
+            float ip = 0.0f;
+            if (j < nt) {
+                rv = m.R[j][i];
+                wn = m.w_norm[j][i];
+                rsc = m.rs[j][c];
+                if (apply) { bo = m.bo_prev[j][d0 + dd]; ip = m.inj_prev[j][c]; }
+            }
+            float mine = 0.0f;
+            for (int k = 0; k < 8; ++k) {
+                if (k >= nt) break;
+                const float* l = slo + k * 512;
+                float pq[4];
+                for (int mm = 0; mm < 4; ++mm) {
+                    pq[mm] = strata_ace_dot8_u4(wv[mm][0], wv[mm][1], wv[mm][2], wv[mm][3],
+                                                l + (j + 8 * mm) * 8);
+                    if (mm < TM)
+                        pq[mm] += strata_ace_dot8_u4(wv[4 + mm][0], wv[4 + mm][1],
+                                                     wv[4 + mm][2], wv[4 + mm][3],
+                                                     l + (32 + j + 8 * mm) * 8);
+                }
+                const float s = strata_ace_xor8((pq[0] + pq[2]) + (pq[1] + pq[3]));
+                if (j == k) mine = s;
+            }
+            if (j < nt) {
+                float x0 = rv;
+                if (apply) {
+                    x0 = k_fma(bo, 2.0f * strata_ace_sigmoid(ip / (float)HC), x0);
+                    m.R_out[j][i] = x0;
+                }
+                const float x = x0 * wn * rsc;
+                sg[(j * 4 + c) * 16 + dd] = x * strata_ace_sigmoid(mine);
+            }
+        }
+        BARRIER();
+        for (int i = t; i < nt * 16; i += 256) {
+            const int k = i / 16;
+            const int col = i - k * 16;
+            float s = 0.0f;
+            for (int c = 0; c < HC; ++c) s += sg[(k * 4 + c) * 16 + col];
+            m.mixed[k][d0 + col] = s / (float)HC;
+        }
+    }
+)
+
+ACE_KERNEL(ace_gr_down_split,
+    void ace_gr_down_split(strata_ace_gr_t m) {
+        const int t = LID;
+        const int lane = t & 63;
+        const int wave = t >> 6;
+        const int nt = m.ntok;
+        const int sl = BID_Y;
+        const int WAVES = BSIZE / 64;
+        const int GS_ROWS = m.LR + m.HC;
+        const int D = m.N * m.HC;
+        const int row = BID_X * WAVES + wave;
+        const bool inject = row >= m.LR;
+        const bool active = row < GS_ROWS && (!inject || m.w_inject != NULL);
+        const unsigned short* wrow = active
+            ? ((inject ? m.w_inject : m.w_down) +
+               (size_t)(inject ? row - m.LR : row) * (size_t)D)
+            : m.w_down;
+        unsigned int wv[4][4];
+        if (active) {
+            for (int q = 0; q < 4; ++q) {
+                const unsigned int* p4 = (const unsigned int*)wrow +
+                                         (size_t)(sl * 256 + lane + 64 * q) * 4;
+                wv[q][0] = p4[0]; wv[q][1] = p4[1]; wv[q][2] = p4[2]; wv[q][3] = p4[3];
+            }
+        }
+        float acc[8];
+        for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
+        if (active) {
+            for (int q = 0; q < 4; ++q) {
+                for (int k = 0; k < 8; ++k) {
+                    if (k >= nt) continue;
+                    const float* x = m.xn + (size_t)k * D + (size_t)sl * 2048 +
+                                     (size_t)(lane + 64 * q) * 8;
+                    acc[k] += strata_ace_dot8_u4(wv[q][0], wv[q][1], wv[q][2], wv[q][3], x);
+                }
+            }
+        }
+        if (k_wave_size() >= 64) {
+            if (!active) return;
+            for (int k = 0; k < 8; ++k) {
+                if (k >= nt) break;
+                float v = acc[k];
+                for (int off = 32; off > 0; off >>= 1) v += k_shuffle_xor_w(v, off, 64);
+                if (lane == 0) m.part[((size_t)sl * 8 + k) * GS_ROWS + row] = v;
+            }
+            return;
+        }
+        /* 32-lane wave 后端（CUDA/OpenCL 验证用）：块内共享内存按 64-lane XOR 树
+         * 的加法顺序折叠，结果与 wave64 分支逐位一致。 */
+        ACE_SHARED(float, red, 576);
+        for (int k = 0; k < 8; ++k) {
+            if (k >= nt) break;
+            red[wave * 64 + lane] = acc[k];
+            BARRIER();
+            if (lane == 0 && active) {
+                for (int off = 32; off > 0; off >>= 1)
+                    for (int i = 0; i < off; ++i)
+                        red[wave * 64 + i] += red[wave * 64 + i + off];
+                m.part[((size_t)sl * 8 + k) * GS_ROWS + row] = red[wave * 64];
+            }
+            BARRIER();
+        }
+    }
+)
+
+ACE_KERNEL(ace_gr_down_finish,
+    void ace_gr_down_finish(strata_ace_gr_t m) {
+        const int i = BID_X * BSIZE_X + LID_X;
+        const int GS_ROWS = m.LR + m.HC;
+        const int GS_S = (m.N * m.HC) / 2048;
+        const int k = i / GS_ROWS;
+        const int r = i - k * GS_ROWS;
+        if (k >= m.ntok) return;
+        const bool inject = r >= m.LR;
+        if (inject && m.w_inject == NULL) return;
+        float s = 0.0f;
+        for (int sl = 0; sl < GS_S; ++sl)
+            s += m.part[((size_t)sl * 8 + k) * GS_ROWS + r];
+        if (inject) {
+            m.inject_out[k][r - m.LR] = s;
+        } else {
+            const float x = s / (float)m.HC;
+            m.lo[k][r] = x / (1.0f + strata_ace_exp_fast(-x));
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void) { return _ace_get_ace_gdn_step_norm_multi(); }
 ace_kernel_t strata_ace_get_mmvq_q8_0_q8_1(void) { return _ace_get_ace_mmvq_q8_0_q8_1(); }
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void) { return _ace_get_ace_rdna2_f16_to_f32(); }
@@ -393,3 +964,24 @@ ace_kernel_t strata_ace_get_broadcast(void) { return _ace_get_ace_broadcast(); }
 ace_kernel_t strata_ace_get_post(void) { return _ace_get_ace_post(); }
 ace_kernel_t strata_ace_get_swiglu_il(void) { return _ace_get_ace_swiglu_il(); }
 ace_kernel_t strata_ace_get_native_swiglu_quantize_q8_1(void) { return _ace_get_ace_native_swiglu_quantize_q8_1(); }
+ace_kernel_t strata_ace_get_dequant_q8_0_packed_h16(void) { return _ace_get_ace_dequant_q8_0_packed_h16(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc1_l2(void) { return _ace_get_ace_q8p_wave_nc1_l2(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc2_l2(void) { return _ace_get_ace_q8p_wave_nc2_l2(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc3_l2(void) { return _ace_get_ace_q8p_wave_nc3_l2(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc4_l2(void) { return _ace_get_ace_q8p_wave_nc4_l2(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc5_l2(void) { return _ace_get_ace_q8p_wave_nc5_l2(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc6_l2(void) { return _ace_get_ace_q8p_wave_nc6_l2(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc7_l2(void) { return _ace_get_ace_q8p_wave_nc7_l2(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc8_l2(void) { return _ace_get_ace_q8p_wave_nc8_l2(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc1_l4(void) { return _ace_get_ace_q8p_wave_nc1_l4(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc2_l4(void) { return _ace_get_ace_q8p_wave_nc2_l4(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc3_l4(void) { return _ace_get_ace_q8p_wave_nc3_l4(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc4_l4(void) { return _ace_get_ace_q8p_wave_nc4_l4(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc5_l4(void) { return _ace_get_ace_q8p_wave_nc5_l4(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc6_l4(void) { return _ace_get_ace_q8p_wave_nc6_l4(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc7_l4(void) { return _ace_get_ace_q8p_wave_nc7_l4(); }
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc8_l4(void) { return _ace_get_ace_q8p_wave_nc8_l4(); }
+ace_kernel_t strata_ace_get_gr_norm_split_fast(void) { return _ace_get_ace_gr_norm_split_fast(); }
+ace_kernel_t strata_ace_get_gr_up_fast(void) { return _ace_get_ace_gr_up_fast(); }
+ace_kernel_t strata_ace_get_gr_down_split(void) { return _ace_get_ace_gr_down_split(); }
+ace_kernel_t strata_ace_get_gr_down_finish(void) { return _ace_get_ace_gr_down_finish(); }
