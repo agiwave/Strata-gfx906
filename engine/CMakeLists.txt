@@ -21,6 +21,12 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/clean_p2.cmake)    # the clea
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/clean_p2_neon.cmake)   # arm64: the NEON tier tests
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/cuda.cmake)        # NVIDIA: toolchain, Strata's prompt kernels (strata_pf_own)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/hip.cmake)         # AMD: gfx906 compat, Strata's prompt kernels on HIP
+option(STRATA_ENABLE_ACE "Build the AgierCompute (ace) compute backend (opt-in)" OFF)
+if(STRATA_ENABLE_ACE)
+  # 统一计算接管：必须在所有目标创建前注入编译宏与 hipLaunchKernel 链接网关选项
+  add_compile_definitions(STRATA_WITH_ACE=1)
+  add_link_options("-Wl,--wrap=hipLaunchKernel")
+endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_gpu_engine.cmake)    # the GPU engine both of them build
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/mgpu.cmake)        # strata_mgpu: the shared multi-GPU layer (topology probe, planner, transports), P0
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/comm.cmake)        # strata_comm: expert-parallel dispatch, one copy per card (STRATA_UNIEP_MULTICAST), tests
@@ -1053,6 +1059,8 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 strata_gpu_engine()
+# AgierCompute (ace) 一等计算后端：需在 strata_kernels / strata_engine 目标定义后接入
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/backends/ace.cmake)
 if(TARGET strata_kernels)
   strata_configure_moe_provider()
 endif()

@@ -2880,6 +2880,15 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     check("gdn_step_norm_multi");
 }
 
+#ifdef STRATA_WITH_ACE
+/* 供 ACE 统一网关登记热算子：宿主侧 &kernel 与 <<<...>>> 传给 hipLaunchKernel
+ * 的 func 是同一内核句柄地址，仅 4 行胶水，不改动任何内核启动点。 */
+extern "C" const void* strata_ace_gdn_native_func(int all_out) {
+    return all_out ? (const void*)&gdn_step_norm_multi_kernel<true, false>
+                   : (const void*)&gdn_step_norm_multi_kernel<false, false>;
+}
+#endif
+
 namespace {
 // the GPU's clock in ns (the same sources as gpu_stamp_kernel)
 __device__ __forceinline__ unsigned long long strata_now_ns() {
