@@ -390,8 +390,13 @@ static int run_geom(ace_device_t dev, int N, int HC, int LR, int T, int fuse, in
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     ace_device_t dev = NULL;
-    ace_error_t e = ace_device_get(ACE_DEVICE_CUDA, 0, &dev);
-    if (e != ACE_OK) { printf("no cuda: %s\n", ace_error_string(e)); return 2; }
+    /* 设备选择：STRATA_ACE_SELFTEST_DEVICE=h* 强制 HIP（gfx906 迁移目标）；
+     * 默认 CUDA 优先、失败回退 HIP（远端 CUDA 机器行为不变） */
+    const char* sd = getenv("STRATA_ACE_SELFTEST_DEVICE");
+    const int force_hip = sd && sd[0] == 'h';
+    ace_error_t e = ace_device_get(force_hip ? ACE_DEVICE_HIP : ACE_DEVICE_CUDA, 0, &dev);
+    if (e != ACE_OK) e = ace_device_get(force_hip ? ACE_DEVICE_CUDA : ACE_DEVICE_HIP, 0, &dev);
+    if (e != ACE_OK) { printf("no device: %s\n", ace_error_string(e)); return 2; }
     int bad = 0;
     /* q4_lite: N=2048, HC=4, LR=256 (TM=0) */
     bad |= run_geom(dev, 2048, 4, 256, 1, 1, 0, 9, 1);

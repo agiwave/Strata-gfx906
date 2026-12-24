@@ -594,7 +594,15 @@ static int run_case(ace_device_t dev, int mode, int ty, long long N, long long n
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     ace_device_t dev = NULL;
-    if (ace_device_get(ACE_DEVICE_CUDA, 0, &dev) != ACE_OK) { printf("no cuda\n"); return 2; }
+    /* 设备选择：STRATA_ACE_SELFTEST_DEVICE=h* 强制 HIP（gfx906 迁移目标）；
+     * 默认 CUDA 优先、失败回退 HIP（远端 CUDA 机器行为不变） */
+    const char* sd = getenv("STRATA_ACE_SELFTEST_DEVICE");
+    const int force_hip = sd && sd[0] == 'h';
+    if (ace_device_get(force_hip ? ACE_DEVICE_HIP : ACE_DEVICE_CUDA, 0, &dev) != ACE_OK) {
+        if (ace_device_get(force_hip ? ACE_DEVICE_CUDA : ACE_DEVICE_HIP, 0, &dev) != ACE_OK) {
+            printf("no device\n"); return 2;
+        }
+    }
     const float tol = 1e-6f;
     int bad = 0; float worst_rel = 0.0f;
     bad |= run_case(dev, 0, 12, 2048, 512, 7, tol, &worst_rel);
