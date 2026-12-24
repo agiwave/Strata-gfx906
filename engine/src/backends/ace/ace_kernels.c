@@ -576,10 +576,17 @@ ACE_KERNEL(ace_mmvq_q8_0_q8_1,
  *  swiglu: swiglu_entries_kernel (194 次)
  *  参数顺序、grid/block 与原内核完全一致，网关零拷贝转发，按符号名登记迁移。
  * ============================================================================ */
+/* 硬件 __half2float 把 NaN 强制为 quiet（置 f32 bit22），k_f16_to_f32 则原样保留
+ * 载荷（sNaN -> f32 sNaN，如 0x7C01 -> 0x7f802000 而硬件为 0x7fc02000）。
+ * 这里在 Strata 内核对齐硬件语义（不改框架原语）：结果为 NaN（exp 全 1 且尾数非 0）
+ * 时补 quiet 位；inf / 有限值 / 零不受影响。 */
 ACE_KERNEL(ace_rdna2_f16_to_f32,
     void ace_rdna2_f16_to_f32(const unsigned short* in, float* out, long long n) {
         const long long i = (long long)BID_X * BSIZE_X + LID_X;
-        if (i < n) out[i] = k_f16_to_f32(in[i]);
+        if (i >= n) return;
+        unsigned b = __float_as_uint(k_f16_to_f32(in[i]));
+        if ((b & 0x7F800000u) == 0x7F800000u && (b & 0x007FFFFFu) != 0u) b |= 0x00400000u;
+        out[i] = __uint_as_float(b);
     }
 )
 
@@ -696,11 +703,14 @@ ACE_KERNEL(ace_sigmoid_scale_rows_vec4,
     }
 )
 
-/* broadcast_kernel (native_ple_postops.cu:71)：D=N*H=10240，N=2560 编译几何。 */
+/* broadcast_kernel (native_ple_postops.cu:71)：gated[i] = value[i%N] * gate[i/N]（i<D=N*H）。
+ * N/H 为编译期常量、无运行时几何参数：内核烘入 q4_lite 编译几何（N=2048, H=4, D=8192），
+ * 网关 broadcast_filter 校验宿主编译几何一致后才放行，否则回退原生。
+ * `*` 与原生 __fmul_rn 同为 IEEE 最近舍入乘（无加数、不发生 FMA 收缩），逐位一致。 */
 ACE_KERNEL(ace_broadcast,
     void ace_broadcast(const float* value, const float* gate, float* gated) {
         const int i = BID_X * BSIZE_X + LID_X;
-        if (i < 10240) gated[i] = value[i % 2560] * gate[i / 2560];
+        if (i < 8192) gated[i] = value[i % 2048] * gate[i / 2048];
     }
 )
 
@@ -721,7 +731,11 @@ ACE_KERNEL(ace_post,
     }
 )
 
-/* swiglu_il_kernel (prefill/kernels.cu:3958)：FFC=640，SwiGLU 后饱和转 FP16。 */
+/* swiglu_il_kernel (prefill/kernels.cu:3958)：h16[i] = hf_sat(g/(1+exp(-g))*u)。
+ * gu 读取下标 r*(2F)+2k ≡ 2i 与 FFC 无关、输出下标即 i，故烘入 FFC=640 只影响行边界
+ * （网关 swiglu_il_filter 要求编译几何 n_ff ≤ 640 且启动覆盖恰为 n*n_ff 后放行）。
+ * hf_sat (kernels.cu:85)：NaN 原样直通（kmin/kmax 三目比较会把 NaN 钳成 ±65504，
+ * 掩盖来源），有限值饱和到 ±65504 再转 FP16；`v != v` 为 JIT 安全的 NaN 判定。 */
 ACE_KERNEL(ace_swiglu_il,
     void ace_swiglu_il(const float* gu, unsigned short* h16, long long n) {
         const long long i = (long long)BID_X * BSIZE_X + LID_X;
@@ -731,7 +745,8 @@ ACE_KERNEL(ace_swiglu_il,
         const float g = gu[r * 1280 + 2 * k];
         const float u = gu[r * 1280 + 2 * k + 1];
         const float v = (g / (1.0f + strata_ace_exp_fast(-g))) * u;
-        h16[i] = (unsigned short)k_f32_to_f16(kmin(kmax(v, -65504.0f), 65504.0f));
+        const float s = (v != v) ? v : kmin(kmax(v, -65504.0f), 65504.0f);
+        h16[i] = (unsigned short)k_f32_to_f16(s);
     }
 )
 

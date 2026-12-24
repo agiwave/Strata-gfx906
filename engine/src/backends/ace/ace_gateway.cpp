@@ -710,6 +710,37 @@ int gdn_filter(const void*, const size_t grid[3], const size_t block[3],
     return 1;
 }
 
+/* broadcast_kernel 无运行时几何参数：ACE 内核烘入 q4_lite 编译几何（N=2048, H=4, D=8192）。
+ * 仅当宿主编译几何与该启动配置（D/256 x 256，原生唯一启动点 native_ple_postops.cu:369）
+ * 完全一致时放行，其余几何回退原生。 */
+int broadcast_filter(const void*, const size_t grid[3], const size_t block[3],
+                     void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_embd != 2048 || g.hc != 4) return 0;        /* ACE 内核烘入几何 */
+    if (grid[0] != (size_t)(2048 * 4 / 256)) return 0;  /* 原生启动 grid = D/256 = 32 */
+    return 1;
+}
+
+/* swiglu_il_kernel：ACE 内核烘入 FFC=640；gu 读取下标 r*2F+2k ≡ 2i 与 FFC 无关、输出下标即 i。
+ * 放行条件：编译几何 n_ff ≤ 640（ACE 行边界为原生超集，不漏线程）且启动覆盖
+ * grid*block 恰等于 n*n_ff（blocks_for 对 n_ff 为 256 倍数的几何无越界填充线程，
+ * ACE 写入不越出原生输出区）。n_ff > 640 或覆盖有填充时回退原生。 */
+int swiglu_il_filter(const void*, const size_t grid[3], const size_t block[3],
+                     void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_ff <= 0 || g.n_ff > 640) return 0;
+    const long long n = *(const long long*)args[2];
+    if (n < 1) return 0;
+    if ((size_t)grid[0] * block[0] != (size_t)n * (size_t)g.n_ff) return 0;
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -789,11 +820,11 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_130sigmoid_scale_rows_vec4_kernelEP15HIP_vector_typeIfLj4EEPKfi",
          strata_ace_get_sigmoid_scale_rows_vec4, ACE_DTYPE_FLOAT32, vec4_args, 3, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_116broadcast_kernelEPKfS3_Pf",
-         strata_ace_get_broadcast, ACE_DTYPE_FLOAT32, ptr3_args, 3, nullptr},
+         strata_ace_get_broadcast, ACE_DTYPE_FLOAT32, ptr3_args, 3, broadcast_filter},
         {"_ZN6strata7kernels12_GLOBAL__N_14postEPKfS3_S3_Pfiif",
          strata_ace_get_post, ACE_DTYPE_FLOAT32, post_args, 7, nullptr},
         {"_ZN6strata7prefill12_GLOBAL__N_116swiglu_il_kernelEPKfPtl",
-         strata_ace_get_swiglu_il, ACE_DTYPE_FLOAT32, swiglu_il_args, 3, nullptr},
+         strata_ace_get_swiglu_il, ACE_DTYPE_FLOAT32, swiglu_il_args, 3, swiglu_il_filter},
         /* 第三批：dequant_q8_0_packed<H16,true> */
         {"_ZN6strata7kernels12_GLOBAL__N_126dequant_q8_0_packed_kernelINS1_3H16ELb1EEEvPKaPK6__halflllllPT_",
          strata_ace_get_dequant_q8_0_packed_h16, ACE_DTYPE_FLOAT32, dequant_packed_args, 8, nullptr},
