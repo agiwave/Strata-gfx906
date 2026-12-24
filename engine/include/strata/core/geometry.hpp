@@ -14,6 +14,7 @@
 #include "strata/artifact/model_family.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::core {
 
@@ -87,6 +88,20 @@ namespace strata::core {
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.
 inline bool is_qsa_layer(const ModelGeometry& g, int64_t layer) {
     return layer % g.qsa_interval == g.qsa_interval - 1;
+}
+
+/// The verification hook (STRATA_MINIMAL_MODEL=1): a model file whose trunk is a strict PREFIX of the compiled
+/// layer count is accepted - a minimal slice of the model (Qwen4-35B-A3B's first layers) for fast kernel checks
+/// after a backend migration.  It is safe because a layer's kind is derived at run time (`is_qsa_layer`, layer
+/// % qsa_interval) and every per-layer structure is sized by the file's own n_layers, so a prefix runs exactly
+/// the first layers of the full model.  Every other compiled shape stays pinned.  Default off: the guards are
+/// strict for a production load.  `n_layers` is the file's trunk count; the hook only fires for 0 < n < compiled.
+inline bool minimal_geometry_allowed(int64_t n_layers) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MINIMAL_MODEL");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on && n_layers > 0 && n_layers < kCompiledGeometry.n_layers;
 }
 
 }  // namespace strata::core

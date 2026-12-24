@@ -1122,10 +1122,16 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
         {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr},
         {"expert_feed_forward_length", &core::ModelGeometry::n_ff},
     };
-    for (const Pin& pin : pins)
+    for (const Pin& pin : pins) {
+        // STRATA_MINIMAL_MODEL=1: the block_count pin yields to a strict prefix (a minimal slice of the model
+        // for fast kernel checks); every other shape stays pinned.  See core::minimal_geometry_allowed.
+        if (g.n_layers < c.n_layers && core::minimal_geometry_allowed(g.n_layers) &&
+            std::strcmp(pin.key, "block_count") == 0)
+            continue;
         if (g.*pin.field != c.*pin.field)
             return std::string("qwen4exp.") + pin.key + " = " + std::to_string(g.*pin.field) +
                    ", the kernels are compiled for " + std::to_string(c.*pin.field);
+    }
     // one constant in the norm kernels; the files carry it as an f32, so compare at f32 precision
     if (std::abs(g.rms_eps - c.rms_eps) > 1e-6 * c.rms_eps) {
         char buf[160];

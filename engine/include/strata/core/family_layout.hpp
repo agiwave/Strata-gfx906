@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
@@ -114,7 +115,10 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
     if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) return bad("ssm.inner_size != ssm.state_size * ssm.time_step_rank");
     if (g.ssm_v_heads % g.ssm_k_heads) return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
     if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
-    if (g.n_layers % g.qsa_interval) return bad("the layer count is not a multiple of full_attention_interval");
+    // STRATA_MINIMAL_MODEL=1: a strict prefix of the compiled layer count (a minimal slice of the model for
+    // fast kernel checks) need not be a multiple of the interval - its last layers are simply GDN ones.
+    if (g.n_layers % g.qsa_interval && !minimal_geometry_allowed(g.n_layers))
+        return bad("the layer count is not a multiple of full_attention_interval");
     return true;
 }
 
@@ -150,13 +154,18 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
     };
-    for (const F& f : fields)
+    for (const F& f : fields) {
+        // STRATA_MINIMAL_MODEL=1: the layer count yields to a strict prefix (a minimal slice of the model for
+        // fast kernel checks); every other field stays pinned.  See core::minimal_geometry_allowed.
+        if (f.got != f.want && std::strcmp(f.what, "the layer count") == 0 && minimal_geometry_allowed(g.n_layers))
+            continue;
         if (f.got != f.want) {
             char buf[256];
             std::snprintf(buf, sizeof buf, "%s is %lld, this engine's kernels are built for %lld", f.what,
                           (long long) f.got, (long long) f.want);
             return buf;
         }
+    }
     // n_mtp_layers is file layout, not a kernel shape, where the compiled shape has an in-file MTP block (q4_lite): a
     // trunk view (no MTP block) and the published file (blk.40) are the same 40-layer model and both run there.
     // Every other shape still compares it, as before.
