@@ -45,6 +45,7 @@ extern "C" {
 const void* strata_ace_gdn_native_func(int all_out);
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void);
 ace_kernel_t strata_ace_get_gdn_step_norm_groups(void);
+ace_kernel_t strata_ace_get_gdn_conv_l2(void);
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void);
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void);
 ace_kernel_t strata_ace_get_swiglu_entries(void);
@@ -809,6 +810,116 @@ int gdn_groups_filter(const void*, const size_t grid[3], const size_t block[3],
     return 1;
 }
 
+/* ============================================================================
+ * 第七批：GDN conv_l2 族适配（gdn_conv_l2_multi_kernel 9 参直通 /
+ * gdn_conv_l2_groups_kernel 按值 GdnConvGroups 8 参 -> 打包结构
+ * strata_ace_conv_t，与 ace_kernels.c 设备侧布局逐字段一致）。
+ * 两形态共享同一 ACE 内核（运行期 grp_n 分支），故复用同一打包结构：
+ * multi 形态 grp_n=0（hist/t_begin 生效），groups 形态 grp_n=grp.n
+ * （t_begin 固定 0，hist=grp_conv[g]）。kGdnGroupsMax=8 构建，filter
+ * 拒绝 n>8 的启动。
+ * ============================================================================ */
+struct AceConvArgs {
+    float* hist;
+    const float* qkv;
+    const float* w;
+    float* h;
+    int C;
+    int qk_heads;
+    float eps;
+    int t_begin;
+    int commit;
+    int grp_n;
+    float* grp_conv[8];
+    int grp_first[8];
+    int grp_ntok[8];
+};
+/* 适配器 scratch 复用网关的 AceGrArgs：必须放得下 */
+static_assert(sizeof(AceConvArgs) <= sizeof(AceGrArgs),
+              "GDN conv args must fit in the gateway scratch (AceGrArgs)");
+
+void adapt_conv_multi(void** args, void* scratch) {
+    AceConvArgs* d = (AceConvArgs*)scratch;
+    d->hist = *(float**)args[0];
+    d->qkv = *(const float**)args[1];
+    d->w = *(const float**)args[2];
+    d->h = *(float**)args[3];
+    d->C = *(const int*)args[4];
+    d->qk_heads = *(const int*)args[5];
+    d->eps = *(const float*)args[6];
+    d->t_begin = *(const int*)args[7];
+    d->commit = *(const bool*)args[8];
+    d->grp_n = 0;
+    args[0] = scratch;   /* 仅覆盖 args[0]，wrapper 返回后由 __wrap 恢复 */
+}
+
+void adapt_conv_groups(void** args, void* scratch) {
+    /* 按值 GdnConvGroups 在 args[0]（ABI 指针），先展平再覆盖 */
+    const strata::kernels::GdnConvGroups* grp = (const strata::kernels::GdnConvGroups*)args[0];
+    AceConvArgs* d = (AceConvArgs*)scratch;
+    d->hist = nullptr;
+    d->qkv = *(const float**)args[1];
+    d->w = *(const float**)args[2];
+    d->h = *(float**)args[3];
+    d->C = *(const int*)args[4];
+    d->qk_heads = *(const int*)args[5];
+    d->eps = *(const float*)args[6];
+    d->commit = *(const bool*)args[7];
+    d->t_begin = 0;
+    d->grp_n = grp->n;
+    for (int i = 0; i < 8; ++i) {
+        d->grp_conv[i] = grp->conv[i];
+        d->grp_first[i] = grp->first[i];
+        d->grp_ntok[i] = grp->ntok[i];
+    }
+    args[0] = scratch;
+}
+
+/* conv_l2 形态兼容性判定（镜像原生启动器校验，verify_kernels.cu:2261-2291）：
+ * block=(128,1,1)、shared=0。multi：grid=(C/128, n_tok, 1)，n_tok 1..8，
+ * commit 时 n_tok==1 且 t_begin==0。groups：grid=(C/128, n, max_tok)，
+ * n 1..8、grid[2]==max(ntok[i])、每组 conv 非空 / first>=0 / ntok 1..8 /
+ * first+ntok<=kVerifyMaxT、commit 时每组 ntok==1。kGdnGroupsMax 大于 8 的
+ * 构建（ACE 打包数组 [8]）由 n>8 分支回退原生。 */
+int conv_multi_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[2] != 1) return 0;
+    if (!*(const void* const*)args[0] || !*(const void* const*)args[1] ||
+        !*(const void* const*)args[2] || !*(const void* const*)args[3]) return 0;
+    const int C = *(const int*)args[4];
+    const int t_begin = *(const int*)args[7];
+    const bool commit = *(const bool*)args[8];
+    if (C % 128 != 0 || grid[0] != (size_t)(C / 128)) return 0;
+    const size_t n_tok = grid[1];
+    if (n_tok < 1 || n_tok > 8) return 0;
+    if (commit && (n_tok != 1 || t_begin != 0)) return 0;
+    return 1;
+}
+
+int conv_groups_filter(const void*, const size_t grid[3], const size_t block[3],
+                       void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    const strata::kernels::GdnConvGroups* grp = (const strata::kernels::GdnConvGroups*)args[0];
+    if (!grp || grp->n < 1 || grp->n > 8 || grid[1] != (size_t)grp->n) return 0;
+    if (!*(const void* const*)args[1] || !*(const void* const*)args[2] ||
+        !*(const void* const*)args[3]) return 0;
+    const int C = *(const int*)args[4];
+    const bool commit = *(const bool*)args[7];
+    if (C % 128 != 0 || grid[0] != (size_t)(C / 128)) return 0;
+    int max_tok = 0;
+    for (int i = 0; i < grp->n; ++i) {
+        if (!grp->conv[i] || grp->first[i] < 0 || grp->ntok[i] < 1 || grp->ntok[i] > 8) return 0;
+        if (grp->first[i] + grp->ntok[i] > strata::kernels::kVerifyMaxT) return 0;
+        if (commit && grp->ntok[i] != 1) return 0;
+        if (grp->ntok[i] > max_tok) max_tok = grp->ntok[i];
+    }
+    if (grid[2] != (size_t)max_tok) return 0;
+    return 1;
+}
+
 /* broadcast_kernel 无运行时几何参数：ACE 内核烘入 q4_lite 编译几何（N=2048, H=4, D=8192）。
  * 仅当宿主编译几何与该启动配置（D/256 x 256，原生唯一启动点 native_ple_postops.cu:369）
  * 完全一致时放行，其余几何回退原生。 */
@@ -875,6 +986,12 @@ struct migration_entry_t {
 void register_migrations() {
     /* 第六批：GDN groups 路径 4 条目共用单参数（按值打包结构） */
     static const int gdn_step_args[1] = {(int)sizeof(AceGdnStepArgs)};
+    /* 第七批：GDN conv_l2 族（multi 9 参 / groups 8 参按值结构，均经适配器打包） */
+    static const int conv_multi_args[9] = {0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int),
+                                           (int)sizeof(float), (int)sizeof(int), (int)sizeof(bool)};
+    static const int conv_groups_args[8] = {(int)sizeof(strata::kernels::GdnConvGroups), 0, 0, 0,
+                                            (int)sizeof(int), (int)sizeof(int),
+                                            (int)sizeof(float), (int)sizeof(bool)};
     static const int widen_args[3] = {0, 0, (int)sizeof(long long)};
     static const int swiglu_args[4] = {0, 0, 0, (int)sizeof(long long)};
     static const int q8_1_ll_args[3] = {0, 0, (int)sizeof(long long)};
@@ -920,6 +1037,13 @@ void register_migrations() {
          strata_ace_get_gdn_step_norm_groups, ACE_DTYPE_FLOAT32, gdn_step_args, 1, gdn_groups_filter, adapt_gdn_ttq},
         {"_ZN6strata7kernels12_GLOBAL__N_126gdn_step_norm_multi_kernelILb0ELb1EEEvPfPKfiS5_S5_S5_S5_fS3_iiiPKiiPNS1_6GdnQ81ENS0_9GdnGroupsE",
          strata_ace_get_gdn_step_norm_groups, ACE_DTYPE_FLOAT32, gdn_step_args, 1, gdn_groups_filter, adapt_gdn_fq},
+        /* 第七批：GDN conv_l2 族——multi（窗口/commit）与 groups（batch decode
+         * 每 slot 独立 conv 历史）共享 ACE 内核 ace_gdn_conv_l2（运行期 grp_n
+         * 分支）。adapt 条目注册网关时 filter 传 nullptr（args 已被适配器改写）。 */
+        {"_ZN6strata7kernels12_GLOBAL__N_124gdn_conv_l2_multi_kernelEPfPKfS4_S2_iifib",
+         strata_ace_get_gdn_conv_l2, ACE_DTYPE_FLOAT32, conv_multi_args, 9, conv_multi_filter, adapt_conv_multi},
+        {"_ZN6strata7kernels12_GLOBAL__N_125gdn_conv_l2_groups_kernelENS0_13GdnConvGroupsEPKfS4_Pfiifb",
+         strata_ace_get_gdn_conv_l2, ACE_DTYPE_FLOAT32, conv_groups_args, 8, conv_groups_filter, adapt_conv_groups},
         {"_ZN6strata7prefill12_GLOBAL__N_123rdna2_f16_to_f32_kernelEPK6__halfPfl",
          strata_ace_get_rdna2_f16_to_f32, ACE_DTYPE_FLOAT32, widen_args, 3, nullptr},
         {"_ZN6strata7prefill12_GLOBAL__N_124rdna2_bf16_to_f32_kernelEPKtPfl",

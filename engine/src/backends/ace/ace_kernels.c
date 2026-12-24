@@ -73,6 +73,28 @@ ACE_DEVICE_LIB(strata_ace_common,
         unsigned int ds;
         signed char qs[32];
     } strata_ace_gdn_q81_t;
+    /* 第七批：GDN conv_l2 族打包参数（multi 与 groups 共享同一内核体，
+     * 由 grp_n 运行期分支选择形态；宿主侧由 ace_gateway 适配层逐字段填充）。
+     * grp_n=0：multi 形态（hist/qkv/w/h/C/qk_heads/eps/t_begin/commit 生效，
+     *          对应原生 gdn_conv_l2_multi_kernel）；
+     * grp_n>0：groups 形态（grp_* 为 GdnConvGroups 展平，kGdnGroupsMax=8 构建，
+     *          对应原生 gdn_conv_l2_groups_kernel，qkv/w/h/C/qk_heads/eps/commit 生效，
+     *          hist=grp_conv[g]、t_begin 固定 0）。 */
+    typedef struct {
+        float* hist;
+        const float* qkv;
+        const float* w;
+        float* h;
+        int C;
+        int qk_heads;
+        float eps;
+        int t_begin;
+        int commit;
+        int grp_n;
+        float* grp_conv[8];
+        int grp_first[8];
+        int grp_ntok[8];
+    } strata_ace_conv_t;
     float strata_ace_u32_as_f32(unsigned int u) {
         union { unsigned int u; float f; } v;
         v.u = u;
@@ -706,6 +728,94 @@ ACE_KERNEL(ace_gdn_step_norm_groups,
             /* commit 形态写回 state（FP32 直接存储；round 探针已由 filter 拒绝） */
             for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
         }
+    }
+)
+
+/* ============================================================================
+ * 第七批：GDN conv_l2 族（gdn_conv_l2_multi_kernel + gdn_conv_l2_groups_kernel
+ * 共享 gdn_conv_l2_body 的逐位镜像，单内核运行期 grp_n 分支承载两形态）。
+ *
+ * 原生语义（verify_kernels.cu gdn_conv_l2_body）：
+ *   - 3 帧滑窗：win[j] = src<3 ? hist[c*3+src] : qkv[(src-3)*C+c]，src=t+j；
+ *   - commit（单 token 解码步）先读 v1/v2/x 再写 hist（先读后写序保持一致）；
+ *   - 4-tap 卷积 sum 为裸乘加表达式（不得改写为 fma/收缩形式——原生同为裸
+ *     表达式，HIP fp-contract 行为一致已由第六批先例实证）；
+ *   - SiLU 为除法形式 y = sum/(1+__expf(-sum))，与 step_norm 输出的乘积形式
+ *     不同（sum/d 与 sum*(1/d) 双重舍入差可达 1 ULP），必须保持除法；
+ *   - bx<qk_heads 时对 128 维做 L2 归一化：4 warp 内 sq 平方和 XOR 树
+ *     （o=16..1）→ lane0 写 part[warp] → __syncthreads → part[0..3] 求和
+ *     → y *= rsqrtf(ss+eps)。
+ *
+ * 启动形态：
+ *   multi： grid=(C/128, n_tok), block=128，t = t_begin + BID_Y；
+ *   groups：grid=(C/128, n, max_tok)，g=BID_Y、t=BID_Z，
+ *           t>=grp_ntok[g] 早退（块一致分支，BARRIER 无发散），
+ *           off=grp_first[g]*C、hist=grp_conv[g]、t_begin=0。
+ * 注意：ACE_KERNEL 宏实参内花括号不保护顶层逗号——v0/v1/v2 拆独立语句；
+ *       T/T2 为 ACE #define 保留泛型宏，字段名已避开。
+ * ============================================================================ */
+ACE_KERNEL(ace_gdn_conv_l2,
+
+    void ace_gdn_conv_l2(strata_ace_conv_t a) {
+        const int S = 128;
+        ACE_SHARED(float, part, 4);
+
+        const int bx = BID_X;
+        const int c = bx * S + LID_X;
+
+        float* hist;
+        const float* qkv;
+        const float* w = a.w;
+        float* h;
+        int t;
+        if (a.grp_n > 0) {
+            const int g = BID_Y;
+            if (BID_Z >= a.grp_ntok[g]) return;
+            const size_t off = (size_t) a.grp_first[g] * a.C;
+            hist = a.grp_conv[g];
+            qkv = a.qkv + off;
+            h = a.h + off;
+            t = BID_Z;
+        } else {
+            hist = a.hist;
+            qkv = a.qkv;
+            h = a.h;
+            t = a.t_begin + BID_Y;
+        }
+
+        float win[3];
+        for (int j = 0; j < 3; ++j) {
+            const int src = t + j;
+            win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * a.C + c];
+        }
+        const float v0 = win[0];
+        const float v1 = win[1];
+        const float v2 = win[2];
+        const float x = qkv[(size_t) t * a.C + c];
+
+        if (a.commit) {
+            hist[c * 3] = v1;
+            hist[c * 3 + 1] = v2;
+            hist[c * 3 + 2] = x;
+        }
+
+        /* 4-tap 卷积：与原生同形裸表达式（不得收缩为 fma） */
+        const float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + x * w[c * 4 + 3];
+
+        /* SiLU：除法形式（与原生 __expf 除法逐位一致） */
+        float y = sum / (1.0f + strata_ace_exp_fast(-sum));
+
+        if (bx < a.qk_heads) {
+            float sq = y * y;
+            for (int o = 16; o > 0; o >>= 1)
+                sq += strata_ace_shfl_xor(sq, o);
+            if ((LID_X & 31) == 0) part[LID_X >> 5] = sq;
+            BARRIER();
+            const float ss = part[0] + part[1] + part[2] + part[3];
+            y = y * krsqrt(ss + a.eps);
+        }
+
+        h[(size_t) t * a.C + c] = y;
     }
 )
 
@@ -1607,6 +1717,8 @@ ACE_KERNEL(ace_native_down_lds_kq,
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void) { return _ace_get_ace_gdn_step_norm_multi(); }
 /* 第六批：GDN groups 路径（4 个模板实例共享，all_out/qout 运行期分支） */
 ace_kernel_t strata_ace_get_gdn_step_norm_groups(void) { return _ace_get_ace_gdn_step_norm_groups(); }
+/* 第七批：GDN conv_l2 族（multi/groups 共享，grp_n 运行期分支） */
+ace_kernel_t strata_ace_get_gdn_conv_l2(void) { return _ace_get_ace_gdn_conv_l2(); }
 ace_kernel_t strata_ace_get_mmvq_q8_0_q8_1(void) { return _ace_get_ace_mmvq_q8_0_q8_1(); }
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void) { return _ace_get_ace_rdna2_f16_to_f32(); }
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void) { return _ace_get_ace_rdna2_bf16_to_f32(); }

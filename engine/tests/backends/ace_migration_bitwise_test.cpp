@@ -60,6 +60,7 @@ hipError_t __real_hipLaunchKernel(const void* function_address, dim3 numBlocks, 
                                   void** args, size_t sharedMemBytes, hipStream_t stream);
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void);
 ace_kernel_t strata_ace_get_gdn_step_norm_groups(void);
+ace_kernel_t strata_ace_get_gdn_conv_l2(void);
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void);
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void);
 ace_kernel_t strata_ace_get_swiglu_entries(void);
@@ -743,6 +744,232 @@ static void test_gdn_groups(int h_k, int h_v, int mode, uint64_t seed) {
     dfree(d_state_n); dfree(d_state_a); dfree(d_h); dfree(d_gate); dfree(d_beta);
     dfree(d_z); dfree(d_gamma); dfree(d_yn); dfree(d_ya); dfree(d_keep);
     dfree(d_xqn); dfree(d_xqa);
+}
+
+/* ===========================================================================
+ * 第七批：gdn_conv_l2_multi / gdn_conv_l2_groups（共享 gdn_conv_l2_body：
+ * 3 帧滑窗 + 4-tap 卷积 + SiLU（除法形式）+ q/k 头 128 维 L2 归一化）。
+ * 原生 multi 9 参直启 vs ACE 单参数镜像结构 AceConvArgsMirror（与网关
+ * AceConvArgs / 设备侧 strata_ace_conv_t 布局逐字段一致，grp_n 选择形态）。
+ * h_k=1 时 C/128=3 块、qk_heads=1 -> 仅 bx=0 走 L2 归一化，bx=1/2 直通，
+ * 覆盖归一化分支两侧。
+ * =========================================================================== */
+struct AceConvArgsMirror {
+    float* hist;
+    const float* qkv;
+    const float* w;
+    float* h;
+    int C;
+    int qk_heads;
+    float eps;
+    int t_begin;
+    int commit;
+    int grp_n;
+    float* grp_conv[8];
+    int grp_first[8];
+    int grp_ntok[8];
+};
+
+static void test_gdn_conv_multi(int h_k, int h_v, bool commit, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_124gdn_conv_l2_multi_kernelEPfPKfS4_S2_iifib";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gdn_conv_multi: symbol not resolved\n"); ++g_fail; return; }
+
+    const int S = 128;
+    const int C = 2 * S * h_k + S * h_v;
+    const int n_tok = commit ? 1 : 5;
+    int qk_heads = h_k;
+
+    Rng r(seed);
+    std::vector<float> hist_init(3 * C), qkv((size_t)n_tok * C), w(4 * C);
+    for (auto& x : hist_init) x = r.uni(-1.0f, 1.0f);
+    for (auto& x : qkv) x = r.uni(-2.0f, 2.0f);
+    for (auto& x : w) x = r.uni(-0.5f, 0.5f);
+    float eps = 1e-6f;
+    const size_t h_elems = (size_t)n_tok * C;
+
+    /* hist 两侧独立（commit 写回）；h 两侧独立；输入共享只读 */
+    Dbf d_hist_n = dalloc(3 * C * 4), d_hist_a = dalloc(3 * C * 4),
+        d_qkv = dalloc(qkv.size() * 4), d_w = dalloc(w.size() * 4),
+        d_hn = dalloc(h_elems * 4), d_ha = dalloc(h_elems * 4);
+    dwrite(d_hist_n, hist_init.data(), hist_init.size() * 4);
+    dwrite(d_hist_a, hist_init.data(), hist_init.size() * 4);
+    dwrite(d_qkv, qkv.data(), qkv.size() * 4);
+    dwrite(d_w, w.data(), w.size() * 4);
+
+    /* 原生 9 参（verify_kernels.cu:2268-2269 启动点同形） */
+    int Cv = C, t0 = 0;
+    bool commit_b = commit;
+    void* n_args[9] = {&d_hist_n.p, &d_qkv.p, &d_w.p, &d_hn.p, &Cv, &qk_heads, &eps, &t0, &commit_b};
+
+    /* ACE 镜像结构（multi 形态：grp_n=0） */
+    AceConvArgsMirror m {};
+    m.hist = (float*)d_hist_a.p;
+    m.qkv = (const float*)d_qkv.p;
+    m.w = (const float*)d_w.p;
+    m.h = (float*)d_ha.p;
+    m.C = C; m.qk_heads = qk_heads; m.eps = eps;
+    m.t_begin = 0; m.commit = commit ? 1 : 0;
+    m.grp_n = 0;
+    void* a_args[1] = {&m};
+    const int a_sizes[1] = {(int)sizeof(AceConvArgsMirror)};
+
+    LaunchSpec spec {};
+    spec.native_fn = fn;
+    spec.ace_fn = strata_ace_get_gdn_conv_l2();
+    spec.grid[0] = static_cast<size_t>(C / S); spec.grid[1] = static_cast<size_t>(n_tok); spec.grid[2] = 1;
+    spec.block[0] = S; spec.block[1] = 1; spec.block[2] = 1;
+    spec.native_args = n_args; spec.ace_args = a_args; spec.ace_sizes = a_sizes; spec.nargs = 1;
+    launch_native(spec);
+    launch_ace(spec);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+
+    std::vector<float> hn(h_elems), ha(h_elems), hist_an(3 * C), hist_aa(3 * C);
+    dread(hn.data(), d_hn, h_elems * 4);
+    dread(ha.data(), d_ha, h_elems * 4);
+    dread(hist_an.data(), d_hist_n, hist_an.size() * 4);
+    dread(hist_aa.data(), d_hist_a, hist_aa.size() * 4);
+
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "h_k=%d h_v=%d C=%d n_tok=%d commit=%d grid=(%d,%d,1)",
+                  h_k, h_v, C, n_tok, commit ? 1 : 0, C / S, n_tok);
+    char name[64], note[160];
+
+    std::snprintf(name, sizeof(name), "gdn_conv_multi_%s/h", commit ? "commit" : "win");
+    std::snprintf(note, sizeof(note), "4-tap conv + SiLU(除法) + L2 归一化（qk_heads=%d/%d 块）逐位",
+                  qk_heads, C / S);
+    report(name, shape, cmp_f32(hn.data(), ha.data(), h_elems), note);
+
+    if (commit) {
+        std::snprintf(name, sizeof(name), "gdn_conv_multi_commit/hist");
+        std::snprintf(note, sizeof(note), "commit 形态 hist 写回（v1,v2,x 先读后写）逐位");
+        report(name, shape, cmp_f32(hist_an.data(), hist_aa.data(), hist_an.size()), note);
+    } else {
+        const bool ok = std::memcmp(hist_an.data(), hist_init.data(), hist_an.size() * 4) == 0 &&
+                        std::memcmp(hist_aa.data(), hist_init.data(), hist_aa.size() * 4) == 0;
+        std::snprintf(note, sizeof(note), "窗口形态 hist 不写回：%s", ok ? "确认" : "异常（hist 被修改）");
+        if (!ok) {
+            std::printf("[ FAIL ] gdn_conv_multi_win/hist  (%s)\n", shape);
+            std::printf("        注：%s\n", note);
+            --g_pass; ++g_fail;
+        }
+    }
+
+    dfree(d_hist_n); dfree(d_hist_a); dfree(d_qkv); dfree(d_w); dfree(d_hn); dfree(d_ha);
+}
+
+static void test_gdn_conv_groups(int h_k, int h_v, bool commit, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_125gdn_conv_l2_groups_kernelENS0_13GdnConvGroupsEPKfS4_Pfiifb";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gdn_conv_groups: symbol not resolved\n"); ++g_fail; return; }
+
+    const int S = 128;
+    const int C = 2 * S * h_k + S * h_v;
+    const int NG = 3;
+    /* 非 commit：ntok={1,2,3}（grid.z=3 早退：g0 仅 t=0）；commit：原生要求
+     * 每组 ntok==1（verify_kernels.cu:2282），ntok={1,1,1} */
+    const int ntok[3] = {1, commit ? 1 : 2, commit ? 1 : 3};
+    const int first[3] = {0, 1, commit ? 2 : 3};
+    const int total = first[0] + ntok[0] + ntok[1] + ntok[2];
+    const int max_tok = commit ? 1 : 3;
+    int qk_heads = h_k;
+
+    Rng r(seed);
+    std::vector<float> hist_init(3 * NG * C), qkv((size_t)total * C), w(4 * C);
+    for (auto& x : hist_init) x = r.uni(-1.0f, 1.0f);
+    for (auto& x : qkv) x = r.uni(-2.0f, 2.0f);
+    for (auto& x : w) x = r.uni(-0.5f, 0.5f);
+    float eps = 1e-6f;
+    const size_t h_elems = (size_t)total * C;
+    const float sentinel = -12345.0f;   /* 未执行行的哨兵（两侧同值） */
+
+    /* 每组 hist 两侧独立（commit 写回）；h 两侧独立且预填哨兵；输入共享只读 */
+    Dbf d_hist_n = dalloc(3 * NG * C * 4), d_hist_a = dalloc(3 * NG * C * 4),
+        d_qkv = dalloc(qkv.size() * 4), d_w = dalloc(w.size() * 4),
+        d_hn = dalloc(h_elems * 4), d_ha = dalloc(h_elems * 4);
+    dwrite(d_hist_n, hist_init.data(), hist_init.size() * 4);
+    dwrite(d_hist_a, hist_init.data(), hist_init.size() * 4);
+    dwrite(d_qkv, qkv.data(), qkv.size() * 4);
+    dwrite(d_w, w.data(), w.size() * 4);
+    std::vector<float> hfill(h_elems, sentinel);
+    dwrite(d_hn, hfill.data(), h_elems * 4);
+    dwrite(d_ha, hfill.data(), h_elems * 4);
+
+    /* GdnConvGroups（原生第 1 参，按值）：两侧各自指向自己的 hist 区 */
+    strata::kernels::GdnConvGroups grp_n {}, grp_a {};
+    grp_n.n = NG; grp_a.n = NG;
+    for (int i = 0; i < NG; ++i) {
+        grp_n.conv[i] = (float*)d_hist_n.p + (size_t)i * 3 * C;
+        grp_a.conv[i] = (float*)d_hist_a.p + (size_t)i * 3 * C;
+        grp_n.first[i] = first[i]; grp_a.first[i] = first[i];
+        grp_n.ntok[i] = ntok[i];   grp_a.ntok[i] = ntok[i];
+    }
+
+    /* 原生 8 参（verify_kernels.cu:2288-2289 启动点同形） */
+    int Cv = C;
+    bool commit_b = commit;
+    void* n_args[8] = {&grp_n, &d_qkv.p, &d_w.p, &d_hn.p, &Cv, &qk_heads, &eps, &commit_b};
+
+    /* ACE 镜像结构（groups 形态：grp_n=NG，hist=nullptr，t_begin=0） */
+    AceConvArgsMirror m {};
+    m.hist = nullptr;
+    m.qkv = (const float*)d_qkv.p;
+    m.w = (const float*)d_w.p;
+    m.h = (float*)d_ha.p;
+    m.C = C; m.qk_heads = qk_heads; m.eps = eps;
+    m.t_begin = 0; m.commit = commit ? 1 : 0;
+    m.grp_n = NG;
+    for (int i = 0; i < NG; ++i) {
+        m.grp_conv[i] = (float*)d_hist_a.p + (size_t)i * 3 * C;
+        m.grp_first[i] = first[i];
+        m.grp_ntok[i] = ntok[i];
+    }
+    void* a_args[1] = {&m};
+    const int a_sizes[1] = {(int)sizeof(AceConvArgsMirror)};
+
+    LaunchSpec spec {};
+    spec.native_fn = fn;
+    spec.ace_fn = strata_ace_get_gdn_conv_l2();
+    spec.grid[0] = static_cast<size_t>(C / S); spec.grid[1] = static_cast<size_t>(NG); spec.grid[2] = static_cast<size_t>(max_tok);
+    spec.block[0] = S; spec.block[1] = 1; spec.block[2] = 1;
+    spec.native_args = n_args; spec.ace_args = a_args; spec.ace_sizes = a_sizes; spec.nargs = 1;
+    launch_native(spec);
+    launch_ace(spec);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+
+    std::vector<float> hn(h_elems), ha(h_elems), hist_an(hist_init.size()), hist_aa(hist_an.size());
+    dread(hn.data(), d_hn, h_elems * 4);
+    dread(ha.data(), d_ha, h_elems * 4);
+    dread(hist_an.data(), d_hist_n, hist_an.size() * 4);
+    dread(hist_aa.data(), d_hist_a, hist_aa.size() * 4);
+
+    char shape[128];
+    std::snprintf(shape, sizeof(shape),
+                  "h_k=%d h_v=%d C=%d NG=3 ntok={1,%d,%d} first={0,1,%d} grid=(%d,3,%d)",
+                  h_k, h_v, C, ntok[1], ntok[2], first[2], C / S, max_tok);
+    char name[64], note[160];
+
+    std::snprintf(name, sizeof(name), "gdn_conv_groups_%s/h", commit ? "commit" : "win");
+    std::snprintf(note, sizeof(note),
+                  "groups 形态（含 BID_Z 早退）h %zu 行逐位（未执行行=哨兵）", h_elems);
+    report(name, shape, cmp_f32(hn.data(), ha.data(), h_elems), note);
+
+    if (commit) {
+        std::snprintf(name, sizeof(name), "gdn_conv_groups_commit/hist");
+        std::snprintf(note, sizeof(note), "每组独立 hist 写回逐位");
+        report(name, shape, cmp_f32(hist_an.data(), hist_aa.data(), hist_an.size()), note);
+    } else {
+        const bool ok = std::memcmp(hist_an.data(), hist_init.data(), hist_an.size() * 4) == 0 &&
+                        std::memcmp(hist_aa.data(), hist_init.data(), hist_aa.size() * 4) == 0;
+        std::snprintf(note, sizeof(note), "窗口形态 hist 不写回：%s", ok ? "确认" : "异常（hist 被修改）");
+        if (!ok) {
+            std::printf("[ FAIL ] gdn_conv_groups_win/hist  (%s)\n", shape);
+            std::printf("        注：%s\n", note);
+            --g_pass; ++g_fail;
+        }
+    }
+
+    dfree(d_hist_n); dfree(d_hist_a); dfree(d_qkv); dfree(d_w); dfree(d_hn); dfree(d_ha);
 }
 
 /* ===========================================================================
@@ -1580,6 +1807,12 @@ int main() {
     test_gdn_groups(2, 4, 1, 0x0D620025ull);
     test_gdn_groups(1, 2, 2, 0x0D630026ull);
     test_gdn_groups(2, 2, 3, 0x0D640027ull);
+    /* 第七批：GDN conv_l2 族 x4（multi 窗口/commit + groups 窗口/commit；
+     * h_k=1 时仅 1/3 块走 L2 归一化，覆盖归一化分支两侧；groups 含早退） */
+    test_gdn_conv_multi(1, 2, false, 0x0C010028ull);
+    test_gdn_conv_multi(2, 4, true, 0x0C020029ull);
+    test_gdn_conv_groups(1, 2, false, 0x0C03002Aull);
+    test_gdn_conv_groups(2, 2, true, 0x0C04002Bull);
     test_widen(false, 0xF1610001ull);
     test_widen(true, 0xBF160002ull);
     test_swiglu_entries(0x5A160003ull);
