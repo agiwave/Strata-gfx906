@@ -65,6 +65,8 @@ ace_kernel_t strata_ace_get_gdn_ab(void);
 ace_kernel_t strata_ace_get_gdn_gates4(void);
 ace_kernel_t strata_ace_get_gdn_conv_pre(void);
 ace_kernel_t strata_ace_get_gdn_l2_pre(void);
+ace_kernel_t strata_ace_get_gdn_rec_quad_pp(void);
+ace_kernel_t strata_ace_get_gdn_out_norm_loop(void);
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void);
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void);
 ace_kernel_t strata_ace_get_swiglu_entries(void);
@@ -1232,6 +1234,140 @@ static void test_gdn_l2_pre(uint64_t seed) {
 }
 
 /* ===========================================================================
+ * 8b：GDN prefill 递归两内核（STRATA_GDN_HEAD=1 + STRATA_GDN_PP=1 +
+ * STRATA_GDN_NOY=1 的 gfx906 默认生产路径）。
+ * gdn_rec_quad_pp_kernel：6 参直启（state/h/gate/beta/oc_out/T），就地更新
+ * state、写 oc_out；gdn_out_norm_loop_kernel<false>：7 参直启
+ * （z/gamma/eps/y/y16/rows/ld16），只写 y16（NOY 路径，不写 y）。
+ * =========================================================================== */
+static void test_gdn_rec_quad_pp(int T, uint64_t seed) {
+    const char* sym = "_ZN6strata7prefill12_GLOBAL__N_122gdn_rec_quad_pp_kernelEPfPKfS4_S4_S2_l";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gdn_rec_quad_pp: symbol not resolved\n"); ++g_fail; return; }
+
+    /* q4_lite 烘焙几何：S=128、HK=16、HV=32、C=8192 */
+    const int S = 128, HK = 16, HV = 32, C = 8192;
+    Rng r(seed);
+    /* state 布局 [group(g)][row(32)][head][col]：索引 (g*32)*HV*S + r*HV*S + head*S + col，
+     * 总大小 HV*S*S（ssm_state 为 [head][S][S] 矩阵，每线程持 32 行 x 1 列） */
+    const size_t st_elems = (size_t) HV * S * S;
+    const size_t h_elems = (size_t) T * C;
+    const size_t y_elems = (size_t) T * HV * S;           /* oc_out */
+    std::vector<float> st(st_elems), h(h_elems), gate((size_t) T * HV), beta((size_t) T * HV);
+    for (auto& v : st) v = r.uni(-1.0f, 1.0f);
+    for (auto& v : h) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : gate) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : beta) v = r.uni(-2.0f, 2.0f);
+
+    Dbf d_st_n = dalloc(st_elems * 4), d_st_a = dalloc(st_elems * 4),
+        d_h = dalloc(h_elems * 4),
+        d_gate = dalloc(gate.size() * 4), d_beta = dalloc(beta.size() * 4),
+        d_yn = dalloc(y_elems * 4), d_ya = dalloc(y_elems * 4);
+    dwrite(d_st_n, st.data(), st_elems * 4);
+    dwrite(d_st_a, st.data(), st_elems * 4);
+    dwrite(d_h, h.data(), h_elems * 4);
+    dwrite(d_gate, gate.data(), gate.size() * 4);
+    dwrite(d_beta, beta.data(), beta.size() * 4);
+
+    long long tv = T;
+    void* args_n[6] = {&d_st_n.p, &d_h.p, &d_gate.p, &d_beta.p, &d_yn.p, &tv};
+    void* args_a[6] = {&d_st_a.p, &d_h.p, &d_gate.p, &d_beta.p, &d_ya.p, &tv};
+    static const int a_sizes[6] = {0, 0, 0, 0, 0, (int)sizeof(long long)};
+
+    LaunchSpec spec {};
+    spec.native_fn = fn;
+    spec.ace_fn = strata_ace_get_gdn_rec_quad_pp();
+    spec.grid[0] = (size_t)(HV * (S / 32)); spec.grid[1] = 1; spec.grid[2] = 1;  /* 32*4=128 */
+    spec.block[0] = 128; spec.block[1] = 1; spec.block[2] = 1;
+    spec.native_args = args_n; spec.ace_args = args_a; spec.ace_sizes = a_sizes; spec.nargs = 6;
+    launch_native(spec);
+    launch_ace(spec);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+
+    std::vector<float> stn(st_elems), sta(st_elems), yn(y_elems), ya(y_elems);
+    dread(stn.data(), d_st_n, st_elems * 4);
+    dread(sta.data(), d_st_a, st_elems * 4);
+    dread(yn.data(), d_yn, y_elems * 4);
+    dread(ya.data(), d_ya, y_elems * 4);
+
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "T=%d HV=%d S=%d grid=(%d,1,1)", T, HV, S, HV * (S / 32));
+    char name[64], note[160];
+    std::snprintf(name, sizeof(name), "gdn_rec_quad_pp/oc_out");
+    std::snprintf(note, sizeof(note), "chunk 递归输出 %zu 元素逐位", y_elems);
+    report(name, shape, cmp_f32(yn.data(), ya.data(), y_elems), note);
+    std::snprintf(name, sizeof(name), "gdn_rec_quad_pp/state");
+    std::snprintf(note, sizeof(note), "状态就地更新 %zu 元素逐位", st_elems);
+    report(name, shape, cmp_f32(stn.data(), sta.data(), st_elems), note);
+
+    dfree(d_st_n); dfree(d_st_a); dfree(d_h); dfree(d_gate); dfree(d_beta);
+    dfree(d_yn); dfree(d_ya);
+}
+
+static void test_gdn_out_norm_loop(int T, uint64_t seed) {
+    const char* sym = "_ZN6strata7prefill12_GLOBAL__N_124gdn_out_norm_loop_kernelILb0EEEvPKfS4_fPfPtll";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gdn_out_norm_loop: symbol not resolved\n"); ++g_fail; return; }
+
+    const int S = 128, HV = 32;
+    const long long rows = (long long) T * HV;
+    const long long ld16 = (long long) HV * S;   /* gdn_recurrence_impl: ld16<=0 时默认 HV*S */
+    Rng r(seed);
+    std::vector<float> z((size_t) rows * S), gamma(S), y((size_t) rows * S);
+    for (auto& v : z) v = r.uni(-3.0f, 3.0f);
+    for (auto& v : gamma) v = r.uni(0.5f, 1.5f);
+    for (auto& v : y) v = r.uni(-2.0f, 2.0f);
+    float eps = 1e-6f;
+
+    Dbf d_z = dalloc(z.size() * 4), d_g = dalloc(S * 4), d_yn = dalloc(y.size() * 4),
+        d_ya = dalloc(y.size() * 4),
+        d_y16n = dalloc((size_t) rows * S * 2), d_y16a = dalloc((size_t) rows * S * 2);
+    dwrite(d_z, z.data(), z.size() * 4);
+    dwrite(d_g, gamma.data(), S * 4);
+    /* y 为读写缓冲（NOY 路径只读不写 y）：两侧独立副本、内容相同 */
+    dwrite(d_yn, y.data(), y.size() * 4);
+    dwrite(d_ya, y.data(), y.size() * 4);
+
+    long long rows_v = rows, ld16_v = ld16;
+    void* args_n[7] = {&d_z.p, &d_g.p, &eps, &d_yn.p, &d_y16n.p, &rows_v, &ld16_v};
+    void* args_a[7] = {&d_z.p, &d_g.p, &eps, &d_ya.p, &d_y16a.p, &rows_v, &ld16_v};
+    static const int a_sizes[7] = {0, 0, (int)sizeof(float), 0, 0,
+                                   (int)sizeof(long long), (int)sizeof(long long)};
+
+    LaunchSpec spec {};
+    spec.native_fn = fn;
+    spec.ace_fn = strata_ace_get_gdn_out_norm_loop();
+    spec.grid[0] = (size_t)std::min<long long>(rows, 4096); spec.grid[1] = 1; spec.grid[2] = 1;
+    spec.block[0] = S; spec.block[1] = 1; spec.block[2] = 1;
+    spec.native_args = args_n; spec.ace_args = args_a; spec.ace_sizes = a_sizes; spec.nargs = 7;
+    launch_native(spec);
+    launch_ace(spec);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+
+    std::vector<unsigned short> y16n((size_t) rows * S), y16a((size_t) rows * S);
+    dread(y16n.data(), d_y16n, (size_t) rows * S * 2);
+    dread(y16a.data(), d_y16a, (size_t) rows * S * 2);
+    /* NOY 路径：y 不应被写（双侧初始内容相同，比对确认无写回差异） */
+    std::vector<float> yn(y.size()), ya(y.size());
+    dread(yn.data(), d_yn, y.size() * 4);
+    dread(ya.data(), d_ya, y.size() * 4);
+
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "T=%d rows=%lld grid=(%lld,1,1)", T, rows,
+                  (long long)std::min<long long>(rows, 4096));
+    char name[64], note[160];
+    std::snprintf(name, sizeof(name), "gdn_out_norm_loop/y16");
+    std::snprintf(note, sizeof(note), "NOY 路径 FP16 输出 %zu 元素逐位（v_fma_mixlo_f16）",
+                  (size_t) rows * S);
+    report(name, shape, cmp_u16(y16n.data(), y16a.data(), (size_t) rows * S), note);
+    std::snprintf(name, sizeof(name), "gdn_out_norm_loop/y(只读)");
+    std::snprintf(note, sizeof(note), "NOY 路径 y 无写回（双侧一致）%zu 元素逐位", y.size());
+    report(name, shape, cmp_f32(yn.data(), ya.data(), y.size()), note);
+
+    dfree(d_z); dfree(d_g); dfree(d_yn); dfree(d_ya); dfree(d_y16n); dfree(d_y16a);
+}
+
+/* ===========================================================================
  * 2/3. rdna2_f16_to_f32 / rdna2_bf16_to_f32（含 half 边界位模式）
  * =========================================================================== */
 static void test_widen(bool bf16, uint64_t seed) {
@@ -2080,6 +2216,12 @@ int main() {
     test_gdn_gates4_pre(0x0B83002Eull);
     test_gdn_conv_pre(0x0B84002Full);
     test_gdn_l2_pre(0x0B850030ull);
+    /* 8b：GDN prefill 递归两内核（T 覆盖整 chunk / 尾 chunk / 多 chunk grid-stride） */
+    test_gdn_rec_quad_pp(1, 0x0B860031ull);
+    test_gdn_rec_quad_pp(7, 0x0B870032ull);
+    test_gdn_rec_quad_pp(16, 0x0B880033ull);
+    test_gdn_out_norm_loop(3, 0x0B890034ull);
+    test_gdn_out_norm_loop(200, 0x0B8A0035ull);
     test_widen(false, 0xF1610001ull);
     test_widen(true, 0xBF160002ull);
     test_swiglu_entries(0x5A160003ull);

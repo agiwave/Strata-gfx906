@@ -5,6 +5,7 @@
  * 因而可在 Strata 的流与设备指针上零拷贝直接执行，并在同一批数据上做数值与性能 A/B。
  */
 #include "ace.h"
+#include <math.h>   /* fmaf：strata_ace_fmadd_rn 宿主侧实现（GPU 侧经源码串注入） */
 
 /* 设备侧公共 helper：未对齐 32 位读（GGUF Q8_0 块的 qs 在 half d 之后、仅 2 字节对齐）、
  * 与 Strata 原生内核位级一致的快速指数 / warp XOR 归约、sigmoid。
@@ -164,6 +165,12 @@ ACE_DEVICE_LIB(strata_ace_common,
     }
     float strata_ace_shfl_xor32(float v, int m) {
         return k_shuffle_xor_w(v, m, 32);
+    }
+    /* 32-lane 子组内按绝对 lane 广播（原生 __shfl_sync(mask, v, lane) 的等价物，
+     * 8-lane 行组列归约用：src0 = lane & 7，组 j 的 lane 为 src0 + 8j）。
+     * 与 k_shuffle_xor_w 不同：这里交换的是绝对 lane 号而非异或掩码。 */
+    float strata_ace_shfl_lane32(float v, int lane) {
+        return k_shuffle_w(v, lane, 32);
     }
     /* 与 Strata iq_kernels.cu / native_mmvq.cu 的 32-lane XOR 归约顺序位级一致 */
     float strata_ace_warp_sum_xor(float v) {
@@ -970,6 +977,228 @@ ACE_KERNEL(ace_gdn_l2_pre,
         BARRIER();
         const float ss = part[0] + part[1] + part[2] + part[3];
         x[LID_X] = v * krsqrt(ss + eps);
+    }
+)
+
+/* ============================================================================
+ * 8b：GDN prefill 递归两内核（STRATA_GDN_HEAD=1 + STRATA_GDN_PP=1 +
+ * STRATA_GDN_NOY=1 的 gfx906 默认生产路径，gdn_recurrence_impl variant 1）。
+ *
+ * ace_gdn_rec_quad_pp：gdn_rec_quad_pp_kernel 逐位镜像（S23 PP 版）。
+ * 几何烘入 q4_lite：S=128、HK=16、HV=32、C=8192、HT=4、QCB=32、QTH=128、
+ * QRS=36、QPF=2（kCompiledGeometry 一致由网关 filter 校验）。
+ * 与原生逐行对应：32 状态行寄存器 s[]、双缓冲 chunk 流水线（buffer = c&1）、
+ * 8-lane 行组（g = lane>>3，原生 wave64 上为 4 个硬件 wave x 8 个逻辑组）、
+ * 4 次 lane 广播求和（src0 / +8 / +16 / +24）、状态末写回。
+ * 两处非算术差异（数值恒等，见函数内注释）：
+ *  - 状态末写回不加 asm volatile("" : "+v")（原生为 VGPR 压力手段，语义无影响）；
+ *  - pp 的双寄存器组交替（nt==HT 时 s/s2 交替）简化为单组原地更新——
+ *    与基础版 gdn_rec_quad_kernel 相同，逐位语义一致。
+ * ============================================================================ */
+ACE_KERNEL(ace_gdn_rec_quad_pp,
+
+    void ace_gdn_rec_quad_pp(float* state, const float* h,
+                             const float* gate, const float* beta,
+                             float* oc_out, long long Tlen) {
+        /* 烘入几何（q4_lite）：S=128、HK=16、HV=32、C=8192、HT=4、QCB=32、
+         * QTH=128、QRS=36、QPF=2；LDS：sqk 2*4*2*144 + sgb 2*2*4 + sv 2*4*32
+         * = 3120 floats（原生 12480 B，静态 shared 均可容纳） */
+        ACE_SHARED(float, sqk, (2 * 4 * 2 * 4 * 36));  /* [buffer][token][q|k][group][row padded] */
+        ACE_SHARED(float, sgb, 2 * 2 * 4);             /* [buffer][gate|beta][token] */
+        ACE_SHARED(float, sv, 2 * 4 * 32);             /* [buffer][token][column] */
+        /* 注意：ACE_KERNEL 的 code 实参中一切逗号都是宏参数分隔符
+         *（仅圆括号可保护；声明中的逗号必须拆成独立语句） */
+        const int head = BID_X / 4;                    /* S/QCB = 128/32 = 4 */
+        const int cb = BID_X % 4;
+        const int tid = LID_X;
+        const int lane = tid & 31;
+        const int wave = tid >> 5;
+        const int g = lane >> 3;
+        const int cl = wave * 8 + (lane & 7);
+        const int col = cb * 32 + cl;
+        const int qh = head % 16;                      /* head % HK */
+        float s[32];
+        {
+            const float* sb = state + (size_t) head * 128;
+            const unsigned int voff = (unsigned int) ((g * 32) * 32 * 128 + col);
+            for (int r = 0; r < 32; ++r) s[r] = sb[(size_t) r * 32 * 128 + voff];
+        }
+        float pf[2][4];                                /* QPF=2 个 float4 */
+        float pv[4];
+        float pgb = 0.0f;
+        /* chunk c 的输入进寄存器：q/k（chunk 的 [token][q|k][S/4] 块第 tid+u*QTH
+         * 个 float4）、组 0 lane 的列 v、tid<2*HT 线程的 gate/beta（token tid%HT） */
+        {
+            const long long t0 = 0;
+            for (int u = 0; u < 2; ++u) {
+                const int i = tid + u * 128;
+                const int tt = i / (2 * 128 / 4);
+                const int rem = i % (2 * 128 / 4);
+                const int part = rem / (128 / 4);
+                const int r4 = rem % (128 / 4);
+                const long long t = t0 + tt;
+                if (t < Tlen) {
+                    const float* p = h + t * 8192 + (long long) part * 16 * 128 + qh * 128 + r4 * 4;
+                    pf[u][0] = p[0]; pf[u][1] = p[1]; pf[u][2] = p[2]; pf[u][3] = p[3];
+                } else {
+                    pf[u][0] = pf[u][1] = pf[u][2] = pf[u][3] = 0.0f;
+                }
+            }
+            if (g == 0) {
+                for (int tt = 0; tt < 4; ++tt) {
+                    const long long t = t0 + tt;
+                    pv[tt] = t < Tlen ? h[t * 8192 + 2 * 16 * 128 + head * 128 + col] : 0.0f;
+                }
+            }
+            if (tid < 2 * 4) {
+                const long long t = t0 + (tid % 4);
+                pgb = t < Tlen ? (tid < 4 ? gate : beta)[t * 32 + head] : 0.0f;
+            }
+        }
+        const float rs_s = krsqrt(128.0f);             /* rsqrtf((float)S) */
+        const int src0 = lane & 7;                     /* 组 0 中本列的 lane；组 j 为 src0+8j */
+        const long long nch = (Tlen + 4 - 1) / 4;
+        for (long long c = 0; c < nch; ++c) {
+            const int b = (int) (c & 1);
+            if (g == 0) {
+                for (int tt = 0; tt < 4; ++tt) sv[b * 4 * 32 + tt * 32 + cl] = pv[tt];
+            }
+            for (int u = 0; u < 2; ++u) {
+                const int i = tid + u * 128;
+                const int tt = i / (2 * 128 / 4);
+                const int rem = i % (2 * 128 / 4);
+                const int part = rem / (128 / 4);
+                const int r4 = rem % (128 / 4);
+                const int row = r4 * 4;
+                float* dst = &sqk[((b * 4 + tt) * 2 + part) * 4 * 36 + (row >> 5) * 36 + (row & 31)];
+                dst[0] = pf[u][0]; dst[1] = pf[u][1]; dst[2] = pf[u][2]; dst[3] = pf[u][3];
+            }
+            if (tid < 2 * 4) sgb[(b * 2 + tid / 4) * 4 + tid % 4] = pgb;
+            BARRIER();                                 /* chunk c 已入 shared */
+            /* 预取下一 chunk（原生在 barrier 后、compute 前；寄存器写，顺序无关） */
+            if (c + 1 < nch) {
+                const long long t0 = (c + 1) * 4;
+                for (int u = 0; u < 2; ++u) {
+                    const int i = tid + u * 128;
+                    const int tt = i / (2 * 128 / 4);
+                    const int rem = i % (2 * 128 / 4);
+                    const int part = rem / (128 / 4);
+                    const int r4 = rem % (128 / 4);
+                    const long long t = t0 + tt;
+                    if (t < Tlen) {
+                        const float* p = h + t * 8192 + (long long) part * 16 * 128 + qh * 128 + r4 * 4;
+                        pf[u][0] = p[0]; pf[u][1] = p[1]; pf[u][2] = p[2]; pf[u][3] = p[3];
+                    } else {
+                        pf[u][0] = pf[u][1] = pf[u][2] = pf[u][3] = 0.0f;
+                    }
+                }
+                if (g == 0) {
+                    for (int tt = 0; tt < 4; ++tt) {
+                        const long long t = t0 + tt;
+                        pv[tt] = t < Tlen ? h[t * 8192 + 2 * 16 * 128 + head * 128 + col] : 0.0f;
+                    }
+                }
+                if (tid < 2 * 4) {
+                    const long long t = t0 + (tid % 4);
+                    pgb = t < Tlen ? (tid < 4 ? gate : beta)[t * 32 + head] : 0.0f;
+                }
+            }
+            const long long t0 = c * 4;
+            const int nt = (int) (Tlen - t0 < 4 ? Tlen - t0 : 4);
+            for (int tt = 0; tt < nt; ++tt) {
+                /* 局部数组命名避开 k 与 q 单字母前缀：ACE GPU 翻译器按全小写 k
+                 * 开头标识符紧跟左括号做内核算子注入，k 与 q 数组名会被误改写 */
+                float kk[32];
+                float qq[32];
+                {
+                    const float* k4 = &sqk[((b * 4 + tt) * 2 + 1) * 4 * 36 + g * 36];
+                    const float* q4 = &sqk[((b * 4 + tt) * 2 + 0) * 4 * 36 + g * 36];
+                    for (int j = 0; j < 8; ++j) {
+                        kk[4 * j] = k4[j * 4]; kk[4 * j + 1] = k4[j * 4 + 1];
+                        kk[4 * j + 2] = k4[j * 4 + 2]; kk[4 * j + 3] = k4[j * 4 + 3];
+                        qq[4 * j] = q4[j * 4]; qq[4 * j + 1] = q4[j * 4 + 1];
+                        qq[4 * j + 2] = q4[j * 4 + 2]; qq[4 * j + 3] = q4[j * 4 + 3];
+                    }
+                }
+                const float g_exp = strata_ace_exp_fast(sgb[(b * 2 + 0) * 4 + tt]);
+                float kv = 0.0f;
+                for (int r = 0; r < 32; ++r) kv = k_fma(s[r], kk[r], kv);
+                const float p0 = strata_ace_shfl_lane32(kv, src0);
+                const float p1 = strata_ace_shfl_lane32(kv, src0 + 8);
+                const float p2 = strata_ace_shfl_lane32(kv, src0 + 16);
+                const float p3 = strata_ace_shfl_lane32(kv, src0 + 24);
+                const float kv_col = p0 + p1 + p2 + p3;
+                const float cvt = sv[b * 4 * 32 + tt * 32 + cl];
+                const float cbt = sgb[(b * 2 + 1) * 4 + tt];
+                const float delta = (cvt - g_exp * kv_col) * cbt;
+                float o = 0.0f;
+                for (int r = 0; r < 32; ++r) {
+                    s[r] = k_fma(g_exp, s[r], kk[r] * delta);
+                    o = k_fma(s[r], qq[r], o);
+                }
+                const float o0 = strata_ace_shfl_lane32(o, src0);
+                const float o1 = strata_ace_shfl_lane32(o, src0 + 8);
+                const float o2 = strata_ace_shfl_lane32(o, src0 + 16);
+                const float o3 = strata_ace_shfl_lane32(o, src0 + 24);
+                if (g == 0) oc_out[(t0 + tt) * 32 * 128 + head * 128 + col] = (o0 + o1 + o2 + o3) * rs_s;
+            }
+        }
+        {
+            float* sb = state + (size_t) head * 128;
+            const unsigned int voff = (unsigned int) ((g * 32) * 32 * 128 + col);
+            for (int r = 0; r < 32; ++r) sb[(size_t) r * 32 * 128 + voff] = s[r];
+        }
+    }
+)
+
+/* ============================================================================
+ * ace_gdn_out_norm_loop：gdn_out_norm_loop_kernel<false> 逐位镜像
+ * （STRATA_GDN_NOY=1：只写 FP16 输出 y16，不写 FP32 y）。
+ * 几何烘入 q4_lite：S=128、HV=32（wsum[4]、rsqrtf(ss/S+eps)）；
+ * grid-stride 行遍历（rows = T*HV）、每行一个 128 线程块语义。
+ * 与原生逐位对齐要点：
+ *  - 首步平方项显式 fma（v_fma_mixlo 路径前 oc*oc 不得被重结合）；
+ *  - 归约树 16,8,4,2,1 用显式舍入（strata_ace_fadd_rn / strata_ace_fmul_rn，
+ *    contract(off) pragma 阻断 LLVM 收缩——gr_pre_gated_plain 同款教训）；
+ *  - wsum[4] 的 0+1+2+3 顺序求和（跨 32-lane 子组部分和，逐位同原生）；
+ *  - sigmoid 用 __expf（strata_ace_exp_fast），不得用 kexp；
+ *  - 输出经 v_fma_mixlo_f16 内联汇编（gfx906+ 分支，与原生一致：
+ *    fp32 乘积一次性舍入到 fp16 的低半）。
+ * ============================================================================ */
+ACE_KERNEL(ace_gdn_out_norm_loop,
+
+    void ace_gdn_out_norm_loop(const float* z, const float* gamma, float eps,
+                               float* y, unsigned short* y16, long long rows, long long ld16) {
+        ACE_SHARED(float, wsum, 4);
+        const int col = LID_X;
+        for (long long row = BID_X; row < rows; row += GRID_X) {
+            const size_t at = (size_t) row * 128 + col;
+            const float oc = y[at];
+            /* (warp_sum 原样：首步是 fma(oc, oc, 对方舍入平方)——自身平方不先舍入；
+             * 经显式舍入辅助（contract-off）阻断 LLVM 收缩，与原生 __fmaf_rn/__fmul_rn
+             * 逐位一致。注意首步不能用 fadd(fmul, shfl)：那会多一次自身平方舍入，
+             * 在特定值上产生 1-ULP fp16 差异——T=200 实测教训) */
+            float sp = strata_ace_fmadd_rn(oc, oc,
+                                           strata_ace_shfl_xor(strata_ace_fmul_rn(oc, oc), 16));
+            for (int o = 8; o > 0; o >>= 1)
+                sp = strata_ace_fadd_rn(sp, strata_ace_shfl_xor(sp, o));
+            BARRIER();
+            if ((col & 31) == 0) wsum[col >> 5] = sp;
+            BARRIER();
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float bp = oc * krsqrt(ss / 128.0f + eps) * gamma[col];
+            /* 原生 sigm(x) = 1/(1+__expf(-x))：必须用 strata_ace_exp_fast（__expf），
+             * 不得用 kexp（=expf）——两者在 gfx906 上并非逐位一致 */
+            const float sg = 1.0f / (1.0f + strata_ace_exp_fast(-z[at]));
+            const size_t o16 = (size_t) (row / 32) * (size_t) ld16 + (size_t) (row % 32) * 128 + col;
+#if defined(__gfx900__) || defined(__gfx801__) || defined(__gfx802__) || defined(__gfx803__) || defined(__gfx810__)
+            y16[o16] = k_f32_to_f16(bp * sg);
+#else
+            unsigned r;
+            asm("v_fma_mixlo_f16 %0, %1, %2, 0" : "=v"(r) : "v"(sg), "v"(bp));
+            y16[o16] = (unsigned short) r;
+#endif
+        }
     }
 )
 
@@ -1878,6 +2107,8 @@ ace_kernel_t strata_ace_get_gdn_ab(void) { return _ace_get_ace_gdn_ab(); }
 ace_kernel_t strata_ace_get_gdn_gates4(void) { return _ace_get_ace_gdn_gates4(); }
 ace_kernel_t strata_ace_get_gdn_conv_pre(void) { return _ace_get_ace_gdn_conv_pre(); }
 ace_kernel_t strata_ace_get_gdn_l2_pre(void) { return _ace_get_ace_gdn_l2_pre(); }
+ace_kernel_t strata_ace_get_gdn_rec_quad_pp(void) { return _ace_get_ace_gdn_rec_quad_pp(); }
+ace_kernel_t strata_ace_get_gdn_out_norm_loop(void) { return _ace_get_ace_gdn_out_norm_loop(); }
 ace_kernel_t strata_ace_get_mmvq_q8_0_q8_1(void) { return _ace_get_ace_mmvq_q8_0_q8_1(); }
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void) { return _ace_get_ace_rdna2_f16_to_f32(); }
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void) { return _ace_get_ace_rdna2_bf16_to_f32(); }
@@ -1971,14 +2202,34 @@ static const char strata_ace_fadd_rn_src[] =
     "#pragma clang fp contract(off)\n"
     "    return a + b;\n"
     "}\n";
+static const char strata_ace_fmul_rn_src[] =
+    "float strata_ace_fmul_rn(float a, float b) {\n"
+    "#pragma clang fp contract(off)\n"
+    "    return a * b;\n"
+    "}\n";
+static const char strata_ace_fmadd_rn_src[] =
+    "float strata_ace_fmadd_rn(float a, float b, float c) {\n"
+    "#pragma clang fp contract(off)\n"
+    "    return fmaf(a, b, c);\n"
+    "}\n";
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor)) static void strata_ace_fadd_rn_register(void) {
     ace_device_lib_register(strata_ace_fadd_rn_src);
+    ace_device_lib_register(strata_ace_fmul_rn_src);
+    ace_device_lib_register(strata_ace_fmadd_rn_src);
 }
 #endif
 float strata_ace_fadd_rn(float a, float b) {
 #pragma clang fp contract(off)
     return a + b;
+}
+float strata_ace_fmul_rn(float a, float b) {
+#pragma clang fp contract(off)
+    return a * b;
+}
+float strata_ace_fmadd_rn(float a, float b, float c) {
+#pragma clang fp contract(off)
+    return fmaf(a, b, c);
 }
 
 /* ============================================================================

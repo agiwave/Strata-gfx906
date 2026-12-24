@@ -50,6 +50,8 @@ ace_kernel_t strata_ace_get_gdn_ab(void);
 ace_kernel_t strata_ace_get_gdn_gates4(void);
 ace_kernel_t strata_ace_get_gdn_conv_pre(void);
 ace_kernel_t strata_ace_get_gdn_l2_pre(void);
+ace_kernel_t strata_ace_get_gdn_rec_quad_pp(void);
+ace_kernel_t strata_ace_get_gdn_out_norm_loop(void);
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void);
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void);
 ace_kernel_t strata_ace_get_swiglu_entries(void);
@@ -1040,6 +1042,48 @@ int gdn_l2_pre_filter(const void*, const size_t grid[3], const size_t block[3],
     return 1;
 }
 
+/* 8b：GDN prefill 递归（STRATA_GDN_HEAD=1 + STRATA_GDN_PP=1 + STRATA_GDN_NOY=1
+ * 的 gfx906 默认生产路径）。几何烘入 q4_lite：S=128、HK=16、HV=32、C=8192、
+ * HT=4、QCB=32、QTH=128、QRS=36、QPF=2；kCompiledGeometry 一致校验，
+ * 不一致回退原生（与第八批 prefill 三内核同范式）。 */
+int gdn_rec_pp_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.ssm_state_size != 128 || g.ssm_k_heads != 16 || g.ssm_v_heads != 32) return 0;
+    if (g.ssm_conv_channels != 2 * 128 * 16 + 128 * 32) return 0;
+    /* grid = HV * (S/QCB) = 32 * 4 = 128 */
+    if (grid[0] != 128) return 0;
+    for (int i = 0; i < 5; ++i)
+        if (!*(const void* const*)args[i]) return 0;
+    const long long T = *(const long long*)args[5];
+    return T >= 1;
+}
+
+/* gdn_out_norm_loop<false>：grid = min(T*HV, 4096)、block = S=128；
+ * rows = T*HV、ld16 = HV*S（gdn_recurrence_impl 里 ld16<=0 时默认 HV*S）。
+ * ACE 内核烘入 S=128、HV=32（row/HV 与 row%HV 的 head 分解）。 */
+int gdn_out_norm_loop_filter(const void*, const size_t grid[3], const size_t block[3],
+                             void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.ssm_state_size != 128 || g.ssm_v_heads != 32) return 0;
+    if (!*(const void* const*)args[0]) return 0;   /* z */
+    if (!*(const void* const*)args[1]) return 0;   /* gamma */
+    if (!*(const void* const*)args[3]) return 0;   /* y */
+    if (!*(const void* const*)args[4]) return 0;   /* y16 */
+    const long long rows = *(const long long*)args[5];
+    const long long ld16 = *(const long long*)args[6];
+    if (rows < 1) return 0;
+    if (ld16 <= 0) return 0;
+    if (grid[0] != (size_t)std::min<long long>(rows, 4096)) return 0;
+    return 1;
+}
+
 /* broadcast_kernel 无运行时几何参数：ACE 内核烘入 q4_lite 编译几何（N=2048, H=4, D=8192）。
  * 仅当宿主编译几何与该启动配置（D/256 x 256，原生唯一启动点 native_ple_postops.cu:369）
  * 完全一致时放行，其余几何回退原生。 */
@@ -1117,6 +1161,10 @@ void register_migrations() {
     static const int gates4_args[6] = {0, 0, 0, 0, 0, (int)sizeof(long long)};
     static const int conv_pre_args[5] = {0, 0, 0, 0, (int)sizeof(long long)};
     static const int l2_pre_args[2] = {0, (int)sizeof(float)};
+    /* 8b：GDN prefill 递归两内核（rec_quad_pp 6 参 / out_norm_loop<false> 7 参直通） */
+    static const int rec_pp_args[6] = {0, 0, 0, 0, 0, (int)sizeof(long long)};
+    static const int out_norm_args[7] = {0, 0, (int)sizeof(float), 0, 0,
+                                         (int)sizeof(long long), (int)sizeof(long long)};
     static const int widen_args[3] = {0, 0, (int)sizeof(long long)};
     static const int swiglu_args[4] = {0, 0, 0, (int)sizeof(long long)};
     static const int q8_1_ll_args[3] = {0, 0, (int)sizeof(long long)};
@@ -1182,6 +1230,12 @@ void register_migrations() {
          strata_ace_get_gdn_conv_pre, ACE_DTYPE_FLOAT32, conv_pre_args, 5, gdn_conv_pre_filter},
         {"_ZN6strata7prefill12_GLOBAL__N_113gdn_l2_kernelEPff",
          strata_ace_get_gdn_l2_pre, ACE_DTYPE_FLOAT32, l2_pre_args, 2, gdn_l2_pre_filter},
+        /* 8b：GDN prefill 递归两内核（STRATA_GDN_HEAD=1 + STRATA_GDN_PP=1 +
+         * STRATA_GDN_NOY=1 的 gfx906 默认生产路径；几何烘入 q4_lite + filter 校验） */
+        {"_ZN6strata7prefill12_GLOBAL__N_122gdn_rec_quad_pp_kernelEPfPKfS4_S4_S2_l",
+         strata_ace_get_gdn_rec_quad_pp, ACE_DTYPE_FLOAT32, rec_pp_args, 6, gdn_rec_pp_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_124gdn_out_norm_loop_kernelILb0EEEvPKfS4_fPfPtll",
+         strata_ace_get_gdn_out_norm_loop, ACE_DTYPE_FLOAT32, out_norm_args, 7, gdn_out_norm_loop_filter},
         {"_ZN6strata7prefill12_GLOBAL__N_123rdna2_f16_to_f32_kernelEPK6__halfPfl",
          strata_ace_get_rdna2_f16_to_f32, ACE_DTYPE_FLOAT32, widen_args, 3, nullptr},
         {"_ZN6strata7prefill12_GLOBAL__N_124rdna2_bf16_to_f32_kernelEPKtPfl",
