@@ -4,8 +4,9 @@
 // 解析出的内核句柄）与对应 ACE_KERNEL（ace_kernel_launch_async，同 grid/block/同参数值）的
 // 输出缓冲逐位相等（memcmp）。不依赖 GGUF 模型、不需要端到端推理。
 //
-// 覆盖网关迁移表（ace_gateway.cpp register_migrations）登记的全部 12 个内核，外加
-// native_swiglu_quantize_q8_1（ACE 实现已就绪、迁移表暂未启用）作信息性对比。
+// 覆盖网关迁移表（ace_gateway.cpp register_migrations）中可在本测试直接对比的内核：
+// 首批 12 个 + 第三批 q8p_wave x16（NCOLS 1..8 x L 2/4，含 2 个 row_stride padding
+// 形态），外加 native_swiglu_quantize_q8_1（ACE 实现已就绪、迁移表暂未启用）作信息性对比。
 //
 // 判定口径：
 //   - 逐位相等（含 ±0 与 NaN 载荷都必须一致）=> PASS；
@@ -13,7 +14,7 @@
 //   - 就地内核（sigmoid_scale_rows_vec4）两侧使用内容相同的独立输出缓冲；
 //   - 信息性对比不计入退出码。
 //
-// 退出码 = 迁移表 12 个内核中逐位不相等的个数（0 = 迁移全部位级一致）。
+// 退出码 = 迁移表内核中逐位不相等（或符号缺失）的个数（0 = 迁移全部位级一致）。
 
 #include <ace.h>
 #include <ace_runtime.h>
@@ -70,11 +71,58 @@ ace_kernel_t strata_ace_get_broadcast(void);
 ace_kernel_t strata_ace_get_post(void);
 ace_kernel_t strata_ace_get_swiglu_il(void);
 ace_kernel_t strata_ace_get_native_swiglu_quantize_q8_1(void);
+/* 第三批：q8p_wave x16（NCOLS 1..8 x L 2/4，R=1） */
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc1_l2(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc2_l2(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc3_l2(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc4_l2(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc5_l2(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc6_l2(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc7_l2(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc8_l2(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc1_l4(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc2_l4(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc3_l4(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc4_l4(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc5_l4(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc6_l4(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc7_l4(void);
+ace_kernel_t strata_ace_get_ace_q8p_wave_nc8_l4(void);
 }
 
-/* 强制链接内核对象：迁移内核分布在 7 个对象文件中（verify_kernels / shared_expert /
- * native_ple_postops / native_gr_postops / native_qsa / prefill gemm / prefill kernels），
- * 内核描述符是匿名命名空间的 STT_OBJECT 局部符号，不进归档索引、无法用 -u 拉入。
+static ace_kernel_t q8p_wave_get(int ncols, int L) {
+    switch (L) {
+    case 2:
+        switch (ncols) {
+        case 1: return strata_ace_get_ace_q8p_wave_nc1_l2();
+        case 2: return strata_ace_get_ace_q8p_wave_nc2_l2();
+        case 3: return strata_ace_get_ace_q8p_wave_nc3_l2();
+        case 4: return strata_ace_get_ace_q8p_wave_nc4_l2();
+        case 5: return strata_ace_get_ace_q8p_wave_nc5_l2();
+        case 6: return strata_ace_get_ace_q8p_wave_nc6_l2();
+        case 7: return strata_ace_get_ace_q8p_wave_nc7_l2();
+        case 8: return strata_ace_get_ace_q8p_wave_nc8_l2();
+        default: return nullptr;
+        }
+    case 4:
+        switch (ncols) {
+        case 1: return strata_ace_get_ace_q8p_wave_nc1_l4();
+        case 2: return strata_ace_get_ace_q8p_wave_nc2_l4();
+        case 3: return strata_ace_get_ace_q8p_wave_nc3_l4();
+        case 4: return strata_ace_get_ace_q8p_wave_nc4_l4();
+        case 5: return strata_ace_get_ace_q8p_wave_nc5_l4();
+        case 6: return strata_ace_get_ace_q8p_wave_nc6_l4();
+        case 7: return strata_ace_get_ace_q8p_wave_nc7_l4();
+        case 8: return strata_ace_get_ace_q8p_wave_nc8_l4();
+        default: return nullptr;
+        }
+    default: return nullptr;
+    }
+}
+
+/* 强制链接内核对象：迁移内核分布在 8 个对象文件中（verify_kernels / shared_expert /
+ * native_ple_postops / native_gr_postops / native_qsa / prefill gemm / prefill kernels /
+ * native_mmvq），内核描述符是匿名命名空间的 STT_OBJECT 局部符号，不进归档索引、无法用 -u 拉入。
  * 这里用 asm label 引用每个对象各自导出的一个全局符号（只取地址、绝不调用），
  * used 全局数组保证引用不被 -O2 消除，链接器据此拉入这些对象，使内核描述符出现在
  * 本可执行文件的 .symtab 中，逐位测试的 symresolve 才能按 mangled 名解析。
@@ -92,7 +140,10 @@ extern "C" void strata_mbt_pullin_qsa(void)
 extern "C" void strata_mbt_pullin_prefill_gemm(void) __asm__("_ZN6strata7prefill10prompt_f16Ev");
 extern "C" void strata_mbt_pullin_prefill_kernels(void)
     __asm__("_ZN6strata7prefill8copy_i32EPiPKilPv");
-__attribute__((used)) void* const strata_mbt_force_pullin[7] = {
+/* native_mmvq 对象（q8p_wave 16 个内核描述符所在）：引用其导出的简单符号拉入 */
+extern "C" void strata_mbt_pullin_native_mmvq(void)
+    __asm__("_ZN6strata7kernels17native_q8_1_bytesEii");
+__attribute__((used)) void* const strata_mbt_force_pullin[8] = {
     reinterpret_cast<void*>(&strata_mbt_pullin_gdn),
     reinterpret_cast<void*>(&strata_mbt_pullin_shared_expert),
     reinterpret_cast<void*>(&strata_mbt_pullin_ple_postops),
@@ -100,6 +151,7 @@ __attribute__((used)) void* const strata_mbt_force_pullin[7] = {
     reinterpret_cast<void*>(&strata_mbt_pullin_qsa),
     reinterpret_cast<void*>(&strata_mbt_pullin_prefill_gemm),
     reinterpret_cast<void*>(&strata_mbt_pullin_prefill_kernels),
+    reinterpret_cast<void*>(&strata_mbt_pullin_native_mmvq),
 };
 
 /* ---------------------------------------------------------------------------
@@ -1014,6 +1066,105 @@ static void test_swiglu_quant_info(uint64_t seed) {
 }
 
 /* ===========================================================================
+ * N. native_q8_0_packed_wave_kernel<NC,1,false> x 16（迁移表第三批，R=1）
+ * Q8_PACKED（int8 行主序权重 + 每 32 元素 fp16 缩放）x Q8_1 激活的 ncols 列 GEMV。
+ * 合成输入：qs / x.qs 为随机 int8；dpl 与 x.ds 低位为有限随机 fp16 位模式
+ * （exp != 0x1F），回避 __half2float 与 k_f16_to_f32 在 NaN quiet 位上的
+ * 已知语义分歧（该分歧已在 rdna2_f16_to_f32 测试中单独定位，属框架原语差异，
+ * 与本内核的移植正确性无关；生产缩放值不会是 NaN）。
+ * 启动参数与生产一致：block=256（4 个 64-lane wave）、row_stride=n_in
+ * （另有加 padding 的形态覆盖 stride 处理）、grid_blocks 取小值以覆盖
+ * grid-stride 循环与 n_out 非 4 倍数的尾组。
+ * =========================================================================== */
+struct Q81BlkHost {
+    unsigned short ds[2];   /* ds[0] = 缩放（__low2float 只读低位）；ds[1] 不被读取 */
+    signed char qs[32];
+} __attribute__((aligned(4)));
+
+static void test_q8p_wave(int ncols, int L, int n_out, int row_pad, uint64_t seed) {
+    const int nb = 48;                       /* n_in = 1536：L=2 时 48/32 跨两步、L=4 时 48/16 跨三步 */
+    const int n_in = nb * 32;
+    const int row_stride = n_in + row_pad;
+    Rng r(seed);
+
+    std::vector<signed char> qs((size_t)n_out * row_stride);
+    for (auto& v : qs) v = static_cast<signed char>(r.u32());
+    std::vector<unsigned short> dpl((size_t)n_out * nb);
+    for (auto& h : dpl) {
+        unsigned b = r.u32() & 0xFFFFu;
+        if (((b >> 10) & 0x1Fu) == 0x1Fu) b &= 0x83FFu;   /* 限为有限值（含次正规） */
+        h = static_cast<unsigned short>(b);
+    }
+    std::vector<Q81BlkHost> x((size_t)ncols * nb);
+    for (auto& blk : x) {
+        unsigned b = r.u32() & 0xFFFFu;
+        if (((b >> 10) & 0x1Fu) == 0x1Fu) b &= 0x83FFu;
+        blk.ds[0] = static_cast<unsigned short>(b);
+        blk.ds[1] = static_cast<unsigned short>(r.u32());
+        for (auto& q : blk.qs) q = static_cast<signed char>(r.u32());
+    }
+
+    Dbf d_qs = dalloc(qs.size());
+    Dbf d_dpl = dalloc(dpl.size() * sizeof(unsigned short));
+    Dbf d_x = dalloc(x.size() * sizeof(Q81BlkHost));
+    const size_t ybytes = (size_t)ncols * n_out * sizeof(float);
+    Dbf d_yn = dalloc(ybytes), d_ya = dalloc(ybytes);
+    dwrite(d_qs, qs.data(), qs.size());
+    dwrite(d_dpl, dpl.data(), dpl.size() * sizeof(unsigned short));
+    dwrite(d_x, x.data(), x.size() * sizeof(Q81BlkHost));
+
+    char sym[192];
+    std::snprintf(sym, sizeof(sym),
+        "_ZN6strata7kernels12_GLOBAL__N_130native_q8_0_packed_wave_kernelILi%dELi1ELi%dELb0EEEv"
+        "PKaPK6__halfPKNS1_8Q81BlockEPfiiii", ncols, L);
+    const void* native_fn = symresolve::by_name(sym);
+    ace_kernel_t ace_fn = q8p_wave_get(ncols, L);
+    if (!native_fn || !ace_fn) {
+        std::printf("[ SKIP ] q8p_wave_nc%d_l%d  符号解析失败（native=%p ace=%p）\n",
+                    ncols, L, native_fn, reinterpret_cast<void*>(ace_fn));
+        ++g_fail;   /* 迁移表内核符号缺失 = 迁移环境不完整，计入失败 */
+        dfree(d_qs); dfree(d_dpl); dfree(d_x); dfree(d_yn); dfree(d_ya);
+        return;
+    }
+
+    const int total_groups = (n_out + 3) / 4;
+    const int grid_blocks = total_groups > 5 ? 5 : total_groups;
+
+    void* a_qs = d_qs.p; void* a_dpl = d_dpl.p; void* a_x = d_x.p;
+    void* a_yn = d_yn.p; void* a_ya = d_ya.p;
+    int a_n_in = n_in, a_n_out = n_out, a_rs = row_stride, a_gb = grid_blocks;
+    void* n_args[8] = {&a_qs, &a_dpl, &a_x, &a_yn, &a_n_in, &a_n_out, &a_rs, &a_gb};
+    void* a_args[8] = {&a_qs, &a_dpl, &a_x, &a_ya, &a_n_in, &a_n_out, &a_rs, &a_gb};
+    int sizes[8] = {0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int), (int)sizeof(int)};
+
+    LaunchSpec S;
+    S.native_fn = native_fn;
+    S.ace_fn = ace_fn;
+    S.grid[0] = static_cast<size_t>(grid_blocks);
+    S.block[0] = 256;
+    S.native_args = n_args;
+    S.ace_args = a_args;
+    S.ace_sizes = sizes;
+    S.nargs = 8;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+
+    std::vector<float> yn((size_t)ncols * n_out), ya((size_t)ncols * n_out);
+    dread(yn.data(), d_yn, ybytes);
+    dread(ya.data(), d_ya, ybytes);
+    char name[64], shape[96];
+    std::snprintf(name, sizeof(name), "q8p_wave_nc%d_l%d", ncols, L);
+    std::snprintf(shape, sizeof(shape), "ncols=%d L=%d n_in=%d n_out=%d stride=%d grid=%d",
+                  ncols, L, n_in, n_out, row_stride, grid_blocks);
+    CmpResult R = cmp_f32(yn.data(), ya.data(), yn.size());
+    report(name, shape, R, row_pad
+        ? "row_stride 含 padding（+64B），覆盖 stride 处理与 n_out 尾组"
+        : "与迁移表登记参数一致（R=1、STREAM=false、row_stride=n_in）");
+    dfree(d_qs); dfree(d_dpl); dfree(d_x); dfree(d_yn); dfree(d_ya);
+}
+
+/* ===========================================================================
  * main
  * =========================================================================== */
 int main() {
@@ -1063,6 +1214,27 @@ int main() {
     test_broadcast(0xBEE70007ull);
     test_post(0xF0570008ull);
     test_swiglu_il(0x5A1C0009ull);
+
+    /* 第三批：q8p_wave x16（NCOLS 1..8 x L 2/4，R=1， STREAM=false） */
+    test_q8p_wave(1, 2, 66, 0, 0x0A810001ull);
+    test_q8p_wave(2, 2, 66, 0, 0x0A820002ull);
+    test_q8p_wave(3, 2, 66, 0, 0x0A830003ull);
+    test_q8p_wave(4, 2, 66, 0, 0x0A840004ull);
+    test_q8p_wave(5, 2, 66, 0, 0x0A850005ull);
+    test_q8p_wave(6, 2, 66, 0, 0x0A860006ull);
+    test_q8p_wave(7, 2, 66, 0, 0x0A870007ull);
+    test_q8p_wave(8, 2, 66, 0, 0x0A880008ull);
+    test_q8p_wave(1, 4, 66, 0, 0x0A910009ull);
+    test_q8p_wave(2, 4, 66, 0, 0x0A92000Aull);
+    test_q8p_wave(3, 4, 66, 0, 0x0A93000Bull);
+    test_q8p_wave(4, 4, 66, 0, 0x0A94000Cull);
+    test_q8p_wave(5, 4, 66, 0, 0x0A95000Dull);
+    test_q8p_wave(6, 4, 66, 0, 0x0A96000Eull);
+    test_q8p_wave(7, 4, 66, 0, 0x0A97000Full);
+    test_q8p_wave(8, 4, 66, 0, 0x0A980010ull);
+    /* row_stride 加 padding 的形态 */
+    test_q8p_wave(2, 2, 61, 64, 0x0AA10011ull);
+    test_q8p_wave(7, 4, 37, 64, 0x0AA20012ull);
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");
