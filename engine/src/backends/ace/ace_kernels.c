@@ -21,17 +21,36 @@ ACE_DEVICE_LIB(strata_ace_common,
         return kexp(x);
 #endif
     }
+    /* 32-lane 子组 XOR shuffle：使用 ACE 通用固定宽度 subgroup 原语，
+     * 在 wave64（gfx906）上显式 32-lane 子组，与原生 WARP=32 归约语义一致；
+     * 无需宿主侧 __HIPCC__ / __CUDACC__ 分支。 */
     float strata_ace_shfl_xor(float v, int m) {
-#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-        return __shfl_xor(v, m);
-#elif defined(__CUDACC__)
-        return __shfl_xor_sync(0xffffffffu, v, m);
-#else
-        return k_shuffle_xor(v, m);
-#endif
+        return k_shuffle_xor_w(v, m, 32);
     }
     float strata_ace_sigmoid(float x) {
         return 1.0f / (1.0f + strata_ace_exp_fast(-x));
+    }
+    float strata_ace_shfl_xor32(float v, int m) {
+        return k_shuffle_xor_w(v, m, 32);
+    }
+    /* 与 Strata iq_kernels.cu / native_mmvq.cu 的 32-lane XOR 归约顺序位级一致 */
+    float strata_ace_warp_sum_xor(float v) {
+        return k_subgroup_reduce_sum(v, 32);
+    }
+    float strata_ace_warp_max_xor(float v) {
+        return k_subgroup_reduce_max(v, 32);
+    }
+    float strata_ace_q8_1_finite(float v) {
+        return (v > 65504.0f || v < -65504.0f) ? ((v < 0.0f) ? -65504.0f : 65504.0f) : v;
+    }
+    int strata_ace_q8_1_quant(float xi, float d, float amax) {
+        if (amax == 0.0f) return 0;
+        float q = roundf(xi / d);
+        return (int)(q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
+    }
+    unsigned int strata_ace_q8_1_ds(float d, float sum) {
+        return (unsigned int)k_f32_to_f16(strata_ace_q8_1_finite(d)) |
+               ((unsigned int)k_f32_to_f16(strata_ace_q8_1_finite(sum)) << 16);
     }
 )
 
@@ -172,5 +191,205 @@ ACE_KERNEL(ace_mmvq_q8_0_q8_1,
     }
 )
 
+/* ============================================================================
+ * 与 Strata 热点内核位级对齐的 ACE_KERNEL（按 profile 启动次数优先移植）。
+ *
+ *  widen: rdna2_f16_to_f32_kernel / rdna2_bf16_to_f32_kernel (710 / 446 次)
+ *  swiglu: swiglu_entries_kernel (194 次)
+ *  参数顺序、grid/block 与原内核完全一致，网关零拷贝转发，按符号名登记迁移。
+ * ============================================================================ */
+ACE_KERNEL(ace_rdna2_f16_to_f32,
+    void ace_rdna2_f16_to_f32(const unsigned short* in, float* out, long long n) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i < n) out[i] = k_f16_to_f32(in[i]);
+    }
+)
+
+ACE_KERNEL(ace_rdna2_bf16_to_f32,
+    void ace_rdna2_bf16_to_f32(const unsigned short* in, float* out, long long n) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i < n) out[i] = k_bf16_to_f32(in[i]);
+    }
+)
+
+ACE_KERNEL(ace_swiglu_entries,
+    void ace_swiglu_entries(const float* gate, const float* up, float* h, long long n) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= n) return;
+        const float g = gate[i];
+        h[i] = (g / (1.0f + strata_ace_exp_fast(-g))) * up[i];
+    }
+)
+
+/* copy_i32_kernel (120 次)：网格跨步拷贝，int32 元素 */
+ACE_KERNEL(ace_copy_i32,
+    void ace_copy_i32(int* dst, const int* src, long long n) {
+        const long long stride = (long long)GRID_X * BSIZE_X;
+        for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < n; i += stride)
+            dst[i] = src[i];
+    }
+)
+
+/* q8_1 量化内核：每个 warp 拥有一个 32 元素块（block_q8_1 / Q81Block 同为 36 字节：
+ * half2 ds + int8_t qs[32]）。覆盖 quantize_q8_1_kernel (312) 与
+ * native_quantize_q8_1_kernel (242)，仅 n 类型与块索引基不同。 */
+ACE_KERNEL(ace_quantize_q8_1,
+    void ace_quantize_q8_1(const float* x, unsigned char* y, long long n) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= n) return;
+        const float xi = x[i];
+        const float amax = strata_ace_warp_max_xor(kabs(xi));
+        const float sum = strata_ace_warp_sum_xor(xi);
+        const float d = strata_ace_q8_1_finite(amax / 127.0f);
+        const int q = strata_ace_q8_1_quant(xi, d, amax);
+        const long long ib = i >> 5;
+        const long long iqs = i & 31;
+        unsigned char* blk = y + ib * 36;
+        blk[4 + iqs] = (unsigned char)(signed char)q;
+        if (iqs == 0) {
+            const unsigned int ds = strata_ace_q8_1_ds(d, sum);
+            blk[0] = (unsigned char)(ds & 0xffu);
+            blk[1] = (unsigned char)((ds >> 8) & 0xffu);
+            blk[2] = (unsigned char)((ds >> 16) & 0xffu);
+            blk[3] = (unsigned char)((ds >> 24) & 0xffu);
+        }
+    }
+)
+
+/* native_quantize_q8_1_kernel 的第三个参数是 int n_in（4 字节），而上面的
+ * ace_quantize_q8_1 为 long long n（8 字节）。hipModuleLaunchKernel 按内核
+ * 声明的形参宽度读取 kernelParams，若二者不匹配会多读 4 字节栈上脏值；
+ * 当高 4 字节为负时 n 变成巨大负数，所有线程 i>=n 直接 return，输出缓冲
+ * 保持全 0，进而 head GEMV 与 logits 全 0（偶发 0 0 0 0 的根因）。
+ * 因此必须为 int 形参提供 ABI 逐位一致的内核变体。 */
+ACE_KERNEL(ace_quantize_q8_1_i32,
+    void ace_quantize_q8_1_i32(const float* x, unsigned char* y, int n) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= (long long)n) return;
+        const float xi = x[i];
+        const float amax = strata_ace_warp_max_xor(kabs(xi));
+        const float sum = strata_ace_warp_sum_xor(xi);
+        const float d = strata_ace_q8_1_finite(amax / 127.0f);
+        const int q = strata_ace_q8_1_quant(xi, d, amax);
+        const long long ib = i >> 5;
+        const long long iqs = i & 31;
+        unsigned char* blk = y + ib * 36;
+        blk[4 + iqs] = (unsigned char)(signed char)q;
+        if (iqs == 0) {
+            const unsigned int ds = strata_ace_q8_1_ds(d, sum);
+            blk[0] = (unsigned char)(ds & 0xffu);
+            blk[1] = (unsigned char)((ds >> 8) & 0xffu);
+            blk[2] = (unsigned char)((ds >> 16) & 0xffu);
+            blk[3] = (unsigned char)((ds >> 24) & 0xffu);
+        }
+    }
+)
+
+/* ============================================================================
+ * 第二批按 profile 热点移植的简单算子（逐元素 / 行缩放 / SwiGLU 量化）
+ * ============================================================================ */
+
+/* gate<false> (native_qsa.cu:94)：attn[i] * sigmoid(q_full[head*2*head_dim + head_dim + channel]) */
+ACE_KERNEL(ace_gate,
+    void ace_gate(const float* attn, const float* q_full, float* output, int n_head, int head_dim) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= (long long)n_head * head_dim) return;
+        const long long head = i / head_dim;
+        const long long channel = i % head_dim;
+        const float raw = q_full[head * 2 * head_dim + head_dim + channel];
+        output[i] = attn[i] / (1.0f + kexp(-raw));
+    }
+)
+
+/* sigmoid_scale_rows_vec4_kernel (shared_expert.cu:195)：按 token 行门控缩放 float4 输出。
+ * 参数 out4 以 float* 承接，按 4 分量跨度访问，保持 CPU/CUDA/HIP/OpenCL/Vulkan 可移植。 */
+ACE_KERNEL(ace_sigmoid_scale_rows_vec4,
+    void ace_sigmoid_scale_rows_vec4(float* out4, const float* g, int n4) {
+        const int t = BID_Y;
+        const int i = BID_X * BSIZE_X + LID_X;
+        if (i < n4) {
+            const float gt = 1.0f / (1.0f + strata_ace_exp_fast(-g[t]));
+            const long long base = ((long long)t * n4 + i) * 4;
+            for (int k = 0; k < 4; ++k) out4[base + k] *= gt;
+        }
+    }
+)
+
+/* broadcast_kernel (native_ple_postops.cu:71)：D=N*H=10240，N=2560 编译几何。 */
+ACE_KERNEL(ace_broadcast,
+    void ace_broadcast(const float* value, const float* gate, float* gated) {
+        const int i = BID_X * BSIZE_X + LID_X;
+        if (i < 10240) gated[i] = value[i % 2560] * gate[i / 2560];
+    }
+)
+
+/* post (native_gr_postops.cu:69)：残差 + 门控块输出（grid.y = token）。 */
+ACE_KERNEL(ace_post,
+    void ace_post(const float* residual, const float* block_out, const float* inject,
+                  float* output, int n_embd, int hc, float scale) {
+        const int t = BID_Y;
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        const long long total = (long long)n_embd * hc;
+        if (i >= total) return;
+        const long long c = i / n_embd;
+        const long long d = i % n_embd;
+        const long long base = (long long)t * total;
+        const float z = k_fma(scale, inject[(long long)t * hc + c], 0.0f);
+        const float weight = k_fma(2.0f, 1.0f / (1.0f + kexp(-z)), 0.0f);
+        output[base + i] = k_fma(block_out[(long long)t * n_embd + d], weight, residual[base + i]);
+    }
+)
+
+/* swiglu_il_kernel (prefill/kernels.cu:3958)：FFC=640，SwiGLU 后饱和转 FP16。 */
+ACE_KERNEL(ace_swiglu_il,
+    void ace_swiglu_il(const float* gu, unsigned short* h16, long long n) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= n * 640) return;
+        const long long r = i / 640;
+        const long long k = i % 640;
+        const float g = gu[r * 1280 + 2 * k];
+        const float u = gu[r * 1280 + 2 * k + 1];
+        const float v = (g / (1.0f + strata_ace_exp_fast(-g))) * u;
+        h16[i] = (unsigned short)k_f32_to_f16(kmin(kmax(v, -65504.0f), 65504.0f));
+    }
+)
+
+/* native_swiglu_quantize_q8_1_kernel (native_mmvq.cu:233)：SwiGLU + 32-lane q8_1 量化。 */
+ACE_KERNEL(ace_native_swiglu_quantize_q8_1,
+    void ace_native_swiglu_quantize_q8_1(const float* gate, const float* up, unsigned char* y, int n_in) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= n_in) return;
+        const float gi = gate[i];
+        const float xi = (gi / (1.0f + strata_ace_exp_fast(-gi))) * up[i];
+        const float amax = strata_ace_warp_max_xor(kabs(xi));
+        const float sum = strata_ace_warp_sum_xor(xi);
+        const float d = strata_ace_q8_1_finite(amax / 127.0f);
+        const int q = strata_ace_q8_1_quant(xi, d, amax);
+        const long long ib = i >> 5;
+        const long long iqs = i & 31;
+        unsigned char* blk = y + ib * 36;
+        blk[4 + iqs] = (unsigned char)(signed char)q;
+        if (iqs == 0) {
+            const unsigned int ds = strata_ace_q8_1_ds(d, sum);
+            blk[0] = (unsigned char)(ds & 0xffu);
+            blk[1] = (unsigned char)((ds >> 8) & 0xffu);
+            blk[2] = (unsigned char)((ds >> 16) & 0xffu);
+            blk[3] = (unsigned char)((ds >> 24) & 0xffu);
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void) { return _ace_get_ace_gdn_step_norm_multi(); }
 ace_kernel_t strata_ace_get_mmvq_q8_0_q8_1(void) { return _ace_get_ace_mmvq_q8_0_q8_1(); }
+ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void) { return _ace_get_ace_rdna2_f16_to_f32(); }
+ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void) { return _ace_get_ace_rdna2_bf16_to_f32(); }
+ace_kernel_t strata_ace_get_swiglu_entries(void) { return _ace_get_ace_swiglu_entries(); }
+ace_kernel_t strata_ace_get_copy_i32(void) { return _ace_get_ace_copy_i32(); }
+ace_kernel_t strata_ace_get_quantize_q8_1(void) { return _ace_get_ace_quantize_q8_1(); }
+ace_kernel_t strata_ace_get_quantize_q8_1_i32(void) { return _ace_get_ace_quantize_q8_1_i32(); }
+ace_kernel_t strata_ace_get_gate(void) { return _ace_get_ace_gate(); }
+ace_kernel_t strata_ace_get_sigmoid_scale_rows_vec4(void) { return _ace_get_ace_sigmoid_scale_rows_vec4(); }
+ace_kernel_t strata_ace_get_broadcast(void) { return _ace_get_ace_broadcast(); }
+ace_kernel_t strata_ace_get_post(void) { return _ace_get_ace_post(); }
+ace_kernel_t strata_ace_get_swiglu_il(void) { return _ace_get_ace_swiglu_il(); }
+ace_kernel_t strata_ace_get_native_swiglu_quantize_q8_1(void) { return _ace_get_ace_native_swiglu_quantize_q8_1(); }
