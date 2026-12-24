@@ -1447,6 +1447,28 @@ if(STRATA_BUILD_NEMOCHONK_PACK AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/nemoc
   add_subdirectory(src/nemochonk/pack ncpack)
 endif()
 
+# ---- AgierCompute (ace) integration experiment (engine/docs/ACE_INTEGRATION.md), opt-in and OFF by default ----
+# What this adds is ONE benchmark target that runs an operator through Strata's kernel and through ace's built-in
+# kernel on the same buffers, so the two can be compared in one process.  No engine source, no default path and no
+# released binary changes: with the option off nothing is added, and with it on the target is the only new thing.
+option(STRATA_USE_ACE "EXPERIMENTAL: build the AgierCompute (ace) A/B target ace_gdn_ab (engine/docs/ACE_INTEGRATION.md)" OFF)
+if(STRATA_USE_ACE)
+  set(STRATA_ACE_ROOT "/home/bing/agierCompute" CACHE PATH "the AgierCompute checkout (include/, build/lib/)")
+  if(NOT TARGET hip::host)
+    message(STATUS "Strata: STRATA_USE_ACE needs the HIP build (hip::host); no ace target is added")
+  elseif(NOT EXISTS "${STRATA_ACE_ROOT}/include/ace.h")
+    message(STATUS "Strata: STRATA_USE_ACE=ON but ${STRATA_ACE_ROOT}/include/ace.h is missing; no ace target is added")
+  else()
+    add_executable(ace_gdn_ab src/kernels/ace_gdn_ab.cpp)
+    target_include_directories(ace_gdn_ab PRIVATE "${STRATA_ACE_ROOT}/include")
+    target_link_libraries(ace_gdn_ab PRIVATE strata_kernels strata_quant strata_pf_fp4 hip::host
+      "${STRATA_ACE_ROOT}/build/lib/libace_core.so" "${STRATA_ACE_ROOT}/build/lib/libace_be_hip.so")
+    target_compile_definitions(ace_gdn_ab PRIVATE STRATA_USE_HIP=1)
+    set_target_properties(ace_gdn_ab PROPERTIES BUILD_RPATH "${STRATA_ACE_ROOT}/build/lib")
+    message(STATUS "Strata: ace A/B target ace_gdn_ab (ace at ${STRATA_ACE_ROOT}; run it with ACE_BACKEND_DIR=${STRATA_ACE_ROOT}/build/lib)")
+  endif()
+endif()
+
 # What this configure registered, so a missing capability is a stated skip (tools/check prints this line too).
 if(STRATA_BUILD_TESTS)
   set(_strata_test_kinds "cpu")

@@ -6,7 +6,9 @@
   "--serve",
   "--model", "/home/bing/.lmstudio/models/unsloth/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
   "--context", "32768",
-  "--device", "hip"
+  "--device", "hip",
+  "--draft", "dflash2",
+  "--draft-model", "/home/bing/.lmstudio/models/unsloth/Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-q8_0-bf16cb.df2p"
  ],
  "env": {
   "LD_LIBRARY_PATH": "/opt/rocm/lib"
