@@ -1052,7 +1052,10 @@ struct RocBlasState {
             std::fprintf(stderr, "prefill gemm: rocBLAS tuning summary tuned_launches=%llu fallbacks=%llu\n",
                          (unsigned long long) tuned_launches, (unsigned long long) fallbacks);
         }
-        if (handle) rocblas_destroy_handle(handle);
+        // Skip rocblas_destroy_handle at process exit: HIP/rocBLAS runtime may
+        // already be torn down during static destruction, causing SIGSEGV/free
+        // corruption. The OS reclaims the single process-lifetime handle.
+        handle = nullptr;
     }
 };
 
@@ -1288,7 +1291,9 @@ Gemm::~Gemm() {
     delete static_cast<HipLtState*>(hipblaslt_state_);
 #endif
 #if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
-    delete static_cast<RocBlasState*>(rocblas_state_);
+    // Intentionally leak: avoids exit-time heap corruption/SIGSEGV when HIP/rocBLAS
+    // runtime teardown races static destruction (observed on gfx906/ROCm).
+    (void)rocblas_state_; /* delete static_cast<RocBlasState*>(rocblas_state_); */
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
     delete static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
