@@ -5448,9 +5448,270 @@ ace_kernel_t strata_ace_get_history_batch(void) { return _ace_get_ace_history_ba
 
 ace_kernel_t strata_ace_get_gr_broadcast(void) { return _ace_get_ace_gr_broadcast(); }
 ace_kernel_t strata_ace_get_gr_write(void) { return _ace_get_ace_gr_write(); }
-ace_kernel_t strata_ace_get_gr_norm_rs(void) { return _ace_get_ace_gr_norm_rs(); }
-ace_kernel_t strata_ace_get_to_bf16(void) { return _ace_get_ace_to_bf16(); }
+/* f16 变体存在后于本处定义，strata_ace_get_gr_norm_rs / strata_ace_get_to_bf16
+ * 的按 prompt_f16 分流定义置于文件末尾 9m 段。 */
 ace_kernel_t strata_ace_get_append_tail(void) { return _ace_get_ace_append_tail(); }
 ace_kernel_t strata_ace_get_i8_tiles(void) { return _ace_get_ace_i8_tiles(); }
 ace_kernel_t strata_ace_get_i8_quantize(void) { return _ace_get_ace_i8_quantize(); }
 ace_kernel_t strata_ace_get_select_walk(void) { return _ace_get_ace_select_walk(); }
+
+/* ============================================================================
+ * 第四设备库 strata_ace_dequant：dequant_flat / dequant_gu 所需 K-quant 与
+ * IQ4_XS 反量化 helper（dst 为 __half 位模式 unsigned short）。
+ * 覆盖 q4_lite 生产实际使用的 ty=12(Q4_K)/13(Q5_K)/14(Q6_K)/23(IQ4_XS)，
+ * 与 iq_kernels.cu 的 dq_q4_k/dq_q5_k/dq_q6_k/dq_iq4_xs + cvt<__half> 逐位等价。
+ * 依赖：strata_ace_common（ld_u16/ld_u32/u32_as_f32）、strata_ace_ext（iq4nl_val）。
+ * ========================================================================== */
+ACE_DEVICE_LIB(strata_ace_dequant,
+    void strata_ace_dq_scale_min(int j, const unsigned char* q, int* pd, int* pm) {
+        if (j < 4) {
+            *pd = q[j] & 63;
+            *pm = q[j + 4] & 63;
+        } else {
+            *pd = (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4);
+            *pm = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+        }
+    }
+    /* ty=12 Q4_K: block 144B（dm@0, scales@4, qs@16） */
+    void strata_ace_dq_q4_k(const unsigned char* vx, long long ibs, unsigned short* yy, int tid) {
+        const unsigned char* b = vx + (size_t)ibs * 144;
+        const int il = tid / 8;
+        const int ir = tid % 8;
+        const int is = 2 * il;
+        const float dall = k_f16_to_f32(strata_ace_ld_u16(b));
+        const float dmin = k_f16_to_f32(strata_ace_ld_u16(b + 2));
+        const unsigned char* q = b + 16 + 32 * il + 4 * ir;
+        int sc; int m;
+        strata_ace_dq_scale_min(is + 0, b + 4, &sc, &m);
+        const float d1 = dall * (float)sc;
+        const float m1 = dmin * (float)m;
+        strata_ace_dq_scale_min(is + 1, b + 4, &sc, &m);
+        const float d2 = dall * (float)sc;
+        const float m2 = dmin * (float)m;
+        unsigned short* y = yy + 64 * il + 4 * ir;
+        for (int l = 0; l < 4; ++l) {
+            y[l + 0] = (unsigned short)k_f32_to_f16(d1 * (float)(q[l] & 0x0F) - m1);
+            y[l + 32] = (unsigned short)k_f32_to_f16(d2 * (float)(q[l] >> 4) - m2);
+        }
+    }
+    /* ty=13 Q5_K: block 176B（dm@0, scales@4, qh@16, qs@48） */
+    void strata_ace_dq_q5_k(const unsigned char* vx, long long ibs, unsigned short* yy, int tid) {
+        const unsigned char* b = vx + (size_t)ibs * 176;
+        const float dall = k_f16_to_f32(strata_ace_ld_u16(b));
+        const float dmin = k_f16_to_f32(strata_ace_ld_u16(b + 2));
+        for (int tt = tid; tt < 64; tt += 32) {
+            const int il = tt / 16;
+            const int ir = tt % 16;
+            const int is = 2 * il;
+            unsigned short* y = yy + 64 * il + 2 * ir;
+            const unsigned char* ql = b + 48 + 32 * il + 2 * ir;
+            const unsigned char* qh = b + 16 + 2 * ir;
+            int sc; int m;
+            strata_ace_dq_scale_min(is + 0, b + 4, &sc, &m);
+            const float d1 = dall * (float)sc;
+            const float m1 = dmin * (float)m;
+            strata_ace_dq_scale_min(is + 1, b + 4, &sc, &m);
+            const float d2 = dall * (float)sc;
+            const float m2 = dmin * (float)m;
+            int hm = 1 << (2 * il);
+            y[0] = (unsigned short)k_f32_to_f16(d1 * (float)((ql[0] & 0x0F) + ((qh[0] & hm) ? 16 : 0)) - m1);
+            y[1] = (unsigned short)k_f32_to_f16(d1 * (float)((ql[1] & 0x0F) + ((qh[1] & hm) ? 16 : 0)) - m1);
+            hm <<= 1;
+            y[32] = (unsigned short)k_f32_to_f16(d2 * (float)((ql[0] >> 4) + ((qh[0] & hm) ? 16 : 0)) - m2);
+            y[33] = (unsigned short)k_f32_to_f16(d2 * (float)((ql[1] >> 4) + ((qh[1] & hm) ? 16 : 0)) - m2);
+        }
+    }
+    /* ty=14 Q6_K: block 210B（ql@0, qh@128, scales@192, d@208） */
+    void strata_ace_dq_q6_k(const unsigned char* vx, long long ibs, unsigned short* yy, int tid) {
+        const unsigned char* b = vx + (size_t)ibs * 210;
+        const float d = k_f16_to_f32(strata_ace_ld_u16(b + 208));
+        for (int tt = tid; tt < 64; tt += 32) {
+            const int ip = tt / 32;
+            const int il = tt - 32 * ip;
+            const int is = 8 * ip + il / 16;
+            unsigned short* y = yy + 128 * ip + il;
+            const unsigned char* ql = b + 64 * ip + il;
+            const unsigned char qh = b[128 + 32 * ip + il];
+            const signed char* sc = (const signed char*)(b + 192 + is);
+            y[0]  = (unsigned short)k_f32_to_f16(d * (float)sc[0] * (float)((int)((ql[0]  & 0x0F) | (((qh >> 0) & 3) << 4)) - 32));
+            y[32] = (unsigned short)k_f32_to_f16(d * (float)sc[2] * (float)((int)((ql[32] & 0x0F) | (((qh >> 2) & 3) << 4)) - 32));
+            y[64] = (unsigned short)k_f32_to_f16(d * (float)sc[4] * (float)((int)((ql[0]  >> 4) | (((qh >> 4) & 3) << 4)) - 32));
+            y[96] = (unsigned short)k_f32_to_f16(d * (float)sc[6] * (float)((int)((ql[32] >> 4) | (((qh >> 6) & 3) << 4)) - 32));
+        }
+    }
+    /* ty=23 IQ4_XS: block 136B（d@0, scales_h@2, scales_l@4, qs@8） */
+    void strata_ace_dq_iq4_xs(const unsigned char* vx, long long ibs, unsigned short* yy, int tid) {
+        const unsigned char* b = vx + (size_t)ibs * 136;
+        const int il = tid / 8;
+        const int ib = tid % 8;
+        unsigned short* y = yy + 32 * ib + 4 * il;
+        const unsigned char* q4 = b + 8 + 16 * ib + 4 * il;
+        const unsigned int sh = (unsigned int)strata_ace_ld_u16(b + 2);
+        const int sc = (int)(((b[4 + ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((sh >> (2 * ib)) & 3) << 4));
+        const float d = k_f16_to_f32(strata_ace_ld_u16(b)) * (float)(sc - 32);
+        for (int j = 0; j < 4; ++j) {
+            y[j + 0] = (unsigned short)k_f32_to_f16(d * (float)strata_ace_iq4nl_val(q4[j] & 0x0F));
+            y[j + 16] = (unsigned short)k_f32_to_f16(d * (float)strata_ace_iq4nl_val(q4[j] >> 4));
+        }
+    }
+    void strata_ace_dequant_f16(int ty, const unsigned char* vx, long long ibs, unsigned short* yy, int tid) {
+        if (ty == 12) strata_ace_dq_q4_k(vx, ibs, yy, tid);
+        else if (ty == 13) strata_ace_dq_q5_k(vx, ibs, yy, tid);
+        else if (ty == 14) strata_ace_dq_q6_k(vx, ibs, yy, tid);
+        else if (ty == 23) strata_ace_dq_iq4_xs(vx, ibs, yy, tid);
+    }
+)
+
+ACE_KERNEL(ace_dequant_flat_h16,
+    void ace_dequant_flat_h16(int ty, const void* vx, unsigned short* y, const float* scale) {
+        const long long i = (long long)BID_X;
+        const int tid = LID_X;
+        unsigned short* dst = y + i * 256;
+        strata_ace_dequant_f16(ty, (const unsigned char*)vx, i, dst, tid);
+        if (scale) {
+            BARRIER();
+            const float sc = strata_ace_u32_as_f32(strata_ace_ld_u32((const unsigned char*)scale));
+            for (int k = 0; k < 8; ++k) {
+                const int j = tid * 8 + k;
+                dst[j] = (unsigned short)k_f32_to_f16(k_f16_to_f32(dst[j]) * sc);
+            }
+        }
+    }
+)
+
+ACE_KERNEL(ace_dequant_gu_h16,
+    void ace_dequant_gu_h16(int ty, const void* gate, const void* up, long long per_row,
+                            unsigned short* y, const float* tail) {
+        const long long i = (long long)BID_X;
+        const int parity = BID_Y;
+        const long long r = i / per_row;
+        const long long c = i % per_row;
+        unsigned short* dst = y + ((2 * r + parity) * per_row + c) * 256;
+        strata_ace_dequant_f16(ty, (const unsigned char*)(parity ? up : gate), i, dst, LID_X);
+        if (tail) {
+            BARRIER();
+            const float sc = strata_ace_u32_as_f32(strata_ace_ld_u32((const unsigned char*)tail + (parity ? 4u : 0u)));
+            for (int k = 0; k < 8; ++k) {
+                const int j = LID_X * 8 + k;
+                dst[j] = (unsigned short)k_f32_to_f16(k_f16_to_f32(dst[j]) * sc);
+            }
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_dequant_flat_h16(void) { return _ace_get_ace_dequant_flat_h16(); }
+ace_kernel_t strata_ace_get_dequant_gu_h16(void) { return _ace_get_ace_dequant_gu_h16(); }
+
+/* 9m：to_bf16 / gr_norm_rs 的 prompt_f16 路径（act16=hf_sat）+ q8p_repack +
+ * conv_residual_batch + gdn_conv_commit_layers */
+ACE_KERNEL(ace_to_bf16_f16,
+    void ace_to_bf16_f16(const float* x, unsigned short* y, unsigned short* ylo, long long n) {
+        for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < n;
+             i += (long long)GRID_X * BSIZE_X) {
+            const float val = x[i];
+            const unsigned short h = strata_ace_hf_sat(val);
+            y[i] = h;
+            if (ylo) ylo[i] = strata_ace_bf_lo(val, h);
+        }
+    }
+)
+
+ACE_KERNEL(ace_gr_norm_rs_f16,
+    void ace_gr_norm_rs_f16(const float* R, const float* w, float eps, float* rs_out,
+                            unsigned short* xn16, unsigned short* xn16_lo,
+                            long long ldx, int f16img) {
+        ACE_SHARED(float, sh, 32);
+        const long long row = (long long)BID_X;
+        const int c = (int)(row % 4);
+        const float* r = R + row * 2048ll;
+        const long long xo = (row / 4) * ldx + (long long)c * 2048ll;
+        float ss = 0.0f;
+        for (int d = LID_X; d < 2048; d += BSIZE_X) ss += r[d] * r[d];
+        float v = strata_ace_warp_sum_xor(ss);
+        BARRIER();
+        if ((LID_X & 31) == 0) sh[LID_X >> 5] = v;
+        BARRIER();
+        float t = (LID_X < 8) ? sh[LID_X] : 0.0f;
+        if ((LID_X >> 5) == 0) t = strata_ace_warp_sum_xor(t);
+        if (LID_X == 0) sh[0] = t;
+        BARRIER();
+        const float rs = krsqrt(sh[0] / 2048.0f + eps);
+        if (LID_X == 0) rs_out[row] = rs;
+        for (int d = LID_X; d < 2048; d += BSIZE_X) {
+            const float val = r[d] * rs * w[c * 2048 + d];
+            const unsigned short h = strata_ace_hf_sat(val);
+            xn16[xo + d] = f16img ? strata_ace_bf_to_hf_conv(h) : h;
+            if (xn16_lo) xn16_lo[xo + d] = strata_ace_bf_lo(val, h);
+        }
+    }
+)
+
+ACE_KERNEL(ace_q8p_repack,
+    void ace_q8p_repack(const unsigned char* src, signed char* qs,
+                        unsigned short* d, long long count) {
+        const long long b = (long long)BID_X * BSIZE_X + LID_X;
+        if (b >= count) return;
+        const unsigned char* sb = src + b * 34;
+        unsigned short* o = (unsigned short*)(qs + b * 32);
+        for (int i = 0; i < 16; ++i) o[i] = strata_ace_ld_u16(sb + 2 + 2 * i);
+        d[b] = strata_ace_ld_u16(sb);
+    }
+)
+
+ACE_KERNEL(ace_conv_residual_batch,
+    void ace_conv_residual_batch(const float* history, const float* normalized,
+                                 const unsigned short* weights, float* hidden,
+                                 const float* gated, int ntok) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= (long long)ntok * 8192) return;
+        const int t = (int)(i / 8192);
+        const int c = (int)(i % 8192);
+        float sum = 0.0f;
+        for (int k = 0; k < 4; ++k) {
+            const int p = t - 9 + 3 * k;
+            const float x = p >= 0 ? normalized[(long long)p * 8192 + c]
+                                   : history[(long long)c * 9 + (9 + p)];
+            const float wk = k_f16_to_f32(weights[(long long)c * 4 + k]);
+            const float term = strata_ace_fmul_rn(x, wk);
+            sum = k == 0 ? term : strata_ace_fadd_rn(sum, term);
+        }
+        const float activation = sum / (1.0f + strata_ace_exp_acc(-sum));
+        hidden[i] = strata_ace_fadd_rn(hidden[i], strata_ace_fadd_rn(gated[i], activation));
+    }
+)
+
+ACE_KERNEL(ace_gdn_conv_commit_layers,
+    void ace_gdn_conv_commit_layers(float* hist0, long long hist_stride,
+                                    const float* qkv0, long long qkv_stride,
+                                    int C, const int* n_keep) {
+        const int c = BID_X * BSIZE_X + LID_X;
+        if (c >= C) return;
+        const int n = *n_keep;
+        if (n <= 0) return;
+        float* hist = hist0 + (long long)BID_Y * hist_stride;
+        const float* qkv = qkv0 + (long long)BID_Y * qkv_stride;
+        float seq[3];
+        for (int j = 0; j < 3; ++j) {
+            const int src = n + j;
+            seq[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t)(src - 3) * C + c];
+        }
+        hist[c * 3] = seq[0];
+        hist[c * 3 + 1] = seq[1];
+        hist[c * 3 + 2] = seq[2];
+    }
+)
+
+/* 由 Strata 网关依据运行期 prompt_f16 开关选择 act16 的实现，零 ABI 改动。 */
+int strata_ace_prefill_f16_active(void);
+
+ace_kernel_t strata_ace_get_gr_norm_rs(void) {
+    return strata_ace_prefill_f16_active() ? _ace_get_ace_gr_norm_rs_f16() : _ace_get_ace_gr_norm_rs();
+}
+ace_kernel_t strata_ace_get_to_bf16(void) {
+    return strata_ace_prefill_f16_active() ? _ace_get_ace_to_bf16_f16() : _ace_get_ace_to_bf16();
+}
+ace_kernel_t strata_ace_get_to_bf16_f16(void) { return _ace_get_ace_to_bf16_f16(); }
+ace_kernel_t strata_ace_get_gr_norm_rs_f16(void) { return _ace_get_ace_gr_norm_rs_f16(); }
+ace_kernel_t strata_ace_get_q8p_repack(void) { return _ace_get_ace_q8p_repack(); }
+ace_kernel_t strata_ace_get_conv_residual_batch(void) { return _ace_get_ace_conv_residual_batch(); }
+ace_kernel_t strata_ace_get_gdn_conv_commit_layers(void) { return _ace_get_ace_gdn_conv_commit_layers(); }

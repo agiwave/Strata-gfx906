@@ -172,6 +172,13 @@ ace_kernel_t strata_ace_get_append_tail(void);
 ace_kernel_t strata_ace_get_i8_tiles(void);
 ace_kernel_t strata_ace_get_i8_quantize(void);
 ace_kernel_t strata_ace_get_select_walk(void);
+/* 9l：dequant_flat / dequant_gu 的 Q4_K/Q5_K/Q6_K/IQ4_XS 反量化 */
+ace_kernel_t strata_ace_get_dequant_flat_h16(void);
+ace_kernel_t strata_ace_get_dequant_gu_h16(void);
+/* 9m：prompt_f16 变体选择由 strata_ace_get_to_bf16/get_gr_norm_rs 内部完成；其余尾部内核 */
+ace_kernel_t strata_ace_get_q8p_repack(void);
+ace_kernel_t strata_ace_get_conv_residual_batch(void);
+ace_kernel_t strata_ace_get_gdn_conv_commit_layers(void);
 /* 9f：prefill 超连接族（gr_silu4 / gr_mix_r / gr_write_norm_rs） */
 ace_kernel_t strata_ace_get_gr_silu4(void);
 ace_kernel_t strata_ace_get_gr_mix_r(void);
@@ -1695,7 +1702,8 @@ int conv_rms_quant_filter(const void*, const size_t grid[3], const size_t block[
  * gr_write_norm_rs）。ACE 内核烘入 q4_lite 编译几何（N=2048、HC=4、D=8192）。
  * 三内核的 act16 用原生零开销的 bf16 路径（g_act_f16==0）；prompt_f16 生效时
  * （STRATA_HIP_PROMPT_F16 或 gfx10x 默认）act16 改为 hf_sat，filter 拒绝并
- * 回退原生。判定与 prefill/gemm.cu prompt_f16() 一致。 */
+ * 回退原生。判定与 prefill/gemm.cu prompt_f16() 一致。
+ * 9m 起 to_bf16 / gr_norm_rs 由 getter 依据本开关选择 bf16 / hf_sat 实现。 */
 bool ace_prefill_f16_active() {
     static std::atomic<int> cached[64];
     int dev = 0;
@@ -1721,6 +1729,8 @@ bool ace_prefill_f16_active() {
     cached[dev].store(on ? 2 : 1, std::memory_order_relaxed);
     return on;
 }
+
+extern "C" int strata_ace_prefill_f16_active(void) { return ace_prefill_f16_active() ? 1 : 0; }
 
 /* 三个内核的 ACE 打包参数（字段布局必须与 ace_kernels.c 的
  * strata_ace_gr_silu4_t / strata_ace_gr_mix_t / strata_ace_gr_wnr_t 一致）。 */
@@ -1944,7 +1954,6 @@ int gr_norm_rs_filter(const void*, const size_t grid[3], const size_t block[3],
     for (int i = 0; i < 2; ++i)
         if (!args[3 + i] || !*(void* const*)args[3 + i]) return 0;
     if (strata::core::kCompiledGeometry.n_embd != 2048 || strata::core::kCompiledGeometry.hc != 4) return 0;
-    if (ace_prefill_f16_active()) return 0;
     if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
     if (grid[0] < 4 || (grid[0] % 4) != 0 || grid[1] != 1 || grid[2] != 1) return 0;
     const long long ldx = *(const long long*)args[6];
@@ -1955,7 +1964,6 @@ int to_bf16_filter(const void*, const size_t grid[3], const size_t block[3],
                    void** args, size_t shared_mem, void*) {
     if (!args || shared_mem != 0) return 0;
     if (!args[0] || !args[1] || !*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
-    if (ace_prefill_f16_active()) return 0;
     if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
     if (grid[1] != 1 || grid[2] != 1) return 0;
     const long long n = *(const long long*)args[3];
@@ -2008,6 +2016,66 @@ int select_walk_filter(const void*, const size_t grid[3], const size_t block[3],
     if (block[0] != 32 || block[1] != 1 || block[2] != 1) return 0;
     if (grid[0] != 1 || grid[1] != 1 || grid[2] != 1) return 0;
     return *(const int*)args[2] >= 1 ? 1 : 0;
+}
+
+/* 9l：dequant_flat / dequant_gu —— 仅放行生产用到的 Q4_K/Q5_K/Q6_K/IQ4_XS */
+static int ace_dequant_ty_ok(int ty) {
+    return ty == 12 || ty == 13 || ty == 14 || ty == 23;
+}
+
+int dequant_flat_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !args[2]) return 0;
+    if (!*(void* const*)args[1] || !*(void* const*)args[2]) return 0;
+    if (!ace_dequant_ty_ok(*(const int*)args[0])) return 0;
+    if (block[0] != 32 || block[1] != 1 || block[2] != 1) return 0;
+    return grid[1] == 1 && grid[2] == 1 && grid[0] >= 1 ? 1 : 0;
+}
+
+int dequant_gu_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !args[2] || !args[4]) return 0;
+    if (!*(void* const*)args[1] || !*(void* const*)args[2] || !*(void* const*)args[4]) return 0;
+    if (!ace_dequant_ty_ok(*(const int*)args[0])) return 0;
+    if (*(const long long*)args[3] <= 0) return 0;
+    if (block[0] != 32 || block[1] != 1 || block[2] != 1) return 0;
+    return grid[1] == 2 && grid[2] == 1 && grid[0] >= 1 ? 1 : 0;
+}
+
+/* 9m：q8p_repack / conv_residual_batch / gdn_conv_commit_layers */
+int q8p_repack_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !args[2]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[2]) return 0;
+    if (*(const unsigned long long*)args[3] == 0) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    return grid[1] == 1 && grid[2] == 1 ? 1 : 0;
+}
+
+int conv_residual_batch_filter(const void*, const size_t grid[3], const size_t block[3],
+                               void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !args[2] || !args[3] || !args[4]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[2] ||
+        !*(void* const*)args[3] || !*(void* const*)args[4]) return 0;
+    const int T = *(const int*)args[5];
+    if (T <= 0) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    return grid[0] == (size_t)(((size_t)T * 8192 + 255) / 256) ? 1 : 0;
+}
+
+int gdn_conv_commit_layers_filter(const void*, const size_t grid[3], const size_t block[3],
+                                  void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[2] || !args[5]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[2] || !*(void* const*)args[5]) return 0;
+    const int C = *(const int*)args[4];
+    if (C <= 0) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    return grid[0] == (size_t)((C + 255) / 256) && grid[2] == 1 ? 1 : 0;
 }
 
 /* 9j：mapped 拷贝 / rope 表 / dflash2 行工具 / logits 非有限 / iota / PLE 批 */
@@ -2456,6 +2524,16 @@ void register_migrations() {
     static const int i8_tiles_args[4] = {0, 0, (int)sizeof(int), 0};
     static const int i8_quantize_args[3] = {0, 0, (int)sizeof(long long)};
     static const int select_walk_args[5] = {0, 0, (int)sizeof(int), 0, 0};
+    /* 9l：dequant_flat / dequant_gu */
+    static const int dequant_flat_args[4] = {(int)sizeof(int), 0, 0, 0};
+    static const int dequant_gu_args[6] = {(int)sizeof(int), 0, 0,
+                                           (int)sizeof(long long), 0, 0};
+    /* 9m */
+    static const int q8p_repack_args[4] = {0, 0, 0, (int)sizeof(size_t)};
+    static const int conv_residual_batch_args[6] = {0, 0, 0, 0, 0, (int)sizeof(int)};
+    static const int gdn_conv_commit_layers_args[6] = {0, (int)sizeof(long long), 0,
+                                                       (int)sizeof(long long),
+                                                       (int)sizeof(int), 0};
     /* 9f：prefill 超连接族（经适配器打包为单个按值结构参数） */
     static const int gr_silu4_args[1] = {(int)sizeof(AceGrSilu4Args)};
     static const int gr_mix_r_args[1] = {(int)sizeof(AceGrMixArgs)};
@@ -2849,6 +2927,23 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_118select_walk_kernelEPKfPKiiPiPf",
          strata_ace_get_select_walk, ACE_DTYPE_FLOAT32, select_walk_args, 5,
          select_walk_filter},
+        /* 9l：dequant_flat<__half> / dequant_gu */
+        {"_ZN6strata7kernels12_GLOBAL__N_119dequant_flat_kernelI6__halfEEviPKvPT_PKf",
+         strata_ace_get_dequant_flat_h16, ACE_DTYPE_FLOAT32, dequant_flat_args, 4,
+         dequant_flat_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_117dequant_gu_kernelEiPKvS3_lP6__halfPKf",
+         strata_ace_get_dequant_gu_h16, ACE_DTYPE_FLOAT32, dequant_gu_args, 6,
+         dequant_gu_filter},
+        /* 9m */
+        {"_ZN6strata7kernels12_GLOBAL__N_117q8p_repack_kernelEPKNS1_8Q80BlockEPaP6__halfm",
+         strata_ace_get_q8p_repack, ACE_DTYPE_FLOAT32, q8p_repack_args, 4,
+         q8p_repack_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_126conv_residual_batch_kernelEPKfS3_PKtPfS3_i",
+         strata_ace_get_conv_residual_batch, ACE_DTYPE_FLOAT32, conv_residual_batch_args, 6,
+         conv_residual_batch_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_129gdn_conv_commit_layers_kernelEPfxPKfxiPKi",
+         strata_ace_get_gdn_conv_commit_layers, ACE_DTYPE_FLOAT32, gdn_conv_commit_layers_args, 6,
+         gdn_conv_commit_layers_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;
