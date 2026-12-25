@@ -723,5 +723,50 @@ ACE_KERNEL(ace_gdn_conv_commit_layers,
 
 ace_kernel_t strata_ace_get_gdn_conv_commit_layers(void) { return _ace_get_ace_gdn_conv_commit_layers(); }
 
+ACE_KERNEL(ace_gdn_step_commit_layers_hi,
+    void ace_gdn_step_commit_layers_hi(float* state, long long state_stride,
+                                       const float* hbuf, long long h_stride,
+                                       int C, const float* gate, const float* beta, long long gb_stride,
+                                       int h_k, int h_v, const int* n_keep) {
+        const int n = *n_keep;
+        if (n <= 0) return;
+        const long long z = BID_Z;
+        float* st = state + z * state_stride;
+        const float* hb = hbuf + z * h_stride;
+        const float* g = gate + z * gb_stride;
+        const float* b = beta + z * gb_stride;
+        ACE_SHARED(float, sk, 128);
+        ACE_SHARED(float, red, 128);
+        const int head = BID_X;
+        const int col_local = LID_X;
+        const int col = BID_Y * 32 + col_local;
+        const int rg = LID_Y;
+        const int tid = rg * 32 + col_local;
+        const int qh = head / (h_v / h_k);
+        const int qk = 128 * h_k;
+        float s[32];
+        float* base = st + ((size_t)(rg * 32) * h_v + head) * 128 + col;
+        const size_t row_stride = (size_t) h_v * 128;
+        for (int r = 0; r < 32; ++r) s[r] = base[r * row_stride];
+        for (int t = 0; t < n; ++t) {
+            const float* ht = hb + (size_t) t * C;
+            BARRIER();
+            sk[tid] = ht[qk + qh * 128 + tid];
+            BARRIER();
+            const float gg = __expf(g[(size_t) t * h_v + head]);
+            float kv = 0.0f;
+            for (int r = 0; r < 32; ++r) kv = fmaf(s[r], sk[rg * 32 + r], kv);
+            red[rg * 32 + col_local] = kv;
+            BARRIER();
+            const float kv_col = red[0 * 32 + col_local] + red[1 * 32 + col_local] + red[2 * 32 + col_local] + red[3 * 32 + col_local];
+            const float delta = (ht[2 * qk + head * 128 + col] - gg * kv_col) * b[(size_t) t * h_v + head];
+            for (int r = 0; r < 32; ++r) s[r] = fmaf(gg, s[r], sk[rg * 32 + r] * delta);
+        }
+        for (int r = 0; r < 32; ++r) base[r * row_stride] = s[r];
+    }
+)
+
+ace_kernel_t strata_ace_get_gdn_step_commit_layers_hi(void) { return _ace_get_ace_gdn_step_commit_layers_hi(); }
+
 /* 9n：dflash2 topk_part / topk_merge / select_pair<true>（Q4_0 码本）。
  * gfx906 原生 xmov 为 __shfl_xor_sync(...,32)，与 k_shuffle_xor_w(...,32) 等价。 */

@@ -1436,3 +1436,82 @@ ace_kernel_t strata_ace_get_append(void) { return _ace_get_ace_append(); }
 ace_kernel_t strata_ace_get_append_first(void) { return _ace_get_ace_append_first(); }
 ace_kernel_t strata_ace_get_append_blocks(void) { return _ace_get_ace_append_blocks(); }
 ace_kernel_t strata_ace_get_append_layers(void) { return _ace_get_ace_append_layers(); }
+
+
+ACE_KERNEL(ace_prefill_kv_append,
+    void ace_prefill_kv_append(strata_ace_prefill_kv_append_args_t a) {
+        const float* K = a.K;
+        const float* V = a.V;
+        long long pos0 = a.pos0;
+        const int* table = a.table;
+        long long page_size = a.page_size;
+        unsigned short* k_pool = a.k_pool;
+        unsigned short* v_pool = a.v_pool;
+        signed char* k_q = a.k_q;
+        signed char* v_q = a.v_q;
+        unsigned short* k_scale = a.k_scale;
+        unsigned short* v_scale = a.v_scale;
+        unsigned short* host_k_pool = a.host_k_pool;
+        unsigned short* host_v_pool = a.host_v_pool;
+        signed char* host_k_q = a.host_k_q;
+        signed char* host_v_q = a.host_v_q;
+        unsigned short* host_k_scale = a.host_k_scale;
+        unsigned short* host_v_scale = a.host_v_scale;
+        unsigned short* stage_k_pool = a.stage_k_pool;
+        unsigned short* stage_v_pool = a.stage_v_pool;
+        signed char* stage_k_q = a.stage_k_q;
+        signed char* stage_v_q = a.stage_v_q;
+        unsigned short* stage_k_scale = a.stage_k_scale;
+        unsigned short* stage_v_scale = a.stage_v_scale;
+        long long ld_kv = a.ld_kv;
+        int storage = a.storage;
+        const long long t = BID_X;
+        const int kvh = BID_Y;
+        const int g = BID_Z >> 1;
+        const int is_v = BID_Z & 1;
+        const int d = g * 64 + LID_X;
+        const float x = (is_v ? V : K)[t * ld_kv + (long long)kvh * 256 + d];
+        const long long pos = pos0 + t;
+        const long long page = table[pos / page_size];
+        const long long row = (page * 2 + kvh) * page_size + (pos % page_size);
+        const long long row_id = ((pos / page_size) * 2 + kvh) * page_size + (pos % page_size);
+        if (k_pool != 0) {
+            unsigned short h;
+            if (storage == 2) {
+                const unsigned int u = (unsigned int)__float_as_uint(x);
+                h = (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+            } else {
+                h = __half_as_ushort(__float2half_rn(x));
+            }
+            if (page >= 0) (is_v ? v_pool : k_pool)[row * 256 + d] = h;
+            if (host_k_pool != 0) (is_v ? host_v_pool : host_k_pool)[row_id * 256 + d] = h;
+            if (stage_k_pool != 0) (is_v ? stage_v_pool : stage_k_pool)[row_id * 256 + d] = h;
+            return;
+        }
+        float amax = fabsf(x);
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+        ACE_SHARED(float, wm, 2);
+        if ((LID_X & 31) == 0) wm[LID_X >> 5] = amax;
+        BARRIER();
+        amax = fmaxf(wm[0], wm[1]);
+        const float denom = 127.0f;
+        const unsigned short sb = __half_as_ushort(__float2half_rn(amax / denom));
+        const float sf = __half2float(__ushort_as_half(sb));
+        int q = 0;
+        if (sf > 0.0f) { q = (int)__float2int_rn(x / sf); q = q < -127 ? -127 : (q > 127 ? 127 : q); }
+        if (page >= 0) {
+            (is_v ? v_q : k_q)[row * 256 + d] = (signed char)q;
+            if (LID_X == 0) (is_v ? v_scale : k_scale)[row * 4 + g] = sb;
+        }
+        if (host_k_q != 0) {
+            (is_v ? host_v_q : host_k_q)[row_id * 256 + d] = (signed char)q;
+            if (LID_X == 0) (is_v ? host_v_scale : host_k_scale)[row_id * 4 + g] = sb;
+        }
+        if (stage_k_q != 0) {
+            (is_v ? stage_v_q : stage_k_q)[row_id * 256 + d] = (signed char)q;
+            if (LID_X == 0) (is_v ? stage_v_scale : stage_k_scale)[row_id * 4 + g] = sb;
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_prefill_kv_append(void) { return _ace_get_ace_prefill_kv_append(); }

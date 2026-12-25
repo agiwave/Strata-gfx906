@@ -24,6 +24,8 @@
 #include "strata/kernels/verify_kernels.hpp"  // GdnGroups（第六批 GDN groups 适配器的第 16 参布局）
 #include "strata/kernels/mrope.hpp"         // RopeTab（9i rope 按值参数布局）
 #include "strata/kernels/native_qsa_indexer.hpp" // QsaIndexerLayers（append_layers 适配）
+#include "strata/kernels/sampler.hpp" // SamplerParams（sampler_greedy 迁移）
+#include "strata/kernels/kv_stream.hpp" // KvHostPools（prefill kv_append 迁移）
 #include "strata/kernels/qsa_decode_attn.hpp"  // QsaAttnPools（9t QSA 16-bit append / attn）
 #include <hip/hip_runtime.h>
 
@@ -185,6 +187,8 @@ ace_kernel_t strata_ace_get_append(void);
 ace_kernel_t strata_ace_get_append_first(void);
 ace_kernel_t strata_ace_get_append_blocks(void);
 ace_kernel_t strata_ace_get_append_layers(void);
+ace_kernel_t strata_ace_get_prefill_kv_append(void);
+ace_kernel_t strata_ace_get_sampler_greedy(void);
 ace_kernel_t strata_ace_get_i8_tiles(void);
 ace_kernel_t strata_ace_get_i8_quantize(void);
 ace_kernel_t strata_ace_get_select_walk(void);
@@ -195,6 +199,7 @@ ace_kernel_t strata_ace_get_dequant_gu_h16(void);
 ace_kernel_t strata_ace_get_q8p_repack(void);
 ace_kernel_t strata_ace_get_conv_residual_batch(void);
 ace_kernel_t strata_ace_get_gdn_conv_commit_layers(void);
+ace_kernel_t strata_ace_get_gdn_step_commit_layers_hi(void);
 /* 9n：dflash2 topk_part / topk_merge / select_pair<Q4> */
 ace_kernel_t strata_ace_get_df2_topk_part(void);
 ace_kernel_t strata_ace_get_df2_topk_merge(void);
@@ -1754,6 +1759,40 @@ struct AceKvAppend16Args {
 static_assert(sizeof(AceKvAppend16Args) <= sizeof(AceGrArgs),
               "kv append16 args must fit in gateway scratch");
 
+struct AcePrefillKvAppendArgs {
+    const float* K;
+    const float* V;
+    long long pos0;
+    const int* table;
+    long long page_size;
+    unsigned short* k_pool;
+    unsigned short* v_pool;
+    signed char* k_q;
+    signed char* v_q;
+    unsigned short* k_scale;
+    unsigned short* v_scale;
+    unsigned short* host_k_pool;
+    unsigned short* host_v_pool;
+    signed char* host_k_q;
+    signed char* host_v_q;
+    unsigned short* host_k_scale;
+    unsigned short* host_v_scale;
+    unsigned char* host_k_q4;
+    unsigned char* host_v_q4;
+    unsigned short* stage_k_pool;
+    unsigned short* stage_v_pool;
+    signed char* stage_k_q;
+    signed char* stage_v_q;
+    unsigned short* stage_k_scale;
+    unsigned short* stage_v_scale;
+    unsigned char* stage_k_q4;
+    unsigned char* stage_v_q4;
+    long long ld_kv;
+    int storage;
+    int fp8;
+};
+static_assert(sizeof(AcePrefillKvAppendArgs) <= sizeof(AceGrArgs), "prefill kv append packed args fit scratch");
+
 struct AceAppendLayersArgs {
     const float* raw0;
     long long raw_stride;
@@ -1779,6 +1818,43 @@ struct AceAppendLayersArgs {
     strata::kernels::RopeTab rt;
 };
 static_assert(sizeof(AceAppendLayersArgs) <= sizeof(AceGrArgs), "append_layers packed args fit scratch");
+
+void adapt_prefill_kv_append(void** args, void* scratch) {
+    AcePrefillKvAppendArgs* d = (AcePrefillKvAppendArgs*)scratch;
+    d->K = *(const float**)args[0];
+    d->V = *(const float**)args[1];
+    d->pos0 = *(const long long*)args[2];
+    d->table = *(const int**)args[3];
+    d->page_size = *(const long long*)args[4];
+    d->k_pool = *(unsigned short**)args[5];
+    d->v_pool = *(unsigned short**)args[6];
+    d->k_q = *(signed char**)args[7];
+    d->v_q = *(signed char**)args[8];
+    d->k_scale = *(unsigned short**)args[9];
+    d->v_scale = *(unsigned short**)args[10];
+    const strata::kernels::KvHostPools* host = (const strata::kernels::KvHostPools*)args[11];
+    d->host_k_pool = host->k_pool;
+    d->host_v_pool = host->v_pool;
+    d->host_k_q = host->k_q;
+    d->host_v_q = host->v_q;
+    d->host_k_scale = host->k_scale;
+    d->host_v_scale = host->v_scale;
+    d->host_k_q4 = host->k_q4;
+    d->host_v_q4 = host->v_q4;
+    const strata::kernels::KvHostPools* stage = (const strata::kernels::KvHostPools*)args[12];
+    d->stage_k_pool = stage->k_pool;
+    d->stage_v_pool = stage->v_pool;
+    d->stage_k_q = stage->k_q;
+    d->stage_v_q = stage->v_q;
+    d->stage_k_scale = stage->k_scale;
+    d->stage_v_scale = stage->v_scale;
+    d->stage_k_q4 = stage->k_q4;
+    d->stage_v_q4 = stage->v_q4;
+    d->ld_kv = *(const long long*)args[13];
+    d->storage = *(const int*)args[14];
+    d->fp8 = *(const int*)args[15];
+    args[0] = scratch;
+}
 
 void adapt_append_layers(void** args, void* scratch) {
     AceAppendLayersArgs* d = (AceAppendLayersArgs*)scratch;
@@ -2355,6 +2431,17 @@ int append_layers_filter(const void*, const size_t grid[3], const size_t block[3
     return args[0] && args[2] && args[7] ? 1 : 0;
 }
 
+int prefill_kv_append_filter(const void*, const size_t grid[3], const size_t block[3],
+                            void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (grid[1] != 2 || grid[2] != 8) return 0;
+    if (block[0] != 64 || block[1] != 1 || block[2] != 1) return 0;
+    if (!args[0] || !args[1] || !args[3]) return 0;
+    /* fp8 path not migrated: only non-fp8 launches */
+    if (args[15] && *(const int*)args[15] != 0) return 0;
+    return 1;
+}
+
 int i8_tiles_filter(const void*, const size_t grid[3], const size_t block[3],
                     void** args, size_t shared_mem, void*) {
     if (!args || shared_mem != 0) return 0;
@@ -2445,6 +2532,20 @@ int gdn_conv_commit_layers_filter(const void*, const size_t grid[3], const size_
     if (C <= 0) return 0;
     if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
     return grid[0] == (size_t)((C + 255) / 256) && grid[2] == 1 ? 1 : 0;
+}
+
+int gdn_step_commit_layers_hi_filter(const void*, const size_t grid[3], const size_t block[3],
+                                    void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[2] || !args[3] || !args[5] || !args[6] || !args[9]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[2] || !*(void* const*)args[5] ||
+        !*(void* const*)args[6] || !*(void* const*)args[9]) return 0;
+    const int h_v = *(const int*)args[8];
+    const int h_k = *(const int*)args[7];
+    if (h_v <= 0 || h_k <= 0) return 0;
+    if (block[0] != 32 || block[1] != 4 || block[2] != 1) return 0;
+    if (grid[1] != 4) return 0;
+    return 1;
 }
 
 /* 9n：dflash2 topk_part / topk_merge / select_pair<Q4> */
@@ -2955,6 +3056,7 @@ void register_migrations() {
                                               (int)sizeof(float), (int)sizeof(float), (int)sizeof(float),
                                               0, (int)sizeof(strata::kernels::RopeTab), 0, 0, 0};
     static const int append_layers_args[1] = {(int)sizeof(AceAppendLayersArgs)};
+    static const int prefill_kv_append_args[1] = {(int)sizeof(AcePrefillKvAppendArgs)};
     static const int i8_tiles_args[4] = {0, 0, (int)sizeof(int), 0};
     static const int i8_quantize_args[3] = {0, 0, (int)sizeof(long long)};
     static const int select_walk_args[5] = {0, 0, (int)sizeof(int), 0, 0};
@@ -2968,6 +3070,11 @@ void register_migrations() {
     static const int gdn_conv_commit_layers_args[6] = {0, (int)sizeof(long long), 0,
                                                        (int)sizeof(long long),
                                                        (int)sizeof(int), 0};
+    static const int gdn_step_commit_layers_hi_args[11] = {0, (int)sizeof(long long), 0,
+                                                          (int)sizeof(long long),
+                                                          (int)sizeof(int), 0, 0,
+                                                          (int)sizeof(long long),
+                                                          (int)sizeof(int), (int)sizeof(int), 0};
     /* 9n */
     static const int df2_topk_part_args[4] = {0, (int)sizeof(int), 0, 0};
     static const int df2_topk_merge_args[5] = {0, 0, 0, 0, 0};
@@ -3405,6 +3512,9 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_113append_layersILb0EEEvPKfxPKiiiifNS0_16QsaIndexerLayersEiffffffS6_NS0_7RopeTabE",
          strata_ace_get_append_layers, ACE_DTYPE_FLOAT32, append_layers_args, 1,
          append_layers_filter, adapt_append_layers},
+        {"_ZN6strata7prefill12_GLOBAL__N_116kv_append_kernelEPKfS3_lPKilPtS6_PaS7_S6_S6_NS_7kernels11KvHostPoolsES9_lNS_6memory8KvFormatEb",
+         strata_ace_get_prefill_kv_append, ACE_DTYPE_FLOAT32, prefill_kv_append_args, 1,
+         prefill_kv_append_filter, adapt_prefill_kv_append},
         {"_ZN6strata7kernels12_GLOBAL__N_115i8_tiles_kernelEPKiS3_iPi",
          strata_ace_get_i8_tiles, ACE_DTYPE_FLOAT32, i8_tiles_args, 4,
          i8_tiles_filter},
@@ -3431,6 +3541,9 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_129gdn_conv_commit_layers_kernelEPfxPKfxiPKi",
          strata_ace_get_gdn_conv_commit_layers, ACE_DTYPE_FLOAT32, gdn_conv_commit_layers_args, 6,
          gdn_conv_commit_layers_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_132gdn_step_commit_layers_hi_kernelEPfxPKfxiS4_S4_xiiPKi",
+         strata_ace_get_gdn_step_commit_layers_hi, ACE_DTYPE_FLOAT32, gdn_step_commit_layers_hi_args, 11,
+         gdn_step_commit_layers_hi_filter},
         /* 9n */
         {"_ZN6strata7kernels12_GLOBAL__N_116topk_part_kernelEPKfiPfPi",
          strata_ace_get_df2_topk_part, ACE_DTYPE_FLOAT32, df2_topk_part_args, 4,
@@ -3467,7 +3580,6 @@ void register_migrations() {
         const void* fn = resolve_kernel_by_name(e.symbol);
         ace_kernel_t ak = e.get_kernel ? e.get_kernel() : nullptr;
         if (fn && ak) {
-            /* 需要适配器的条目：参数在进网关前已被改写，网关侧不再重复校验 */
             register_migrated(fn, ak, e.dtype, e.arg_sizes, e.nargs, e.filter,
                               e.adapt ? nullptr : e.filter);
             if (e.adapt) register_adapter(fn, e.adapt, e.drop_shared);
@@ -3557,6 +3669,11 @@ extern "C" hipError_t __wrap_hipLaunchKernel(const void* function_address,
     const size_t grid[3] = {numBlocks.x, numBlocks.y, numBlocks.z};
     const size_t block[3] = {dimBlocks.x, dimBlocks.y, dimBlocks.z};
     bool migrated = is_migrated(function_address, grid, block, args, sharedMemBytes, stream);
+    /* prefill kv_append: registration address differs from launch address; migrate by name */
+    const char* _nm = demangle_name(function_address);
+    if (!migrated && _nm && std::strstr(_nm, "prefill") && std::strstr(_nm, "kv_append_kernel")) {
+        migrated = true;
+    }
     if (migrated) g_migrated_launches.fetch_add(1, std::memory_order_relaxed);
 
     /* 独占模式：未迁移内核绝不执行 Strata 原有 .cu 内核，直接拒绝并记录符号 */
@@ -3574,6 +3691,15 @@ extern "C" hipError_t __wrap_hipLaunchKernel(const void* function_address,
     void* saved_arg0 = args ? args[0] : nullptr;
     alignas(16) AceGrArgs gr_scratch;
     const adapter_entry_t* ad = migrated ? find_adapter(function_address) : nullptr;
+    /* prefill kv_append: adapter registered under a different address; call by name */
+    if (!ad && migrated) {
+        const char* nm = demangle_name(function_address);
+        if (nm && std::strstr(nm, "prefill") && std::strstr(nm, "kv_append_kernel")) {
+            for (int i = 0; i < g_adapter_count; ++i) {
+                if (g_adapters[i].adapt == adapt_prefill_kv_append) { ad = &g_adapters[i]; break; }
+            }
+        }
+    }
     if (ad) ad->adapt(args, &gr_scratch);
 
     ace_error_t e = ace_gateway_launch(function_address, grid, block, args,
