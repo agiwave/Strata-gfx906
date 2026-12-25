@@ -25,6 +25,8 @@
 #include "strata/prefill/kernels.hpp"          // set_act_f16（9f gr_* 的 g_act_f16 开关）
 #include "strata/kernels/mrope.hpp"           // RopeTab（9i rope 按值参数）
 #include "strata/kernels/fused_gr.hpp"        // FusedGrArgs（9o gr_norm_fast 按值 GrMulti ABI）
+#include "strata/kernels/kv_stream.hpp"       // KvHostPools（9t kv_append 16-bit）
+#include "strata/kernels/qsa_decode_attn.hpp" // QsaAttnPools / QsaShapes（9t attn）
 
 #include <cmath>
 #include <cstdio>
@@ -60,6 +62,9 @@ __attribute__((used)) static const void* const g_qsa_anchor =
 extern "C" void _ZN6strata7kernels10df2_selectEPKfS2_PKiPKtS6_iiS4_PiPfPvb();
 __attribute__((used)) static const void* const g_dflash2_anchor =
     reinterpret_cast<const void*>(&_ZN6strata7kernels10df2_selectEPKfS2_PKiPKtS6_iiS4_PiPfPvb);
+extern "C" void _ZN6strata7kernels20qsa_decode_attn_stepEPKfRKNS0_12QsaAttnPoolsEPKiS7_lRKNS0_9QsaShapesEPfSB_Pv();
+__attribute__((used)) static const void* const g_qsa_attn_anchor =
+    reinterpret_cast<const void*>(&_ZN6strata7kernels20qsa_decode_attn_stepEPKfRKNS0_12QsaAttnPoolsEPKiS7_lRKNS0_9QsaShapesEPfSB_Pv);
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
 #define STRATA_ACE_BACKEND_DEFAULT "hip"
@@ -207,6 +212,11 @@ ace_kernel_t strata_ace_get_gr_norm_fast(void);
 ace_kernel_t strata_ace_get_embed_rows(void);
 ace_kernel_t strata_ace_get_gr_down_multi(void);
 ace_kernel_t strata_ace_get_gr_down_staged(void);
+/* 9t：QSA 16-bit kv_append 与 decode attention */
+ace_kernel_t strata_ace_get_qsa_kv_append16(void);
+ace_kernel_t strata_ace_get_qsa_kv_append_steps16(void);
+ace_kernel_t strata_ace_get_qsa_attn_chunk_f16(void);
+ace_kernel_t strata_ace_get_qsa_attn_merge(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -5960,6 +5970,313 @@ static void test_gr_down_staged(int MAX_T, bool EXACT_T, int ct, int grid_y, uin
 /* ===========================================================================
  * main
  * =========================================================================== */
+/* ===========================================================================
+ * 9t：QSA 16-bit kv_append / decode attention（chunk + merge）
+ * =========================================================================== */
+struct TestKvAppend16Args {
+    unsigned short* k_pool;
+    unsigned short* v_pool;
+    const int* table;
+    const int* step;
+    const int* steps;
+    const float* kcur;
+    const float* vcur;
+    int kv_heads;
+    int head_dim;
+    int page_size;
+    const unsigned short* host_k_pool;
+    const unsigned short* host_v_pool;
+    int step_stride;
+    int cur_stride;
+    int storage;
+};
+
+static void test_qsa_kv_append16(bool multi, int storage, int n_tokens, uint64_t seed) {
+    const char* sym = multi
+        ? "_ZN6strata7kernels12_GLOBAL__N_122kv_append_steps_kernelEPtS2_PKiS4_iPKfS6_iiiiNS0_11KvHostPoolsENS_6memory8KvFormatE"
+        : "_ZN6strata7kernels12_GLOBAL__N_116kv_append_kernelEPtS2_PKiS4_PKfS6_iiiNS0_11KvHostPoolsENS_6memory8KvFormatE";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] qsa_kv_append16(%d): symbol not resolved\n", multi ? 1 : 0); ++g_fail; return; }
+    const int kv_heads = 2;
+    const int head_dim = 128;
+    const int page_size = 4;
+    const int n = kv_heads * head_dim;
+    const int n_tok = multi ? n_tokens : 1;
+    const int table_n = 16;
+    const int pages = 16;
+    const int rows = pages * kv_heads * page_size;
+    Rng r(seed);
+    std::vector<int> table(table_n);
+    for (int i = 0; i < table_n; ++i) table[i] = (i % 5 == 2) ? -1 : (i * 3) % pages;
+    std::vector<int> steps(multi ? n_tok * 4 : 4, 0);
+    for (int t = 0; t < n_tok; ++t) steps[t * 4] = 5 + t * 4;
+    std::vector<float> kcur((size_t)n_tok * n), vcur((size_t)n_tok * n);
+    for (auto& x : kcur) x = r.uni(-3.0f, 3.0f);
+    for (auto& x : vcur) x = r.uni(-3.0f, 3.0f);
+    const size_t elems = (size_t)rows * head_dim;
+    std::vector<unsigned short> kpA(elems, 0), vpA(elems, 0), hkpA(elems, 0), hvpA(elems, 0);
+    std::vector<unsigned short> kpB(elems, 0), vpB(elems, 0), hkpB(elems, 0), hvpB(elems, 0);
+    Dbf d_kpA = dalloc(elems * 2), d_vpA = dalloc(elems * 2),
+        d_hkpA = dalloc(elems * 2), d_hvpA = dalloc(elems * 2),
+        d_kpB = dalloc(elems * 2), d_vpB = dalloc(elems * 2),
+        d_hkpB = dalloc(elems * 2), d_hvpB = dalloc(elems * 2),
+        d_table = dalloc(table.size() * 4), d_steps = dalloc(steps.size() * 4),
+        d_kcur = dalloc(kcur.size() * 4), d_vcur = dalloc(vcur.size() * 4);
+    dwrite(d_table, table.data(), table.size() * 4);
+    dwrite(d_steps, steps.data(), steps.size() * 4);
+    dwrite(d_kcur, kcur.data(), kcur.size() * 4);
+    dwrite(d_vcur, vcur.data(), vcur.size() * 4);
+    strata::kernels::KvHostPools hostA {};
+    hostA.k_pool = (unsigned short*)d_hkpA.p;
+    hostA.v_pool = (unsigned short*)d_hvpA.p;
+    strata::kernels::KvHostPools hostB {};
+    hostB.k_pool = (unsigned short*)d_hkpB.p;
+    hostB.v_pool = (unsigned short*)d_hvpB.p;
+    const int step_stride = 4;
+    const int cur_stride = n;
+    strata::memory::KvFormat st = storage == 2 ? strata::memory::KvFormat::Bf16
+                                               : strata::memory::KvFormat::Fp16;
+    int kvv = kv_heads;
+    int hdv = head_dim;
+    int psv = page_size;
+    int ssv = step_stride;
+    int csv = cur_stride;
+    void* na[13] = {};
+    if (multi) {
+        na[0] = &d_kpA.p; na[1] = &d_vpA.p; na[2] = &d_table.p; na[3] = &d_steps.p;
+        na[4] = &ssv; na[5] = &d_kcur.p; na[6] = &d_vcur.p; na[7] = &csv;
+        na[8] = &kvv; na[9] = &hdv; na[10] = &psv; na[11] = &hostA; na[12] = &st;
+    } else {
+        na[0] = &d_kpA.p; na[1] = &d_vpA.p; na[2] = &d_table.p; na[3] = &d_steps.p;
+        na[4] = &d_kcur.p; na[5] = &d_vcur.p; na[6] = &kvv; na[7] = &hdv;
+        na[8] = &psv; na[9] = &hostA; na[10] = &st;
+    }
+    TestKvAppend16Args packed {};
+    packed.k_pool = (unsigned short*)d_kpB.p;
+    packed.v_pool = (unsigned short*)d_vpB.p;
+    packed.table = (const int*)d_table.p;
+    packed.step = (const int*)d_steps.p;
+    packed.steps = (const int*)d_steps.p;
+    packed.kcur = (const float*)d_kcur.p;
+    packed.vcur = (const float*)d_vcur.p;
+    packed.kv_heads = kv_heads;
+    packed.head_dim = head_dim;
+    packed.page_size = page_size;
+    packed.host_k_pool = (const unsigned short*)d_hkpB.p;
+    packed.host_v_pool = (const unsigned short*)d_hvpB.p;
+    packed.step_stride = step_stride;
+    packed.cur_stride = cur_stride;
+    packed.storage = storage;
+    void* aa[1] = {&packed};
+    static const int asz[1] = {(int)sizeof(TestKvAppend16Args)};
+    LaunchSpec S {};
+    S.native_fn = fn;
+    S.ace_fn = multi ? strata_ace_get_qsa_kv_append_steps16() : strata_ace_get_qsa_kv_append16();
+    if (multi) {
+        S.grid[0] = (size_t)((n + 255) / 256); S.grid[1] = (size_t)n_tok;
+        S.block[0] = 256;
+        S.nargs = 1;
+    } else {
+        S.grid[0] = (size_t)((n + 127) / 128);
+        S.block[0] = 128;
+        S.nargs = 1;
+    }
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(kpA.data(), d_kpA, elems * 2); dread(vpA.data(), d_vpA, elems * 2);
+    dread(hkpA.data(), d_hkpA, elems * 2); dread(hvpA.data(), d_hvpA, elems * 2);
+    dread(kpB.data(), d_kpB, elems * 2); dread(vpB.data(), d_vpB, elems * 2);
+    dread(hkpB.data(), d_hkpB, elems * 2); dread(hvpB.data(), d_hvpB, elems * 2);
+    std::vector<unsigned char> bufA, bufB;
+    auto append = [](std::vector<unsigned char>& dst, const void* src, size_t bytes) {
+        const unsigned char* p = (const unsigned char*)src;
+        dst.insert(dst.end(), p, p + bytes);
+    };
+    append(bufA, kpA.data(), elems * 2); append(bufB, kpB.data(), elems * 2);
+    append(bufA, vpA.data(), elems * 2); append(bufB, vpB.data(), elems * 2);
+    append(bufA, hkpA.data(), elems * 2); append(bufB, hkpB.data(), elems * 2);
+    append(bufA, hvpA.data(), elems * 2); append(bufB, hvpB.data(), elems * 2);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "multi=%d storage=%d n_tok=%d", multi ? 1 : 0, storage, n_tok);
+    report(multi ? "qsa_kv_append_steps16" : "qsa_kv_append16", shape,
+           cmp_bytes(bufA.data(), bufB.data(), bufA.size()), "16-bit KV append + 宿主镜像");
+    Dbf* bufs[] = {&d_kpA, &d_vpA, &d_hkpA, &d_hvpA, &d_kpB, &d_vpB, &d_hkpB, &d_hvpB,
+                   &d_table, &d_steps, &d_kcur, &d_vcur};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
+struct TestQsaChunkArgs {
+    const float* q;
+    const unsigned short* k_pool;
+    const unsigned short* v_pool;
+    const int* page_table;
+    const int* ids;
+    const int* step;
+    int n_kv_heads;
+    int page_size;
+    float scale;
+    float* part_acc;
+    float* part_m;
+    float* part_l;
+    int n_chunks;
+    int cap;
+    long long scratch_stride;
+    int storage;
+};
+
+static void test_qsa_attn_chunk(int storage, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_117attn_chunk_kernelILi0ELb0ELb0ELb0EEEvPKfNS0_12QsaAttnPoolsEPKiS7_iifPfS8_S8_iix";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] qsa_attn_chunk: symbol not resolved\n"); ++g_fail; return; }
+    const int n_kv_heads = 2;
+    const int page_size = 4;
+    const int pages = 16;
+    const int n_head = 16;
+    const int HD = 256;
+    const int cap = 192;
+    const int n_chunks = (cap + 63) / 64;
+    const int n_q = 2;
+    const long long stride = (long long)n_chunks * n_head * (HD + 2) + 64;
+    const int rows = pages * n_kv_heads * page_size;
+    const size_t pool_elems = (size_t)rows * HD;
+    Rng r(seed);
+    std::vector<int> table(pages);
+    for (int i = 0; i < pages; ++i) table[i] = (i % 5 == 2) ? -1 : (i * 3) % pages;
+    std::vector<int> ids((size_t)n_q * cap);
+    for (int q = 0; q < n_q; ++q)
+        for (int j = 0; j < cap; ++j) ids[(size_t)q * cap + j] = (j * 7 + q * 3) % (pages * page_size);
+    std::vector<int> steps((size_t)n_q * 4, 0);
+    steps[0] = 149; steps[3] = 150;
+    steps[4] = 69; steps[7] = 70;
+    std::vector<float> qv((size_t)n_q * n_kv_heads * 8 * HD);
+    for (auto& x : qv) x = r.uni(-2.0f, 2.0f);
+    std::vector<unsigned short> kp(pool_elems), vp(pool_elems);
+    for (size_t i = 0; i < pool_elems; ++i) {
+        const unsigned int lo = storage == 2 ? 0x3f00u : 0x3800u;
+        const unsigned int span = storage == 2 ? 0x0100u : 0x0400u;
+        kp[i] = (unsigned short)(lo + (r.u32() % span));
+        vp[i] = (unsigned short)(lo + (r.u32() % span));
+    }
+    Dbf d_q = dalloc(qv.size() * 4), d_kp = dalloc(pool_elems * 2), d_vp = dalloc(pool_elems * 2),
+        d_table = dalloc(pages * 4), d_ids = dalloc(ids.size() * 4), d_steps = dalloc(steps.size() * 4),
+        d_paA = dalloc((size_t)n_q * stride * 4), d_pmA = dalloc((size_t)n_q * stride * 4),
+        d_plA = dalloc((size_t)n_q * stride * 4), d_paB = dalloc((size_t)n_q * stride * 4),
+        d_pmB = dalloc((size_t)n_q * stride * 4), d_plB = dalloc((size_t)n_q * stride * 4);
+    dwrite(d_q, qv.data(), qv.size() * 4);
+    dwrite(d_kp, kp.data(), pool_elems * 2); dwrite(d_vp, vp.data(), pool_elems * 2);
+    dwrite(d_table, table.data(), pages * 4);
+    dwrite(d_ids, ids.data(), ids.size() * 4); dwrite(d_steps, steps.data(), steps.size() * 4);
+    HIP_CHECK(hipMemset(d_paA.p, 0, (size_t)n_q * stride * 4));
+    HIP_CHECK(hipMemset(d_pmA.p, 0, (size_t)n_q * stride * 4));
+    HIP_CHECK(hipMemset(d_plA.p, 0, (size_t)n_q * stride * 4));
+    HIP_CHECK(hipMemset(d_paB.p, 0, (size_t)n_q * stride * 4));
+    HIP_CHECK(hipMemset(d_pmB.p, 0, (size_t)n_q * stride * 4));
+    HIP_CHECK(hipMemset(d_plB.p, 0, (size_t)n_q * stride * 4));
+    strata::kernels::QsaAttnPools pools {};
+    pools.k_pool = (const uint16_t*)d_kp.p;
+    pools.v_pool = (const uint16_t*)d_vp.p;
+    pools.page_table = (const int32_t*)d_table.p;
+    pools.storage = storage == 2 ? strata::memory::KvFormat::Bf16 : strata::memory::KvFormat::Fp16;
+    int nkvv = n_kv_heads;
+    int psv = page_size;
+    float scale = 1.0f / 16.0f;
+    int ncv = n_chunks;
+    int capv = cap;
+    long long strv = stride;
+    void* na[13] = {&d_q.p, &pools, &d_ids.p, &d_steps.p, &nkvv, &psv, &scale,
+                    &d_paA.p, &d_pmA.p, &d_plA.p, &ncv, &capv, &strv};
+    TestQsaChunkArgs packed {};
+    packed.q = (const float*)d_q.p;
+    packed.k_pool = (const unsigned short*)d_kp.p;
+    packed.v_pool = (const unsigned short*)d_vp.p;
+    packed.page_table = (const int*)d_table.p;
+    packed.ids = (const int*)d_ids.p;
+    packed.step = (const int*)d_steps.p;
+    packed.n_kv_heads = n_kv_heads;
+    packed.page_size = page_size;
+    packed.scale = scale;
+    packed.part_acc = (float*)d_paB.p;
+    packed.part_m = (float*)d_pmB.p;
+    packed.part_l = (float*)d_plB.p;
+    packed.n_chunks = n_chunks;
+    packed.cap = cap;
+    packed.scratch_stride = stride;
+    packed.storage = storage;
+    void* aa[1] = {&packed};
+    static const int asz[1] = {(int)sizeof(TestQsaChunkArgs)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_qsa_attn_chunk_f16();
+    S.grid[0] = (size_t)n_chunks; S.grid[1] = (size_t)n_kv_heads; S.grid[2] = (size_t)n_q;
+    S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 1;
+    launch_native(S); launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    std::vector<float> paA((size_t)n_q * stride), pmA((size_t)n_q * stride), plA((size_t)n_q * stride);
+    std::vector<float> paB((size_t)n_q * stride), pmB((size_t)n_q * stride), plB((size_t)n_q * stride);
+    dread(paA.data(), d_paA, paA.size() * 4); dread(paB.data(), d_paB, paB.size() * 4);
+    dread(pmA.data(), d_pmA, pmA.size() * 4); dread(pmB.data(), d_pmB, pmB.size() * 4);
+    dread(plA.data(), d_plA, plA.size() * 4); dread(plB.data(), d_plB, plB.size() * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "storage=%d n_q=%d n_chunks=%d", storage, n_q, n_chunks);
+    report("qsa_attn_chunk.acc", shape, cmp_f32(paA.data(), paB.data(), paA.size()), "partial acc");
+    report("qsa_attn_chunk.m", shape, cmp_f32(pmA.data(), pmB.data(), pmA.size()), "partial max");
+    report("qsa_attn_chunk.l", shape, cmp_f32(plA.data(), plB.data(), plA.size()), "partial sum");
+    Dbf* bufs[] = {&d_q, &d_kp, &d_vp, &d_table, &d_ids, &d_steps,
+                   &d_paA, &d_pmA, &d_plA, &d_paB, &d_pmB, &d_plB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
+static void test_qsa_attn_merge(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_117attn_merge_kernelEPKfS3_S3_iPfx";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] qsa_attn_merge: symbol not resolved\n"); ++g_fail; return; }
+    const int n_head = 16;
+    const int HD = 256;
+    const int n_chunks = 3;
+    const int n_q = 2;
+    const long long stride = (long long)n_chunks * n_head * (HD + 2) + 64;
+    Rng r(seed);
+    std::vector<float> pa((size_t)n_q * stride, 0.0f), pm((size_t)n_q * stride, 0.0f),
+        pl((size_t)n_q * stride, 0.0f);
+    for (int q = 0; q < n_q; ++q) {
+        for (int s = 0; s < n_chunks * n_head; ++s) {
+            const size_t at = (size_t)q * stride + s;
+            pm[at] = (r.u32() % 11 == 0) ? -3.402823466e+38F : r.uni(-3.0f, 3.0f);
+            pl[at] = r.uni(0.1f, 3.0f);
+        }
+        for (int i = 0; i < n_chunks * n_head * HD; ++i)
+            pa[(size_t)q * stride + i] = r.uni(-2.0f, 2.0f);
+    }
+    Dbf d_paA = dalloc(pa.size() * 4), d_pmA = dalloc(pm.size() * 4), d_plA = dalloc(pl.size() * 4),
+        d_paB = dalloc(pa.size() * 4), d_pmB = dalloc(pm.size() * 4), d_plB = dalloc(pl.size() * 4),
+        d_atA = dalloc((size_t)n_q * n_head * HD * 4), d_atB = dalloc((size_t)n_q * n_head * HD * 4);
+    dwrite(d_paA, pa.data(), pa.size() * 4); dwrite(d_paB, pa.data(), pa.size() * 4);
+    dwrite(d_pmA, pm.data(), pm.size() * 4); dwrite(d_pmB, pm.data(), pm.size() * 4);
+    dwrite(d_plA, pl.data(), pl.size() * 4); dwrite(d_plB, pl.data(), pl.size() * 4);
+    int ncv = n_chunks;
+    long long strv = stride;
+    void* na[6] = {&d_paA.p, &d_pmA.p, &d_plA.p, &ncv, &d_atA.p, &strv};
+    void* aa[6] = {&d_paB.p, &d_pmB.p, &d_plB.p, &ncv, &d_atB.p, &strv};
+    static const int asz[6] = {0, 0, 0, (int)sizeof(int), 0, (int)sizeof(long long)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_qsa_attn_merge();
+    S.grid[0] = (size_t)n_head; S.grid[1] = (size_t)n_q; S.grid[2] = 1;
+    S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 6;
+    launch_native(S); launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    const size_t at_elems = (size_t)n_q * n_head * HD;
+    std::vector<float> atA(at_elems), atB(at_elems);
+    dread(atA.data(), d_atA, at_elems * 4); dread(atB.data(), d_atB, at_elems * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "n_q=%d n_chunks=%d", n_q, n_chunks);
+    report("qsa_attn_merge", shape, cmp_f32(atA.data(), atB.data(), at_elems), "merge 输出");
+    Dbf* bufs[] = {&d_paA, &d_pmA, &d_plA, &d_paB, &d_pmB, &d_plB, &d_atA, &d_atB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
 int main() {
     /* 确保即使有代码路径触发 __wrap_hipLaunchKernel，迁移登记也不会介入本测试
      * （本测试只经 __real_hipLaunchKernel 与 ace_kernel_launch_async 直接启动）。 */
@@ -6289,6 +6606,14 @@ int main() {
     test_gr_down_staged(5, true, 5, 1, 0xA06E0004ull);
     test_gr_down_staged(4, false, 4, 1, 0xA06E0005ull);
     test_gr_down_staged(8, false, 7, 1, 0xA06E0006ull);
+    /* 9t：QSA 16-bit kv_append 与 decode attention */
+    test_qsa_kv_append16(false, 1, 1, 0xA09A0001ull);
+    test_qsa_kv_append16(false, 2, 1, 0xA09A0002ull);
+    test_qsa_kv_append16(true, 1, 3, 0xA09A0003ull);
+    test_qsa_kv_append16(true, 2, 3, 0xA09A0004ull);
+    test_qsa_attn_chunk(1, 0xA09B0001ull);
+    test_qsa_attn_chunk(2, 0xA09B0002ull);
+    test_qsa_attn_merge(0xA09C0001ull);
     test_swiglu_quantize(0x5A81000Aull);
 
     std::printf("\n==== 总结 ====\n");

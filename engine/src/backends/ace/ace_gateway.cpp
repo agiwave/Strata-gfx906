@@ -23,6 +23,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/verify_kernels.hpp"  // GdnGroups（第六批 GDN groups 适配器的第 16 参布局）
 #include "strata/kernels/mrope.hpp"         // RopeTab（9i rope 按值参数布局）
+#include "strata/kernels/qsa_decode_attn.hpp"  // QsaAttnPools（9t QSA 16-bit append / attn）
 #include <hip/hip_runtime.h>
 
 #include <string>
@@ -136,6 +137,11 @@ ace_kernel_t strata_ace_get_kv_append_q8(void);
 ace_kernel_t strata_ace_get_kv_gather_q8(void);
 /* 9c：QSA indexer_key_append_kernel */
 ace_kernel_t strata_ace_get_indexer_key_append(void);
+/* 9t：QSA kv_append 16-bit 与 decode attention */
+ace_kernel_t strata_ace_get_qsa_kv_append16(void);
+ace_kernel_t strata_ace_get_qsa_kv_append_steps16(void);
+ace_kernel_t strata_ace_get_qsa_attn_chunk_f16(void);
+ace_kernel_t strata_ace_get_qsa_attn_merge(void);
 /* 9d：dflash2 gemm_rows_kernel<4,1,8> / <4,4,4> */
 ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void);
 ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void);
@@ -1721,6 +1727,179 @@ int kv_gather_q8_filter(const void*, const size_t grid[3], const size_t block[3]
     return 1;
 }
 
+/* 9t：QSA kv_append 16-bit（qsa.cu:128/151）与 decode attention（qsa_decode_attn.cu:398/1590）。 */
+struct AceKvAppend16Args {
+    unsigned short* k_pool;
+    unsigned short* v_pool;
+    const int* table;
+    const int* step;
+    const int* steps;
+    const float* kcur;
+    const float* vcur;
+    int kv_heads;
+    int head_dim;
+    int page_size;
+    const unsigned short* host_k_pool;
+    const unsigned short* host_v_pool;
+    int step_stride;
+    int cur_stride;
+    int storage;
+};
+static_assert(sizeof(AceKvAppend16Args) <= sizeof(AceGrArgs),
+              "kv append16 args must fit in gateway scratch");
+
+void adapt_qsa_kv_append16(void** args, void* scratch) {
+    AceKvAppend16Args* d = (AceKvAppend16Args*)scratch;
+    d->k_pool = *(unsigned short**)args[0];
+    d->v_pool = *(unsigned short**)args[1];
+    d->table = *(const int**)args[2];
+    d->step = *(const int**)args[3];
+    d->steps = 0;
+    d->kcur = *(const float**)args[4];
+    d->vcur = *(const float**)args[5];
+    d->kv_heads = *(const int*)args[6];
+    d->head_dim = *(const int*)args[7];
+    d->page_size = *(const int*)args[8];
+    const void* host = args[9];
+    d->host_k_pool = ((const unsigned short* const*)host)[0];
+    d->host_v_pool = ((const unsigned short* const*)host)[1];
+    d->step_stride = 0;
+    d->cur_stride = 0;
+    d->storage = (int)*(const unsigned char*)args[10];
+    args[0] = scratch;
+}
+
+void adapt_qsa_kv_append_steps16(void** args, void* scratch) {
+    AceKvAppend16Args* d = (AceKvAppend16Args*)scratch;
+    d->k_pool = *(unsigned short**)args[0];
+    d->v_pool = *(unsigned short**)args[1];
+    d->table = *(const int**)args[2];
+    d->step = 0;
+    d->steps = *(const int**)args[3];
+    d->kcur = *(const float**)args[5];
+    d->vcur = *(const float**)args[6];
+    d->step_stride = *(const int*)args[4];
+    d->cur_stride = *(const int*)args[7];
+    d->kv_heads = *(const int*)args[8];
+    d->head_dim = *(const int*)args[9];
+    d->page_size = *(const int*)args[10];
+    const void* host = args[11];
+    d->host_k_pool = ((const unsigned short* const*)host)[0];
+    d->host_v_pool = ((const unsigned short* const*)host)[1];
+    d->storage = (int)*(const unsigned char*)args[12];
+    args[0] = scratch;
+}
+
+int qsa_kv_append16_filter(const void*, const size_t grid[3], const size_t block[3],
+                           void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[4] || !args[5] ||
+        !args[9]) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const int kv_heads = *(const int*)args[6];
+    const int head_dim = *(const int*)args[7];
+    const int page_size = *(const int*)args[8];
+    const int storage = (int)*(const unsigned char*)args[10];
+    if (storage != 1 && storage != 2) return 0;
+    if (kv_heads < 1 || head_dim < 1 || page_size < 1) return 0;
+    if (*(const int* const*)args[2] == nullptr) return 0;
+    return grid[0] == (size_t)((kv_heads * (long long)head_dim + 127) / 128) ? 1 : 0;
+}
+
+int qsa_kv_append_steps16_filter(const void*, const size_t grid[3], const size_t block[3],
+                                 void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[5] || !args[6] ||
+        !args[11]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    const int step_stride = *(const int*)args[4];
+    const int cur_stride = *(const int*)args[7];
+    const int kv_heads = *(const int*)args[8];
+    const int head_dim = *(const int*)args[9];
+    const int page_size = *(const int*)args[10];
+    const int storage = (int)*(const unsigned char*)args[12];
+    if (storage != 1 && storage != 2) return 0;
+    if (kv_heads < 1 || head_dim < 1 || page_size < 1 || step_stride < 4 || cur_stride < 1) return 0;
+    if (grid[0] != (size_t)((kv_heads * (long long)head_dim + 255) / 256)) return 0;
+    return grid[2] == 1 ? 1 : 0;
+}
+
+struct AceQsaChunkArgs {
+    const float* q;
+    const unsigned short* k_pool;
+    const unsigned short* v_pool;
+    const int* page_table;
+    const int* ids;
+    const int* step;
+    int n_kv_heads;
+    int page_size;
+    float scale;
+    float* part_acc;
+    float* part_m;
+    float* part_l;
+    int n_chunks;
+    int cap;
+    long long scratch_stride;
+    int storage;
+};
+static_assert(sizeof(AceQsaChunkArgs) <= sizeof(AceGrArgs),
+              "qsa attn chunk args must fit in gateway scratch");
+
+void adapt_qsa_attn_chunk(void** args, void* scratch) {
+    AceQsaChunkArgs* d = (AceQsaChunkArgs*)scratch;
+    const strata::kernels::QsaAttnPools& p = *(const strata::kernels::QsaAttnPools*)args[1];
+    d->q = *(const float* const*)args[0];
+    d->k_pool = p.k_pool;
+    d->v_pool = p.v_pool;
+    d->page_table = p.page_table;
+    d->ids = *(const int* const*)args[2];
+    d->step = *(const int* const*)args[3];
+    d->n_kv_heads = *(const int*)args[4];
+    d->page_size = *(const int*)args[5];
+    d->scale = *(const float*)args[6];
+    d->part_acc = *(float* const*)args[7];
+    d->part_m = *(float* const*)args[8];
+    d->part_l = *(float* const*)args[9];
+    d->n_chunks = *(const int*)args[10];
+    d->cap = *(const int*)args[11];
+    d->scratch_stride = *(const long long*)args[12];
+    d->storage = (int)p.storage;
+    args[0] = scratch;
+}
+
+int qsa_attn_chunk_f16_filter(const void*, const size_t grid[3], const size_t block[3],
+                              void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[7] || !args[8] || !args[9])
+        return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[0] < 1 || grid[1] < 1 || grid[2] < 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.head_dim != 256 || g.n_head / g.n_head_kv != 8) return 0;
+    const strata::kernels::QsaAttnPools& p = *(const strata::kernels::QsaAttnPools*)args[1];
+    const int storage = (int)p.storage;
+    if (storage != 1 && storage != 2) return 0;
+    if (!p.k_pool || !p.v_pool || !p.page_table) return 0;
+    const int n_kv_heads = *(const int*)args[4];
+    const int page_size = *(const int*)args[5];
+    const int n_chunks = *(const int*)args[10];
+    const int cap = *(const int*)args[11];
+    if (n_kv_heads < 1 || page_size < 1 || n_chunks < 1 || cap < 1) return 0;
+    if (grid[0] != (size_t)n_chunks || grid[1] != (size_t)n_kv_heads) return 0;
+    return grid[0] == (size_t)((cap + 63) / 64) ? 1 : 0;
+}
+
+int qsa_attn_merge_filter(const void*, const size_t grid[3], const size_t block[3],
+                          void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[4]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[0] < 1 || grid[1] < 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.head_dim != 256 || g.n_head / g.n_head_kv != 8) return 0;
+    const int n_chunks = *(const int*)args[3];
+    const long long stride = *(const long long*)args[5];
+    if (n_chunks < 1 || stride < 0) return 0;
+    return grid[0] == (size_t)g.n_head ? 1 : 0;
+}
+
 /* QSA indexer_key_append_kernel（qsa.cu:187）：15 参 ABI，
  * grid=(1,1,1), block=(idx_dim,1,1), shared_mem=idx_dim*8B。
  * ACE 内核内静态声明 s_mean[128]，filter 限定生产几何 idx_dim=128/r=4/n_rot=64，
@@ -2586,6 +2765,10 @@ void register_migrations() {
     static const int topk_args[5] = {0, 0, (int)sizeof(long long), (int)sizeof(long long), 0};
     /* 9c：KV append int8（适配器展平为单个按值结构参数） */
     static const int kv_append_q8_args[1] = {(int)sizeof(AceKvAppendQ8Args)};
+    /* 9t：QSA 16-bit KV append 与 decode attention（适配器展平） */
+    static const int qsa_append16_args[1] = {(int)sizeof(AceKvAppend16Args)};
+    static const int qsa_chunk_args[1] = {(int)sizeof(AceQsaChunkArgs)};
+    static const int qsa_merge_args[6] = {0, 0, 0, (int)sizeof(int), 0, (int)sizeof(long long)};
     /* 9c：KV gather int8（13 参直通，末尾 bool fp8 由 filter 限定 false） */
     static const int kv_gather_q8_args[13] = {0, 0, 0, 0, 0, 0, 0,
                                               (int)sizeof(int), (int)sizeof(int), (int)sizeof(int),
@@ -2965,6 +3148,18 @@ void register_migrations() {
         /* 9c：--kv int8 gather 反量化（attention 读取选中 KV cell） */
         {"_ZN6strata7kernels12_GLOBAL__N_119kv_gather_q8_kernelEPKaS3_PKtS5_PKiS7_S7_iiiPtS8_b",
          strata_ace_get_kv_gather_q8, ACE_DTYPE_FLOAT32, kv_gather_q8_args, 13, kv_gather_q8_filter},
+        /* 9t：QSA 16-bit kv_append 与 decode attention */
+        {"_ZN6strata7kernels12_GLOBAL__N_116kv_append_kernelEPtS2_PKiS4_PKfS6_iiiNS0_11KvHostPoolsENS_6memory8KvFormatE",
+         strata_ace_get_qsa_kv_append16, ACE_DTYPE_FLOAT32, qsa_append16_args, 1,
+         qsa_kv_append16_filter, adapt_qsa_kv_append16},
+        {"_ZN6strata7kernels12_GLOBAL__N_122kv_append_steps_kernelEPtS2_PKiS4_iPKfS6_iiiiNS0_11KvHostPoolsENS_6memory8KvFormatE",
+         strata_ace_get_qsa_kv_append_steps16, ACE_DTYPE_FLOAT32, qsa_append16_args, 1,
+         qsa_kv_append_steps16_filter, adapt_qsa_kv_append_steps16},
+        {"_ZN6strata7kernels12_GLOBAL__N_117attn_chunk_kernelILi0ELb0ELb0ELb0EEEvPKfNS0_12QsaAttnPoolsEPKiS7_iifPfS8_S8_iix",
+         strata_ace_get_qsa_attn_chunk_f16, ACE_DTYPE_FLOAT32, qsa_chunk_args, 1,
+         qsa_attn_chunk_f16_filter, adapt_qsa_attn_chunk},
+        {"_ZN6strata7kernels12_GLOBAL__N_117attn_merge_kernelEPKfS3_S3_iPfx",
+         strata_ace_get_qsa_attn_merge, ACE_DTYPE_FLOAT32, qsa_merge_args, 6, qsa_attn_merge_filter},
         /* 9c：QSA indexer_key_append（double 精度 rms + 块完成 RoPE） */
         {"_ZN6strata7kernels12_GLOBAL__N_125indexer_key_append_kernelEPKfPKiiS3_fPfS6_S6_PiiiiS3_S3_S5_",
          strata_ace_get_indexer_key_append, ACE_DTYPE_FLOAT32, indexer_append_args, 15,
