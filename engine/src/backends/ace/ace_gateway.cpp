@@ -23,6 +23,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/verify_kernels.hpp"  // GdnGroups（第六批 GDN groups 适配器的第 16 参布局）
 #include "strata/kernels/mrope.hpp"         // RopeTab（9i rope 按值参数布局）
+#include "strata/kernels/native_qsa_indexer.hpp" // QsaIndexerLayers（append_layers 适配）
 #include "strata/kernels/qsa_decode_attn.hpp"  // QsaAttnPools（9t QSA 16-bit append / attn）
 #include <hip/hip_runtime.h>
 
@@ -180,6 +181,10 @@ ace_kernel_t strata_ace_get_gr_write(void);
 ace_kernel_t strata_ace_get_gr_norm_rs(void);
 ace_kernel_t strata_ace_get_to_bf16(void);
 ace_kernel_t strata_ace_get_append_tail(void);
+ace_kernel_t strata_ace_get_append(void);
+ace_kernel_t strata_ace_get_append_first(void);
+ace_kernel_t strata_ace_get_append_blocks(void);
+ace_kernel_t strata_ace_get_append_layers(void);
 ace_kernel_t strata_ace_get_i8_tiles(void);
 ace_kernel_t strata_ace_get_i8_quantize(void);
 ace_kernel_t strata_ace_get_select_walk(void);
@@ -417,6 +422,7 @@ struct AceGrArgs {
     float* part;
     int exact_t;
     int max_t;
+    char _scratch_pad[2048];
 };
 
 /* 切片和缓冲区（与原生模块级 g_gr_part 同义：每设备一份、进程生命周期内复用） */
@@ -1748,6 +1754,62 @@ struct AceKvAppend16Args {
 static_assert(sizeof(AceKvAppend16Args) <= sizeof(AceGrArgs),
               "kv append16 args must fit in gateway scratch");
 
+struct AceAppendLayersArgs {
+    const float* raw0;
+    long long raw_stride;
+    const int32_t* pos_dev;
+    int pos_stride;
+    int n_steps;
+    int pos_base;
+    float epsilon;
+    const float* gamma[16];
+    const float* tail_src[16];
+    float* tail[16];
+    float* dead[16];
+    float* pooled[16];
+    int* block_pos[16];
+    int max_cells;
+    float theta_scale;
+    float freq_scale;
+    float corr_low;
+    float corr_high;
+    float ext_factor;
+    float mscale;
+    const int32_t* mtab;
+    strata::kernels::RopeTab rt;
+};
+static_assert(sizeof(AceAppendLayersArgs) <= sizeof(AceGrArgs), "append_layers packed args fit scratch");
+
+void adapt_append_layers(void** args, void* scratch) {
+    AceAppendLayersArgs* d = (AceAppendLayersArgs*)scratch;
+    d->raw0 = *(const float**)args[0];
+    d->raw_stride = *(const long long*)args[1];
+    d->pos_dev = *(const int32_t**)args[2];
+    d->pos_stride = *(const int*)args[3];
+    d->n_steps = *(const int*)args[4];
+    d->pos_base = *(const int*)args[5];
+    d->epsilon = *(const float*)args[6];
+    const strata::kernels::QsaIndexerLayers* L = (const strata::kernels::QsaIndexerLayers*)args[7];
+    for (int k = 0; k < 16; ++k) {
+        d->gamma[k] = L->gamma[k];
+        d->tail_src[k] = L->tail_src[k];
+        d->tail[k] = L->tail[k];
+        d->dead[k] = L->dead[k];
+        d->pooled[k] = L->pooled[k];
+        d->block_pos[k] = L->block_pos[k];
+    }
+    d->max_cells = *(const int*)args[8];
+    d->theta_scale = *(const float*)args[9];
+    d->freq_scale = *(const float*)args[10];
+    d->corr_low = *(const float*)args[11];
+    d->corr_high = *(const float*)args[12];
+    d->ext_factor = *(const float*)args[13];
+    d->mscale = *(const float*)args[14];
+    d->mtab = *(const int32_t**)args[15];
+    d->rt = *(const strata::kernels::RopeTab*)args[16];
+    args[0] = scratch;
+}
+
 void adapt_qsa_kv_append16(void** args, void* scratch) {
     AceKvAppend16Args* d = (AceKvAppend16Args*)scratch;
     d->k_pool = *(unsigned short**)args[0];
@@ -2253,6 +2315,44 @@ int append_tail_filter(const void*, const size_t grid[3], const size_t block[3],
     const long long n = *(const long long*)args[1];
     const long long p0 = *(const long long*)args[2];
     return n > 0 && p0 >= 0 ? 1 : 0;
+}
+
+int append_filter(const void*, const size_t grid[3], const size_t block[3],
+                 void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (grid[0] != 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (strata::core::kCompiledGeometry.idx_key_dim != 128 || strata::core::kCompiledGeometry.idx_block != 4) return 0;
+    return args[0] && args[1] && args[5] && args[7] && args[9] ? 1 : 0;
+}
+
+int append_first_filter(const void*, const size_t grid[3], const size_t block[3],
+                       void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (grid[0] != 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (strata::core::kCompiledGeometry.idx_key_dim != 128 || strata::core::kCompiledGeometry.idx_block != 4) return 0;
+    /* default TAB=false, E12_MODE=0, PAGED=false: pooled_q8/page_table may be null */
+    return args[0] && args[1] && args[3] && args[4] ? 1 : 0;
+}
+
+int append_blocks_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (strata::core::kCompiledGeometry.idx_key_dim != 128 || strata::core::kCompiledGeometry.idx_block != 4) return 0;
+    /* default non-paged, non-e12 path: pooled_q8/page_table may be null */
+    return args[0] && args[4] && args[6] && args[8] ? 1 : 0;
+}
+
+int append_layers_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (strata::core::kCompiledGeometry.idx_key_dim != 128 || strata::core::kCompiledGeometry.idx_block != 4) return 0;
+    return args[0] && args[2] && args[7] ? 1 : 0;
 }
 
 int i8_tiles_filter(const void*, const size_t grid[3], const size_t block[3],
@@ -2839,6 +2939,22 @@ void register_migrations() {
                                            (int)sizeof(long long), (int)sizeof(int)};
     static const int to_bf16_args[4] = {0, 0, 0, (int)sizeof(long long)};
     static const int append_tail_args[4] = {0, (int)sizeof(long long), (int)sizeof(long long), 0};
+    static const int append_args[20] = {0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int), 0,
+                                       (int)sizeof(float), 0, 0, 0, 0, (int)sizeof(int),
+                                       (int)sizeof(float), (int)sizeof(float), (int)sizeof(float),
+                                       (int)sizeof(float), (int)sizeof(float), (int)sizeof(float),
+                                       0, (int)sizeof(strata::kernels::RopeTab)};
+    static const int append_first_args[16] = {0, 0, (int)sizeof(float), 0, 0, (int)sizeof(float),
+                                             (int)sizeof(float), (int)sizeof(float), (int)sizeof(float),
+                                             (int)sizeof(float), (int)sizeof(float), 0,
+                                             (int)sizeof(strata::kernels::RopeTab), 0, 0, 0};
+    static const int append_blocks_args[23] = {0, (int)sizeof(long long), (int)sizeof(long long),
+                                              (int)sizeof(int), 0, (int)sizeof(float), 0, 0, 0, 0,
+                                              (int)sizeof(long long), (int)sizeof(long long),
+                                              (int)sizeof(float), (int)sizeof(float), (int)sizeof(float),
+                                              (int)sizeof(float), (int)sizeof(float), (int)sizeof(float),
+                                              0, (int)sizeof(strata::kernels::RopeTab), 0, 0, 0};
+    static const int append_layers_args[1] = {(int)sizeof(AceAppendLayersArgs)};
     static const int i8_tiles_args[4] = {0, 0, (int)sizeof(int), 0};
     static const int i8_quantize_args[3] = {0, 0, (int)sizeof(long long)};
     static const int select_walk_args[5] = {0, 0, (int)sizeof(int), 0, 0};
@@ -3277,6 +3393,18 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_111append_tailEPKfllPf",
          strata_ace_get_append_tail, ACE_DTYPE_FLOAT32, append_tail_args, 4,
          append_tail_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_16appendILb0EEEvPKfPKiiiiS4_fPfS7_S7_PiiffffffS6_NS0_7RopeTabE",
+         strata_ace_get_append, ACE_DTYPE_FLOAT32, append_args, 20,
+         append_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_112append_firstILb0ELi0ELb0EEEvPKfS4_fPfS5_ffffffPKiNS0_7RopeTabEPaPjS7_",
+         strata_ace_get_append_first, ACE_DTYPE_FLOAT32, append_first_args, 16,
+         append_first_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_113append_blocksILb0ELi0ELb0EEEvPKflliS4_fS4_S4_PfPillffffffPKiNS0_7RopeTabEPaPjS8_",
+         strata_ace_get_append_blocks, ACE_DTYPE_FLOAT32, append_blocks_args, 23,
+         append_blocks_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_113append_layersILb0EEEvPKfxPKiiiifNS0_16QsaIndexerLayersEiffffffS6_NS0_7RopeTabE",
+         strata_ace_get_append_layers, ACE_DTYPE_FLOAT32, append_layers_args, 1,
+         append_layers_filter, adapt_append_layers},
         {"_ZN6strata7kernels12_GLOBAL__N_115i8_tiles_kernelEPKiS3_iPi",
          strata_ace_get_i8_tiles, ACE_DTYPE_FLOAT32, i8_tiles_args, 4,
          i8_tiles_filter},

@@ -1090,3 +1090,349 @@ ace_kernel_t strata_ace_get_qsa_kv_append16(void) { return _ace_get_ace_qsa_kv_a
 ace_kernel_t strata_ace_get_qsa_kv_append_steps16(void) { return _ace_get_ace_qsa_kv_append_steps16(); }
 ace_kernel_t strata_ace_get_qsa_attn_chunk_f16(void) { return _ace_get_ace_qsa_attn_chunk_f16(); }
 ace_kernel_t strata_ace_get_qsa_attn_merge(void) { return _ace_get_ace_qsa_attn_merge(); }
+
+/* append (native_qsa_indexer.cu) 默认 TAB=false 路径：单 block 256 线程 */
+ACE_KERNEL(ace_append,
+    void ace_append(const float* raw, const int* pos_dev, int pos_stride, int n_steps,
+                    int pos_base, const float* gamma, float epsilon, float* tail, float* dead,
+                    float* pooled, int* block_pos, int max_cells, float theta_scale,
+                    float freq_scale, float corr_low, float corr_high, float ext_factor,
+                    float mscale, const int* mtab, strata_ace_ropetab_t rt) {
+        (void)rt;
+        const int D = 128;
+        const int R = 4;
+        const int ROT = 64;
+        const int THREADS = 256;
+        ACE_SHARED(float, values, 128);
+        ACE_SHARED(float, partials, 32);
+        const int d = LID_X;
+        for (int step_idx = 0; step_idx < n_steps; ++step_idx) {
+            const int pos = pos_dev[(size_t)step_idx * (size_t)pos_stride];
+            if (pos >= 0 && pos < max_cells) {
+                const float* raw_step = raw + (size_t)step_idx * D;
+                const int slot = pos % R;
+                float incoming = 0.0f;
+                if (d < D) {
+                    incoming = strata_ace_f32_from_f16(strata_ace_f16_from_f32(raw_step[d]));
+                    if (slot < R - 1) tail[(size_t)slot * D + d] = incoming;
+                }
+                if (pos == 0 || slot == R - 1) {
+                    float mean = 0.0f;
+                    if (d < D) {
+                        float sum = (pos == 0) ? incoming : tail[d];
+                        for (int j = 1; j < R; ++j)
+                            sum = sum + ((pos == 0 || j == R - 1) ? incoming : tail[(size_t)j * D + d]);
+                        mean = 0.25f * sum;
+                    }
+                    float square_sum = (d < D) ? (mean * mean) : 0.0f;
+                    square_sum = strata_ace_warp_sum_xor(square_sum);
+                    const int lane = d % 32;
+                    if (lane == 0) partials[d / 32] = square_sum;
+                    BARRIER();
+                    square_sum = (lane < (THREADS / 32)) ? partials[lane] : 0.0f;
+                    square_sum = strata_ace_warp_sum_xor(square_sum);
+                    const float scale = krsqrt(square_sum / (float)D + epsilon);
+                    if (d < D) values[d] = scale * mean * gamma[d];
+                    BARRIER();
+                    float y_out = 0.0f;
+                    if (d < D) {
+                        const int b = pos / R;
+                        const int rope_pos = (pos == 0) ? 0 : (pos_base + R * b);
+                        float y = values[d];
+                        if (d < ROT) {
+                            const int pair = d % (ROT / 2);
+                            int mp = (pos == 0) ? 0 : (mtab ? mtab[(size_t)rope_pos * 3 + (pair % 3)] : rope_pos);
+                            (void)mp;
+                            float theta_extrap = (pos == 0) ? 0.0f : ((float)(mtab ? mtab[(size_t)rope_pos * 3 + (pair % 3)] : rope_pos) * powf(theta_scale, (float)pair));
+                            const float theta_interp = freq_scale * theta_extrap;
+                            float theta = theta_interp;
+                            float mag = mscale;
+                            if (ext_factor != 0.0f) {
+                                const float span = corr_high - corr_low;
+                                const float denom = (span > 0.001f) ? span : 0.001f;
+                                float yy = ((float)pair - corr_low) / denom;
+                                if (yy < 0.0f) yy = 0.0f; else if (yy > 1.0f) yy = 1.0f;
+                                const float mix = (1.0f - yy) * ext_factor;
+                                theta = theta_interp * (1.0f - mix) + theta_extrap * mix;
+                                mag = mag * (1.0f + 0.1f * klog(1.0f / freq_scale));
+                            }
+                            const float cval = cosf(theta) * mag;
+                            const float sval = sinf(theta) * mag;
+                            const float a = values[pair];
+                            const float z = values[pair + ROT / 2];
+                            y = (d < ROT / 2) ? (a * cval - z * sval) : (a * sval + z * cval);
+                        }
+                        y_out = y;
+                        pooled[(size_t)b * D + d] = y;
+                        if (pos == 0) dead[d] = y;
+                        else {
+                            const float dv = dead[d];
+                            pooled[(size_t)(b + 1) * D + d] = dv;
+                            (void)dv;
+                        }
+                        if (d == 0 && pos != 0) *block_pos = rope_pos;
+                    }
+                    (void)y_out;
+                }
+            }
+            if (n_steps > 1) BARRIER();
+        }
+    }
+)
+
+ACE_KERNEL(ace_append_first,
+    void ace_append_first(const float* raw, const float* gamma, float epsilon, float* dead,
+                          float* pooled, float theta_scale, float freq_scale, float corr_low,
+                          float corr_high, float ext_factor, float mscale, const int* mtab,
+                          strata_ace_ropetab_t rt, signed char* pooled_q8, uint* pooled_q8_meta,
+                          const int* page_table) {
+        (void)rt; (void)pooled_q8; (void)pooled_q8_meta; (void)page_table;
+        const int D = 128;
+        const int R = 4;
+        const int ROT = 64;
+        const int THREADS = 256;
+        ACE_SHARED(float, values, 128);
+        ACE_SHARED(float, partials, 32);
+        const int d = LID_X;
+        float mean = 0.0f;
+        if (d < D) {
+            const float incoming = strata_ace_f32_from_f16(strata_ace_f16_from_f32(raw[d]));
+            float sum = incoming;
+            for (int j = 1; j < R; ++j) sum = sum + incoming;
+            mean = 0.25f * sum;
+        }
+        float square_sum = (d < D) ? (mean * mean) : 0.0f;
+        square_sum = strata_ace_warp_sum_xor(square_sum);
+        const int lane = d % 32;
+        if (lane == 0) partials[d / 32] = square_sum;
+        BARRIER();
+        square_sum = (lane < (THREADS / 32)) ? partials[lane] : 0.0f;
+        square_sum = strata_ace_warp_sum_xor(square_sum);
+        const float scale = krsqrt(square_sum / (float)D + epsilon);
+        if (d < D) values[d] = scale * mean * gamma[d];
+        BARRIER();
+        float y_out = 0.0f;
+        if (d < D) {
+            float y = values[d];
+            if (d < ROT) {
+                const int pair = d % (ROT / 2);
+                const int rp = 0;
+                float theta_extrap = 0.0f * powf(theta_scale, (float)pair);
+                (void)rp;
+                const float theta_interp = freq_scale * theta_extrap;
+                float theta = theta_interp;
+                float mag = mscale;
+                if (ext_factor != 0.0f) {
+                    const float span = corr_high - corr_low;
+                    const float denom = (span > 0.001f) ? span : 0.001f;
+                    float yy = ((float)pair - corr_low) / denom;
+                    if (yy < 0.0f) yy = 0.0f; else if (yy > 1.0f) yy = 1.0f;
+                    const float mix = (1.0f - yy) * ext_factor;
+                    theta = theta_interp * (1.0f - mix) + theta_extrap * mix;
+                    mag = mag * (1.0f + 0.1f * klog(1.0f / freq_scale));
+                }
+                const float cval = cosf(theta) * mag;
+                const float sval = sinf(theta) * mag;
+                const float a = values[pair];
+                const float z = values[pair + ROT / 2];
+                y = (d < ROT / 2) ? (a * cval - z * sval) : (a * sval + z * cval);
+            }
+            y_out = y;
+            pooled[d] = y;
+            dead[d] = y;
+        }
+        (void)y_out;
+    }
+)
+
+ACE_KERNEL(ace_append_blocks,
+    void ace_append_blocks(const float* raw, long long n, long long p0, int pos_base,
+                           const float* gamma, float epsilon, const float* tail, const float* dead_in,
+                           float* pooled, int* block_pos, long long first_block, long long last_block,
+                           float theta_scale, float freq_scale, float corr_low, float corr_high,
+                           float ext_factor, float mscale, const int* mtab, strata_ace_ropetab_t rt,
+                           signed char* pooled_q8, uint* pooled_q8_meta, const int* page_table) {
+        (void)rt; (void)pooled_q8; (void)pooled_q8_meta; (void)page_table; (void)dead_in;
+        const int D = 128;
+        const int R = 4;
+        const int ROT = 64;
+        const int THREADS = 256;
+        ACE_SHARED(float, values, 128);
+        ACE_SHARED(float, partials, 32);
+        const long long b = first_block + BID_X;
+        if (b > last_block) return;
+        const int d = LID_X;
+        float mean = 0.0f;
+        if (d < D) {
+            auto key = [&](int j) -> float {
+                const long long cell = b * R + j;
+                if (cell >= p0) {
+                    const long long idx = (cell - p0) * D + d;
+                    return strata_ace_f32_from_f16(strata_ace_f16_from_f32(raw[idx]));
+                }
+                return tail[(size_t)j * D + d];
+            };
+            float sum = key(0);
+            for (int j = 1; j < R; ++j) sum = sum + key(j);
+            mean = 0.25f * sum;
+        }
+        float square_sum = (d < D) ? (mean * mean) : 0.0f;
+        square_sum = strata_ace_warp_sum_xor(square_sum);
+        const int lane = d % 32;
+        if (lane == 0) partials[d / 32] = square_sum;
+        BARRIER();
+        square_sum = (lane < (THREADS / 32)) ? partials[lane] : 0.0f;
+        square_sum = strata_ace_warp_sum_xor(square_sum);
+        const float scale = krsqrt(square_sum / (float)D + epsilon);
+        if (d < D) values[d] = scale * mean * gamma[d];
+        BARRIER();
+        float y_out = 0.0f;
+        float dead_val = 0.0f;
+        if (d < D) {
+            const int rope_pos = pos_base + R * (int)b;
+            float y = values[d];
+            if (d < ROT) {
+                const int pair = d % (ROT / 2);
+                float theta_extrap = (float)(mtab ? mtab[(size_t)rope_pos * 3 + (pair % 3)] : rope_pos) * powf(theta_scale, (float)pair);
+                const float theta_interp = freq_scale * theta_extrap;
+                float theta = theta_interp;
+                float mag = mscale;
+                if (ext_factor != 0.0f) {
+                    const float span = corr_high - corr_low;
+                    const float denom = (span > 0.001f) ? span : 0.001f;
+                    float yy = ((float)pair - corr_low) / denom;
+                    if (yy < 0.0f) yy = 0.0f; else if (yy > 1.0f) yy = 1.0f;
+                    const float mix = (1.0f - yy) * ext_factor;
+                    theta = theta_interp * (1.0f - mix) + theta_extrap * mix;
+                    mag = mag * (1.0f + 0.1f * klog(1.0f / freq_scale));
+                }
+                const float cval = cosf(theta) * mag;
+                const float sval = sinf(theta) * mag;
+                const float a = values[pair];
+                const float z = values[pair + ROT / 2];
+                y = (d < ROT / 2) ? (a * cval - z * sval) : (a * sval + z * cval);
+            }
+            y_out = y;
+            pooled[(size_t)b * D + d] = y;
+            if (b == last_block) {
+                dead_val = dead_in[d];
+                pooled[(size_t)(b + 1) * D + d] = dead_val;
+                if (d == 0) *block_pos = rope_pos;
+            }
+        }
+        (void)y_out; (void)dead_val;
+    }
+)
+
+ACE_KERNEL(ace_append_layers,
+    void ace_append_layers(strata_ace_append_layers_args_t a) {
+        const float* raw0 = a.raw0;
+        long long raw_stride = a.raw_stride;
+        const int* pos_dev = a.pos_dev;
+        int pos_stride = a.pos_stride;
+        int n_steps = a.n_steps;
+        int pos_base = a.pos_base;
+        float epsilon = a.epsilon;
+        int max_cells = a.max_cells;
+        float theta_scale = a.theta_scale;
+        float freq_scale = a.freq_scale;
+        float corr_low = a.corr_low;
+        float corr_high = a.corr_high;
+        float ext_factor = a.ext_factor;
+        float mscale = a.mscale;
+        const int* mtab = a.mtab;
+        (void)a.rt;
+        const int D = 128;
+        const int R = 4;
+        const int ROT = 64;
+        const int THREADS = 256;
+        ACE_SHARED(float, values, 128);
+        ACE_SHARED(float, partials, 32);
+        const int i = BID_X;
+        if (i >= 16) return;
+        if (a.gamma[i] == 0) return;
+        float* tail = a.tail[i];
+        if (a.tail_src[i] != 0) {
+            for (int j = LID_X; j < (R - 1) * D; j += (int)BSIZE_X * (int)BSIZE_Y * (int)BSIZE_Z)
+                tail[j] = a.tail_src[i][j];
+            BARRIER();
+        }
+        const float* raw = raw0 + (long long)i * raw_stride;
+        const float* gamma = a.gamma[i];
+        float* dead = a.dead[i];
+        float* pooled = a.pooled[i];
+        int* block_pos = a.block_pos[i];
+        const int d = LID_X;
+        for (int step_idx = 0; step_idx < n_steps; ++step_idx) {
+            const int pos = pos_dev[(size_t)step_idx * (size_t)pos_stride];
+            if (pos >= 0 && pos < max_cells) {
+                const float* raw_step = raw + (size_t)step_idx * D;
+                const int slot = pos % R;
+                float incoming = 0.0f;
+                if (d < D) {
+                    incoming = strata_ace_f32_from_f16(strata_ace_f16_from_f32(raw_step[d]));
+                    if (slot < R - 1) tail[(size_t)slot * D + d] = incoming;
+                }
+                if (pos == 0 || slot == R - 1) {
+                    float mean = 0.0f;
+                    if (d < D) {
+                        float sum = (pos == 0) ? incoming : tail[d];
+                        for (int j = 1; j < R; ++j)
+                            sum = sum + ((pos == 0 || j == R - 1) ? incoming : tail[(size_t)j * D + d]);
+                        mean = 0.25f * sum;
+                    }
+                    float square_sum = (d < D) ? (mean * mean) : 0.0f;
+                    square_sum = strata_ace_warp_sum_xor(square_sum);
+                    const int lane = d % 32;
+                    if (lane == 0) partials[d / 32] = square_sum;
+                    BARRIER();
+                    square_sum = (lane < (THREADS / 32)) ? partials[lane] : 0.0f;
+                    square_sum = strata_ace_warp_sum_xor(square_sum);
+                    const float scale = krsqrt(square_sum / (float)D + epsilon);
+                    if (d < D) values[d] = scale * mean * gamma[d];
+                    BARRIER();
+                    if (d < D) {
+                        const int b = pos / R;
+                        const int rope_pos = (pos == 0) ? 0 : (pos_base + R * b);
+                        float y = values[d];
+                        if (d < ROT) {
+                            const int pair = d % (ROT / 2);
+                            float theta_extrap = (pos == 0) ? 0.0f : ((float)(mtab ? mtab[(size_t)rope_pos * 3 + (pair % 3)] : rope_pos) * powf(theta_scale, (float)pair));
+                            const float theta_interp = freq_scale * theta_extrap;
+                            float theta = theta_interp;
+                            float mag = mscale;
+                            if (ext_factor != 0.0f) {
+                                const float span = corr_high - corr_low;
+                                const float denom = (span > 0.001f) ? span : 0.001f;
+                                float yy = ((float)pair - corr_low) / denom;
+                                if (yy < 0.0f) yy = 0.0f; else if (yy > 1.0f) yy = 1.0f;
+                                const float mix = (1.0f - yy) * ext_factor;
+                                theta = theta_interp * (1.0f - mix) + theta_extrap * mix;
+                                mag = mag * (1.0f + 0.1f * klog(1.0f / freq_scale));
+                            }
+                            const float cval = cosf(theta) * mag;
+                            const float sval = sinf(theta) * mag;
+                            const float a = values[pair];
+                            const float z = values[pair + ROT / 2];
+                            y = (d < ROT / 2) ? (a * cval - z * sval) : (a * sval + z * cval);
+                        }
+                        pooled[(size_t)b * D + d] = y;
+                        if (pos == 0) dead[d] = y;
+                        else {
+                            const float dv = dead[d];
+                            pooled[(size_t)(b + 1) * D + d] = dv;
+                            (void)dv;
+                        }
+                        if (d == 0 && pos != 0) *block_pos = rope_pos;
+                    }
+                }
+            }
+            if (n_steps > 1) BARRIER();
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_append(void) { return _ace_get_ace_append(); }
+ace_kernel_t strata_ace_get_append_first(void) { return _ace_get_ace_append_first(); }
+ace_kernel_t strata_ace_get_append_blocks(void) { return _ace_get_ace_append_blocks(); }
+ace_kernel_t strata_ace_get_append_layers(void) { return _ace_get_ace_append_layers(); }

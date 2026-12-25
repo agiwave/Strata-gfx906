@@ -81,6 +81,44 @@ ACE_DEVICE_LIB(strata_ace_common,
         const float* sin;
         int max_pos;
     } strata_ace_ropetab_t;
+
+    /* QSA append_layers 打包参数 */
+    typedef struct {
+        const float* raw0;
+        long long raw_stride;
+        const int* pos_dev;
+        int pos_stride;
+        int n_steps;
+        int pos_base;
+        float epsilon;
+        const float* gamma[16];
+        const float* tail_src[16];
+        float* tail[16];
+        float* dead[16];
+        float* pooled[16];
+        int* block_pos[16];
+        int max_cells;
+        float theta_scale;
+        float freq_scale;
+        float corr_low;
+        float corr_high;
+        float ext_factor;
+        float mscale;
+        const int* mtab;
+        strata_ace_ropetab_t rt;
+    } strata_ace_append_layers_args_t;
+
+    /* QSA layers 镜像（native_qsa_indexer.hpp::QsaIndexerLayers） */
+    typedef struct {
+        const float* gamma[16];
+        const float* tail_src[16];
+        float* tail[16];
+        float* dead[16];
+        float* pooled[16];
+        int* block_pos[16];
+        const int* page_table[16];
+        long long pooled_pages[16];
+    } strata_ace_qsa_layers_t;
     /* 第六批：GDN groups 路径打包参数（宿主侧由 ace_gateway 适配层逐字段填充，
      * 与宿主 AceGdnStepArgs 布局逐字段一致）。原生 gdn_step_norm_multi_kernel
      * 的模板常量 ALL_OUT/Q 不在运行期参数里，由 all_out/qout 字段承载，
