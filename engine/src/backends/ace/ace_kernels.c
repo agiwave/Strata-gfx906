@@ -3301,6 +3301,41 @@ ACE_KERNEL(ace_bf16_mmvf_multi256_nt2,
     }
 )
 
+/* block_scores_kernel（qsa_select.cu:74）：QSA 块评分。每 warp 处理一个 block b，
+ * grid=(ceil(reach/8), nq)、block=256（8 warp）。IDX_DIM=128、IDX_HEADS=4、R=4、
+ * SCORE_WARPS=8、kStepCount=4（steps[qi*4+1]=n_kv、steps[qi*4+2]=n_bid）。
+ * 每 head：4 元素点积 → 32-lane XOR 归约 → ReLU → 累加。
+ * 尾块 b==n_bid 用 dead 键；n_kv%4!=0 时 +1e9。lane0 写出。 */
+ACE_KERNEL(ace_block_scores,
+    void ace_block_scores(const float* pooled, const float* dead, const float* q_idx,
+                          const int* steps, long long max_blocks, float* out) {
+        const long long qi = BID_Y;
+        const int* st = steps + qi * 4;
+        const long long n_kv = (long long)st[1];
+        const long long n_bid = (long long)st[2];
+        const long long b = (long long)BID_X * 8 + (LID_X >> 5);
+        if (b > n_bid || b >= max_blocks) return;
+        const int lane = LID_X & 31;
+        const float* key = (b == n_bid) ? dead : pooled + b * 128;
+        const float kx = key[lane * 4];
+        const float ky = key[lane * 4 + 1];
+        const float kz = key[lane * 4 + 2];
+        const float kw = key[lane * 4 + 3];
+        const float* q = q_idx + qi * 512 + lane * 4;
+        float score = 0.0f;
+        for (int h = 0; h < 4; ++h) {
+            const float* qh = q + h * 128;
+            float d = kx * qh[0] + ky * qh[1] + kz * qh[2] + kw * qh[3];
+            d = strata_ace_warp_sum_xor(d);
+            score += d > 0.0f ? d : 0.0f;
+        }
+        if (lane == 0) {
+            if (b == n_bid && n_kv % 4 != 0) score += 1e9f;
+            out[qi * max_blocks + b] = score;
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_moe_combine_vec4(void) { return _ace_get_ace_moe_combine_vec4(); }
 ace_kernel_t strata_ace_get_moe_combine4(void) { return _ace_get_ace_moe_combine4(); }
 ace_kernel_t strata_ace_get_route_top8(void) { return _ace_get_ace_route_top8(); }
@@ -3309,3 +3344,4 @@ ace_kernel_t strata_ace_get_bf16_mmvf256(void) { return _ace_get_ace_bf16_mmvf25
 ace_kernel_t strata_ace_get_native_down_multi_tq(void) { return _ace_get_ace_native_down_multi_tq(); }
 ace_kernel_t strata_ace_get_i8_put_record(void) { return _ace_get_ace_i8_put_record(); }
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void) { return _ace_get_ace_bf16_mmvf_multi256_nt2(); }
+ace_kernel_t strata_ace_get_block_scores(void) { return _ace_get_ace_block_scores(); }

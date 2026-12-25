@@ -41,6 +41,13 @@
 
 using strata::kernels::NativeExpertLayout;
 
+/* 静态链接器按 .o 拉取：引用 qsa_select.cu.o 的宿主入口，确保该目标文件内的
+ * block_scores_kernel / block_topk_kernel 等原生内核句柄进入可执行文件 .symtab。
+ * 仅取地址、不调用。 */
+extern "C" void _ZN6strata7kernels16qsa_block_scoresERKNS_10operations10SelectorOpEPKfS6_S6_PKillRKNS0_9QsaShapesEPfPvl();
+__attribute__((used)) static const void* const g_qsa_select_anchor =
+    reinterpret_cast<const void*>(&_ZN6strata7kernels16qsa_block_scoresERKNS_10operations10SelectorOpEPKfS6_S6_PKillRKNS0_9QsaShapesEPfPvl);
+
 #ifndef STRATA_ACE_BACKEND_DEFAULT
 #define STRATA_ACE_BACKEND_DEFAULT "hip"
 #endif
@@ -123,6 +130,7 @@ ace_kernel_t strata_ace_get_bf16_mmvf256(void);
 ace_kernel_t strata_ace_get_native_down_multi_tq(void);
 ace_kernel_t strata_ace_get_i8_put_record(void);
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void);
+ace_kernel_t strata_ace_get_block_scores(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -3041,6 +3049,65 @@ static void test_bf16_mmvf_multi_nt2(int n_in, int n_out, int n_tok, int fast, u
 }
 
 /* ===========================================================================
+ * 9b：QSA block_scores_kernel（qsa_select.cu:74）
+ * 签名：(const float* pooled, const float* dead, const float* q_idx,
+ *        const int32_t* steps, int64_t max_blocks, float* out)
+ * grid=(ceil(max_blocks/8), nq, 1), block=(256,1,1), shared_mem=0
+ * steps[qi*4+1]=n_kv、steps[qi*4+2]=n_bid；尾块 b==n_bid 用 dead 键，
+ * n_kv%4!=0 时 +1e9；b>n_bid 或 b>=max_blocks 不写出（保留哨兵）。
+ * =========================================================================== */
+static void test_block_scores(int nq, int n_bid, int tail, int max_blocks, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_119block_scores_kernelEPKfS3_S3_PKilPf";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] block_scores: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<float> pooled((size_t)max_blocks * 128);
+    for (auto& v : pooled) v = r.uni(-2.0f, 2.0f);
+    std::vector<float> dead(128);
+    for (auto& v : dead) v = r.uni(-2.0f, 2.0f);
+    std::vector<float> q_idx((size_t)nq * 512);
+    for (auto& v : q_idx) v = r.uni(-2.0f, 2.0f);
+    std::vector<int> steps((size_t)nq * 4);
+    for (int qi = 0; qi < nq; ++qi) {
+        const int bid = n_bid - (qi & 1);                /* 奇偶 query 差异化 n_bid */
+        const int tk = (qi & 1) ? ((tail + 1) & 3) : tail;
+        const int kv = bid * 4 + tk;
+        steps[qi * 4 + 0] = kv - 1;                      /* kStepPos */
+        steps[qi * 4 + 1] = kv;                          /* kStepNKv */
+        steps[qi * 4 + 2] = bid;                         /* kStepNBid */
+        steps[qi * 4 + 3] = 32;                          /* kStepWidth */
+    }
+    const size_t out_elems = (size_t)nq * max_blocks;
+    std::vector<float> outA(out_elems, -777.0f), outB(out_elems, -777.0f);
+    Dbf d_pooled = dalloc(pooled.size() * 4), d_dead = dalloc(dead.size() * 4),
+        d_q = dalloc(q_idx.size() * 4), d_steps = dalloc(steps.size() * 4),
+        d_outA = dalloc(out_elems * 4), d_outB = dalloc(out_elems * 4);
+    dwrite(d_pooled, pooled.data(), pooled.size() * 4);
+    dwrite(d_dead, dead.data(), dead.size() * 4);
+    dwrite(d_q, q_idx.data(), q_idx.size() * 4);
+    dwrite(d_steps, steps.data(), steps.size() * 4);
+    long long mb = max_blocks;
+    void* na[6] = {&d_pooled.p, &d_dead.p, &d_q.p, &d_steps.p, &mb, &d_outA.p};
+    void* aa[6] = {&d_pooled.p, &d_dead.p, &d_q.p, &d_steps.p, &mb, &d_outB.p};
+    static const int asz[6] = {0, 0, 0, 0, (int)sizeof(long long), 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_block_scores();
+    S.grid[0] = (size_t)((max_blocks + 7) / 8); S.grid[1] = (size_t)nq; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 6;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(outA.data(), d_outA, out_elems * 4);
+    dread(outB.data(), d_outB, out_elems * 4);
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "nq=%d n_bid=%d tail=%d max_blocks=%d",
+                  nq, n_bid, tail, max_blocks);
+    report("block_scores", shape, cmp_f32(outA.data(), outB.data(), out_elems),
+           "QSA 块评分 4-head 点积 + XOR 归约 + ReLU + 尾块惩罚");
+    dfree(d_pooled); dfree(d_dead); dfree(d_q); dfree(d_steps); dfree(d_outA); dfree(d_outB);
+}
+
+/* ===========================================================================
  * main
  * =========================================================================== */
 int main() {
@@ -3197,6 +3264,11 @@ int main() {
     test_bf16_mmvf_multi_nt2(2048, 2560, 2, 4, 0x9B050005ull);   // Q4 分支（fast&4, n_in==2048）
     test_bf16_mmvf_multi_nt2(2560, 512, 2, 1, 0x9B060006ull);    // 2560 展开分支
     test_bf16_mmvf_multi_nt2(2048, 300, 2, 0, 0x9B070007ull);    // 通用循环分支
+
+    /* 9b：QSA block_scores_kernel */
+    test_block_scores(2, 10, 0, 16, 0x9B080008ull);     // 无尾块惩罚（n_kv % 4 == 0）
+    test_block_scores(3, 7, 2, 16, 0x9B090009ull);      // 尾块惩罚 + 奇偶 query 差异化
+    test_block_scores(1, 33, 1, 40, 0x9B0A000Aull);     // 跨多 grid.x 块 + b>=max_blocks 保护
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");
