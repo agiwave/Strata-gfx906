@@ -123,6 +123,8 @@ ace_kernel_t strata_ace_get_block_scores_multi(void);
 ace_kernel_t strata_ace_get_block_topk_reg33(void);
 /* 9b：QSA block_topk_kernel */
 ace_kernel_t strata_ace_get_block_topk(void);
+/* 9c：KV append int8 量化（kv_append_q8_kernel<false/true>） */
+ace_kernel_t strata_ace_get_kv_append_q8(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -1488,6 +1490,62 @@ int block_topk_filter(const void*, const size_t grid[3], const size_t block[3],
     return 1;
 }
 
+/* KV append int8（kv_q8.cu:164）：15 参 ABI（末尾 bool fp8 由 filter 限定 false，
+ * KvHostPools 64B 按值）展平为单个按值结构参数。KvHostPools 布局：
+ * [k_pool, v_pool, k_q, v_q, k_scale, v_scale, k_q4, v_q4]（8 指针）。 */
+struct AceKvAppendQ8Args {
+    signed char* k_q;
+    signed char* v_q;
+    unsigned short* k_scale;
+    unsigned short* v_scale;
+    const int* table;
+    const int* step;
+    const float* kcur;
+    const float* vcur;
+    int kv_heads;
+    int head_dim;
+    int page_size;
+    const void* host[8];
+    int step_stride;
+    int cur_stride;
+};
+static_assert(sizeof(AceKvAppendQ8Args) <= sizeof(AceGrArgs),
+              "kv_append_q8 packed args must fit in the gateway scratch (AceGrArgs)");
+
+void adapt_kv_append_q8(void** args, void* scratch) {
+    AceKvAppendQ8Args* d = (AceKvAppendQ8Args*)scratch;
+    d->k_q = *(signed char**)args[0];
+    d->v_q = *(signed char**)args[1];
+    d->k_scale = *(unsigned short**)args[2];
+    d->v_scale = *(unsigned short**)args[3];
+    d->table = *(const int**)args[4];
+    d->step = *(const int**)args[5];
+    d->kcur = *(const float**)args[6];
+    d->vcur = *(const float**)args[7];
+    d->kv_heads = *(const int*)args[8];
+    d->head_dim = *(const int*)args[9];
+    d->page_size = *(const int*)args[10];
+    std::memcpy(d->host, args[11], 64);
+    d->step_stride = *(const int*)args[12];
+    d->cur_stride = *(const int*)args[13];
+    args[0] = scratch;
+}
+
+int kv_append_q8_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[4] ||
+        !args[5] || !args[6] || !args[7] || !args[11]) return 0;
+    if (block[0] != 64 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[2] < 2 || grid[2] % 2 != 0 || grid[0] < 1 || grid[1] < 1) return 0;
+    const int kv_heads = *(const int*)args[8];
+    const int head_dim = *(const int*)args[9];
+    const int page_size = *(const int*)args[10];
+    if (kv_heads < 1 || head_dim < 64 || head_dim % 64 != 0 || page_size < 1) return 0;
+    if (grid[0] != (size_t)kv_heads || grid[1] != (size_t)(head_dim / 64)) return 0;
+    if (*(const bool*)args[14]) return 0;  /* --kv fp8 路径回退原生 */
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -1593,6 +1651,8 @@ void register_migrations() {
     static const int topk_reg33_args[5] = {0, 0, (int)sizeof(long long), (int)sizeof(long long), 0};
     /* 9b：QSA block_topk_kernel（参照 radix select，256 线程） */
     static const int topk_args[5] = {0, 0, (int)sizeof(long long), (int)sizeof(long long), 0};
+    /* 9c：KV append int8（适配器展平为单个按值结构参数） */
+    static const int kv_append_q8_args[1] = {(int)sizeof(AceKvAppendQ8Args)};
 
     const migration_entry_t table[] = {
         /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
@@ -1841,6 +1901,13 @@ void register_migrations() {
         /* 9b：QSA block_topk_kernel（单 hist 4-pass radix select，256 线程） */
         {"_ZN6strata7kernels12_GLOBAL__N_117block_topk_kernelEPKfPKillPi",
          strata_ace_get_block_topk, ACE_DTYPE_FLOAT32, topk_args, 5, block_topk_filter},
+        /* 9c：--kv int8 append 量化（单 token 与多 token 两实例共用一核） */
+        {"_ZN6strata7kernels12_GLOBAL__N_119kv_append_q8_kernelILb0EEEvPaS3_PtS4_PKiS6_PKfS8_iiiNS0_11KvHostPoolsEiib",
+         strata_ace_get_kv_append_q8, ACE_DTYPE_FLOAT32, kv_append_q8_args, 1,
+         kv_append_q8_filter, adapt_kv_append_q8},
+        {"_ZN6strata7kernels12_GLOBAL__N_119kv_append_q8_kernelILb1EEEvPaS3_PtS4_PKiS6_PKfS8_iiiNS0_11KvHostPoolsEiib",
+         strata_ace_get_kv_append_q8, ACE_DTYPE_FLOAT32, kv_append_q8_args, 1,
+         kv_append_q8_filter, adapt_kv_append_q8},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

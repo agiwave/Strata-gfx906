@@ -48,6 +48,9 @@ using strata::kernels::NativeExpertLayout;
 extern "C" void _ZN6strata7kernels16qsa_block_scoresERKNS_10operations10SelectorOpEPKfS6_S6_PKillRKNS0_9QsaShapesEPfPvl();
 __attribute__((used)) static const void* const g_qsa_select_anchor =
     reinterpret_cast<const void*>(&_ZN6strata7kernels16qsa_block_scoresERKNS_10operations10SelectorOpEPKfS6_S6_PKillRKNS0_9QsaShapesEPfPvl);
+extern "C" void _ZN6strata7kernels17kv_append_q8_stepEPaS1_PtS2_PKiS4_PKfS6_RKNS0_9QsaShapesEPvPKNS0_11KvHostPoolsE();
+__attribute__((used)) static const void* const g_kv_q8_anchor =
+    reinterpret_cast<const void*>(&_ZN6strata7kernels17kv_append_q8_stepEPaS1_PtS2_PKiS4_PKfS6_RKNS0_9QsaShapesEPvPKNS0_11KvHostPoolsE);
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
 #define STRATA_ACE_BACKEND_DEFAULT "hip"
@@ -135,6 +138,7 @@ ace_kernel_t strata_ace_get_block_scores(void);
 ace_kernel_t strata_ace_get_block_scores_multi(void);
 ace_kernel_t strata_ace_get_block_topk_reg33(void);
 ace_kernel_t strata_ace_get_block_topk(void);
+ace_kernel_t strata_ace_get_kv_append_q8(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -3297,6 +3301,157 @@ static void test_block_topk(int nq, int n_bid, int tail, int width, uint64_t see
 }
 
 /* ===========================================================================
+ * 9c：KV append int8（kv_q8.cu:164，--kv int8 生产路径）
+ * 15 参 ABI：(k_q, v_q, k_scale, v_scale, table, step, kcur, vcur,
+ *             int kv_heads, int head_dim, int page_size, KvHostPools host 64B,
+ *             int step_stride, int cur_stride, bool fp8=false)
+ * grid=(kv_heads, head_dim/64, 2*n_tok), block=(64,1,1)
+ * =========================================================================== */
+struct TestKvHostPools {
+    const void* p[8];
+};
+struct TestKvAppendQ8Args {
+    signed char* k_q;
+    signed char* v_q;
+    unsigned short* k_scale;
+    unsigned short* v_scale;
+    int* table;
+    int* step;
+    const float* kcur;
+    const float* vcur;
+    int kv_heads;
+    int head_dim;
+    int page_size;
+    const void* host[8];
+    int step_stride;
+    int cur_stride;
+};
+
+static void test_kv_append_q8(bool multi, uint64_t seed) {
+    const char* sym = multi
+        ? "_ZN6strata7kernels12_GLOBAL__N_119kv_append_q8_kernelILb1EEEvPaS3_PtS4_PKiS6_PKfS8_iiiNS0_11KvHostPoolsEiib"
+        : "_ZN6strata7kernels12_GLOBAL__N_119kv_append_q8_kernelILb0EEEvPaS3_PtS4_PKiS6_PKfS8_iiiNS0_11KvHostPoolsEiib";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] kv_append_q8(%d): symbol not resolved\n", multi ? 1 : 0); ++g_fail; return; }
+    Rng r(seed);
+    int kv_heads = 2, head_dim = 256, page_size = 128;
+    const int groups = head_dim / 64;
+    const int n_tok = multi ? 3 : 1;
+    const int n_pages = 4;
+    int step_stride = multi ? 4 : 0;
+    int cur_stride = multi ? kv_heads * head_dim : 0;
+    const size_t row_count = (size_t)n_pages * kv_heads * page_size;
+    const size_t code_elems = row_count * head_dim;
+    const size_t scale_elems = row_count * groups;
+    /* table[page] -> 物理页，-1 表示该页不驻留 VRAM */
+    std::vector<int> table(n_pages);
+    for (int i = 0; i < n_pages; ++i) table[i] = (i % 3 == 2) ? -1 : (n_pages - 1 - i);
+    std::vector<int> steps((size_t)n_tok * 4);
+    std::vector<float> kcur((size_t)n_tok * cur_stride + (size_t)kv_heads * head_dim);
+    std::vector<float> vcur(kcur.size());
+    for (int t = 0; t < n_tok; ++t) {
+        const int pos = 5 + t * 3;
+        steps[t * 4 + 0] = pos;
+        steps[t * 4 + 1] = pos + 1;
+        steps[t * 4 + 2] = (pos + 1) / 4;
+        steps[t * 4 + 3] = 32;
+    }
+    for (auto& v : kcur) v = r.uni(-4.0f, 4.0f);
+    for (auto& v : vcur) v = r.uni(-4.0f, 4.0f);
+    std::vector<signed char> kqA(code_elems, 0), kqB(code_elems, 0),
+                             vqA(code_elems, 0), vqB(code_elems, 0),
+                             hkqA(code_elems, 0), hkqB(code_elems, 0),
+                             hvqA(code_elems, 0), hvqB(code_elems, 0);
+    std::vector<unsigned short> ksA(scale_elems, 0), ksB(scale_elems, 0),
+                                 vsA(scale_elems, 0), vsB(scale_elems, 0),
+                                 hksA(scale_elems, 0), hksB(scale_elems, 0),
+                                 hvsA(scale_elems, 0), hvsB(scale_elems, 0);
+    Dbf d_kqA = dalloc(code_elems), d_vqA = dalloc(code_elems),
+        d_ksA = dalloc(scale_elems * 2), d_vsA = dalloc(scale_elems * 2),
+        d_kqB = dalloc(code_elems), d_vqB = dalloc(code_elems),
+        d_ksB = dalloc(scale_elems * 2), d_vsB = dalloc(scale_elems * 2),
+        d_hkqA = dalloc(code_elems), d_hvqA = dalloc(code_elems),
+        d_hksA = dalloc(scale_elems * 2), d_hvsA = dalloc(scale_elems * 2),
+        d_hkqB = dalloc(code_elems), d_hvqB = dalloc(code_elems),
+        d_hksB = dalloc(scale_elems * 2), d_hvsB = dalloc(scale_elems * 2),
+        d_table = dalloc(table.size() * 4), d_steps = dalloc(steps.size() * 4),
+        d_kcur = dalloc(kcur.size() * 4), d_vcur = dalloc(vcur.size() * 4);
+    dwrite(d_table, table.data(), table.size() * 4);
+    dwrite(d_steps, steps.data(), steps.size() * 4);
+    dwrite(d_kcur, kcur.data(), kcur.size() * 4);
+    dwrite(d_vcur, vcur.data(), vcur.size() * 4);
+    TestKvHostPools hostA {{nullptr, nullptr, d_hkqA.p, d_hvqA.p, d_hksA.p, d_hvsA.p, nullptr, nullptr}};
+    TestKvHostPools hostB {{nullptr, nullptr, d_hkqB.p, d_hvqB.p, d_hksB.p, d_hvsB.p, nullptr, nullptr}};
+    bool fp8 = false;
+    void* na[15] = {&d_kqA.p, &d_vqA.p, &d_ksA.p, &d_vsA.p, &d_table.p, &d_steps.p,
+                    &d_kcur.p, &d_vcur.p, &kv_heads, &head_dim, &page_size, &hostA,
+                    &step_stride, &cur_stride, &fp8};
+    TestKvAppendQ8Args packed {};
+    packed.k_q = (signed char*)d_kqB.p;
+    packed.v_q = (signed char*)d_vqB.p;
+    packed.k_scale = (unsigned short*)d_ksB.p;
+    packed.v_scale = (unsigned short*)d_vsB.p;
+    packed.table = (int*)d_table.p;
+    packed.step = (int*)d_steps.p;
+    packed.kcur = (const float*)d_kcur.p;
+    packed.vcur = (const float*)d_vcur.p;
+    packed.kv_heads = kv_heads;
+    packed.head_dim = head_dim;
+    packed.page_size = page_size;
+    for (int i = 0; i < 8; ++i) packed.host[i] = hostB.p[i];
+    packed.step_stride = step_stride;
+    packed.cur_stride = cur_stride;
+    void* aa[1] = {&packed};
+    static const int asz[1] = {(int)sizeof(TestKvAppendQ8Args)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_kv_append_q8();
+    S.grid[0] = (size_t)kv_heads; S.grid[1] = (size_t)groups; S.grid[2] = (size_t)(2 * n_tok);
+    S.block[0] = 64;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 1;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(kqA.data(), d_kqA, code_elems);
+    dread(vqA.data(), d_vqA, code_elems);
+    dread(ksA.data(), d_ksA, scale_elems * 2);
+    dread(vsA.data(), d_vsA, scale_elems * 2);
+    dread(kqB.data(), d_kqB, code_elems);
+    dread(vqB.data(), d_vqB, code_elems);
+    dread(ksB.data(), d_ksB, scale_elems * 2);
+    dread(vsB.data(), d_vsB, scale_elems * 2);
+    dread(hkqA.data(), d_hkqA, code_elems);
+    dread(hvqA.data(), d_hvqA, code_elems);
+    dread(hksA.data(), d_hksA, scale_elems * 2);
+    dread(hvsA.data(), d_hvsA, scale_elems * 2);
+    dread(hkqB.data(), d_hkqB, code_elems);
+    dread(hvqB.data(), d_hvqB, code_elems);
+    dread(hksB.data(), d_hksB, scale_elems * 2);
+    dread(hvsB.data(), d_hvsB, scale_elems * 2);
+    std::vector<unsigned char> bufA, bufB;
+    auto append = [](std::vector<unsigned char>& dst, const void* src, size_t bytes) {
+        const unsigned char* p = (const unsigned char*)src;
+        dst.insert(dst.end(), p, p + bytes);
+    };
+    append(bufA, kqA.data(), code_elems); append(bufB, kqB.data(), code_elems);
+    append(bufA, vqA.data(), code_elems); append(bufB, vqB.data(), code_elems);
+    append(bufA, ksA.data(), scale_elems * 2); append(bufB, ksB.data(), scale_elems * 2);
+    append(bufA, vsA.data(), scale_elems * 2); append(bufB, vsB.data(), scale_elems * 2);
+    append(bufA, hkqA.data(), code_elems); append(bufB, hkqB.data(), code_elems);
+    append(bufA, hvqA.data(), code_elems); append(bufB, hvqB.data(), code_elems);
+    append(bufA, hksA.data(), scale_elems * 2); append(bufB, hksB.data(), scale_elems * 2);
+    append(bufA, hvsA.data(), scale_elems * 2); append(bufB, hvsB.data(), scale_elems * 2);
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "multi=%d n_tok=%d kv_heads=%d head_dim=%d page_size=%d",
+                  multi ? 1 : 0, n_tok, kv_heads, head_dim, page_size);
+    report("kv_append_q8", shape, cmp_bytes(bufA.data(), bufB.data(), bufA.size()),
+           "--kv int8 64 值组 amax + 软件 f16 scale + RNE int8 量化 + 宿主镜像");
+    Dbf* bufs[] = {&d_kqA, &d_vqA, &d_ksA, &d_vsA, &d_kqB, &d_vqB, &d_ksB, &d_vsB,
+                   &d_hkqA, &d_hvqA, &d_hksA, &d_hvsA, &d_hkqB, &d_hvqB, &d_hksB, &d_hvsB,
+                   &d_table, &d_steps, &d_kcur, &d_vcur};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
+/* ===========================================================================
  * main
  * =========================================================================== */
 int main() {
@@ -3473,6 +3628,10 @@ int main() {
     /* 9b：QSA block_topk_kernel（参照 radix select，256 线程） */
     test_block_topk(2, 60, 2, 40, 0x9B120012ull);            // per=1，多平局 + NaN/±0/±inf
     test_block_topk(3, 300, 1, 128, 0x9B130013ull);          // nb=301 > 256，per=2
+
+    /* 9c：KV append int8（--kv int8 生产路径，单 token 与多 token） */
+    test_kv_append_q8(false, 0x9C010001ull);
+    test_kv_append_q8(true, 0x9C020002ull);
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");
