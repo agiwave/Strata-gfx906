@@ -18,6 +18,7 @@
 #include "ace.h"
 #include "ace_runtime.h"
 #include "strata/core/geometry.hpp"
+#include "strata/core/arch_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/verify_kernels.hpp"  // GdnGroups（第六批 GDN groups 适配器的第 16 参布局）
@@ -135,6 +136,10 @@ ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void);
 /* 9e：dflash2 conv_quant_kernel / conv_rms_quant_kernel */
 ace_kernel_t strata_ace_get_conv_quant(void);
 ace_kernel_t strata_ace_get_conv_rms_quant(void);
+/* 9f：prefill 超连接族（gr_silu4 / gr_mix_r / gr_write_norm_rs） */
+ace_kernel_t strata_ace_get_gr_silu4(void);
+ace_kernel_t strata_ace_get_gr_mix_r(void);
+ace_kernel_t strata_ace_get_gr_write_norm_rs(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -1639,6 +1644,161 @@ int conv_rms_quant_filter(const void*, const size_t grid[3], const size_t block[
     return 1;
 }
 
+/* ===========================================================================
+ * 9f：prefill 超连接族（prefill/kernels.cu：gr_silu4 / gr_mix_r /
+ * gr_write_norm_rs）。ACE 内核烘入 q4_lite 编译几何（N=2048、HC=4、D=8192）。
+ * 三内核的 act16 用原生零开销的 bf16 路径（g_act_f16==0）；prompt_f16 生效时
+ * （STRATA_HIP_PROMPT_F16 或 gfx10x 默认）act16 改为 hf_sat，filter 拒绝并
+ * 回退原生。判定与 prefill/gemm.cu prompt_f16() 一致。 */
+bool ace_prefill_f16_active() {
+    static std::atomic<int> cached[64];
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void)hipGetLastError();
+        return true;   /* 无法判定时保守回退原生 */
+    }
+    const int c = cached[dev].load(std::memory_order_relaxed);
+    if (c != 0) return c == 2;
+    const char* e = std::getenv("STRATA_HIP_PROMPT_F16");
+    hipDeviceProp_t p{};
+    if (hipGetDeviceProperties(&p, dev) != hipSuccess) {
+        (void)hipGetLastError();
+        p.gcnArchName[0] = 0;
+        p.integrated = 0;
+    }
+#if defined(_WIN32)
+    constexpr bool kWin = true;
+#else
+    constexpr bool kWin = false;
+#endif
+    const bool on = strata::core::prompt_f16_resolve(e, p.gcnArchName, p.integrated != 0, kWin);
+    cached[dev].store(on ? 2 : 1, std::memory_order_relaxed);
+    return on;
+}
+
+/* 三个内核的 ACE 打包参数（字段布局必须与 ace_kernels.c 的
+ * strata_ace_gr_silu4_t / strata_ace_gr_mix_t / strata_ace_gr_wnr_t 一致）。 */
+struct AceGrSilu4Args {
+    const float* lo;
+    unsigned int* lo16;
+    long long n4;
+    int act_f16;
+};
+struct AceGrMixArgs {
+    const float* R;
+    const float* rs;
+    const float* w;
+    const float* g;
+    float* mixed;
+    unsigned short* mixed16;
+    long long Tn;
+    unsigned short* mixed_h;
+    unsigned short* mixed16_lo;
+    int act_f16;
+};
+struct AceGrWnrArgs {
+    float* R;
+    const float* bo;
+    const float* inj;
+    long long inj_ld;
+    const float* w;
+    float eps;
+    float* rs_out;
+    unsigned short* xn16;
+    unsigned short* xn16_lo;
+    long long ldx;
+    int f16img;
+    int act_f16;
+};
+static_assert(sizeof(AceGrSilu4Args) <= sizeof(AceGrArgs), "gr_silu4 packed args fit scratch");
+static_assert(sizeof(AceGrMixArgs) <= sizeof(AceGrArgs), "gr_mix_r packed args fit scratch");
+static_assert(sizeof(AceGrWnrArgs) <= sizeof(AceGrArgs), "gr_write_norm_rs packed args fit scratch");
+
+void adapt_gr_silu4(void** args, void* scratch) {
+    AceGrSilu4Args* d = (AceGrSilu4Args*)scratch;
+    d->lo = *(const float* const*)args[0];
+    d->lo16 = *(unsigned int* const*)args[1];
+    d->n4 = *(const long long*)args[2];
+    d->act_f16 = ace_prefill_f16_active() ? 1 : 0;
+    args[0] = scratch;
+}
+
+void adapt_gr_mix_r(void** args, void* scratch) {
+    AceGrMixArgs* d = (AceGrMixArgs*)scratch;
+    d->R = *(const float* const*)args[0];
+    d->rs = *(const float* const*)args[1];
+    d->w = *(const float* const*)args[2];
+    d->g = *(const float* const*)args[3];
+    d->mixed = *(float* const*)args[4];
+    d->mixed16 = *(unsigned short* const*)args[5];
+    d->Tn = *(const long long*)args[6];
+    d->mixed_h = *(unsigned short* const*)args[7];
+    d->mixed16_lo = *(unsigned short* const*)args[8];
+    d->act_f16 = ace_prefill_f16_active() ? 1 : 0;
+    args[0] = scratch;
+}
+
+void adapt_gr_write_norm_rs(void** args, void* scratch) {
+    AceGrWnrArgs* d = (AceGrWnrArgs*)scratch;
+    d->R = *(float* const*)args[0];
+    d->bo = *(const float* const*)args[1];
+    d->inj = *(const float* const*)args[2];
+    d->inj_ld = *(const long long*)args[3];
+    d->w = *(const float* const*)args[4];
+    d->eps = *(const float*)args[5];
+    d->rs_out = *(float* const*)args[6];
+    d->xn16 = *(unsigned short* const*)args[7];
+    d->xn16_lo = *(unsigned short* const*)args[8];
+    d->ldx = *(const long long*)args[9];
+    d->f16img = *(const int*)args[10];
+    d->act_f16 = ace_prefill_f16_active() ? 1 : 0;
+    args[0] = scratch;
+}
+
+/* gr_silu4_kernel(lo, lo16, n4)：blocks_for(n4)、256；几何 HC=4。 */
+int gr_silu4_filter(const void*, const size_t grid[3], const size_t block[3],
+                    void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1 || shared_mem != 0) return 0;
+    if (strata::core::kCompiledGeometry.hc != 4) return 0;
+    const long long n4 = *(const long long*)args[2];
+    if (n4 < 1) return 0;
+    if (grid[0] != ace_blocks_for(n4)) return 0;
+    return 1;
+}
+
+/* gr_mix_r_kernel(R, rs, w, g, mixed, mixed16, T, mixed_h, mixed16_lo)：
+ * blocks_for(T*N)、256；几何 N=2048、HC=4。 */
+int gr_mix_r_filter(const void*, const size_t grid[3], const size_t block[3],
+                    void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1 || shared_mem != 0) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_embd != 2048 || g.hc != 4) return 0;
+    const long long T = *(const long long*)args[6];
+    if (T < 1) return 0;
+    if (grid[0] != ace_blocks_for(T * 2048)) return 0;
+    return 1;
+}
+
+/* gr_write_norm_rs_kernel(R, bo, inj, inj_ld, w, eps, rs_out, xn16, xn16_lo,
+ *                         ldx, f16img)：grid=(T*HC)、256；几何 N=2048、HC=4。 */
+int gr_write_norm_rs_filter(const void*, const size_t grid[3], const size_t block[3],
+                            void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[4] || !args[6] || !args[7]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1 || shared_mem != 0) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_embd != 2048 || g.hc != 4) return 0;
+    if (grid[0] < 4 || (grid[0] % 4) != 0) return 0;
+    const long long inj_ld = *(const long long*)args[3];
+    const long long ldx = *(const long long*)args[9];
+    if (inj_ld < 1 || ldx < 1) return 0;
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -1758,6 +1918,10 @@ void register_migrations() {
     /* 9e：dflash2 conv_quant（9 参）与 conv_rms_quant（13 参）直通参数 */
     static const int conv_quant_args[9] = {0, 0, (int)sizeof(int), 0, (int)sizeof(int),
                                            (int)sizeof(int), 0, 0, (int)sizeof(int)};
+    /* 9f：prefill 超连接族（经适配器打包为单个按值结构参数） */
+    static const int gr_silu4_args[1] = {(int)sizeof(AceGrSilu4Args)};
+    static const int gr_mix_r_args[1] = {(int)sizeof(AceGrMixArgs)};
+    static const int gr_write_norm_rs_args[1] = {(int)sizeof(AceGrWnrArgs)};
     static const int conv_rms_quant_args[13] = {0, 0, (int)sizeof(int), 0, 0, 0, 0,
                                                 (int)sizeof(int), (int)sizeof(int),
                                                 (int)sizeof(float), 0, 0, (int)sizeof(int)};
@@ -2039,6 +2203,14 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_121conv_rms_quant_kernelEPKfS3_iS3_PfS3_S4_iifPaS4_i",
          strata_ace_get_conv_rms_quant, ACE_DTYPE_FLOAT32, conv_rms_quant_args, 13,
          conv_rms_quant_filter},
+        /* 9f：prefill 超连接族（q4_lite：N=2048、HC=4、D=8192） */
+        {"_ZN6strata7prefill12_GLOBAL__N_115gr_silu4_kernelEPK15HIP_vector_typeIfLj4EEPS2_IjLj2EEl",
+         strata_ace_get_gr_silu4, ACE_DTYPE_FLOAT32, gr_silu4_args, 1, gr_silu4_filter, adapt_gr_silu4},
+        {"_ZN6strata7prefill12_GLOBAL__N_115gr_mix_r_kernelEPKfS3_S3_S3_PfPtlS5_S5_",
+         strata_ace_get_gr_mix_r, ACE_DTYPE_FLOAT32, gr_mix_r_args, 1, gr_mix_r_filter, adapt_gr_mix_r},
+        {"_ZN6strata7prefill12_GLOBAL__N_123gr_write_norm_rs_kernelEPfPKfS4_lS4_fS2_PtS5_li",
+         strata_ace_get_gr_write_norm_rs, ACE_DTYPE_FLOAT32, gr_write_norm_rs_args, 1,
+         gr_write_norm_rs_filter, adapt_gr_write_norm_rs},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

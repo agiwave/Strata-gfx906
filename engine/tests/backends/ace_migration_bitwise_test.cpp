@@ -23,6 +23,7 @@
 #include "strata/kernels/verify_kernels.hpp"  // GdnGroups（GDN 第 16 参按值传递的真实布局）
 #include "strata/core/geometry.hpp"           // kCompiledGeometry（broadcast/post/swiglu_il 的编译几何）
 #include "strata/kernels/iq_kernels.hpp"      // NativeExpertLayout（9b down_multi_tq）
+#include "strata/prefill/kernels.hpp"          // set_act_f16（9f gr_* 的 g_act_f16 开关）
 
 #include <cmath>
 #include <cstdio>
@@ -151,6 +152,10 @@ ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void);
 ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void);
 ace_kernel_t strata_ace_get_conv_quant(void);
 ace_kernel_t strata_ace_get_conv_rms_quant(void);
+/* 9f：prefill 超连接族 */
+ace_kernel_t strata_ace_get_gr_silu4(void);
+ace_kernel_t strata_ace_get_gr_mix_r(void);
+ace_kernel_t strata_ace_get_gr_write_norm_rs(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -3866,6 +3871,238 @@ static void test_conv_rms_quant(int H, int group, int rows, int dyn_stride,
     for (Dbf* b : bufs) dfree(*b);
 }
 
+/* 9f：prefill 超连接族 ACE 打包参数镜像（与 ace_kernels.c / ace_gateway.cpp 同布局） */
+struct GrSilu4ArgsMirror {
+    const float* lo; unsigned int* lo16; long long n4; int act_f16;
+};
+struct GrMixArgsMirror {
+    const float* R; const float* rs; const float* w; const float* g;
+    float* mixed; unsigned short* mixed16; long long Tn;
+    unsigned short* mixed_h; unsigned short* mixed16_lo; int act_f16;
+};
+struct GrWnrArgsMirror {
+    float* R; const float* bo; const float* inj; long long inj_ld;
+    const float* w; float eps; float* rs_out;
+    unsigned short* xn16; unsigned short* xn16_lo; long long ldx;
+    int f16img; int act_f16;
+};
+
+/* 9f：prefill gr_silu4_kernel（lo float4 -> lo16 激活镜像，HC=4） */
+static void test_gr_silu4(int n4, bool special, int act_f16, uint64_t seed) {
+    const char* sym =
+        "_ZN6strata7prefill12_GLOBAL__N_115gr_silu4_kernelEPK15HIP_vector_typeIfLj4EEPS2_IjLj2EEl";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gr_silu4: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t elems = (size_t)n4 * 4, oelems = (size_t)n4 * 2;
+    std::vector<float> lo(elems);
+    for (auto& v : lo) v = r.uni(-8.0f, 8.0f);
+    if (special) {
+        lo[0] = std::numeric_limits<float>::quiet_NaN();
+        lo[1] = std::numeric_limits<float>::infinity();
+        lo[2] = -std::numeric_limits<float>::infinity();
+        lo[3] = -0.0f;
+        lo[4] = 1e-38f;
+        lo[5] = 1e20f;
+        if (elems > 6) lo[6] = 0.0f;
+    }
+    std::vector<unsigned int> oA(oelems, 0xAAAAAAAAu), oB(oelems, 0xAAAAAAAAu);
+    Dbf d_lo = dalloc(elems * 4), d_oA = dalloc(oelems * 4), d_oB = dalloc(oelems * 4);
+    dwrite(d_lo, lo.data(), elems * 4);
+    long long n4v = n4;
+    void* na[3] = {&d_lo.p, &d_oA.p, &n4v};
+    GrSilu4ArgsMirror m {};
+    m.lo = (const float*)d_lo.p; m.lo16 = (unsigned int*)d_oB.p; m.n4 = n4; m.act_f16 = act_f16;
+    void* aa[1] = {&m};
+    static const int asz[1] = {(int)sizeof(GrSilu4ArgsMirror)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_gr_silu4();
+    S.grid[0] = (size_t)((n4 + 255) / 256); S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 1;
+    strata::prefill::set_act_f16(act_f16 != 0);
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    strata::prefill::set_act_f16(false);
+    dread(oA.data(), d_oA, oelems * 4);
+    dread(oB.data(), d_oB, oelems * 4);
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "n4=%d special=%d act_f16=%d grid=(%lu,1,1)", n4,
+                  (int)special, act_f16, static_cast<unsigned long>(S.grid[0]));
+    report("gr_silu4", shape, cmp_bytes(oA.data(), oB.data(), oelems * 4),
+           "x=a/4; v=x/(1+__expf(-x)); act16=bf()/hf_sat；uint2 打包");
+    dfree(d_lo); dfree(d_oA); dfree(d_oB);
+}
+
+/* 9f：prefill gr_mix_r_kernel（R/rs/w/g -> mixed/*16，N=2048 HC=4） */
+static void test_gr_mix_r(int T, bool aux, bool special, int act_f16, uint64_t seed) {
+    const char* sym =
+        "_ZN6strata7prefill12_GLOBAL__N_115gr_mix_r_kernelEPKfS3_S3_S3_PfPtlS5_S5_";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gr_mix_r: symbol not resolved\n"); ++g_fail; return; }
+    const int N = 2048, HC = 4, D = 8192;
+    Rng r(seed);
+    const size_t dsz = (size_t)T * D, nsz = (size_t)T * N;
+    std::vector<float> R(dsz), rs((size_t)T * HC), w((size_t)HC * N), g(dsz);
+    for (auto& v : R) v = r.uni(-4.0f, 4.0f);
+    for (auto& v : rs) v = r.uni(0.1f, 1.5f);
+    for (auto& v : w) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : g) v = r.uni(-6.0f, 6.0f);
+    if (special) {
+        g[0] = 100.0f; g[1] = -100.0f;
+        g[2] = std::numeric_limits<float>::quiet_NaN();
+        R[3] = -0.0f; R[4] = 1e-38f;
+    }
+    std::vector<float> mixA(nsz), mixB(nsz);
+    std::vector<unsigned short> m16A(nsz, 0xAA), m16B(nsz, 0xAA);
+    std::vector<unsigned short> mhA(nsz, 0xAA), mhB(nsz, 0xAA);
+    std::vector<unsigned short> mloA(nsz, 0xAA), mloB(nsz, 0xAA);
+    Dbf d_R = dalloc(dsz * 4), d_rs = dalloc((size_t)T * HC * 4),
+        d_w = dalloc((size_t)HC * N * 4), d_g = dalloc(dsz * 4);
+    Dbf d_mixA = dalloc(nsz * 4), d_mixB = dalloc(nsz * 4);
+    Dbf d_m16A = dalloc(nsz * 2), d_m16B = dalloc(nsz * 2);
+    Dbf d_mhA = dalloc(nsz * 2), d_mhB = dalloc(nsz * 2);
+    Dbf d_mloA = dalloc(nsz * 2), d_mloB = dalloc(nsz * 2);
+    dwrite(d_R, R.data(), dsz * 4);
+    dwrite(d_rs, rs.data(), (size_t)T * HC * 4);
+    dwrite(d_w, w.data(), (size_t)HC * N * 4);
+    dwrite(d_g, g.data(), dsz * 4);
+    long long Tv = T;
+    void* np = nullptr;
+    void* na[9] = {&d_R.p, &d_rs.p, &d_w.p, &d_g.p, &d_mixA.p, &d_m16A.p, &Tv,
+                   aux ? &d_mhA.p : &np, aux ? &d_mloA.p : &np};
+    GrMixArgsMirror m {};
+    m.R = (const float*)d_R.p; m.rs = (const float*)d_rs.p; m.w = (const float*)d_w.p;
+    m.g = (const float*)d_g.p; m.mixed = (float*)d_mixB.p; m.mixed16 = (unsigned short*)d_m16B.p;
+    m.Tn = T;
+    m.mixed_h = aux ? (unsigned short*)d_mhB.p : nullptr;
+    m.mixed16_lo = aux ? (unsigned short*)d_mloB.p : nullptr;
+    m.act_f16 = act_f16;
+    void* aa[1] = {&m};
+    static const int asz[1] = {(int)sizeof(GrMixArgsMirror)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_gr_mix_r();
+    S.grid[0] = (size_t)(((long long)T * N + 255) / 256); S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 1;
+    strata::prefill::set_act_f16(act_f16 != 0);
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    strata::prefill::set_act_f16(false);
+    dread(mixA.data(), d_mixA, nsz * 4); dread(mixB.data(), d_mixB, nsz * 4);
+    dread(m16A.data(), d_m16A, nsz * 2); dread(m16B.data(), d_m16B, nsz * 2);
+    char shape[112];
+    std::snprintf(shape, sizeof(shape), "T=%d aux=%d special=%d act_f16=%d grid=(%lu,1,1)", T,
+                  (int)aux, (int)special, act_f16, static_cast<unsigned long>(S.grid[0]));
+    char nm[64];
+    std::snprintf(nm, sizeof(nm), "gr_mix_r.mixed");
+    report(nm, shape, cmp_bytes(mixA.data(), mixB.data(), nsz * 4),
+           "x=(R*rs)*w; s=fmaf(x,sigm(g),s); s/=4; mixed16=bf(s)");
+    std::snprintf(nm, sizeof(nm), "gr_mix_r.mixed16");
+    report(nm, shape, cmp_bytes(m16A.data(), m16B.data(), nsz * 2), "bf16 激活镜像");
+    if (aux) {
+        dread(mhA.data(), d_mhA, nsz * 2); dread(mhB.data(), d_mhB, nsz * 2);
+        dread(mloA.data(), d_mloA, nsz * 2); dread(mloB.data(), d_mloB, nsz * 2);
+        std::snprintf(nm, sizeof(nm), "gr_mix_r.mixed_h");
+        report(nm, shape, cmp_bytes(mhA.data(), mhB.data(), nsz * 2), "hf(s) RNE f16");
+        std::snprintf(nm, sizeof(nm), "gr_mix_r.mixed16_lo");
+        report(nm, shape, cmp_bytes(mloA.data(), mloB.data(), nsz * 2), "bf_lo(s,h)");
+    }
+    Dbf* bufs[] = {&d_R, &d_rs, &d_w, &d_g, &d_mixA, &d_mixB, &d_m16A, &d_m16B,
+                   &d_mhA, &d_mhB, &d_mloA, &d_mloB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
+/* 9f：prefill gr_write_norm_rs_kernel（写回 R + RMS norm rs + bf16 镜像） */
+static void test_gr_write_norm_rs(int T, long long inj_ld, long long ldx, int f16img, int act_f16,
+                                  bool with_lo, bool unaligned_bo, bool special, uint64_t seed) {
+    const char* sym =
+        "_ZN6strata7prefill12_GLOBAL__N_123gr_write_norm_rs_kernelEPfPKfS4_lS4_fS2_PtS5_li";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gr_write_norm_rs: symbol not resolved\n"); ++g_fail; return; }
+    const int N = 2048, HC = 4;
+    Rng r(seed);
+    const size_t rows = (size_t)T * HC;
+    const size_t rsz = rows * N;
+    std::vector<float> Rinit(rsz), bo((size_t)T * N), inj((size_t)T * inj_ld), w((size_t)HC * N);
+    for (auto& v : Rinit) v = r.uni(-3.0f, 3.0f);
+    for (auto& v : bo) v = r.uni(-1.0f, 1.0f);
+    for (auto& v : inj) v = r.uni(-4.0f, 4.0f);
+    for (auto& v : w) v = r.uni(0.2f, 1.5f);
+    if (special) {
+        Rinit[0] = -0.0f;
+        Rinit[1] = 1e-38f;
+        Rinit[3] = 1e20f;
+        bo[0] = 0.0f;
+        inj[0] = 60.0f;
+    }
+    const float eps = 1e-6f;
+    std::vector<unsigned short> xnA((size_t)T * ldx, 0xAA), xnB((size_t)T * ldx, 0xAA);
+    std::vector<unsigned short> xloA((size_t)T * ldx, 0x55), xloB((size_t)T * ldx, 0x55);
+    std::vector<float> rsA(rows), rsB(rows);
+    Dbf d_RA = dalloc(rsz * 4), d_RB = dalloc(rsz * 4);
+    Dbf d_bo = dalloc((size_t)T * N * 4 + 16), d_inj = dalloc((size_t)T * inj_ld * 4),
+        d_w = dalloc((size_t)HC * N * 4);
+    Dbf d_rsA = dalloc(rows * 4), d_rsB = dalloc(rows * 4);
+    Dbf d_xnA = dalloc((size_t)T * ldx * 2), d_xnB = dalloc((size_t)T * ldx * 2);
+    Dbf d_xloA = dalloc((size_t)T * ldx * 2), d_xloB = dalloc((size_t)T * ldx * 2);
+    dwrite(d_RA, Rinit.data(), rsz * 4);
+    dwrite(d_RB, Rinit.data(), rsz * 4);
+    dwrite(d_bo, bo.data(), (size_t)T * N * 4);
+    dwrite(d_inj, inj.data(), (size_t)T * inj_ld * 4);
+    dwrite(d_w, w.data(), (size_t)HC * N * 4);
+    void* bo_p = unaligned_bo ? (void*)((char*)d_bo.p + 4) : d_bo.p;
+    void* np = nullptr;
+    long long inj_ld_v = inj_ld, ldx_v = ldx;
+    int f16_v = f16img;
+    float eps_v = eps;
+    void* na[11] = {&d_RA.p, &bo_p, &d_inj.p, &inj_ld_v, &d_w.p, &eps_v, &d_rsA.p,
+                    &d_xnA.p, with_lo ? &d_xloA.p : &np, &ldx_v, &f16_v};
+    GrWnrArgsMirror m {};
+    m.R = (float*)d_RB.p; m.bo = (const float*)bo_p; m.inj = (const float*)d_inj.p;
+    m.inj_ld = inj_ld; m.w = (const float*)d_w.p; m.eps = eps; m.rs_out = (float*)d_rsB.p;
+    m.xn16 = (unsigned short*)d_xnB.p;
+    m.xn16_lo = with_lo ? (unsigned short*)d_xloB.p : nullptr;
+    m.ldx = ldx; m.f16img = f16img; m.act_f16 = act_f16;
+    void* aa[1] = {&m};
+    static const int asz[1] = {(int)sizeof(GrWnrArgsMirror)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_gr_write_norm_rs();
+    S.grid[0] = rows; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 1;
+    strata::prefill::set_act_f16(act_f16 != 0);
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    strata::prefill::set_act_f16(false);
+    std::vector<float> RA(rsz), RB(rsz);
+    dread(RA.data(), d_RA, rsz * 4); dread(RB.data(), d_RB, rsz * 4);
+    dread(rsA.data(), d_rsA, rows * 4); dread(rsB.data(), d_rsB, rows * 4);
+    dread(xnA.data(), d_xnA, (size_t)T * ldx * 2); dread(xnB.data(), d_xnB, (size_t)T * ldx * 2);
+    char shape[160];
+    std::snprintf(shape, sizeof(shape),
+                  "T=%d inj_ld=%lld ldx=%lld f16img=%d act_f16=%d lo=%d unaligned=%d special=%d",
+                  T, inj_ld, ldx, f16img, act_f16, (int)with_lo, (int)unaligned_bo, (int)special);
+    char nm[64];
+    std::snprintf(nm, sizeof(nm), "gr_write_norm_rs.R");
+    report(nm, shape, cmp_bytes(RA.data(), RB.data(), rsz * 4),
+           "R=fmaf(bo,2*sigm(inj/4),R) 写回");
+    std::snprintf(nm, sizeof(nm), "gr_write_norm_rs.rs");
+    report(nm, shape, cmp_bytes(rsA.data(), rsB.data(), rows * 4), "block_sum 同序 + rsqrtf");
+    std::snprintf(nm, sizeof(nm), "gr_write_norm_rs.xn16");
+    report(nm, shape, cmp_bytes(xnA.data(), xnB.data(), (size_t)T * ldx * 2),
+           "act16=bf；f16img 时 bf_to_hf_conv");
+    if (with_lo) {
+        dread(xloA.data(), d_xloA, (size_t)T * ldx * 2);
+        dread(xloB.data(), d_xloB, (size_t)T * ldx * 2);
+        std::snprintf(nm, sizeof(nm), "gr_write_norm_rs.xn16_lo");
+        report(nm, shape, cmp_bytes(xloA.data(), xloB.data(), (size_t)T * ldx * 2), "bf_lo");
+    }
+    Dbf* bufs[] = {&d_RA, &d_RB, &d_bo, &d_inj, &d_w, &d_rsA, &d_rsB, &d_xnA, &d_xnB,
+                   &d_xloA, &d_xloB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
 /* ===========================================================================
  * main
  * =========================================================================== */
@@ -4065,6 +4302,19 @@ int main() {
     test_conv_rms_quant(2560, 64, 3, 128, 0, true, 1e-5f, 0x9E100001ull);
     test_conv_rms_quant(2560, 64, 3, 128, 2, false, 1e-5f, 0x9E100002ull);
     test_conv_rms_quant(6656, 128, 2, 256, 0, true, 1e-6f, 0x9E100003ull);
+    /* 9f：prefill 超连接族（gr_silu4 / gr_mix_r / gr_write_norm_rs，bf 与 hf_sat 两路径） */
+    test_gr_silu4(64, false, 0, 0x9F010001ull);
+    test_gr_silu4(300, false, 1, 0x9F010002ull);
+    test_gr_silu4(300, true, 0, 0x9F010003ull);
+    test_gr_silu4(300, true, 1, 0x9F010004ull);
+    test_gr_mix_r(2, true, false, 0, 0x9F020001ull);
+    test_gr_mix_r(3, false, false, 1, 0x9F020002ull);
+    test_gr_mix_r(2, true, true, 0, 0x9F020003ull);
+    test_gr_mix_r(2, true, true, 1, 0x9F020004ull);
+    test_gr_write_norm_rs(2, 4, 8192, 0, 0, true, false, false, 0x9F030001ull);
+    test_gr_write_norm_rs(2, 4, 8192, 0, 1, false, true, false, 0x9F030002ull);
+    test_gr_write_norm_rs(3, 8, 8448, 1, 1, true, false, true, 0x9F030003ull);
+    test_gr_write_norm_rs(2, 4, 8192, 0, 1, true, false, true, 0x9F030004ull);
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");

@@ -39,6 +39,40 @@ ACE_DEVICE_LIB(strata_ace_common,
         int LR;
         float* part;
     } strata_ace_gr_t;
+    /* 9f：prefill 超连接族打包参数（宿主侧由 ace_gateway 适配层逐字段填充；
+     * act_f16 对应原生设备全局 g_act_f16：0=act16 走 bf()，1=act16 走 hf_sat()）。 */
+    typedef struct {
+        const float* lo;
+        unsigned int* lo16;
+        long long n4;
+        int act_f16;
+    } strata_ace_gr_silu4_t;
+    typedef struct {
+        const float* R;
+        const float* rs;
+        const float* w;
+        const float* g;
+        float* mixed;
+        unsigned short* mixed16;
+        long long Tn;
+        unsigned short* mixed_h;
+        unsigned short* mixed16_lo;
+        int act_f16;
+    } strata_ace_gr_mix_t;
+    typedef struct {
+        float* R;
+        const float* bo;
+        const float* inj;
+        long long inj_ld;
+        const float* w;
+        float eps;
+        float* rs_out;
+        unsigned short* xn16;
+        unsigned short* xn16_lo;
+        long long ldx;
+        int f16img;
+        int act_f16;
+    } strata_ace_gr_wnr_t;
     /* 第六批：GDN groups 路径打包参数（宿主侧由 ace_gateway 适配层逐字段填充，
      * 与宿主 AceGdnStepArgs 布局逐字段一致）。原生 gdn_step_norm_multi_kernel
      * 的模板常量 ALL_OUT/Q 不在运行期参数里，由 all_out/qout 字段承载，
@@ -120,6 +154,28 @@ ACE_DEVICE_LIB(strata_ace_common,
         union { unsigned int u; float f; } v;
         v.u = u;
         return v.f;
+    }
+    /* prefill/kernels.cu 的 bf()（f32->bf16 RNE，NaN 保持 quiet）与 bf_lo /
+     * bf_to_hf_conv：gr_silu4 / gr_mix_r / gr_write_norm_rs 的激活镜像逐位一致。 */
+    unsigned short strata_ace_bf16_from_f32(float f) {
+        union { float f; unsigned int u; } c;
+        c.f = f;
+        unsigned int u = c.u;
+        if ((u & 0x7fffffffu) > 0x7f800000u) return (unsigned short)((u >> 16) | 64u);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        return (unsigned short)(u >> 16);
+    }
+    unsigned short strata_ace_bf_lo(float f, unsigned short hi) {
+        return strata_ace_bf16_from_f32(f - strata_ace_u32_as_f32((unsigned int)hi << 16));
+    }
+    unsigned short strata_ace_bf_to_hf_conv(unsigned short b) {
+        float f = strata_ace_u32_as_f32((unsigned int)b << 16);
+        union { float f; unsigned int u; } c;
+        c.f = f;
+        const int inf = ((c.u & 0x7fffffffu) == 0x7f800000u);
+        if (f > 65504.0f && !inf) f = 65504.0f;
+        else if (f < -65504.0f && !inf) f = -65504.0f;
+        return k_f32_to_f16(f);
     }
     /* 8 个 bf16（打包在一个 uint4 的 4 个 u32）与 8 个 float 的 fma 链，
      * 顺序与原生 dot8u / unpack8 逐位一致。 */
@@ -4125,6 +4181,101 @@ ACE_KERNEL(ace_conv_rms_quant,
     }
 )
 
+/* ============================================================================
+ * 9f：prefill 超连接族（gr_silu4_kernel / gr_mix_r_kernel / gr_write_norm_rs_kernel）
+ * 原生 prefill/kernels.cu；q4_lite 编译几何 N=2048、HC=4、D=8192 烘入。
+ * 仅实现 g_act_f16==0 的 bf16 激活镜像路径；prompt_f16 生效时网关回退原生。
+ * ========================================================================== */
+ACE_KERNEL(ace_gr_silu4,
+    void ace_gr_silu4(strata_ace_gr_silu4_t a) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= a.n4) return;
+        const long long b = i * 4;
+        const float x0 = a.lo[b] / 4.0f;
+        const float x1 = a.lo[b + 1] / 4.0f;
+        const float x2 = a.lo[b + 2] / 4.0f;
+        const float x3 = a.lo[b + 3] / 4.0f;
+        const float v0 = x0 / (1.0f + strata_ace_exp_fast(-x0));
+        const float v1 = x1 / (1.0f + strata_ace_exp_fast(-x1));
+        const float v2 = x2 / (1.0f + strata_ace_exp_fast(-x2));
+        const float v3 = x3 / (1.0f + strata_ace_exp_fast(-x3));
+        const unsigned short h0 = a.act_f16 ? strata_ace_hf_sat(v0) : strata_ace_bf16_from_f32(v0);
+        const unsigned short h1 = a.act_f16 ? strata_ace_hf_sat(v1) : strata_ace_bf16_from_f32(v1);
+        const unsigned short h2 = a.act_f16 ? strata_ace_hf_sat(v2) : strata_ace_bf16_from_f32(v2);
+        const unsigned short h3 = a.act_f16 ? strata_ace_hf_sat(v3) : strata_ace_bf16_from_f32(v3);
+        a.lo16[i * 2] = (unsigned int)h0 | ((unsigned int)h1 << 16);
+        a.lo16[i * 2 + 1] = (unsigned int)h2 | ((unsigned int)h3 << 16);
+    }
+)
+
+ACE_KERNEL(ace_gr_mix_r,
+    void ace_gr_mix_r(strata_ace_gr_mix_t a) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= a.Tn * 2048) return;
+        const long long t = i / 2048;
+        const long long d = i % 2048;
+        float s = 0.0f;
+        for (int c = 0; c < 4; ++c) {
+            const long long j = t * 8192 + (long long)c * 2048 + d;
+            const float x = (a.R[j] * a.rs[t * 4 + c]) * a.w[(long long)c * 2048 + d];
+            s = k_fma(x, strata_ace_sigmoid(a.g[j]), s);
+        }
+        s /= 4.0f;
+        if (a.mixed) a.mixed[i] = s;
+        if (a.mixed16) {
+            const unsigned short h = a.act_f16 ? strata_ace_hf_sat(s) : strata_ace_bf16_from_f32(s);
+            a.mixed16[i] = h;
+            if (a.mixed16_lo) a.mixed16_lo[i] = strata_ace_bf_lo(s, h);
+        }
+        if (a.mixed_h) a.mixed_h[i] = k_f32_to_f16(s);
+    }
+)
+
+ACE_KERNEL(ace_gr_write_norm_rs,
+    void ace_gr_write_norm_rs(strata_ace_gr_wnr_t a) {
+        ACE_SHARED(float, sh, 32);
+        const long long row = (long long)BID_X;
+        const long long t = row / 4;
+        const int c = (int)(row % 4);
+        float* r = a.R + row * 2048;
+        const long long xo = t * a.ldx + (long long)c * 2048;
+        const float sc = 2.0f * strata_ace_sigmoid(a.inj[t * a.inj_ld + c] / 4.0f);
+        float v[8];
+        float ss = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            const int d = LID_X + 256 * k;
+            const float x = k_fma(a.bo[t * 2048 + d], sc, r[d]);
+            r[d] = x;
+            v[k] = x;
+            ss += x * x;
+        }
+        const int lane = LID_X & 31;
+        const int warp = LID_X >> 5;
+        const float wsum = strata_ace_warp_sum_xor(ss);
+        BARRIER();
+        if (lane == 0) sh[warp] = wsum;
+        BARRIER();
+        const int nw = BSIZE_X / 32;
+        float tt = (LID_X < nw) ? sh[LID_X] : 0.0f;
+        if (warp == 0) tt = strata_ace_warp_sum_xor(tt);
+        if (LID_X == 0) sh[0] = tt;
+        BARRIER();
+        const float rs = krsqrt(sh[0] / 2048.0f + a.eps);
+        if (LID_X == 0) a.rs_out[row] = rs;
+        for (int k = 0; k < 8; ++k) {
+            const int d = LID_X + 256 * k;
+            const float y = v[k] * rs * a.w[(long long)c * 2048 + d];
+            const unsigned short h = a.act_f16 ? strata_ace_hf_sat(y) : strata_ace_bf16_from_f32(y);
+            const unsigned short o = a.f16img ? strata_ace_bf_to_hf_conv(h) : h;
+            a.xn16[xo + d] = o;
+            if (a.xn16_lo) a.xn16_lo[xo + d] = strata_ace_bf_lo(y, h);
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_gr_silu4(void) { return _ace_get_ace_gr_silu4(); }
+ace_kernel_t strata_ace_get_gr_mix_r(void) { return _ace_get_ace_gr_mix_r(); }
+ace_kernel_t strata_ace_get_gr_write_norm_rs(void) { return _ace_get_ace_gr_write_norm_rs(); }
 ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void) { return _ace_get_ace_df2_gemm_rows_r1(); }
 ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void) { return _ace_get_ace_df2_gemm_rows_r4(); }
 ace_kernel_t strata_ace_get_conv_quant(void) { return _ace_get_ace_conv_quant(); }
