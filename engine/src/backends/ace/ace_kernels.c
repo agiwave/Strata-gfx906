@@ -564,6 +564,54 @@ ACE_DEVICE_LIB(strata_ace_ext,
     float strata_ace_route_unkey(unsigned int kk) {
         return strata_ace_u32_as_f32((kk & 0x80000000u) ? (kk ^ 0x80000000u) : ~kk);
     }
+    /* 软件 RNE f32→f16 位转换与精确 f16→f32（f16_bits.hpp 逐位移植）：
+     * fp32 inf/NaN 保留 NaN 载荷，有限溢出饱和到 inf；次正规 f16 精确还原。 */
+    unsigned short strata_ace_f16_from_f32(float f) {
+        union { unsigned int u; float f; } cvt;
+        cvt.f = f;
+        const unsigned int x = cvt.u;
+        const unsigned int sign = (x >> 16) & 0x8000u;
+        const unsigned int rawexp = (x >> 23) & 0xFFu;
+        int exp = (int)rawexp - 127 + 15;
+        unsigned int man = x & 0x7FFFFFu;
+        if (rawexp == 0xFFu) return (unsigned short)(sign | 0x7C00u | (man ? 0x200u : 0u));
+        if (exp >= 31) return (unsigned short)(sign | 0x7C00u);
+        if (exp <= 0) {
+            if (exp < -10) return (unsigned short)sign;
+            man |= 0x800000u;
+            const unsigned int sh = (unsigned int)(14 - exp);
+            unsigned int h = (man >> sh) & 0x3FFu;
+            const unsigned int rem = man & ((1u << sh) - 1u);
+            if (rem > (1u << (sh - 1)) || (rem == (1u << (sh - 1)) && (h & 1u))) ++h;
+            return (unsigned short)(sign | h);
+        }
+        unsigned short h = (unsigned short)(sign | ((unsigned int)exp << 10) | (man >> 13));
+        const unsigned int rem = man & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+        return h;
+    }
+    float strata_ace_f32_from_f16(unsigned short bits) {
+        const unsigned int sign = (unsigned int)(bits & 0x8000u) << 16;
+        const unsigned int ex = (bits >> 10) & 0x1Fu;
+        const unsigned int man = bits & 0x3FFu;
+        unsigned int out = 0u;
+        if (ex == 0) {
+            if (man == 0) out = sign;
+            else {
+                unsigned int m = man;
+                int s = 0;
+                while ((m & 0x400u) == 0) { m <<= 1; ++s; }
+                out = sign | ((unsigned int)(113 - s) << 23) | ((m & 0x3FFu) << 13);
+            }
+        } else if (ex == 31) {
+            out = sign | 0x7F800000u | (man << 13);
+        } else {
+            out = sign | (((ex - 15 + 127) & 0xFFu) << 23) | (man << 13);
+        }
+        union { unsigned int u; float f; } cvt;
+        cvt.u = out;
+        return cvt.f;
+    }
     /* 32-lane int XOR shuffle（route_kernel 的专家索引归约；浮版为 strata_ace_shfl_xor） */
     int strata_ace_shfl_xor_i(int v, int m) {
         return k_shuffle_xor_w(v, m, 32);
@@ -3696,52 +3744,6 @@ ACE_KERNEL(ace_block_topk,
  * MULTI=false 与 MULTI=true 的差异只在 j=BID_Z>>1 与 stride，运行期直通可共用一核。
  * 14 参原生 ABI（含 64B KvHostPools 按值）经适配器展平为单个按值结构参数。 */
 ACE_KERNEL(ace_kv_append_q8,
-    unsigned short strata_ace_f16_from_f32(float f) {
-        union { unsigned int u; float f; } cvt;
-        cvt.f = f;
-        const unsigned int x = cvt.u;
-        const unsigned int sign = (x >> 16) & 0x8000u;
-        const unsigned int rawexp = (x >> 23) & 0xFFu;
-        int exp = (int)rawexp - 127 + 15;
-        unsigned int man = x & 0x7FFFFFu;
-        if (rawexp == 0xFFu) return (unsigned short)(sign | 0x7C00u | (man ? 0x200u : 0u));
-        if (exp >= 31) return (unsigned short)(sign | 0x7C00u);
-        if (exp <= 0) {
-            if (exp < -10) return (unsigned short)sign;
-            man |= 0x800000u;
-            const unsigned int sh = (unsigned int)(14 - exp);
-            unsigned int h = (man >> sh) & 0x3FFu;
-            const unsigned int rem = man & ((1u << sh) - 1u);
-            if (rem > (1u << (sh - 1)) || (rem == (1u << (sh - 1)) && (h & 1u))) ++h;
-            return (unsigned short)(sign | h);
-        }
-        unsigned short h = (unsigned short)(sign | ((unsigned int)exp << 10) | (man >> 13));
-        const unsigned int rem = man & 0x1FFFu;
-        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
-        return h;
-    }
-    float strata_ace_f32_from_f16(unsigned short bits) {
-        const unsigned int sign = (unsigned int)(bits & 0x8000u) << 16;
-        const unsigned int ex = (bits >> 10) & 0x1Fu;
-        const unsigned int man = bits & 0x3FFu;
-        unsigned int out = 0u;
-        if (ex == 0) {
-            if (man == 0) out = sign;
-            else {
-                unsigned int m = man;
-                int s = 0;
-                while ((m & 0x400u) == 0) { m <<= 1; ++s; }
-                out = sign | ((unsigned int)(113 - s) << 23) | ((m & 0x3FFu) << 13);
-            }
-        } else if (ex == 31) {
-            out = sign | 0x7F800000u | (man << 13);
-        } else {
-            out = sign | (((ex - 15 + 127) & 0xFFu) << 23) | (man << 13);
-        }
-        union { unsigned int u; float f; } cvt;
-        cvt.u = out;
-        return cvt.f;
-    }
     typedef struct {
         signed char* k_q;
         signed char* v_q;
@@ -3799,6 +3801,48 @@ ACE_KERNEL(ace_kv_append_q8,
     }
 )
 
+/* kv_gather_q8_kernel（kv_q8.cu:198）：--kv int8 的 attention gather 反量化。
+ * 一线程 4 个连续元素，读 ids[id] 对应的 KV cell 与 64 值组的 fp16 scale，
+ * (float)code * scale → 软件 RNE f16 写入 k_scratch / v_scratch。
+ * grid=(ceil(total/256),1,1), block=256, shared_mem=0；fp8 分支由 filter 排除。 */
+ACE_KERNEL(ace_kv_gather_q8,
+    void ace_kv_gather_q8(const signed char* k_q, const signed char* v_q,
+                          const unsigned short* k_scale, const unsigned short* v_scale,
+                          const int* table, const int* ids, const int* step,
+                          int kv_heads, int head_dim, int page_size,
+                          unsigned short* k_scratch, unsigned short* v_scratch) {
+        const long long n_ids = (long long)step[3];  /* kStepWidth */
+        const int per = head_dim / 4;
+        const long long total = n_ids * kv_heads * (long long)per;
+        const long long i = (long long)BID_X * 256 + LID_X;
+        if (i >= total) return;
+        const long long id = i / (kv_heads * (long long)per);
+        const int rem = (int)(i % (kv_heads * (long long)per));
+        const int h = rem / per;
+        const int q4 = rem - h * per;
+        const int cell = ids[id];
+        const long long page = (long long)table[cell / page_size];
+        const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+        const int d = q4 * 4;
+        const int groups = head_dim / 64;
+        const float ks = strata_ace_f32_from_f16(k_scale[(size_t)row * groups + d / 64]);
+        const float vs = strata_ace_f32_from_f16(v_scale[(size_t)row * groups + d / 64]);
+        const signed char* kc = k_q + (size_t)row * head_dim + d;
+        const signed char* vc = v_q + (size_t)row * head_dim + d;
+        const long long dst = (id * kv_heads + h) * (long long)per + q4;
+        unsigned short* ko = k_scratch + dst * 4;
+        unsigned short* vo = v_scratch + dst * 4;
+        ko[0] = strata_ace_f16_from_f32((float)kc[0] * ks);
+        ko[1] = strata_ace_f16_from_f32((float)kc[1] * ks);
+        ko[2] = strata_ace_f16_from_f32((float)kc[2] * ks);
+        ko[3] = strata_ace_f16_from_f32((float)kc[3] * ks);
+        vo[0] = strata_ace_f16_from_f32((float)vc[0] * vs);
+        vo[1] = strata_ace_f16_from_f32((float)vc[1] * vs);
+        vo[2] = strata_ace_f16_from_f32((float)vc[2] * vs);
+        vo[3] = strata_ace_f16_from_f32((float)vc[3] * vs);
+    }
+)
+
 ace_kernel_t strata_ace_get_moe_combine_vec4(void) { return _ace_get_ace_moe_combine_vec4(); }
 ace_kernel_t strata_ace_get_moe_combine4(void) { return _ace_get_ace_moe_combine4(); }
 ace_kernel_t strata_ace_get_route_top8(void) { return _ace_get_ace_route_top8(); }
@@ -3812,3 +3856,4 @@ ace_kernel_t strata_ace_get_block_scores_multi(void) { return _ace_get_ace_block
 ace_kernel_t strata_ace_get_block_topk_reg33(void) { return _ace_get_ace_block_topk_reg33(); }
 ace_kernel_t strata_ace_get_block_topk(void) { return _ace_get_ace_block_topk(); }
 ace_kernel_t strata_ace_get_kv_append_q8(void) { return _ace_get_ace_kv_append_q8(); }
+ace_kernel_t strata_ace_get_kv_gather_q8(void) { return _ace_get_ace_kv_gather_q8(); }

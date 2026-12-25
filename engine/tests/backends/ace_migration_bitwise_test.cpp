@@ -139,6 +139,7 @@ ace_kernel_t strata_ace_get_block_scores_multi(void);
 ace_kernel_t strata_ace_get_block_topk_reg33(void);
 ace_kernel_t strata_ace_get_block_topk(void);
 ace_kernel_t strata_ace_get_kv_append_q8(void);
+ace_kernel_t strata_ace_get_kv_gather_q8(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -3452,6 +3453,93 @@ static void test_kv_append_q8(bool multi, uint64_t seed) {
 }
 
 /* ===========================================================================
+ * 9c：KV gather int8（kv_q8.cu:198，--kv int8 attention gather）
+ * 13 参 ABI：(k_q, v_q, k_scale, v_scale, table, ids, step,
+ *             int kv_heads, int head_dim, int page_size,
+ *             uint16_t* k_scratch, uint16_t* v_scratch, bool fp8=false)
+ * grid=(ceil(total/256),1,1), block=(256,1,1)
+ * =========================================================================== */
+static void test_kv_gather_q8(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_119kv_gather_q8_kernelEPKaS3_PKtS5_PKiS7_S7_iiiPtS8_b";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] kv_gather_q8: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    int kv_heads = 2, head_dim = 256, page_size = 128;
+    const int groups = head_dim / 64;
+    const int n_pages = 4;
+    const int n_ids = 6;
+    const size_t row_count = (size_t)n_pages * kv_heads * page_size;
+    const size_t code_elems = row_count * head_dim;
+    const size_t scale_elems = row_count * groups;
+    std::vector<int> table(n_pages);
+    for (int i = 0; i < n_pages; ++i) table[i] = (i % 3 == 2) ? -1 : (n_pages - 1 - i);
+    std::vector<int> ids(n_ids);
+    for (int i = 0; i < n_ids; ++i) {
+        /* 只选驻留页内的 cell（table[page]>=0） */
+        int page = (i % 2 == 0) ? 0 : 1;
+        ids[i] = page * page_size + (int)(r.u32() % page_size);
+    }
+    std::vector<int> steps(4, 0);
+    steps[3] = n_ids;  /* kStepWidth */
+    std::vector<signed char> kq(code_elems), vq(code_elems);
+    for (auto& v : kq) v = (signed char)(int)(r.u32() % 255) - 127;
+    for (auto& v : vq) v = (signed char)(int)(r.u32() % 255) - 127;
+    std::vector<unsigned short> ks(scale_elems), vs(scale_elems);
+    for (auto& v : ks) v = (unsigned short)(0x3800u + (r.u32() % 0x0400u));  /* 正有限 fp16 */
+    for (auto& v : vs) v = (unsigned short)(0x3800u + (r.u32() % 0x0400u));
+    const size_t out_elems = (size_t)n_ids * kv_heads * (head_dim / 4) * 4;  /* ×4 ushort4 */
+    std::vector<unsigned short> kscA(out_elems, 0), kscB(out_elems, 0),
+                                vscA(out_elems, 0), vscB(out_elems, 0);
+    Dbf d_kq = dalloc(code_elems), d_vq = dalloc(code_elems),
+        d_ks = dalloc(scale_elems * 2), d_vs = dalloc(scale_elems * 2),
+        d_table = dalloc(table.size() * 4), d_ids = dalloc(ids.size() * 4),
+        d_steps = dalloc(steps.size() * 4),
+        d_kscA = dalloc(out_elems * 2), d_vscA = dalloc(out_elems * 2),
+        d_kscB = dalloc(out_elems * 2), d_vscB = dalloc(out_elems * 2);
+    dwrite(d_kq, kq.data(), code_elems);
+    dwrite(d_vq, vq.data(), code_elems);
+    dwrite(d_ks, ks.data(), scale_elems * 2);
+    dwrite(d_vs, vs.data(), scale_elems * 2);
+    dwrite(d_table, table.data(), table.size() * 4);
+    dwrite(d_ids, ids.data(), ids.size() * 4);
+    dwrite(d_steps, steps.data(), steps.size() * 4);
+    bool fp8 = false;
+    void* na[13] = {&d_kq.p, &d_vq.p, &d_ks.p, &d_vs.p, &d_table.p, &d_ids.p, &d_steps.p,
+                    &kv_heads, &head_dim, &page_size, &d_kscA.p, &d_vscA.p, &fp8};
+    void* aa[13] = {&d_kq.p, &d_vq.p, &d_ks.p, &d_vs.p, &d_table.p, &d_ids.p, &d_steps.p,
+                    &kv_heads, &head_dim, &page_size, &d_kscB.p, &d_vscB.p, &fp8};
+    static const int asz[13] = {0, 0, 0, 0, 0, 0, 0,
+                                (int)sizeof(int), (int)sizeof(int), (int)sizeof(int),
+                                0, 0, (int)sizeof(bool)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_kv_gather_q8();
+    const long long total = (long long)n_ids * kv_heads * (head_dim / 4);
+    S.grid[0] = (size_t)((total + 255) / 256); S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 13;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    std::vector<unsigned char> bufA, bufB;
+    auto gather = [&](Dbf dk, Dbf dv, std::vector<unsigned char>& dst) {
+        std::vector<unsigned short> tmp(out_elems);
+        dread(tmp.data(), dk, out_elems * 2);
+        const unsigned char* p = (const unsigned char*)tmp.data();
+        dst.insert(dst.end(), p, p + out_elems * 2);
+        dread(tmp.data(), dv, out_elems * 2);
+        p = (const unsigned char*)tmp.data();
+        dst.insert(dst.end(), p, p + out_elems * 2);
+    };
+    gather(d_kscA, d_vscA, bufA);
+    gather(d_kscB, d_vscB, bufB);
+    report("kv_gather_q8", "n_ids=6 kv_heads=2 head_dim=256 page_size=128",
+           cmp_bytes(bufA.data(), bufB.data(), bufA.size()),
+           "--kv int8 gather：scale 反解 + (float)code*scale → 软件 RNE fp16");
+    Dbf* bufs[] = {&d_kq, &d_vq, &d_ks, &d_vs, &d_table, &d_ids, &d_steps,
+                   &d_kscA, &d_vscA, &d_kscB, &d_vscB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
+/* ===========================================================================
  * main
  * =========================================================================== */
 int main() {
@@ -3632,6 +3720,7 @@ int main() {
     /* 9c：KV append int8（--kv int8 生产路径，单 token 与多 token） */
     test_kv_append_q8(false, 0x9C010001ull);
     test_kv_append_q8(true, 0x9C020002ull);
+    test_kv_gather_q8(0x9C030003ull);
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");
