@@ -38,6 +38,8 @@ ACE_DEVICE_LIB(strata_ace_common,
         int HC;
         int LR;
         float* part;
+        int exact_t;   /* 9s：gr_down_staged_kernel<MAX_T,true> 的 EXACT_T */
+        int max_t;     /* 9s：staged 模板常量 MAX_T（k0 = BID_Y * max_t） */
     } strata_ace_gr_t;
     /* 9f：prefill 超连接族打包参数（宿主侧由 ace_gateway 适配层逐字段填充；
      * act_f16 对应原生设备全局 g_act_f16：0=act16 走 bf()，1=act16 走 hf_sat()）。 */

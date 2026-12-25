@@ -88,6 +88,7 @@ ace_kernel_t strata_ace_get_ace_q8p_wave_nc8_l4(void);
 ace_kernel_t strata_ace_get_gr_norm_split_fast(void);
 ace_kernel_t strata_ace_get_gr_norm_fast(void);
 ace_kernel_t strata_ace_get_gr_down_multi(void);
+ace_kernel_t strata_ace_get_gr_down_staged(void);
 ace_kernel_t strata_ace_get_embed_rows(void);
 ace_kernel_t strata_ace_get_gr_up_fast(void);
 ace_kernel_t strata_ace_get_gr_down_split(void);
@@ -408,6 +409,8 @@ struct AceGrArgs {
     int HC;
     int LR;
     float* part;
+    int exact_t;
+    int max_t;
 };
 
 /* 切片和缓冲区（与原生模块级 g_gr_part 同义：每设备一份、进程生命周期内复用） */
@@ -464,7 +467,18 @@ void adapt_gr(void** args, void* scratch) {
     d->HC = (int)g.hc;
     d->LR = (int)g.hc_lr;
     d->part = gr_part_buf();
+    d->exact_t = 0;
+    d->max_t = 0;
     args[0] = scratch;
+}
+
+/* 9s：gr_down_staged_kernel<MAX_T,EXACT_T> 的薄适配器（注入模板常量） */
+template <int MAX_T, bool EXACT_T>
+void adapt_gr_staged(void** args, void* scratch) {
+    adapt_gr(args, scratch);
+    AceGrArgs* d = (AceGrArgs*)scratch;
+    d->exact_t = EXACT_T ? 1 : 0;
+    d->max_t = MAX_T;
 }
 
 /* gr 内核共用的几何/ABI 前提 */
@@ -527,6 +541,32 @@ int gr_down_multi_filter(const void* func, const size_t grid[3], const size_t bl
     if (g.hc_lr != 256) return 0;   /* DOWN_BLOCKS = LR/8 = 32 -> grid.x = 33 */
     if (grid[0] != (size_t)(g.hc_lr / 8 + 1) || grid[1] != 1 || grid[2] != 1) return 0;
     return shared_mem == (size_t)m->T * 2048 * 4 ? 1 : 0;
+}
+
+/* 9s：gr_down_staged_kernel<MAX_T,EXACT_T> 7 个实例（per_tok = 2*H_TILE(1024)*4 = 8192 B）。
+ * ACE 静态 32 KiB 共享内存，drop_shared=true 丢弃原生 dsm。 */
+int gr_down_staged_filter_impl(const void* func, const size_t grid[3], const size_t block[3],
+                               void** args, size_t shared_mem, int exact_t, int max_t) {
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (!gr_common_ok(func, grid, block, args, shared_mem)) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.hc_lr != 256 || g.n_embd != 2048) return 0;
+    if (grid[0] != (size_t)(g.hc_lr / 8 + 1) || grid[2] != 1) return 0;
+    const GrMultiMirror* m = (const GrMultiMirror*)args[0];
+    const int eff_t = exact_t ? max_t : m->T;
+    if (shared_mem != (size_t)eff_t * 8192) return 0;
+    if (exact_t) {
+        if (grid[1] < 1 || (int)(grid[1] * (size_t)max_t) > 8) return 0;
+        if (grid[1] * (size_t)max_t > (size_t)m->T) return 0;
+    } else {
+        if (grid[1] != 1 || max_t < m->T) return 0;
+    }
+    return 1;
+}
+template <int MAX_T, bool EXACT_T>
+int gr_down_staged_filter(const void* func, const size_t grid[3], const size_t block[3],
+                          void** args, size_t shared_mem, void*) {
+    return gr_down_staged_filter_impl(func, grid, block, args, shared_mem, EXACT_T ? 1 : 0, MAX_T);
 }
 
 int gr_down_split_filter(const void* func, const size_t grid[3], const size_t block[3],
@@ -2793,6 +2833,22 @@ void register_migrations() {
          strata_ace_get_gr_norm_fast, ACE_DTYPE_FLOAT32, gr_args, 1, gr_norm_fast_filter, adapt_gr},
         {"_ZN6strata7kernels12_GLOBAL__N_120gr_down_multi_kernelILi2048ELi8ELb0EEEvNS1_7GrMultiE",
          strata_ace_get_gr_down_multi, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_multi_filter, adapt_gr, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_121gr_down_staged_kernelILi1ELb1EEEvNS1_7GrMultiE",
+         strata_ace_get_gr_down_staged, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_staged_filter<1, true>, adapt_gr_staged<1, true>, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_121gr_down_staged_kernelILi2ELb1EEEvNS1_7GrMultiE",
+         strata_ace_get_gr_down_staged, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_staged_filter<2, true>, adapt_gr_staged<2, true>, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_121gr_down_staged_kernelILi3ELb1EEEvNS1_7GrMultiE",
+         strata_ace_get_gr_down_staged, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_staged_filter<3, true>, adapt_gr_staged<3, true>, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_121gr_down_staged_kernelILi4ELb1EEEvNS1_7GrMultiE",
+         strata_ace_get_gr_down_staged, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_staged_filter<4, true>, adapt_gr_staged<4, true>, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_121gr_down_staged_kernelILi5ELb1EEEvNS1_7GrMultiE",
+         strata_ace_get_gr_down_staged, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_staged_filter<5, true>, adapt_gr_staged<5, true>, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_121gr_down_staged_kernelILi6ELb1EEEvNS1_7GrMultiE",
+         strata_ace_get_gr_down_staged, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_staged_filter<6, true>, adapt_gr_staged<6, true>, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_121gr_down_staged_kernelILi4ELb0EEEvNS1_7GrMultiE",
+         strata_ace_get_gr_down_staged, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_staged_filter<4, false>, adapt_gr_staged<4, false>, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_121gr_down_staged_kernelILi8ELb0EEEvNS1_7GrMultiE",
+         strata_ace_get_gr_down_staged, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_staged_filter<8, false>, adapt_gr_staged<8, false>, true},
         {"_ZN6strata7kernels12_GLOBAL__N_120gr_down_split_kernelILi9ELb1EEEvNS1_7GrMultiE",
          strata_ace_get_gr_down_split, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_split_filter, adapt_gr, true},
         {"_ZN6strata7kernels12_GLOBAL__N_120gr_down_split_kernelILi9ELb0EEEvNS1_7GrMultiE",

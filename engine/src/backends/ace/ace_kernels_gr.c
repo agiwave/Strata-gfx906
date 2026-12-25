@@ -738,3 +738,67 @@ ACE_KERNEL(ace_gr_down_multi,
     }
 )
 ace_kernel_t strata_ace_get_gr_down_multi(void) { return _ace_get_ace_gr_down_multi(); }
+
+/* 9s：gr_down_staged_kernel<MAX_T,EXACT_T>（PRECISION_STAGED 路径，7 个实例）。
+ * 原生经 cp.async 双缓冲按 h=0..7 升序累加，每个 lane 的 8 元素 chunk 序列
+ * lane+32*q 随 h 严格递增（与 gr_down_multi/单 Token 内核逐位一致，见
+ * fused_gr.cu:1435 注释）。ACE 以 TILEV=1024 静态共享内存按同一升序求和，
+ * 并用 exact_t/max_t 承载模板常量（k0 = BID_Y * max_t）。 */
+ACE_KERNEL(ace_gr_down_staged,
+    void ace_gr_down_staged(strata_ace_gr_t m) {
+        const int t = LID;
+        const int lane = t & 31;
+        const int warp = t >> 5;
+        const int nt = m.exact_t ? m.max_t : m.ntok;
+        const int k0 = m.exact_t ? BID_Y * m.max_t : 0;
+        const int D = m.N * m.HC;
+        const int DOWN_BLOCKS = m.LR / 8;
+        const int inject_block = BID_X == DOWN_BLOCKS;
+        const int row = inject_block ? warp : BID_X * 8 + warp;
+        const int active = !(inject_block && (m.w_inject == 0 || warp >= m.HC));
+        const unsigned short* wmat = inject_block ? m.w_inject : m.w_down;
+        const size_t row0 = (size_t)(active ? row : 0) * (size_t)D;
+        ACE_SHARED(float, tile, 8192);   /* [8][1024] = 32 KiB */
+        float acc[8];
+        for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
+        for (int base = 0; base < D; base += 1024) {
+            unsigned int wv[4][4];
+            if (active) {
+                for (int q = 0; q < 4; ++q) {
+                    const unsigned int* p4 = (const unsigned int*)wmat +
+                        (row0 + (size_t)base + (size_t)(lane + 32 * q) * 8) / 2;
+                    wv[q][0] = p4[0]; wv[q][1] = p4[1]; wv[q][2] = p4[2]; wv[q][3] = p4[3];
+                }
+            }
+            BARRIER();
+            for (int i = t; i < nt * 1024; i += BSIZE) {
+                const int k = i / 1024;
+                const int off = i - k * 1024;
+                tile[k * 1024 + off] = m.xn[(size_t)(k0 + k) * (size_t)D + (size_t)base + (size_t)off];
+            }
+            BARRIER();
+            if (!active) continue;
+            for (int q = 0; q < 4; ++q) {
+                const int j = lane + 32 * q;
+                for (int k = 0; k < 8; ++k) {
+                    if (k >= nt) break;
+                    acc[k] += strata_ace_dot8_u4(wv[q][0], wv[q][1], wv[q][2], wv[q][3],
+                                                 tile + k * 1024 + j * 8);
+                }
+            }
+        }
+        if (!active) return;
+        float s[8];
+        for (int k = 0; k < 8; ++k)
+            s[k] = k < nt ? strata_ace_warp_sum_xor(acc[k]) : 0.0f;   /* 全 32 lane 参与 XOR shuffle */
+        for (int k = 0; k < 8; ++k) {
+            if (k >= nt || lane != k) continue;
+            if (inject_block) m.inject_out[k0 + k][row] = s[k];
+            else {
+                const float x = s[k] / (float)m.HC;
+                m.lo[k0 + k][row] = x / (1.0f + strata_ace_exp_fast(-x));
+            }
+        }
+    }
+)
+ace_kernel_t strata_ace_get_gr_down_staged(void) { return _ace_get_ace_gr_down_staged(); }
