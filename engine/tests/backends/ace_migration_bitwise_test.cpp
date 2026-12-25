@@ -27,6 +27,7 @@
 #include "strata/kernels/fused_gr.hpp"        // FusedGrArgs（9o gr_norm_fast 按值 GrMulti ABI）
 #include "strata/kernels/kv_stream.hpp"       // KvHostPools（9t kv_append 16-bit）
 #include "strata/kernels/qsa_decode_attn.hpp" // QsaAttnPools / QsaShapes（9t attn）
+#include "strata/kernels/sampler.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -217,6 +218,20 @@ ace_kernel_t strata_ace_get_qsa_kv_append16(void);
 ace_kernel_t strata_ace_get_qsa_kv_append_steps16(void);
 ace_kernel_t strata_ace_get_qsa_attn_chunk_f16(void);
 ace_kernel_t strata_ace_get_qsa_attn_merge(void);
+/* 9u：append 族 */
+ace_kernel_t strata_ace_get_append(void);
+ace_kernel_t strata_ace_get_append_first(void);
+ace_kernel_t strata_ace_get_append_blocks(void);
+ace_kernel_t strata_ace_get_append_layers(void);
+/* 9v：kv_append + gdn_step_commit_layers_hi */
+ace_kernel_t strata_ace_get_prefill_kv_append(void);
+ace_kernel_t strata_ace_get_gdn_step_commit_layers_hi(void);
+/* 9w：sampler_greedy */
+ace_kernel_t strata_ace_get_sampler_greedy(void);
+/* 9x：mmvq_wave_q80_nc7_r1 / gr_down_single / gr_up_single */
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc7_r1(void);
+ace_kernel_t strata_ace_get_gr_down_single(void);
+ace_kernel_t strata_ace_get_gr_up_single(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -291,9 +306,10 @@ extern "C" void strata_mbt_pullin_qsa_append_tail(void)
     __asm__("_ZN6strata7kernels25native_qsa_indexer_appendEPKfPKiiS2_fRKNS0_17QsaIndexerBuffersERKNS0_9QsaShapesElRKNS0_11RopeScalingEPv");
 /* 9o：fused_gr.cu.o（gr_norm_fast_kernel 描述符所在）由其导出的 fused_gr_supported 拉入 */
 extern "C" void strata_mbt_pullin_fused_gr(void) __asm__("_ZN6strata7kernels18fused_gr_supportedElll");
+extern "C" void strata_mbt_pullin_sampler(void) __asm__("_ZN6strata7kernels13sample_tokensEPKfiiPKiiRKNS0_13SamplerParamsEPiPv");
 /* 9p：ace_kernels.c.o 只含公共设备库，需锚定其 devlib_pullin 符号保证 constructor 执行 */
 extern "C" void strata_ace_kernels_devlib_pullin(void);
-__attribute__((used)) void* const strata_mbt_force_pullin[17] = {
+__attribute__((used)) void* const strata_mbt_force_pullin[18] = {
     reinterpret_cast<void*>(&strata_mbt_pullin_gdn),
     reinterpret_cast<void*>(&strata_mbt_pullin_shared_expert),
     reinterpret_cast<void*>(&strata_mbt_pullin_ple_postops),
@@ -310,6 +326,7 @@ __attribute__((used)) void* const strata_mbt_force_pullin[17] = {
     reinterpret_cast<void*>(&strata_mbt_pullin_iota),
     reinterpret_cast<void*>(&strata_mbt_pullin_qsa_append_tail),
     reinterpret_cast<void*>(&strata_mbt_pullin_fused_gr),
+    reinterpret_cast<void*>(&strata_mbt_pullin_sampler),
     reinterpret_cast<void*>(&strata_ace_kernels_devlib_pullin),
 };
 
@@ -6277,6 +6294,249 @@ static void test_qsa_attn_merge(uint64_t seed) {
     for (Dbf* b : bufs) dfree(*b);
 }
 
+
+/* 9u：append 族（native_qsa_indexer.cu）逐位测试 */
+
+static void test_append_first(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_112append_firstILb0ELi0ELb0EEEvPKfS4_fPfS5_ffffffPKiNS0_7RopeTabEPaPjS7_";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[SKIP] append_first: symbol not resolved\n"); return; }
+    const int D=128;
+    Rng rng(seed);
+    std::vector<float> raw(D), gamma(D), dead(D), pooled(D), deadB(D), pooledB(D);
+    for(auto& v:raw) v=rng.uni(-1,1); for(auto& v:gamma) v=rng.uni(0.5f,1.5f);
+    float eps=1e-6f, theta_scale=1.0f, freq_scale=1.0f, corr_low=0, corr_high=0, ext=0, mscale=1.0f;
+    int mtabv[3*256]; for(int i=0;i<768;i++) mtabv[i]=i%256;
+    strata::kernels::RopeTab rt{};
+    void* nullp = nullptr;
+    Dbf d_raw=dalloc(D*4), d_gamma=dalloc(D*4), d_dead=dalloc(D*4), d_pooled=dalloc(D*4), d_deadB=dalloc(D*4), d_pooledB=dalloc(D*4), d_mtab=dalloc(sizeof(mtabv));
+    dwrite(d_raw,raw.data(),D*4); dwrite(d_gamma,gamma.data(),D*4); dwrite(d_dead,dead.data(),D*4); dwrite(d_pooled,pooled.data(),D*4);
+    dwrite(d_deadB,deadB.data(),D*4); dwrite(d_pooledB,pooledB.data(),D*4); dwrite(d_mtab,mtabv,sizeof(mtabv));
+    void* na[16]={&d_raw.p,&d_gamma.p,&eps,&d_dead.p,&d_pooled.p,&theta_scale,&freq_scale,&corr_low,&corr_high,&ext,&mscale,&d_mtab.p,&rt,&nullp,&nullp,&nullp};
+    void* aa[16]={&d_raw.p,&d_gamma.p,&eps,&d_deadB.p,&d_pooledB.p,&theta_scale,&freq_scale,&corr_low,&corr_high,&ext,&mscale,&d_mtab.p,&rt,&nullp,&nullp,&nullp};
+    static const int asz[16]={0,0,sizeof(float),0,0,sizeof(float),sizeof(float),sizeof(float),sizeof(float),sizeof(float),sizeof(float),0,sizeof(strata::kernels::RopeTab),0,0,0};
+    LaunchSpec S{}; S.native_fn=fn; S.ace_fn=strata_ace_get_append_first(); S.grid[0]=1;S.grid[1]=1;S.grid[2]=1; S.block[0]=256;S.block[1]=1;S.block[2]=1; S.native_args=na; S.ace_args=aa; S.ace_sizes=asz; S.nargs=16;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    std::vector<float> dN(D),dA(D),pN(D),pA(D); dread(dN.data(),d_dead,D*4); dread(dA.data(),d_deadB,D*4); dread(pN.data(),d_pooled,D*4); dread(pA.data(),d_pooledB,D*4);
+    CmpResult CR=cmp_f32(pN.data(),pA.data(),D); if(CR.ok()) CR=cmp_f32(dN.data(),dA.data(),D);
+    report("append_first<0,0,false>", "D=128", CR, "dead/pooled 逐位");
+    dfree(d_raw);dfree(d_gamma);dfree(d_dead);dfree(d_pooled);dfree(d_deadB);dfree(d_pooledB);dfree(d_mtab);
+}
+
+static void test_sampler_greedy(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_121sampler_greedy_kernelEPKfiPKiiNS0_13SamplerParamsEiiPi";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[SKIP] sampler_greedy: symbol not resolved\n"); return; }
+    int N=257;
+    Rng rng(seed);
+    std::vector<float> logits(N); for(auto& v:logits) v=rng.uni(-5,5);
+    std::vector<int> history(8); for(auto& v:history) v=(int)(rng.u32()%N);
+    int outN= -1, outA=-1;
+    strata::kernels::SamplerParams p{}; p.top_k=N; p.top_p=1.0f; p.min_p=0.0f; p.temperature=1.0f; p.min_keep=1; p.penalty_last_n=8; p.penalty_repeat=1.1f; p.penalty_freq=0.1f; p.penalty_present=0.1f; p.seed=1; p.counter=0; p.greedy=true; p.logit_bias=nullptr; p.gumbel=false;
+    int pmin=0, plen=8;
+    Dbf d_logits=dalloc(N*4), d_hist=dalloc((int)history.size()*4), d_outN=dalloc(4), d_outA=dalloc(4);
+    dwrite(d_logits,logits.data(),N*4); dwrite(d_hist,history.data(),history.size()*4); dwrite(d_outN,&outN,4); dwrite(d_outA,&outA,4);
+    // native: (logits, n_vocab, history, history_len, SamplerParams p, int pmin, int plen, int* out)
+    int hlen=8;
+    void* na[8]={&d_logits.p,&N,&d_hist.p,&hlen,&p,&pmin,&plen,&d_outN.p};
+    // ACE packed: single arg AceSamplerGreedyArgs
+    struct AceSamplerGreedyArgsMirror {
+        const float* logits; int n_vocab; const int* history; int history_len;
+        int top_k; float top_p; float min_p; float temperature; int min_keep;
+        int penalty_last_n; float penalty_repeat; float penalty_freq; float penalty_present;
+        unsigned long long seed; unsigned long long counter; int greedy;
+        const float* logit_bias; int gumbel; int pmin; int plen; int* out;
+    } m{};
+    m.logits=(const float*)d_logits.p; m.n_vocab=N; m.history=(const int*)d_hist.p; m.history_len=8;
+    m.top_k=p.top_k; m.top_p=p.top_p; m.min_p=p.min_p; m.temperature=p.temperature; m.min_keep=p.min_keep;
+    m.penalty_last_n=p.penalty_last_n; m.penalty_repeat=p.penalty_repeat; m.penalty_freq=p.penalty_freq; m.penalty_present=p.penalty_present;
+    m.seed=p.seed; m.counter=p.counter; m.greedy=1; m.logit_bias=nullptr; m.gumbel=0; m.pmin=pmin; m.plen=plen; m.out=(int*)d_outA.p;
+    void* aa[1]={&m}; static const int asz[1]={sizeof(m)};
+    LaunchSpec S{}; S.native_fn=fn; S.ace_fn=strata_ace_get_sampler_greedy(); S.grid[0]=1;S.grid[1]=1;S.grid[2]=1; S.block[0]=1024;S.block[1]=1;S.block[2]=1;
+    S.native_args=na; S.ace_args=aa; S.ace_sizes=asz; S.nargs=1; S.shared_mem = (size_t)((N+31)/32)*4;
+    // For native we need nargs 8 in launch_native but our LaunchSpec uses same nargs for both; handle manually.
+    // Launch native directly:
+    hipError_t e = __real_hipLaunchKernel(fn, dim3(1,1,1), dim3(1024,1,1), na, S.shared_mem, g_stream);
+    if (e != hipSuccess) { std::fprintf(stderr, "  [native] sampler launch failed: %s\n", hipGetErrorString(e)); std::exit(3); }
+    // Launch ACE:
+    ace_launch_config_t cfg{}; cfg.grid[0]=1;cfg.grid[1]=1;cfg.grid[2]=1; cfg.block[0]=1024;cfg.block[1]=1;cfg.block[2]=1; cfg.shared_mem=0; cfg.dtype2=ACE_DTYPE_AUTO;
+    void* processed[1]={&m}; int sizes[1]={sizeof(m)};
+    ace_error_t ae = ace_kernel_launch_async(g_dev, strata_ace_get_sampler_greedy(), ACE_DTYPE_FLOAT32, &cfg, processed, sizes, 1, g_ast);
+    if (ae != ACE_OK) { std::fprintf(stderr, "  [ace] sampler launch failed: %s\n", ace_error_string(ae)); std::exit(3); }
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    int rn=-1, ra=-1; dread(&rn,d_outN,4); dread(&ra,d_outA,4);
+    CmpResult CR=cmp_bytes(&rn,&ra,4);
+    report("sampler_greedy", "N=257 history=8 penalties", CR, "argmax 逐位");
+    dfree(d_logits);dfree(d_hist);dfree(d_outN);dfree(d_outA);
+}
+
+
+static void test_gr_down_single(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_114gr_down_kernelILb0EEEvNS0_11FusedGrArgsE";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[SKIP] gr_down_single: symbol not resolved\n"); return; }
+    const int N = (int)strata::core::kCompiledGeometry.n_embd;
+    const int HC = (int)strata::core::kCompiledGeometry.hc;
+    const int LR = (int)strata::core::kCompiledGeometry.hc_lr;
+    const int D = N * HC;
+    Rng r(seed);
+    std::vector<float> Rv(D), bo(N), inj(HC), wn(D), lo(LR,0), rs(HC,0), loA(LR,0), rsA(HC,0), inj_out(HC,0), inj_outA(HC,0), mixed(N,0), mixedA(N,0);
+    for(auto& v:Rv) v=r.uni(-1,1); for(auto& v:bo) v=r.uni(-1,1); for(auto& v:inj) v=r.uni(-1,1); for(auto& v:wn) v=r.uni(0.5f,1.5f);
+    std::vector<unsigned short> wd((size_t)LR*D), wi((size_t)HC*D);
+    for(auto& v:wd){ float f=r.uni(-0.2f,0.2f); unsigned u; std::memcpy(&u,&f,4); v=(unsigned short)(u>>16);} 
+    for(auto& v:wi){ float f=r.uni(-0.2f,0.2f); unsigned u; std::memcpy(&u,&f,4); v=(unsigned short)(u>>16);} 
+    Dbf d_R=dalloc(D*4), d_bo=dalloc(N*4), d_inj=dalloc(HC*4), d_wn=dalloc(D*4), d_wd=dalloc(wd.size()*2), d_wi=dalloc(wi.size()*2);
+    Dbf d_lo=dalloc(LR*4), d_rs=dalloc(HC*4), d_loA=dalloc(LR*4), d_rsA=dalloc(HC*4), d_injo=dalloc(HC*4), d_injoA=dalloc(HC*4);
+    dwrite(d_R,Rv.data(),D*4); dwrite(d_bo,bo.data(),N*4); dwrite(d_inj,inj.data(),HC*4); dwrite(d_wn,wn.data(),D*4);
+    dwrite(d_wd,wd.data(),wd.size()*2); dwrite(d_wi,wi.data(),wi.size()*2);
+    strata::kernels::FusedGrArgs na{}; na.R=(const float*)d_R.p; na.R_out=nullptr; na.apply=false; na.bo_prev=(const float*)d_bo.p; na.inj_prev=(const float*)d_inj.p; na.w_norm=(const float*)d_wn.p; na.w_down=(const uint16_t*)d_wd.p; na.w_up=nullptr; na.w_inject=(const uint16_t*)d_wi.p; na.eps=1e-6f; na.lo=(float*)d_lo.p; na.rs=(float*)d_rs.p; na.inject_out=(float*)d_injo.p; na.mixed=nullptr;
+    AceGrMbt aa{}; aa.R[0]=na.R; aa.R_out[0]=na.R_out; aa.bo_prev[0]=na.bo_prev; aa.inj_prev[0]=na.inj_prev; aa.w_norm[0]=na.w_norm; aa.lo[0]=(float*)d_loA.p; aa.rs[0]=(float*)d_rsA.p; aa.inject_out[0]=(float*)d_injoA.p; aa.mixed[0]=nullptr; aa.apply[0]=0; aa.eps=1e-6f; aa.w_down=(const unsigned short*)na.w_down; aa.w_up=nullptr; aa.w_inject=(const unsigned short*)na.w_inject; aa.xn=nullptr; aa.ntok=1; aa.fuse=0; aa.N=N; aa.HC=HC; aa.LR=LR; aa.part=nullptr; aa.exact_t=0; aa.max_t=0;
+    void* narg[1]={&na}; void* aarg[1]={&aa}; static const int asz[1]={sizeof(AceGrMbt)};
+    LaunchSpec S{}; S.native_fn=fn; S.ace_fn=strata_ace_get_gr_down_single(); S.grid[0]=(size_t)(LR/8 + 1); S.grid[1]=1; S.grid[2]=1; S.block[0]=256; S.block[1]=1; S.block[2]=1; S.native_args=narg; S.ace_args=aarg; S.ace_sizes=asz; S.nargs=1;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(lo.data(),d_lo,LR*4); dread(loA.data(),d_loA,LR*4); dread(rs.data(),d_rs,HC*4); dread(rsA.data(),d_rsA,HC*4); dread(inj_out.data(),d_injo,HC*4); dread(inj_outA.data(),d_injoA,HC*4);
+    CmpResult CR=cmp_f32(lo.data(),loA.data(),LR); if(CR.ok()) CR=cmp_f32(rs.data(),rsA.data(),HC); if(CR.ok()) CR=cmp_f32(inj_out.data(),inj_outA.data(),HC);
+    char shape[96]; std::snprintf(shape,sizeof(shape),"N=%d HC=%d LR=%d",N,HC,LR);
+    report("gr_down_single<false>", shape, CR, "lo/rs/inject_out 逐位");
+    dfree(d_R);dfree(d_bo);dfree(d_inj);dfree(d_wn);dfree(d_wd);dfree(d_wi);dfree(d_lo);dfree(d_rs);dfree(d_loA);dfree(d_rsA);dfree(d_injo);dfree(d_injoA);
+}
+
+static void test_gr_up_single(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_112gr_up_kernelILb0EEEvNS0_11FusedGrArgsE";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[SKIP] gr_up_single: symbol not resolved\n"); return; }
+    const int N = (int)strata::core::kCompiledGeometry.n_embd;
+    const int HC = (int)strata::core::kCompiledGeometry.hc;
+    const int LR = (int)strata::core::kCompiledGeometry.hc_lr;
+    const int D = N * HC;
+    Rng r(seed);
+    std::vector<float> Rv(D), Rout(D,0), RoutA(D,0), bo(N), inj(HC), wn(D), lo(LR), rs(HC), mixed(N,0), mixedA(N,0);
+    for(auto& v:Rv) v=r.uni(-1,1); for(auto& v:bo) v=r.uni(-1,1); for(auto& v:inj) v=r.uni(-1,1); for(auto& v:wn) v=r.uni(0.5f,1.5f);
+    for(auto& v:lo) v=r.uni(-1,1); for(auto& v:rs) v=r.uni(0.5f,2.0f);
+    std::vector<unsigned short> wu((size_t)HC*D*LR);
+    for(auto& v:wu){ float f=r.uni(-0.02f,0.02f); unsigned u; std::memcpy(&u,&f,4); v=(unsigned short)(u>>16);} 
+    Dbf d_R=dalloc(D*4), d_Rout=dalloc(D*4), d_RoutA=dalloc(D*4), d_bo=dalloc(N*4), d_inj=dalloc(HC*4), d_wn=dalloc(D*4), d_lo=dalloc(LR*4), d_rs=dalloc(HC*4), d_wu=dalloc(wu.size()*2), d_mixed=dalloc(N*4), d_mixedA=dalloc(N*4);
+    dwrite(d_R,Rv.data(),D*4); dwrite(d_Rout,Rout.data(),D*4); dwrite(d_RoutA,RoutA.data(),D*4); dwrite(d_bo,bo.data(),N*4); dwrite(d_inj,inj.data(),HC*4); dwrite(d_wn,wn.data(),D*4); dwrite(d_lo,lo.data(),LR*4); dwrite(d_rs,rs.data(),HC*4); dwrite(d_wu,wu.data(),wu.size()*2); dwrite(d_mixed,mixed.data(),N*4); dwrite(d_mixedA,mixedA.data(),N*4);
+    strata::kernels::FusedGrArgs na{}; na.R=(const float*)d_R.p; na.R_out=(float*)d_Rout.p; na.apply=false; na.bo_prev=(const float*)d_bo.p; na.inj_prev=(const float*)d_inj.p; na.w_norm=(const float*)d_wn.p; na.w_down=nullptr; na.w_up=(const uint16_t*)d_wu.p; na.w_inject=nullptr; na.eps=1e-6f; na.lo=(float*)d_lo.p; na.rs=(float*)d_rs.p; na.inject_out=nullptr; na.mixed=(float*)d_mixed.p;
+    AceGrMbt aa{}; aa.R[0]=na.R; aa.R_out[0]=na.R_out; aa.bo_prev[0]=na.bo_prev; aa.inj_prev[0]=na.inj_prev; aa.w_norm[0]=na.w_norm; aa.lo[0]=na.lo; aa.rs[0]=na.rs; aa.inject_out[0]=nullptr; aa.mixed[0]=(float*)d_mixedA.p; aa.apply[0]=0; aa.eps=1e-6f; aa.w_down=nullptr; aa.w_up=(const unsigned short*)na.w_up; aa.w_inject=nullptr; aa.xn=nullptr; aa.ntok=1; aa.fuse=0; aa.N=N; aa.HC=HC; aa.LR=LR; aa.part=nullptr; aa.exact_t=0; aa.max_t=0;
+    void* narg[1]={&na}; void* aarg[1]={&aa}; static const int asz[1]={sizeof(AceGrMbt)};
+    LaunchSpec S{}; S.native_fn=fn; S.ace_fn=strata_ace_get_gr_up_single(); S.grid[0]=(size_t)(N/32); S.grid[1]=1; S.grid[2]=1; S.block[0]=256; S.block[1]=1; S.block[2]=1; S.native_args=narg; S.ace_args=aarg; S.ace_sizes=asz; S.nargs=1;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(mixed.data(),d_mixed,N*4); dread(mixedA.data(),d_mixedA,N*4);
+    CmpResult CR=cmp_f32(mixed.data(),mixedA.data(),N);
+    char shape[96]; std::snprintf(shape,sizeof(shape),"N=%d HC=%d LR=%d",N,HC,LR);
+    report("gr_up_single<false>", shape, CR, "mixed 逐位");
+    dfree(d_R);dfree(d_Rout);dfree(d_RoutA);dfree(d_bo);dfree(d_inj);dfree(d_wn);dfree(d_lo);dfree(d_rs);dfree(d_wu);dfree(d_mixed);dfree(d_mixedA);
+}
+static void test_mmvq_wave_q80_nc7_r1(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_123native_mmvq_wave_kernelINS1_11SmallTraitsINS1_8Q80BlockELi8EEELi7ELi1EEEvPKNT_5BlockEPKNS1_8Q81BlockEPfii";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[SKIP] mmvq_wave_q80_nc7_r1: symbol not resolved\n"); return; }
+    int n_out=10; // non-multiple of 4
+    int blocks_per_row=2; // 64 input elements
+    int n_in = blocks_per_row*32;
+    Rng rng(seed);
+    // Q80Block: half d (2 bytes) + 32 int8 qs = 34 bytes
+    std::vector<unsigned char> w((size_t)n_out*blocks_per_row*34);
+    // Q81Block: half2 ds (4 bytes) + 32 int8 qs = 36 bytes
+    const int x_stride = n_in/32; // blocks per column
+    std::vector<unsigned char> x((size_t)7*x_stride*36);
+    for(size_t i=0;i<w.size();i+=34){ uint16_t d = (uint16_t)(0x3c00u); std::memcpy(&w[i], &d, 2); for(int j=0;j<32;j++) w[i+2+j]=(unsigned char)((int)(rng.u32()%15)-7); }
+    for(size_t i=0;i<x.size();i+=36){ uint16_t d0=0x3c00u, d1=0x0000u; std::memcpy(&x[i], &d0, 2); std::memcpy(&x[i+2], &d1, 2); for(int j=0;j<32;j++) x[i+4+j]=(unsigned char)((int)(rng.u32()%15)-7); }
+    std::vector<float> yN((size_t)7*n_out, 0.0f), yA((size_t)7*n_out, 0.0f);
+    Dbf d_w=dalloc(w.size()), d_x=dalloc(x.size()), d_yN=dalloc(yN.size()*4), d_yA=dalloc(yA.size()*4);
+    dwrite(d_w,w.data(),w.size()); dwrite(d_x,x.data(),x.size()); dwrite(d_yN,yN.data(),yN.size()*4); dwrite(d_yA,yA.data(),yA.size()*4);
+    void* na[5]={&d_w.p,&d_x.p,&d_yN.p,&n_in,&n_out};
+    void* aa[5]={&d_w.p,&d_x.p,&d_yA.p,&n_in,&n_out};
+    static const int asz[5]={0,0,0,sizeof(int),sizeof(int)};
+    // grid covers rows: row0 = (BID_X*4 + (threadIdx.x>>6))*1 ; need row0 < n_out
+    // block 256 => 4 warps => covers 4 rows per block
+    size_t gridx = (size_t)((n_out + 3) / 4);
+    LaunchSpec S{}; S.native_fn=fn; S.ace_fn=strata_ace_get_mmvq_wave_q80_nc7_r1(); S.grid[0]=gridx;S.grid[1]=1;S.grid[2]=1; S.block[0]=256;S.block[1]=1;S.block[2]=1;
+    S.native_args=na; S.ace_args=aa; S.ace_sizes=asz; S.nargs=5;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(yN.data(),d_yN,yN.size()*4); dread(yA.data(),d_yA,yA.size()*4);
+    CmpResult CR=cmp_f32(yN.data(),yA.data(),yN.size());
+    report("mmvq_wave_q80_nc7_r1", "n_out=10 n_in=64", CR, "7列输出逐位");
+    dfree(d_w);dfree(d_x);dfree(d_yN);dfree(d_yA);
+}
+
+static void test_gdn_step_commit_layers_hi(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_132gdn_step_commit_layers_hi_kernelEPfxPKfxiS4_S4_xiiPKi";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[SKIP] gdn_step_commit_layers_hi: symbol not resolved\n"); return; }
+    int h_k=4, h_v=8, layers=2, n_keep=2;
+    int C = 2*128*h_k + 128*h_v; // qk + qk? Actually C = 2*S*h_k + S*h_v = 2*128*4 + 128*8 = 2048
+    // but kernel uses C only as stride in hbuf indexing: ht = hb + (size_t)t*C
+    // and accesses ht[qk + qh*128 + tid] and ht[2*qk + head*128 + col]
+    // qk=128*h_k=512, so needs up to 2*qk + (h_v-1)*128+127 = 1024 + 7*128+127 = 2047 < 2048. ok.
+    Rng rng(seed);
+    const size_t state_stride = (size_t)128*h_v*128; // rows*h_v*cols? see kernel: base = st + ((rg*32)*h_v + head)*128 + col ; row_stride = h_v*128; 32 rows => 32*h_v*128 floats
+    // Actually state per layer is (128 rows?) kernel loops r in 0..32 and uses base[r*row_stride] with row_stride=h_v*128 and base includes rg*32 rows. So 128 rows * h_v * 128.
+    const size_t state_floats = (size_t)layers*state_stride;
+    const size_t h_stride = (size_t)n_keep * C;
+    std::vector<float> state(state_floats), hbuf((size_t)layers*h_stride), gate((size_t)layers*n_keep*h_v), beta((size_t)layers*n_keep*h_v);
+    for(auto& v:state) v=rng.uni(-0.5f,0.5f);
+    for(auto& v:hbuf) v=rng.uni(-0.5f,0.5f);
+    for(auto& v:gate) v=rng.uni(-1.0f,0.0f);
+    for(auto& v:beta) v=rng.uni(0.0f,1.0f);
+    std::vector<float> stN=state, stA=state;
+    Dbf d_stN=dalloc(state_floats*4), d_stA=dalloc(state_floats*4), d_h=dalloc(hbuf.size()*4), d_g=dalloc(gate.size()*4), d_b=dalloc(beta.size()*4), d_n=dalloc(sizeof(int));
+    dwrite(d_stN,stN.data(),state_floats*4); dwrite(d_stA,stA.data(),state_floats*4);
+    dwrite(d_h,hbuf.data(),hbuf.size()*4); dwrite(d_g,gate.data(),gate.size()*4); dwrite(d_b,beta.data(),beta.size()*4); dwrite(d_n,&n_keep,sizeof(int));
+    long long ss = (long long)state_stride;
+    long long hs = (long long)h_stride;
+    long long gs = (long long)(n_keep*h_v);
+    void* na[11]={&d_stN.p,&ss,&d_h.p,&hs,&C,&d_g.p,&d_b.p,&gs,&h_k,&h_v,&d_n.p};
+    void* aa[11]={&d_stA.p,&ss,&d_h.p,&hs,&C,&d_g.p,&d_b.p,&gs,&h_k,&h_v,&d_n.p};
+    static const int asz[11]={0,sizeof(long long),0,sizeof(long long),sizeof(int),0,0,sizeof(long long),sizeof(int),sizeof(int),0};
+    LaunchSpec S{}; S.native_fn=fn; S.ace_fn=strata_ace_get_gdn_step_commit_layers_hi();
+    S.grid[0]=h_v; S.grid[1]=4; S.grid[2]=layers; S.block[0]=32; S.block[1]=4; S.block[2]=1;
+    S.native_args=na; S.ace_args=aa; S.ace_sizes=asz; S.nargs=11;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(stN.data(),d_stN,state_floats*4); dread(stA.data(),d_stA,state_floats*4);
+    CmpResult CR=cmp_f32(stN.data(),stA.data(),state_floats);
+    report("gdn_step_commit_layers_hi", "h_v=8 h_k=4 layers=2 n=2", CR, "state 逐位");
+    dfree(d_stN);dfree(d_stA);dfree(d_h);dfree(d_g);dfree(d_b);dfree(d_n);
+}
+static void test_append(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_16appendILb0EEEvPKfPKiiiiS4_fPfS7_S7_PiiffffffS6_NS0_7RopeTabE";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[SKIP] append: symbol not resolved\n"); return; }
+    const int D=128, BLK=4;
+    Rng rng(seed);
+    std::vector<float> raw(D), gamma(D), tail((BLK-1)*D), dead(D), pooled(2*D), tailB((BLK-1)*D), deadB(D), pooledB(2*D);
+    for (auto& v:raw) v=rng.uni(-1,1); for (auto& v:gamma) v=rng.uni(0.5f,1.5f);
+    for (auto& v:tail) v=rng.uni(-1,1); for (auto& v:dead) v=rng.uni(-1,1);
+    tailB=tail; deadB=dead; pooledB=pooled;
+    int pos=7, pos_stride=1, n_steps=1, pos_base=0, max_cells=64, mtabv[3*256]; for(int i=0;i<768;i++) mtabv[i]=i%256;
+    float eps=1e-6f, theta_scale=1.0f, freq_scale=1.0f, corr_low=0.0f, corr_high=0.0f, ext=0.0f, mscale=1.0f;
+    int block_pos=0, block_posB=0;
+    strata::kernels::RopeTab rt{}; // null cos/sin => use mtab path
+    Dbf d_raw=dalloc(D*4), d_pos=dalloc(4), d_gamma=dalloc(D*4), d_tail=dalloc((BLK-1)*D*4), d_dead=dalloc(D*4), d_pooled=dalloc(2*D*4), d_bp=dalloc(4), d_mtab=dalloc(sizeof(mtabv));
+    Dbf d_tailB=dalloc((BLK-1)*D*4), d_deadB=dalloc(D*4), d_pooledB=dalloc(2*D*4), d_bpB=dalloc(4);
+    dwrite(d_raw,raw.data(),D*4); dwrite(d_pos,&pos,4); dwrite(d_gamma,gamma.data(),D*4);
+    dwrite(d_tail,tail.data(),(BLK-1)*D*4); dwrite(d_dead,dead.data(),D*4); dwrite(d_pooled,pooled.data(),2*D*4);
+    dwrite(d_bp,&block_pos,4); dwrite(d_mtab,mtabv,sizeof(mtabv));
+    dwrite(d_tailB,tailB.data(),(BLK-1)*D*4); dwrite(d_deadB,deadB.data(),D*4); dwrite(d_pooledB,pooledB.data(),2*D*4); dwrite(d_bpB,&block_posB,4);
+    void* na[20]={&d_raw.p,&d_pos.p,&pos_stride,&n_steps,&pos_base,&d_gamma.p,&eps,&d_tail.p,&d_dead.p,&d_pooled.p,&d_bp.p,&max_cells,&theta_scale,&freq_scale,&corr_low,&corr_high,&ext,&mscale,&d_mtab.p,&rt};
+    // ACE uses same arg layout for direct (non-adapted) append
+    void* aa[20]={&d_raw.p,&d_pos.p,&pos_stride,&n_steps,&pos_base,&d_gamma.p,&eps,&d_tailB.p,&d_deadB.p,&d_pooledB.p,&d_bpB.p,&max_cells,&theta_scale,&freq_scale,&corr_low,&corr_high,&ext,&mscale,&d_mtab.p,&rt};
+    static const int asz[20]={0,0,sizeof(int),sizeof(int),sizeof(int),0,sizeof(float),0,0,0,0,sizeof(int),sizeof(float),sizeof(float),sizeof(float),sizeof(float),sizeof(float),sizeof(float),0,sizeof(strata::kernels::RopeTab)};
+    LaunchSpec S{}; S.native_fn=fn; S.ace_fn=strata_ace_get_append(); S.grid[0]=1;S.grid[1]=1;S.grid[2]=1; S.block[0]=256;S.block[1]=1;S.block[2]=1;
+    S.native_args=na; S.ace_args=aa; S.ace_sizes=asz; S.nargs=20;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    std::vector<float> tN((BLK-1)*D),tA((BLK-1)*D),dN(D),dA(D),pN(2*D),pA(2*D); int bpN=0,bpA=0;
+    dread(tN.data(),d_tail,tN.size()*4); dread(tA.data(),d_tailB,tA.size()*4);
+    dread(dN.data(),d_dead,dN.size()*4); dread(dA.data(),d_deadB,dA.size()*4);
+    dread(pN.data(),d_pooled,pN.size()*4); dread(pA.data(),d_pooledB,pA.size()*4);
+    dread(&bpN,d_bp,4); dread(&bpA,d_bpB,4);
+    bool ok = std::memcmp(tN.data(),tA.data(),tN.size()*4)==0 && std::memcmp(dN.data(),dA.data(),dN.size()*4)==0 && std::memcmp(pN.data(),pA.data(),pN.size()*4)==0 && bpN==bpA;
+    CmpResult CR{}; CR.elems=pN.size()+dN.size()+tN.size()+1; CR.n_bit_diff = ok?0:1;
+    if(!ok){ /* find first diff */ CR = cmp_f32(pN.data(),pA.data(),pN.size()); if(CR.ok()) CR=cmp_f32(dN.data(),dA.data(),dN.size()); if(CR.ok()) CR=cmp_f32(tN.data(),tA.data(),tN.size()); }
+    report("append<false>", "D=128 R=4 pos=7", CR, "尾块/死池/活池/block_pos 逐位");
+    dfree(d_raw);dfree(d_pos);dfree(d_gamma);dfree(d_tail);dfree(d_dead);dfree(d_pooled);dfree(d_bp);dfree(d_mtab);dfree(d_tailB);dfree(d_deadB);dfree(d_pooledB);dfree(d_bpB);
+}
 int main() {
     /* 确保即使有代码路径触发 __wrap_hipLaunchKernel，迁移登记也不会介入本测试
      * （本测试只经 __real_hipLaunchKernel 与 ace_kernel_launch_async 直接启动）。 */
@@ -6615,6 +6875,15 @@ int main() {
     test_qsa_attn_chunk(2, 0xA09B0002ull);
     test_qsa_attn_merge(0xA09C0001ull);
     test_swiglu_quantize(0x5A81000Aull);
+
+    /* 9u-9x：新增迁移内核逐位 */
+    test_append(0xA00001ull);
+    test_append_first(0xA00002ull);
+    test_sampler_greedy(0xA00021ull);
+    test_mmvq_wave_q80_nc7_r1(0xA00031ull);
+    test_gdn_step_commit_layers_hi(0xA00012ull);
+    test_gr_down_single(0xA00032ull);
+    test_gr_up_single(0xA00033ull);
 
     std::printf("\n==== 总结 ====\n");
     std::printf("迁移表内核：PASS %d / FAIL %d\n", g_pass, g_fail);

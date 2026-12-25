@@ -802,3 +802,146 @@ ACE_KERNEL(ace_gr_down_staged,
     }
 )
 ace_kernel_t strata_ace_get_gr_down_staged(void) { return _ace_get_ace_gr_down_staged(); }
+
+/* 9x：gr_down_kernel<false>（单 token，bf16 权重，fused_gr.cu:175）。
+ * 共享内存保留整行 xn[D]（静态 8192 float 容量，filter 限定 q4_lite/同类 D<=8192
+ * 且原生 kDownDynXn=false）；两阶段：先算 R'*w_norm 与流平方和 rs，
+ * 再 8 个 warp 各做一行 w_down / w_inject 的 bf16 dot8 + warp_sum。
+ * 数值运算顺序（fmaf 链、sq 表达式、warp XOR、silu 除法）逐位对齐原生。 */
+ACE_KERNEL(ace_gr_down_single,
+    void ace_gr_down_single(strata_ace_gr_t m) {
+        const int t = LID;
+        const int lane = t & 31;
+        const int warp = t >> 5;
+        const int N = m.N;
+        const int HC = m.HC;
+        const int D = N * HC;
+        const int apply = m.apply[0];
+        const float* R = m.R[0];
+        const float* bo_prev = m.bo_prev[0];
+        const float* inj_prev = m.inj_prev[0];
+        const float* w_norm = m.w_norm[0];
+        float* lo = m.lo[0];
+        float* rs = m.rs[0];
+        float* inject_out = m.inject_out[0];
+        ACE_SHARED(float, xn, 8192);
+        ACE_SHARED(float, part, 32);
+        ACE_SHARED(float, s_rs_buf, 4);
+        float gw[4];
+        for (int c = 0; c < HC; ++c)
+            gw[c] = apply ? 2.0f * strata_ace_sigmoid(inj_prev[c] / (float)HC) : 0.0f;
+        float ss[4];
+        for (int c = 0; c < 4; ++c) ss[c] = 0.0f;
+        for (int i = t * 4; i < D; i += BSIZE * 4) {
+            const int c = i / N;
+            const int d = i - c * N;
+            float r0 = R[i];
+            float r1 = R[i + 1];
+            float r2 = R[i + 2];
+            float r3 = R[i + 3];
+            if (apply) {
+                const float g0 = gw[c];
+                r0 = k_fma(bo_prev[d], g0, r0);
+                r1 = k_fma(bo_prev[d + 1], g0, r1);
+                r2 = k_fma(bo_prev[d + 2], g0, r2);
+                r3 = k_fma(bo_prev[d + 3], g0, r3);
+            }
+            const float sq = r0 * r0 + r1 * r1 + r2 * r2 + r3 * r3;
+            for (int cc = 0; cc < HC; ++cc) if (cc == c) ss[cc] += sq;
+            xn[i] = r0 * w_norm[i];
+            xn[i + 1] = r1 * w_norm[i + 1];
+            xn[i + 2] = r2 * w_norm[i + 2];
+            xn[i + 3] = r3 * w_norm[i + 3];
+        }
+        for (int c = 0; c < HC; ++c) {
+            const float v = strata_ace_warp_sum_xor(ss[c]);
+            if (lane == 0) part[warp * HC + c] = v;
+        }
+        BARRIER();
+        if (t < HC) {
+            float s = 0.0f;
+            for (int w = 0; w < 8; ++w) s += part[w * HC + t];
+            s_rs_buf[t] = krsqrt(s / (float)N + m.eps);
+            if (BID_X == 0) rs[t] = s_rs_buf[t];
+        }
+        BARRIER();
+        for (int i = t; i < D; i += BSIZE) xn[i] *= s_rs_buf[i / N];
+        BARRIER();
+        const int DOWN_BLOCKS = m.LR / 8;
+        const int inject_block = BID_X == DOWN_BLOCKS;
+        const int row = inject_block ? warp : BID_X * 8 + warp;
+        if (inject_block && (m.w_inject == 0 || warp >= HC)) return;
+        const unsigned short* wmat = inject_block ? m.w_inject : m.w_down;
+        float acc = 0.0f;
+        for (int j = lane; j < D / 8; j += 32) {
+            const unsigned int* pw = (const unsigned int*)(wmat + (size_t)row * D + (size_t)j * 8);
+            acc += strata_ace_dot8_u4(pw[0], pw[1], pw[2], pw[3], xn + j * 8);
+        }
+        acc = strata_ace_warp_sum_xor(acc);
+        if (lane != 0) return;
+        if (inject_block) {
+            inject_out[row] = acc;
+        } else {
+            const float xx = acc / (float)HC;
+            lo[row] = xx / (1.0f + strata_ace_exp_fast(-xx));
+        }
+    }
+)
+ace_kernel_t strata_ace_get_gr_down_single(void) { return _ace_get_ace_gr_down_single(); }
+
+/* 9x：gr_up_kernel<false>（单 token，bf16 权重，fused_gr.cu:236）。
+ * 每 block 32 列 x HC 流共 128 行，8 warp 循环处理 16 行/warp；
+ * lo[LR]（静态 512 float 容量）与 g[HC][32]（128 float）共享内存布局相同，
+ * dot8 链 + warp_sum，lane0 写 R_out/mixed；逐位对齐原生。 */
+ACE_KERNEL(ace_gr_up_single,
+    void ace_gr_up_single(strata_ace_gr_t m) {
+        const int t = LID;
+        const int lane = t & 31;
+        const int warp = t >> 5;
+        const int N = m.N;
+        const int HC = m.HC;
+        const int LR = m.LR;
+        const int apply = m.apply[0];
+        const float* R = m.R[0];
+        float* R_out = m.R_out[0];
+        const float* bo_prev = m.bo_prev[0];
+        const float* inj_prev = m.inj_prev[0];
+        const float* w_norm = m.w_norm[0];
+        const float* lo_in = m.lo[0];
+        const float* rs = m.rs[0];
+        float* mixed = m.mixed[0];
+        ACE_SHARED(float, lo, 512);
+        ACE_SHARED(float, g, 128);
+        const int d0 = BID_X * 32;
+        for (int k = t; k < LR; k += BSIZE) lo[k] = lo_in[k];
+        BARRIER();
+        for (int r = warp; r < HC * 32; r += 8) {
+            const int c = r / 32;
+            const int dd = r - c * 32;
+            const int i = c * N + d0 + dd;
+            const unsigned int* pw = (const unsigned int*)(m.w_up + (size_t)i * LR + (size_t)lane * 8);
+            float acc = strata_ace_dot8_u4(pw[0], pw[1], pw[2], pw[3], lo + lane * 8);
+            if (lane < LR / 8 - 32) {
+                const unsigned int* pw2 = (const unsigned int*)(m.w_up + (size_t)i * LR + (size_t)(32 + lane) * 8);
+                acc += strata_ace_dot8_u4(pw2[0], pw2[1], pw2[2], pw2[3], lo + (32 + lane) * 8);
+            }
+            acc = strata_ace_warp_sum_xor(acc);
+            if (lane == 0) {
+                float rv = R[i];
+                if (apply) {
+                    rv = k_fma(bo_prev[d0 + dd], 2.0f * strata_ace_sigmoid(inj_prev[c] / (float)HC), rv);
+                    R_out[i] = rv;
+                }
+                const float x = rv * w_norm[i] * rs[c];
+                g[c * 32 + dd] = x * strata_ace_sigmoid(acc);
+            }
+        }
+        BARRIER();
+        if (t < 32) {
+            float s = 0.0f;
+            for (int c = 0; c < HC; ++c) s += g[c * 32 + t];
+            mixed[d0 + t] = s / (float)HC;
+        }
+    }
+)
+ace_kernel_t strata_ace_get_gr_up_single(void) { return _ace_get_ace_gr_up_single(); }

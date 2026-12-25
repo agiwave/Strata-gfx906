@@ -581,3 +581,51 @@ ACE_KERNEL(ace_embed_rows,
     }
 )
 ace_kernel_t strata_ace_get_embed_rows(void) { return _ace_get_ace_embed_rows(); }
+
+/* 9x：native_mmvq_wave_kernel<SmallTraits<Q80Block,8>, 7, 1>（gfx906 wave64 的
+ * Q8_0 7-column GEMV，native_mmvq.cu:3685 实例）。Q80Block { half d; int8_t qs[32]; }
+ * 34B；Q81Block { half2 ds; int8_t qs[32]; } 36B。每 64-lane wave 负责一行 7 列，
+ * 每 lane 载入 2 个相邻的 4B 权重字与 2 个激活字，两个 k_dot4_i8 链（与原
+ * STRATA_DP4A 顺序一致）后 d0*d1*(float)sumi 累加；末尾 64-lane XOR 归约
+ * （32-lane 后端回退 32 子组归约）。 */
+ACE_KERNEL(ace_mmvq_wave_q80_nc7_r1,
+    void ace_mmvq_wave_q80_nc7_r1(const unsigned char* w, const unsigned char* x,
+                                  float* y, int n_in, int n_out) {
+        const int lane = (int)(LID_X & 63);
+        const int row0 = (int)(BID_X * 4 + (LID_X >> 6));
+        if (row0 >= n_out) return;
+        const int blocks_per_row = n_in / 32;
+        const int x_stride = n_in / 32;
+        const int kqs = 2 * (lane % 4);
+        float tmp[7];
+        for (int j = 0; j < 7; ++j) tmp[j] = 0.0f;
+        for (int kbx = lane / 4; kbx < blocks_per_row; kbx += 16) {
+            const int kby = kbx;
+            const unsigned char* wb = w + ((long long)row0 * blocks_per_row + kbx) * 34;
+            int v0 = (int)strata_ace_ld_u32(wb + 2 + 4 * (kqs + 0));
+            int v1 = (int)strata_ace_ld_u32(wb + 2 + 4 * (kqs + 1));
+            const float d0 = k_f16_to_f32(strata_ace_ld_u16(wb));
+            for (int j = 0; j < 7; ++j) {
+                const unsigned char* xb = x + ((long long)j * x_stride + kby) * 36;
+                int sumi = 0;
+                const int u0 = (int)strata_ace_ld_u32(xb + 4 + 4 * (kqs + 0));
+                const int u1 = (int)strata_ace_ld_u32(xb + 4 + 4 * (kqs + 1));
+                sumi = k_dot4_i8(v0, u0, sumi);
+                sumi = k_dot4_i8(v1, u1, sumi);
+                const float d1 = k_f16_to_f32(strata_ace_ld_u16(xb));
+                tmp[j] += d0 * d1 * (float)sumi;
+            }
+        }
+        for (int j = 0; j < 7; ++j) {
+            float v = tmp[j];
+            if (k_wave_size() >= 64) {
+                for (int off = 32; off > 0; off >>= 1)
+                    v += k_shuffle_xor_w(v, off, 64);
+            } else {
+                v = k_subgroup_reduce_sum(v, 32);
+            }
+            if (lane == 0) y[(long long)j * n_out + row0] = v;
+        }
+    }
+)
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc7_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc7_r1(); }

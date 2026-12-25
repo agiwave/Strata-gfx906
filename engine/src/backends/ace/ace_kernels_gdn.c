@@ -742,7 +742,11 @@ ACE_KERNEL(ace_gdn_step_commit_layers_hi,
         const int col = BID_Y * 32 + col_local;
         const int rg = LID_Y;
         const int tid = rg * 32 + col_local;
+#if defined(STRATA_GDN_PAIR_GROUPED)
         const int qh = head / (h_v / h_k);
+#else
+        const int qh = head % h_k;
+#endif
         const int qk = 128 * h_k;
         float s[32];
         float* base = st + ((size_t)(rg * 32) * h_v + head) * 128 + col;

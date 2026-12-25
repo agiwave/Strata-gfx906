@@ -89,10 +89,14 @@ ace_kernel_t strata_ace_get_ace_q8p_wave_nc5_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc6_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc7_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc8_l4(void);
+/* 9x：Q8_0 native_mmvq_wave 7-column (SmallTraits<Q80Block,8>) */
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc7_r1(void);
 ace_kernel_t strata_ace_get_gr_norm_split_fast(void);
 ace_kernel_t strata_ace_get_gr_norm_fast(void);
 ace_kernel_t strata_ace_get_gr_down_multi(void);
 ace_kernel_t strata_ace_get_gr_down_staged(void);
+ace_kernel_t strata_ace_get_gr_down_single(void);
+ace_kernel_t strata_ace_get_gr_up_single(void);
 ace_kernel_t strata_ace_get_embed_rows(void);
 ace_kernel_t strata_ace_get_gr_up_fast(void);
 ace_kernel_t strata_ace_get_gr_down_split(void);
@@ -499,6 +503,41 @@ void adapt_gr_staged(void** args, void* scratch) {
     d->max_t = MAX_T;
 }
 
+/* 9x：单 token 按值 FusedGrArgs（gr_down_kernel<false> / gr_up_kernel<false>）。
+ * 原生只传一个 FusedGrArgs；填入 AceGrArgs 第 0 槽，其余槽清零。 */
+void adapt_gr_single(void** args, void* scratch) {
+    const strata::kernels::FusedGrArgs* a = (const strata::kernels::FusedGrArgs*)args[0];
+    std::memset(scratch, 0, sizeof(AceGrArgs));
+    AceGrArgs* d = (AceGrArgs*)scratch;
+    d->R[0] = a->R;
+    d->R_out[0] = a->R_out;
+    d->bo_prev[0] = a->bo_prev;
+    d->inj_prev[0] = a->inj_prev;
+    d->w_norm[0] = a->w_norm;
+    d->lo[0] = a->lo;
+    d->rs[0] = a->rs;
+    d->inject_out[0] = a->inject_out;
+    d->mixed[0] = a->mixed;
+    d->q8_mixed[0] = a->q8_mixed;
+    d->q8_cnt[0] = a->q8_cnt;
+    d->apply[0] = a->apply ? 1 : 0;
+    d->eps = a->eps;
+    d->w_down = (const unsigned short*)a->w_down;
+    d->w_up = (const unsigned short*)a->w_up;
+    d->w_inject = (const unsigned short*)a->w_inject;
+    d->xn = nullptr;
+    d->ntok = 1;
+    d->fuse = 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    d->N = (int)g.n_embd;
+    d->HC = (int)g.hc;
+    d->LR = (int)g.hc_lr;
+    d->part = gr_part_buf();
+    d->exact_t = 0;
+    d->max_t = 0;
+    args[0] = scratch;
+}
+
 /* gr 内核共用的几何/ABI 前提 */
 bool gr_geom_ok() {
     const auto& g = strata::core::kCompiledGeometry;
@@ -561,6 +600,50 @@ int gr_down_multi_filter(const void* func, const size_t grid[3], const size_t bl
     return shared_mem == (size_t)m->T * 2048 * 4 ? 1 : 0;
 }
 
+/* 9x：gr_down_kernel<false> / gr_up_kernel<false> 单 token 按值 FusedGrArgs。
+ * 几何与启动配置校验与原生融合读一致；只放行 bf16 权重（s_down/s_up 为空）、
+ * HC==4、静态共享容量内的形态。 */
+bool gr_single_common_ok(const void* func, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem) {
+    (void)func;
+    if (!args || !args[0]) return false;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return false;
+    if (grid[1] != 1 || grid[2] != 1) return false;
+    if (shared_mem != 0) return false;
+    if (!gr_geom_ok()) return false;
+    const strata::kernels::FusedGrArgs* a = (const strata::kernels::FusedGrArgs*)args[0];
+    if (!a->R || !a->w_norm || !a->lo || !a->rs) return false;
+    if (a->w_inject && !a->inject_out) return false;
+    if (a->apply && (!a->bo_prev || !a->inj_prev || !a->R_out)) return false;
+    if (a->s_down || a->s_up) return false;   /* HC_Q8 走 <true> 实例，未迁移 */
+    return true;
+}
+
+int gr_down_single_filter(const void* func, const size_t grid[3], const size_t block[3],
+                          void** args, size_t shared_mem, void*) {
+    if (!gr_single_common_ok(func, grid, block, args, shared_mem)) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    const strata::kernels::FusedGrArgs* a = (const strata::kernels::FusedGrArgs*)args[0];
+    if (!a->w_down || !a->R) return 0;
+    const size_t D = (size_t)g.n_embd * (size_t)g.hc;
+    if (D > 8192) return 0;   /* ACE 静态 xn[8192] 容量 */
+    if (D * 4 + 512 > 48 * 1024) return 0;   /* 原生 kDownDynXn=true 走动态共享，回退 */
+    if (grid[0] != (size_t)(g.hc_lr / 8 + 1)) return 0;
+    return 1;
+}
+
+int gr_up_single_filter(const void* func, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!gr_single_common_ok(func, grid, block, args, shared_mem)) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    const strata::kernels::FusedGrArgs* a = (const strata::kernels::FusedGrArgs*)args[0];
+    if (!a->w_up || !a->mixed) return 0;
+    if (g.n_embd % 32 != 0) return 0;
+    if (g.hc_lr > 512) return 0;   /* ACE 静态 lo[512] 容量 */
+    if (grid[0] != (size_t)(g.n_embd / 32)) return 0;
+    return 1;
+}
+
 /* 9s：gr_down_staged_kernel<MAX_T,EXACT_T> 7 个实例（per_tok = 2*H_TILE(1024)*4 = 8192 B）。
  * ACE 静态 32 KiB 共享内存，drop_shared=true 丢弃原生 dsm。 */
 int gr_down_staged_filter_impl(const void* func, const size_t grid[3], const size_t block[3],
@@ -620,6 +703,20 @@ int gr_up_filter(const void* func, const size_t grid[3], const size_t block[3],
     const auto& g = strata::core::kCompiledGeometry;
     if (grid[0] != (size_t)g.n_embd / 16 || grid[1] != 1) return 0;
     if (!m_has_part(args)) return 0;
+    return 1;
+}
+
+/* 9x：native_mmvq_wave_kernel<SmallTraits<Q80Block,8>, 7, 1>（gfx906 wave64）。
+ * grid=(ceil(n_out/4),1,1)，block=256，无共享内存；n_in 须为 32 的倍数。 */
+int mmvq_wave_q80_filter(const void*, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[2]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    const int n_in = *(const int*)args[3];
+    const int n_out = *(const int*)args[4];
+    if (n_in <= 0 || n_in % 32 != 0 || n_out <= 0) return 0;
+    if (grid[0] != (size_t)((n_out + 3) / 4) || grid[1] != 1 || grid[2] != 1) return 0;
     return 1;
 }
 
@@ -2986,6 +3083,7 @@ void register_migrations() {
                                                (int)sizeof(long long), 0};
     static const int q8p_wave_args[8] = {0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int),
                                          (int)sizeof(int), (int)sizeof(int)};
+    static const int mmvq_wave_q80_args[5] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int)};
     static const int swiglu_quantize_args[4] = {0, 0, 0, (int)sizeof(int)};
     static const int swiglu_q8_1_entries_args[6] = {0, 0, 0, 0, (int)sizeof(int), 0};
     static const int gr_args[1] = {(int)sizeof(AceGrArgs)};
@@ -3296,6 +3394,10 @@ void register_migrations() {
          strata_ace_get_ace_q8p_wave_nc7_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi8ELi1ELi4EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
          strata_ace_get_ace_q8p_wave_nc8_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+        /* 9x：native_mmvq_wave_kernel<SmallTraits<Q80Block,8>, 7, 1>（Q8_0 7-column） */
+        {"_ZN6strata7kernels12_GLOBAL__N_123native_mmvq_wave_kernelINS1_11SmallTraitsINS1_8Q80BlockELi8EEELi7ELi1EEEvPKNT_5BlockEPKNS1_8Q81BlockEPfii",
+         strata_ace_get_mmvq_wave_q80_nc7_r1, ACE_DTYPE_FLOAT32, mmvq_wave_q80_args, 5,
+         mmvq_wave_q80_filter},
         /* gr_*：按值接收 GrMulti，经 adapt_gr 适配为 AceGrArgs */
         {"_ZN6strata7kernels12_GLOBAL__N_125gr_norm_split_fast_kernelENS1_7GrMultiE",
          strata_ace_get_gr_norm_split_fast, ACE_DTYPE_FLOAT32, gr_args, 1, gr_norm_filter, adapt_gr},
@@ -3327,6 +3429,13 @@ void register_migrations() {
          strata_ace_get_gr_down_split, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_split_filter, adapt_gr, true},
         {"_ZN6strata7kernels12_GLOBAL__N_120gr_down_split_kernelILi8ELb0EEEvNS1_7GrMultiE",
          strata_ace_get_gr_down_split, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_split_filter, adapt_gr, true},
+        /* 9x：gr_down_kernel<false> / gr_up_kernel<false> 单 token 按值 FusedGrArgs */
+        {"_ZN6strata7kernels12_GLOBAL__N_114gr_down_kernelILb0EEEvNS0_11FusedGrArgsE",
+         strata_ace_get_gr_down_single, ACE_DTYPE_FLOAT32, gr_args, 1,
+         gr_down_single_filter, adapt_gr_single},
+        {"_ZN6strata7kernels12_GLOBAL__N_112gr_up_kernelILb0EEEvNS0_11FusedGrArgsE",
+         strata_ace_get_gr_up_single, ACE_DTYPE_FLOAT32, gr_args, 1,
+         gr_up_single_filter, adapt_gr_single},
         {"_ZN6strata7kernels12_GLOBAL__N_117gr_up_fast_kernelENS1_7GrMultiE",
          strata_ace_get_gr_up_fast, ACE_DTYPE_FLOAT32, gr_args, 1, gr_up_filter, adapt_gr},
         {"_ZN6strata7kernels12_GLOBAL__N_121gr_down_finish_kernelENS1_7GrMultiE",
