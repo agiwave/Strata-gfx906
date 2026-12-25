@@ -141,6 +141,10 @@ ace_kernel_t strata_ace_get_q8_tile(void);
 ace_kernel_t strata_ace_get_df2_swiglu_quant(void);
 ace_kernel_t strata_ace_get_df2_quant_rows(void);
 ace_kernel_t strata_ace_get_df2_rms_quant(void);
+ace_kernel_t strata_ace_get_norm_rope_qk(void);
+ace_kernel_t strata_ace_get_kv_ring(void);
+ace_kernel_t strata_ace_get_attn_merge(void);
+ace_kernel_t strata_ace_get_attn_part(void);
 /* 9f：prefill 超连接族（gr_silu4 / gr_mix_r / gr_write_norm_rs） */
 ace_kernel_t strata_ace_get_gr_silu4(void);
 ace_kernel_t strata_ace_get_gr_mix_r(void);
@@ -503,6 +507,14 @@ struct adapter_entry_t {
 constexpr int ADAPTER_CAP = 64;
 adapter_entry_t g_adapters[ADAPTER_CAP];
 int g_adapter_count = 0;
+
+
+/* 9h：attn_part 原生 bool causal 按值转换为 ACE 内核的 int 参数（占用 scratch 前 4 字节） */
+void adapt_attn_part(void** args, void* scratch) {
+    int* p = (int*)scratch;
+    *p = *(const bool*)args[14] ? 1 : 0;
+    args[14] = p;
+}
 
 void register_adapter(const void* native_func, void (*adapt)(void** args, void* scratch),
                       bool drop_shared) {
@@ -1806,6 +1818,81 @@ int gr_write_norm_rs_filter(const void*, const size_t grid[3], const size_t bloc
     return 1;
 }
 
+
+/* 9h：dflash2 norm_rope_qk / kv_ring / attn_merge<false> / attn_part */
+int norm_rope_qk_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 7; ++i)
+        if (!args[i] || !*(void* const*)args[i]) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[2] != 1) return 0;
+    const int q_heads = *(const int*)args[7];
+    const int k_heads = *(const int*)args[8];
+    if (q_heads <= 0 || k_heads <= 0) return 0;
+    if (grid[1] != (size_t)(q_heads + k_heads)) return 0;
+    return 1;
+}
+
+int kv_ring_filter(const void*, const size_t grid[3], const size_t block[3],
+                   void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 7; ++i)
+        if (!args[i] || !*(void* const*)args[i]) return 0;
+    if (!args[11] || !*(void* const*)args[11]) return 0;   /* epoch_ptr */
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[1] < 1 || grid[2] != 1) return 0;
+    const int slots = *(const int*)args[7];
+    const int heads = *(const int*)args[8];
+    if (slots <= 0 || heads <= 0 || grid[1] != (size_t)heads) return 0;
+    return 1;
+}
+
+int attn_merge_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !args[3] || !args[4]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] ||
+        !*(void* const*)args[3] || !*(void* const*)args[4]) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1 || grid[0] < 1) return 0;
+    const int window = *(const int*)args[2];
+    const int block_rows = *(const int*)args[5];
+    if (window < 1) return 0;
+    if (block_rows != 8 && block_rows != 16) return 0;
+    const size_t per_group = (size_t)block_rows * 4;
+    if ((grid[0] % per_group) != 0) return 0;
+    return 1;
+}
+
+int attn_part_filter(const void*, const size_t grid[3], const size_t block[3],
+                     void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    static const int ptrs[9] = {0, 1, 2, 3, 4, 5, 10, 13, 12}; /* 12 tag 可空 */
+    for (int i = 0; i < 9; ++i) {
+        const int k = ptrs[i];
+        if (!args[k]) return 0;
+        if (k != 12 && !*(void* const*)args[k]) return 0;
+    }
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[1] < 1 || grid[2] != 1) return 0;
+    const int ring_slots = *(const int*)args[6];
+    const int window = *(const int*)args[7];
+    const int kv_heads = *(const int*)args[8];
+    const int groups_per_kv = *(const int*)args[9];
+    const int variant = *(const int*)args[11];
+    const int block_rows = *(const int*)args[15];
+    const int q_heads = *(const int*)args[16];
+    if (variant != 0) return 0;
+    if (ring_slots < 1 || window < 1 || kv_heads < 1 || groups_per_kv < 1) return 0;
+    if (block_rows != 8 && block_rows != 16) return 0;
+    const int nsplit = block_rows >> 3;
+    if (q_heads < 4 || (q_heads % 4) != 0) return 0;
+    if ((grid[0] % (size_t)nsplit) != 0) return 0;
+    if (q_heads != 4 * (int)(grid[0] / (size_t)nsplit)) return 0;
+    return 1;
+}
+
 /* 9g：dflash2 q8_tile/swiglu_quant/quant_rows/rms_quant（DF2 平面量化族） */
 int q8_tile_filter(const void*, const size_t grid[3], const size_t block[3],
                    void** args, size_t shared_mem, void*) {
@@ -1975,6 +2062,16 @@ void register_migrations() {
     static const int swiglu_quant_args[5] = {0, 0, (int)sizeof(int), 0, 0};
     static const int quant_rows_args[4] = {0, (int)sizeof(int), 0, 0};
     static const int rms_quant_args[7] = {0, 0, 0, (int)sizeof(int), (int)sizeof(float), 0, 0};
+    /* 9h：dflash2 norm_rope_qk / kv_ring / attn_merge<false> / attn_part */
+    static const int norm_rope_qk_args[10] = {0, 0, 0, 0, 0, 0, 0,
+                                              (int)sizeof(int), (int)sizeof(int), (int)sizeof(float)};
+    static const int kv_ring_args[12] = {0, 0, 0, 0, 0, 0, 0,
+                                         (int)sizeof(int), (int)sizeof(int), (int)sizeof(float), 0, 0};
+    static const int attn_merge_args[6] = {0, 0, (int)sizeof(int), 0, 0, (int)sizeof(int)};
+    static const int attn_part_args[17] = {0, 0, 0, 0, 0, 0,
+                                           (int)sizeof(int), (int)sizeof(int), (int)sizeof(int), (int)sizeof(int),
+                                           0, (int)sizeof(int), 0, 0, (int)sizeof(int),
+                                           (int)sizeof(int), (int)sizeof(int)};
     /* 9f：prefill 超连接族（经适配器打包为单个按值结构参数） */
     static const int gr_silu4_args[1] = {(int)sizeof(AceGrSilu4Args)};
     static const int gr_mix_r_args[1] = {(int)sizeof(AceGrMixArgs)};
@@ -2280,6 +2377,17 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_116rms_quant_kernelEPKfS3_PfifPaS4_",
          strata_ace_get_df2_rms_quant, ACE_DTYPE_FLOAT32, rms_quant_args, 7,
          df2_rms_quant_filter},
+        /* 9h：dflash2 KV/attention 主链（norm_rope_qk / kv_ring / attn_merge<false> / attn_part） */
+        {"_ZN6strata7kernels12_GLOBAL__N_119norm_rope_qk_kernelEPKfS3_S3_S3_S3_PfS4_iif",
+         strata_ace_get_norm_rope_qk, ACE_DTYPE_FLOAT32, norm_rope_qk_args, 10,
+         norm_rope_qk_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_114kv_ring_kernelEPKfS3_S3_PKiS3_PfS6_iifPlS5_",
+         strata_ace_get_kv_ring, ACE_DTYPE_FLOAT32, kv_ring_args, 12, kv_ring_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_117attn_merge_kernelILb0EEEvPKfPKiiPaPfi",
+         strata_ace_get_attn_merge, ACE_DTYPE_FLOAT32, attn_merge_args, 6, attn_merge_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_116attn_part_kernelEPKfS3_S3_S3_S3_PKiiiiiPfiPKlS5_bii",
+         strata_ace_get_attn_part, ACE_DTYPE_FLOAT32, attn_part_args, 17,
+         attn_part_filter, adapt_attn_part},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

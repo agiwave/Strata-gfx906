@@ -160,6 +160,10 @@ ace_kernel_t strata_ace_get_q8_tile(void);
 ace_kernel_t strata_ace_get_df2_swiglu_quant(void);
 ace_kernel_t strata_ace_get_df2_quant_rows(void);
 ace_kernel_t strata_ace_get_df2_rms_quant(void);
+ace_kernel_t strata_ace_get_norm_rope_qk(void);
+ace_kernel_t strata_ace_get_kv_ring(void);
+ace_kernel_t strata_ace_get_attn_merge(void);
+ace_kernel_t strata_ace_get_attn_part(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -4256,6 +4260,225 @@ static void test_df2_rms_quant(int N, int rows, bool with_xn, float eps, uint64_
     for (Dbf* b : bufs) dfree(*b);
 }
 
+
+/* ===========================================================================
+ * 9h：dflash2 norm_rope_qk / kv_ring / attn_part / attn_merge<false>
+ * =========================================================================== */
+static void test_norm_rope_qk(int rows, int q_heads, int k_heads, float eps, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_119norm_rope_qk_kernelEPKfS3_S3_S3_S3_PfS4_iif";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] norm_rope_qk: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t qn = (size_t)rows * q_heads * 128, kn = (size_t)rows * k_heads * 128;
+    std::vector<float> q = rand_vec(r, qn, -6.0f, 6.0f);
+    std::vector<float> k = rand_vec(r, kn, -6.0f, 6.0f);
+    std::vector<float> gq = rand_vec(r, 128, 0.2f, 1.8f);
+    std::vector<float> gk = rand_vec(r, 128, 0.2f, 1.8f);
+    std::vector<float> table = rand_vec(r, (size_t)rows * 2 * 64, -1.0f, 1.0f);
+    std::vector<float> qoA(qn, 0.f), qoB(qn, 0.f), koA(kn, 0.f), koB(kn, 0.f);
+    Dbf d_q = dalloc(qn * 4), d_k = dalloc(kn * 4);
+    Dbf d_gq = dalloc(128 * 4), d_gk = dalloc(128 * 4), d_table = dalloc((size_t)rows * 128 * 4);
+    Dbf d_qoA = dalloc(qn * 4), d_qoB = dalloc(qn * 4), d_koA = dalloc(kn * 4), d_koB = dalloc(kn * 4);
+    dwrite(d_q, q.data(), qn * 4); dwrite(d_k, k.data(), kn * 4);
+    dwrite(d_gq, gq.data(), 128 * 4); dwrite(d_gk, gk.data(), 128 * 4);
+    dwrite(d_table, table.data(), (size_t)rows * 128 * 4);
+    int qh = q_heads, kh = k_heads; float eps_v = eps;
+    void* na[10] = {&d_q.p, &d_k.p, &d_gq.p, &d_gk.p, &d_table.p, &d_qoA.p, &d_koA.p, &qh, &kh, &eps_v};
+    void* aa[10] = {&d_q.p, &d_k.p, &d_gq.p, &d_gk.p, &d_table.p, &d_qoB.p, &d_koB.p, &qh, &kh, &eps_v};
+    static const int asz[10] = {0, 0, 0, 0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(float)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_norm_rope_qk();
+    S.grid[0] = (size_t)rows; S.grid[1] = (size_t)(q_heads + k_heads);
+    S.block[0] = 128;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 10;
+    launch_native(S); launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(qoA.data(), d_qoA, qn * 4); dread(qoB.data(), d_qoB, qn * 4);
+    dread(koA.data(), d_koA, kn * 4); dread(koB.data(), d_koB, kn * 4);
+    char shape[112];
+    std::snprintf(shape, sizeof(shape), "rows=%d qh=%d kh=%d eps=%g", rows, q_heads, k_heads, eps);
+    report("norm_rope_qk.q", shape, cmp_f32(qoA.data(), qoB.data(), qn), "rms + rope q");
+    report("norm_rope_qk.k", shape, cmp_f32(koA.data(), koB.data(), kn), "rms + rope k");
+    Dbf* bufs[] = {&d_q, &d_k, &d_gq, &d_gk, &d_table, &d_qoA, &d_qoB, &d_koA, &d_koB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
+static void test_kv_ring(int rows, int heads, int slots, bool with_tag, float eps, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_114kv_ring_kernelEPKfS3_S3_PKiS3_PfS6_iifPlS5_";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] kv_ring: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t in_n = (size_t)rows * heads * 128, ring_n = (size_t)heads * slots * 128;
+    std::vector<float> kin = rand_vec(r, in_n, -5.0f, 5.0f);
+    std::vector<float> vin = rand_vec(r, in_n, -5.0f, 5.0f);
+    std::vector<float> gk = rand_vec(r, 128, 0.1f, 1.9f);
+    std::vector<float> table = rand_vec(r, (size_t)rows * 2 * 64, -1.0f, 1.0f);
+    std::vector<int> pos(rows);
+    for (int i = 0; i < rows; ++i) pos[i] = (int)(r.u32() % (uint32_t)(slots * 3));
+    std::vector<float> krInit = rand_vec(r, ring_n, -9.0f, 9.0f);
+    std::vector<float> vrInit = rand_vec(r, ring_n, -9.0f, 9.0f);
+    std::vector<float> krA = krInit, krB = krInit, vrA = vrInit, vrB = vrInit;
+    std::vector<long long> tagInit(slots);
+    std::vector<long long> tagA(slots), tagB(slots);
+    for (int i = 0; i < slots; ++i) tagInit[i] = 0x5A5A0000LL + (long long)i;
+    int epoch = 0x1234 + (int)(r.u32() & 0xff);
+    // 对每个 slot，用环中最后一个 k 的位置填合法 tag，其余位置保持哨兵使部分 kvalid=0
+    for (int k = 0; k < rows; ++k) {
+        const int slot = pos[k] % slots;
+        tagInit[slot] = ((long long)epoch << 32) | (long long)pos[k];
+    }
+    Dbf d_kin = dalloc(in_n * 4), d_vin = dalloc(in_n * 4), d_gk = dalloc(128 * 4);
+    Dbf d_pos = dalloc(rows * 4), d_table = dalloc((size_t)rows * 128 * 4);
+    Dbf d_krA = dalloc(ring_n * 4), d_krB = dalloc(ring_n * 4);
+    Dbf d_vrA = dalloc(ring_n * 4), d_vrB = dalloc(ring_n * 4);
+    Dbf d_tagA = dalloc((size_t)slots * 8), d_tagB = dalloc((size_t)slots * 8), d_epoch = dalloc(4);
+    dwrite(d_kin, kin.data(), in_n * 4); dwrite(d_vin, vin.data(), in_n * 4);
+    dwrite(d_gk, gk.data(), 128 * 4); dwrite(d_pos, pos.data(), rows * 4);
+    dwrite(d_table, table.data(), (size_t)rows * 128 * 4);
+    dwrite(d_krA, krInit.data(), ring_n * 4); dwrite(d_krB, krInit.data(), ring_n * 4);
+    dwrite(d_vrA, vrInit.data(), ring_n * 4); dwrite(d_vrB, vrInit.data(), ring_n * 4);
+    dwrite(d_tagA, tagInit.data(), (size_t)slots * 8); dwrite(d_tagB, tagInit.data(), (size_t)slots * 8);
+    dwrite(d_epoch, &epoch, 4);
+    int slots_v = slots, heads_v = heads; float eps_v = eps;
+    void* tag_pA = with_tag ? d_tagA.p : nullptr;
+    void* tag_pB = with_tag ? d_tagB.p : nullptr;
+    void* na[12] = {&d_kin.p, &d_vin.p, &d_gk.p, &d_pos.p, &d_table.p, &d_krA.p, &d_vrA.p,
+                    &slots_v, &heads_v, &eps_v, &tag_pA, &d_epoch.p};
+    void* aa[12] = {&d_kin.p, &d_vin.p, &d_gk.p, &d_pos.p, &d_table.p, &d_krB.p, &d_vrB.p,
+                    &slots_v, &heads_v, &eps_v, &tag_pB, &d_epoch.p};
+    static const int asz[12] = {0, 0, 0, 0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int),
+                                (int)sizeof(float), 0, 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_kv_ring();
+    S.grid[0] = (size_t)rows; S.grid[1] = (size_t)heads;
+    S.block[0] = 128;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 12;
+    launch_native(S); launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(krA.data(), d_krA, ring_n * 4); dread(krB.data(), d_krB, ring_n * 4);
+    dread(vrA.data(), d_vrA, ring_n * 4); dread(vrB.data(), d_vrB, ring_n * 4);
+    char shape[112];
+    std::snprintf(shape, sizeof(shape), "rows=%d heads=%d slots=%d tag=%d", rows, heads, slots, (int)with_tag);
+    report("kv_ring.k", shape, cmp_f32(krA.data(), krB.data(), ring_n), "ring k");
+    report("kv_ring.v", shape, cmp_f32(vrA.data(), vrB.data(), ring_n), "ring v");
+    if (with_tag) {
+        dread(tagA.data(), d_tagA, (size_t)slots * 8); dread(tagB.data(), d_tagB, (size_t)slots * 8);
+        report("kv_ring.tag", shape, cmp_bytes(tagA.data(), tagB.data(), (size_t)slots * 8), "ring tag");
+    }
+    Dbf* bufs[] = {&d_kin, &d_vin, &d_gk, &d_pos, &d_table, &d_krA, &d_krB, &d_tagA, &d_tagB,
+                   &d_vrA, &d_vrB, &d_epoch};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
+static void test_df2_attn(int block_rows, int q_heads, int kv_heads, int groups_per_kv,
+                          int ring_slots, int window, int anchor, bool causal, bool with_tag,
+                          uint64_t seed) {
+    const char* sym_part = "_ZN6strata7kernels12_GLOBAL__N_116attn_part_kernelEPKfS3_S3_S3_S3_PKiiiiiPfiPKlS5_bii";
+    const char* sym_merge = "_ZN6strata7kernels12_GLOBAL__N_117attn_merge_kernelILb0EEEvPKfPKiiPaPfi";
+    const void* fn_part = symresolve::by_name(sym_part);
+    const void* fn_merge = symresolve::by_name(sym_merge);
+    if (!fn_part || !fn_merge) {
+        std::printf("[ERROR] df2_attn: symbol not resolved part=%p merge=%p\n", fn_part, fn_merge);
+        ++g_fail; return;
+    }
+    Rng r(seed);
+    const int nsplit = block_rows >> 3;
+    const int groups = q_heads / 4;
+    const int gridx_part = groups * nsplit;
+    const size_t qn = (size_t)block_rows * q_heads * 128;
+    const size_t kn = (size_t)kv_heads * ring_slots * 128;
+    const size_t bn = (size_t)block_rows * kv_heads * 128;
+    std::vector<float> q = rand_vec(r, qn, -6.0f, 6.0f);
+    std::vector<float> kring = rand_vec(r, kn, -4.0f, 4.0f);
+    std::vector<float> vring = rand_vec(r, kn, -4.0f, 4.0f);
+    std::vector<float> kblk = rand_vec(r, bn, -4.0f, 4.0f);
+    std::vector<float> vblk = rand_vec(r, bn, -4.0f, 4.0f);
+    std::vector<int> anchor_v(1);
+    anchor_v[0] = anchor;
+    const int s = anchor;
+    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int nctx = s - lo;
+    std::vector<long long> tagInit(ring_slots);
+    for (int i = 0; i < ring_slots; ++i) tagInit[i] = 0x7000 + (long long)i;
+    const int epoch = 0x4321;
+    if (with_tag) {
+        for (int i = 0; i < ring_slots; ++i) {
+            // 每个 slot 找到最后一个覆盖它的上下文位置
+            int last = -1;
+            for (int k = 0; k < nctx; ++k)
+                if ((lo + k) % ring_slots == i) last = k;
+            if (last >= 0) tagInit[i] = ((long long)epoch << 32) | (long long)(lo + last);
+        }
+    }
+    const size_t part_n = (size_t)17 * gridx_part * 32 * 130;
+    std::vector<float> partInit = rand_vec(r, part_n, -3.0f, 3.0f);
+    std::vector<float> partA = partInit, partB = partInit;
+    Dbf d_q = dalloc(qn * 4), d_kr = dalloc(kn * 4), d_vr = dalloc(kn * 4);
+    Dbf d_kb = dalloc(bn * 4), d_vb = dalloc(bn * 4), d_anc = dalloc(4);
+    Dbf d_partA = dalloc(part_n * 4), d_partB = dalloc(part_n * 4);
+    Dbf d_tag = dalloc((size_t)ring_slots * 8), d_epoch = dalloc(4);
+    dwrite(d_q, q.data(), qn * 4); dwrite(d_kr, kring.data(), kn * 4); dwrite(d_vr, vring.data(), kn * 4);
+    dwrite(d_kb, kblk.data(), bn * 4); dwrite(d_vb, vblk.data(), bn * 4);
+    dwrite(d_anc, anchor_v.data(), 4);
+    dwrite(d_partA, partInit.data(), part_n * 4); dwrite(d_partB, partInit.data(), part_n * 4);
+    dwrite(d_tag, tagInit.data(), (size_t)ring_slots * 8); dwrite(d_epoch, &epoch, 4);
+    int slots_v = ring_slots, window_v = window, kvh_v = kv_heads, gpkv_v = groups_per_kv;
+    int variant_v = 0, br_v = block_rows, qh_v = q_heads;
+    bool causal_n = causal;
+    int causal_a = causal ? 1 : 0;
+    void* tag_p = with_tag ? d_tag.p : nullptr;
+    void* na[17] = {&d_q.p, &d_kr.p, &d_vr.p, &d_kb.p, &d_vb.p, &d_anc.p,
+                    &slots_v, &window_v, &kvh_v, &gpkv_v, &d_partA.p, &variant_v,
+                    &tag_p, &d_epoch.p, &causal_n, &br_v, &qh_v};
+    void* aa[17] = {&d_q.p, &d_kr.p, &d_vr.p, &d_kb.p, &d_vb.p, &d_anc.p,
+                    &slots_v, &window_v, &kvh_v, &gpkv_v, &d_partB.p, &variant_v,
+                    &tag_p, &d_epoch.p, &causal_a, &br_v, &qh_v};
+    static const int asz[17] = {0, 0, 0, 0, 0, 0,
+                                (int)sizeof(int), (int)sizeof(int), (int)sizeof(int), (int)sizeof(int),
+                                0, (int)sizeof(int), 0, 0, (int)sizeof(int),
+                                (int)sizeof(int), (int)sizeof(int)};
+    LaunchSpec S {};
+    S.native_fn = fn_part; S.ace_fn = strata_ace_get_attn_part();
+    S.grid[0] = (size_t)gridx_part; S.grid[1] = 17;
+    S.block[0] = 128;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 17;
+    launch_native(S); launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(partA.data(), d_partA, part_n * 4); dread(partB.data(), d_partB, part_n * 4);
+    char shape[160];
+    std::snprintf(shape, sizeof(shape), "br=%d qh=%d kvh=%d gpkv=%d slots=%d win=%d s=%d causal=%d tag=%d",
+                  block_rows, q_heads, kv_heads, groups_per_kv, ring_slots, window, anchor,
+                  (int)causal, (int)with_tag);
+    report("attn_part.part", shape, cmp_f32(partA.data(), partB.data(), part_n), "m/l/O part");
+
+    // merge：同一 part（原生输出）分别跑原生与 ACE，比较 xq/xd 平面量化输出
+    const size_t xq_n = (size_t)block_rows * q_heads * 128;
+    const size_t xd_n = (size_t)block_rows * q_heads * 4;
+    std::vector<signed char> xqA(xq_n, 0x5A), xqB(xq_n, 0x5A);
+    std::vector<float> xdA(xd_n, -7.5f), xdB(xd_n, -7.5f);
+    Dbf d_xqA = dalloc(xq_n), d_xqB = dalloc(xq_n), d_xdA = dalloc(xd_n * 4), d_xdB = dalloc(xd_n * 4);
+    dwrite(d_xqA, xqA.data(), xq_n); dwrite(d_xqB, xqB.data(), xq_n);
+    dwrite(d_xdA, xdA.data(), xd_n * 4); dwrite(d_xdB, xdB.data(), xd_n * 4);
+    int window_m = window, br_m = block_rows;
+    void* mna[6] = {&d_partA.p, &d_anc.p, &window_m, &d_xqA.p, &d_xdA.p, &br_m};
+    void* maa[6] = {&d_partA.p, &d_anc.p, &window_m, &d_xqB.p, &d_xdB.p, &br_m};
+    static const int msz[6] = {0, 0, (int)sizeof(int), 0, 0, (int)sizeof(int)};
+    LaunchSpec M {};
+    M.native_fn = fn_merge; M.ace_fn = strata_ace_get_attn_merge();
+    M.grid[0] = (size_t)q_heads * block_rows;
+    M.block[0] = 128;
+    M.native_args = mna; M.ace_args = maa; M.ace_sizes = msz; M.nargs = 6;
+    launch_native(M); launch_ace(M);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(xqA.data(), d_xqA, xq_n); dread(xqB.data(), d_xqB, xq_n);
+    dread(xdA.data(), d_xdA, xd_n * 4); dread(xdB.data(), d_xdB, xd_n * 4);
+    report("attn_merge.xq", shape, cmp_bytes(xqA.data(), xqB.data(), xq_n), "merged q8");
+    report("attn_merge.xd", shape, cmp_f32(xdA.data(), xdB.data(), xd_n), "merged scale");
+    Dbf* bufs[] = {&d_q, &d_kr, &d_vr, &d_kb, &d_vb, &d_anc, &d_partA, &d_partB, &d_tag, &d_epoch,
+                   &d_xqA, &d_xqB, &d_xdA, &d_xdB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
 /* ===========================================================================
  * main
  * =========================================================================== */
@@ -4479,6 +4702,15 @@ int main() {
     test_df2_rms_quant(2048, 2, true, 1e-6f, 0x9F070001ull);
     test_df2_rms_quant(4096, 1, false, 1e-5f, 0x9F070002ull);
 
+    /* 9h：dflash2 norm_rope_qk / kv_ring / attn_part / attn_merge<false> */
+    test_norm_rope_qk(1, 8, 2, 1e-6f, 0x9F080001ull);
+    test_norm_rope_qk(5, 16, 4, 1e-5f, 0x9F080002ull);
+    test_kv_ring(4, 2, 64, true, 1e-6f, 0x9F090001ull);
+    test_kv_ring(3, 1, 17, false, 1e-5f, 0x9F090002ull);
+    test_df2_attn(8, 8, 2, 1, 128, 300, 320, true, true, 0x9F0A0001ull);   // 3 chunks + 环回绕 + tag 部分失效
+    test_df2_attn(16, 4, 1, 1, 64, 90, 100, false, false, 0x9F0A0002ull);  // block_rows=16、无 tag、无 causal
+    test_df2_attn(8, 4, 1, 1, 256, 400, 150, false, true, 0x9F0A0003ull);  // 2 chunks、无 causal、有 tag
+    test_df2_attn(8, 4, 1, 1, 256, 60, 40, true, false, 0x9F0A0004ull);    // 单 chunk、causal
     test_swiglu_quantize(0x5A81000Aull);
 
     std::printf("\n==== 总结 ====\n");

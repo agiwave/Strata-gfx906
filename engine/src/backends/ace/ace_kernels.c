@@ -4362,6 +4362,115 @@ ACE_KERNEL(ace_df2_rms_quant,
     }
 )
 
+/* ============================================================================
+ * 9h：dflash2 KV/attention 主链（norm_rope_qk / kv_ring / attn_part / attn_merge<false>）
+ *
+ * norm_rope_qk_kernel: block 128 (HD)，grid (rows, q_heads+k_heads)；RMSNorm(32-lane
+ *   XOR 归约) + rope 表旋转。kv_ring_kernel: 同上 K norm+rope 写入环形槽，V 直写。
+ * attn_part_kernel: grid (groups*nsplit, 17)、block 128，每 chunk 128 keys、内部 32-key
+ *   tile；S=QK^T 4x4 寄存器块、online softmax（4-lane 组）、O+=PV 4x8，写 part 的 130-float
+ *   行 [m, l, O128]。attn_merge_kernel<false>: block 128，按 chunk 合并 part、归一化并
+ *   quant_block 写 q8/q8_1 平面。仅 variant==0（默认）路径。
+ * ========================================================================== */
+ACE_KERNEL(ace_norm_rope_qk,
+    void ace_norm_rope_qk(const float* q_, const float* k_, const float* gq, const float* gk,
+                          const float* table, float* qo, float* ko, int q_heads, int k_heads, float eps) {
+        ACE_SHARED(float, red, 4);
+        ACE_SHARED(float, y, 128);
+        const int r = BID_X;
+        const int hh = BID_Y;
+        const int d = LID_X;
+        const int isq = hh < q_heads;
+        const int h = isq ? hh : hh - q_heads;
+        const int heads = isq ? q_heads : k_heads;
+        const float* in = isq ? q_ : k_;
+        const float* gamma = isq ? gq : gk;
+        float* out = isq ? qo : ko;
+        const float gval = gamma[d];
+        const long long idx = ((long long)r * heads + h) * 128 + d;
+        const float x = in[idx];
+        float ss = x * x;
+        ss = strata_ace_warp_sum_xor(ss);
+        if ((d & 31) == 0) red[d >> 5] = ss;
+        BARRIER();
+        const float v = x * krsqrt((red[0] + red[1] + red[2] + red[3]) / 128.0f + eps) * gval;
+        y[d] = v;
+        BARRIER();
+        const int i = d & 63;
+        const float c = table[(r * 2 + 0) * 64 + i];
+        const float sn = table[(r * 2 + 1) * 64 + i];
+        out[idx] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
+    }
+)
+
+ACE_KERNEL(ace_kv_ring,
+    void ace_kv_ring(const float* kin_, const float* vin_, const float* gk, const int* pos_,
+                     const float* table_, float* kring_, float* vring_, int slots, int heads, float eps,
+                     long long* tag_, const int* epoch_ptr_) {
+        ACE_SHARED(float, red, 4);
+        ACE_SHARED(float, y, 128);
+        const int r = BID_X;
+        const int h = BID_Y;
+        const int d = LID_X;
+        const float gval = gk[d];
+        const long long base = ((long long)r * heads + h) * 128 + d;
+        const float x = kin_[base];
+        float ss = x * x;
+        ss = strata_ace_warp_sum_xor(ss);
+        if ((d & 31) == 0) red[d >> 5] = ss;
+        BARRIER();
+        const float v = x * krsqrt((red[0] + red[1] + red[2] + red[3]) / 128.0f + eps) * gval;
+        y[d] = v;
+        BARRIER();
+        const int i = d & 63;
+        const float c = table_[(r * 2 + 0) * 64 + i];
+        const float sn = table_[(r * 2 + 1) * 64 + i];
+        const int slot = pos_[r] % slots;
+        const long long at = ((long long)h * slots + slot) * 128 + d;
+        kring_[at] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
+        vring_[at] = vin_[base];
+        if (tag_ != nullptr && h == 0 && d == 0)
+            tag_[slot] = ((long long)*epoch_ptr_ << 32) | (long long)pos_[r];
+    }
+)
+
+ACE_KERNEL(ace_attn_merge,
+    void ace_attn_merge(const float* part, const int* anchor_pos, int window,
+                        signed char* xq, float* xd, int block_rows) {
+        const int a = BID_X;
+        const int per_group = block_rows * 4;
+        const int qgroup = a / per_group;
+        const int qi_g = a % per_group;
+        const int row = qi_g >> 2;
+        const int g = qi_g & 3;
+        const int d = LID_X;
+        const int nsplit = block_rows >> 3;
+        const int pidx = (qgroup * nsplit + (row >> 3)) * 32 + ((row & 7) * 4 + g);
+        const int s = *anchor_pos;
+        const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+        const int nkeys = (s - lo) + block_rows;
+        int nchunks = (nkeys + 127) / 128;
+        if (nchunks > 17) nchunks = 17;
+        float M = -__builtin_inff();
+        for (int c = 0; c < nchunks; ++c) {
+            const float mc = part[((long long)c * GRID_X + pidx) * 130];
+            M = kmax(M, mc);
+        }
+        float L = 0.0f;
+        float o = 0.0f;
+        for (int c = 0; c < nchunks; ++c) {
+            const float* p = part + ((long long)c * GRID_X + pidx) * 130;
+            const float mc = p[0];
+            const float w = (mc == -__builtin_inff()) ? 0.0f : strata_ace_exp_fast(mc - M);
+            L = k_fma(p[1], w, L);
+            o = k_fma(p[2 + d], w, o);
+        }
+        const int q_heads = GRID_X / block_rows;
+        strata_ace_df2_quant_block(L > 0.0f ? o / L : 0.0f,
+                                   (qgroup * 4 + g) * 4 + (d >> 5), row, q_heads * 128, xq, xd);
+    }
+)
+
 ace_kernel_t strata_ace_get_q8_tile(void) { return _ace_get_ace_q8_tile(); }
 ace_kernel_t strata_ace_get_df2_swiglu_quant(void) { return _ace_get_ace_df2_swiglu_quant(); }
 ace_kernel_t strata_ace_get_df2_quant_rows(void) { return _ace_get_ace_df2_quant_rows(); }
@@ -4385,3 +4494,284 @@ ace_kernel_t strata_ace_get_block_topk(void) { return _ace_get_ace_block_topk();
 ace_kernel_t strata_ace_get_kv_append_q8(void) { return _ace_get_ace_kv_append_q8(); }
 ace_kernel_t strata_ace_get_kv_gather_q8(void) { return _ace_get_ace_kv_gather_q8(); }
 ace_kernel_t strata_ace_get_indexer_key_append(void) { return _ace_get_ace_indexer_key_append(); }
+
+ACE_KERNEL(ace_attn_part,
+    void ace_attn_part(const float* q, const float* kring, const float* vring,
+                       const float* kblk, const float* vblk, const int* anchor_pos,
+                       int ring_slots, int window, int kv_heads, int groups_per_kv,
+                       float* part, int variant, const long long* tag,
+                       const int* epoch_ptr, int causal, int block_rows, int q_heads) {
+        ACE_SHARED(float, Qs, 32 * 132);
+        ACE_SHARED(float, Ks, 32 * 132);
+        ACE_SHARED(float, Ps, 32 * 36);
+        ACE_SHARED(float, Sc, 32 * 33);
+        ACE_SHARED(float, m_s, 32);
+        ACE_SHARED(float, l_s, 32);
+        ACE_SHARED(float, corr_s, 32);
+        ACE_SHARED(unsigned char, kvalid, 32);
+        const int gs = BID_X;
+        const int chunk = BID_Y;
+        const int tid = LID_X;
+        const int nsplit = block_rows >> 3;
+        const int qgroup = gs / nsplit;
+        const int row_base = (gs % nsplit) * 8;
+        const int kvh = qgroup / groups_per_kv;
+        const int s = *anchor_pos;
+        const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+        const int nctx = s - lo;
+        const int nkeys = nctx + block_rows;
+        const int k_begin = chunk * 128;
+        const long long ep = tag != nullptr ? ((long long)*epoch_ptr << 32) : 0;
+        float* pbase = part + (((long long)chunk * GRID_X + gs) * 32) * 130;
+        if (k_begin >= nkeys) return;
+        const float neg_inf = -__builtin_inff();
+        const float scale = krsqrt(128.0f);
+        for (int i = tid; i < 1024; i += 128) {
+            const int a = i / 32;
+            const int d4 = i % 32;
+            const int row = row_base + (a >> 2);
+            const int g = a & 3;
+            const long long qo = ((long long)row * q_heads + qgroup * 4 + g) * 128 + d4 * 4;
+            Qs[a * 132 + d4 * 4] = q[qo] * scale;
+            Qs[a * 132 + d4 * 4 + 1] = q[qo + 1] * scale;
+            Qs[a * 132 + d4 * 4 + 2] = q[qo + 2] * scale;
+            Qs[a * 132 + d4 * 4 + 3] = q[qo + 3] * scale;
+        }
+        if (tid < 32) { m_s[tid] = neg_inf; l_s[tid] = 0.0f; }
+        float O[4][8];
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 8; ++j) O[i][j] = 0.0f;
+        const int qg_pv = tid >> 4;
+        const int dg_pv = tid & 15;
+        const int k_end = k_begin + 128 < nkeys ? k_begin + 128 : nkeys;
+        float kreg[32];
+        float vreg[32];
+        for (int u = 0; u < 8; ++u) {
+            const int i = tid + u * 128;
+            const int t = i / 32;
+            const int d4 = i % 32;
+            const int k = k_begin + t;
+            float v0 = 0.0f;
+            float v1 = 0.0f;
+            float v2 = 0.0f;
+            float v3 = 0.0f;
+            if (k < nctx) {
+                const long long o = ((long long)kvh * ring_slots + (lo + k) % ring_slots) * 128 + d4 * 4;
+                v0 = kring[o];
+                v1 = kring[o + 1];
+                v2 = kring[o + 2];
+                v3 = kring[o + 3];
+            } else if (k < nkeys) {
+                const long long o = ((long long)(k - nctx) * kv_heads + kvh) * 128 + d4 * 4;
+                v0 = kblk[o];
+                v1 = kblk[o + 1];
+                v2 = kblk[o + 2];
+                v3 = kblk[o + 3];
+            }
+            kreg[u * 4] = v0;
+            kreg[u * 4 + 1] = v1;
+            kreg[u * 4 + 2] = v2;
+            kreg[u * 4 + 3] = v3;
+        }
+        for (int k0 = k_begin; k0 < k_end; k0 += 32) {
+            BARRIER();
+            for (int u = 0; u < 8; ++u) {
+                const int i = tid + u * 128;
+                const int t = i / 32;
+                const int d4 = i % 32;
+                Ks[t * 132 + d4 * 4] = kreg[u * 4];
+                Ks[t * 132 + d4 * 4 + 1] = kreg[u * 4 + 1];
+                Ks[t * 132 + d4 * 4 + 2] = kreg[u * 4 + 2];
+                Ks[t * 132 + d4 * 4 + 3] = kreg[u * 4 + 3];
+            }
+            if (tid < 32) {
+                const int k = k0 + tid;
+                unsigned char kv = 1;
+                if (tag != nullptr && k < nctx && k < nkeys)
+                    kv = (tag[(lo + k) % ring_slots] == (ep | (long long)(lo + k))) ? 1 : 0;
+                kvalid[tid] = kv;
+            }
+            for (int u = 0; u < 8; ++u) {
+                const int i = tid + u * 128;
+                const int t = i / 32;
+                const int d4 = i % 32;
+                const int k = k0 + t;
+                float v0 = 0.0f;
+                float v1 = 0.0f;
+                float v2 = 0.0f;
+                float v3 = 0.0f;
+                if (k < nctx) {
+                    const long long o = ((long long)kvh * ring_slots + (lo + k) % ring_slots) * 128 + d4 * 4;
+                    v0 = vring[o];
+                    v1 = vring[o + 1];
+                    v2 = vring[o + 2];
+                    v3 = vring[o + 3];
+                } else if (k < nkeys) {
+                    const long long o = ((long long)(k - nctx) * kv_heads + kvh) * 128 + d4 * 4;
+                    v0 = vblk[o];
+                    v1 = vblk[o + 1];
+                    v2 = vblk[o + 2];
+                    v3 = vblk[o + 3];
+                }
+                vreg[u * 4] = v0;
+                vreg[u * 4 + 1] = v1;
+                vreg[u * 4 + 2] = v2;
+                vreg[u * 4 + 3] = v3;
+            }
+            BARRIER();
+            if (tid < 64) {
+                const int qg = tid >> 3;
+                const int kg = tid & 7;
+                float acc[4][4];
+                for (int i = 0; i < 4; ++i)
+                    for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+                float qv[16];
+                float kv[16];
+                for (int d = 0; d < 128; d += 4) {
+                    for (int i = 0; i < 4; ++i) {
+                        qv[i * 4] = Qs[(qg * 4 + i) * 132 + d];
+                        qv[i * 4 + 1] = Qs[(qg * 4 + i) * 132 + d + 1];
+                        qv[i * 4 + 2] = Qs[(qg * 4 + i) * 132 + d + 2];
+                        qv[i * 4 + 3] = Qs[(qg * 4 + i) * 132 + d + 3];
+                    }
+                    for (int j = 0; j < 4; ++j) {
+                        kv[j * 4] = Ks[(kg * 4 + j) * 132 + d];
+                        kv[j * 4 + 1] = Ks[(kg * 4 + j) * 132 + d + 1];
+                        kv[j * 4 + 2] = Ks[(kg * 4 + j) * 132 + d + 2];
+                        kv[j * 4 + 3] = Ks[(kg * 4 + j) * 132 + d + 3];
+                    }
+                    for (int i = 0; i < 4; ++i)
+                        for (int j = 0; j < 4; ++j)
+                            acc[i][j] += qv[i * 4] * kv[j * 4] + qv[i * 4 + 1] * kv[j * 4 + 1] +
+                                         qv[i * 4 + 2] * kv[j * 4 + 2] + qv[i * 4 + 3] * kv[j * 4 + 3];
+                }
+                for (int i = 0; i < 4; ++i) {
+                    for (int j = 0; j < 4; ++j) {
+                        const int qi = qg * 4 + i;
+                        const int t = kg * 4 + j;
+                        const int k = k0 + t;
+                        const int row = row_base + (qi >> 2);
+                        int ok = k < nkeys;
+                        if (ok && k < nctx)
+                            ok = (lo + k) > (s + row - window) && kvalid[t] != 0;
+                        else if (ok)
+                            ok = !causal || (k - nctx) <= row;
+                        Sc[qi * 33 + t] = ok ? acc[i][j] : neg_inf;
+                    }
+                }
+            }
+            BARRIER();
+            {
+                const int qi = tid >> 2;
+                const int sub = tid & 3;
+                float vv[8];
+                float tmax = neg_inf;
+                for (int u = 0; u < 8; ++u) {
+                    vv[u] = Sc[qi * 33 + sub * 8 + u];
+                    tmax = kmax(tmax, vv[u]);
+                }
+                tmax = kmax(tmax, strata_ace_shfl_xor32(tmax, 1));
+                tmax = kmax(tmax, strata_ace_shfl_xor32(tmax, 2));
+                const float m_old = m_s[qi];
+                const float mn = kmax(m_old, tmax);
+                const float corr = (m_old == neg_inf) ? 0.0f : strata_ace_exp_fast(m_old - mn);
+                float psum = 0.0f;
+                for (int u = 0; u < 8; ++u) {
+                    const float p = vv[u] == neg_inf ? 0.0f : strata_ace_exp_fast(vv[u] - mn);
+                    Ps[(sub * 8 + u) * 36 + qi] = p;
+                    psum += p;
+                }
+                psum += strata_ace_shfl_xor32(psum, 1);
+                psum += strata_ace_shfl_xor32(psum, 2);
+                if (sub == 0) {
+                    l_s[qi] = l_s[qi] * corr + psum;
+                    m_s[qi] = mn;
+                    corr_s[qi] = corr;
+                }
+            }
+            BARRIER();
+            for (int u = 0; u < 8; ++u) {
+                const int i = tid + u * 128;
+                const int t = i / 32;
+                const int d4 = i % 32;
+                Ks[t * 132 + d4 * 4] = vreg[u * 4];
+                Ks[t * 132 + d4 * 4 + 1] = vreg[u * 4 + 1];
+                Ks[t * 132 + d4 * 4 + 2] = vreg[u * 4 + 2];
+                Ks[t * 132 + d4 * 4 + 3] = vreg[u * 4 + 3];
+            }
+            if (k0 + 32 < k_end) {
+                const int knext = k0 + 32;
+                for (int u = 0; u < 8; ++u) {
+                    const int i = tid + u * 128;
+                    const int t = i / 32;
+                    const int d4 = i % 32;
+                    const int k = knext + t;
+                    float v0 = 0.0f;
+                    float v1 = 0.0f;
+                    float v2 = 0.0f;
+                    float v3 = 0.0f;
+                    if (k < nctx) {
+                        const long long o = ((long long)kvh * ring_slots + (lo + k) % ring_slots) * 128 + d4 * 4;
+                        v0 = kring[o];
+                        v1 = kring[o + 1];
+                        v2 = kring[o + 2];
+                        v3 = kring[o + 3];
+                    } else if (k < nkeys) {
+                        const long long o = ((long long)(k - nctx) * kv_heads + kvh) * 128 + d4 * 4;
+                        v0 = kblk[o];
+                        v1 = kblk[o + 1];
+                        v2 = kblk[o + 2];
+                        v3 = kblk[o + 3];
+                    }
+                    kreg[u * 4] = v0;
+                    kreg[u * 4 + 1] = v1;
+                    kreg[u * 4 + 2] = v2;
+                    kreg[u * 4 + 3] = v3;
+                }
+            }
+            BARRIER();
+            {
+                const float cr0 = corr_s[qg_pv * 4];
+                const float cr1 = corr_s[qg_pv * 4 + 1];
+                const float cr2 = corr_s[qg_pv * 4 + 2];
+                const float cr3 = corr_s[qg_pv * 4 + 3];
+                float cr[4];
+                cr[0] = cr0;
+                cr[1] = cr1;
+                cr[2] = cr2;
+                cr[3] = cr3;
+                for (int i = 0; i < 4; ++i)
+                    for (int j = 0; j < 8; ++j) O[i][j] *= cr[i];
+                for (int t = 0; t < 32; ++t) {
+                    float pv[4];
+                    float vv[8];
+                    for (int i = 0; i < 4; ++i) pv[i] = Ps[t * 36 + qg_pv * 4 + i];
+                    for (int j = 0; j < 8; ++j) vv[j] = Ks[t * 132 + dg_pv * 8 + j];
+                    for (int i = 0; i < 4; ++i)
+                        for (int j = 0; j < 8; ++j) O[i][j] = k_fma(pv[i], vv[j], O[i][j]);
+                }
+            }
+        }
+        BARRIER();
+        if (tid < 32) {
+            pbase[tid * 130] = m_s[tid];
+            pbase[tid * 130 + 1] = l_s[tid];
+        }
+        for (int i = 0; i < 4; ++i) {
+            float* o = pbase + (long long)(qg_pv * 4 + i) * 130 + 2 + dg_pv * 8;
+            o[0] = O[i][0];
+            o[1] = O[i][1];
+            o[2] = O[i][2];
+            o[3] = O[i][3];
+            o[4] = O[i][4];
+            o[5] = O[i][5];
+            o[6] = O[i][6];
+            o[7] = O[i][7];
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_norm_rope_qk(void) { return _ace_get_ace_norm_rope_qk(); }
+ace_kernel_t strata_ace_get_kv_ring(void) { return _ace_get_ace_kv_ring(); }
+ace_kernel_t strata_ace_get_attn_merge(void) { return _ace_get_ace_attn_merge(); }
+ace_kernel_t strata_ace_get_attn_part(void) { return _ace_get_ace_attn_part(); }
