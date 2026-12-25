@@ -95,6 +95,21 @@ ace_kernel_t strata_ace_get_gr_down_silu(void);
 ace_kernel_t strata_ace_get_gr_pre_gated_fused(void);
 ace_kernel_t strata_ace_get_gr_pre_gated_plain(void);
 ace_kernel_t strata_ace_get_gr_post_multi(void);
+/* 9a：MoE decode / PLE / 路由 / bf16 GEMV 族（q4_lite 几何烘入 + filter 校验） */
+ace_kernel_t strata_ace_get_moe_hist_advance(void);
+ace_kernel_t strata_ace_get_moe_gather_rows16(void);
+ace_kernel_t strata_ace_get_moe_gate_attn(void);
+ace_kernel_t strata_ace_get_moe_swiglu_pair4(void);
+ace_kernel_t strata_ace_get_ple_conv_residual(void);
+ace_kernel_t strata_ace_get_ple_gate(void);
+ace_kernel_t strata_ace_get_ple_rms_rep(void);
+ace_kernel_t strata_ace_get_gr_rms_norm_w1024(void);
+ace_kernel_t strata_ace_get_qsa_norm256(void);
+ace_kernel_t strata_ace_get_moe_combine_vec4(void);
+ace_kernel_t strata_ace_get_moe_combine4(void);
+ace_kernel_t strata_ace_get_route_top8(void);
+ace_kernel_t strata_ace_get_route_topk_w64(void);
+ace_kernel_t strata_ace_get_bf16_mmvf256(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -1115,6 +1130,222 @@ int swiglu_il_filter(const void*, const size_t grid[3], const size_t block[3],
     return 1;
 }
 
+/* ===========================================================================
+ * 9a：MoE decode / PLE / 路由 / bf16 GEMV 族。
+ * 共性：原生启动点均为 blocks_for(...)/固定 256（或 128/512/1024）线程；
+ * ACE 内核烘入 q4_lite 编译几何（n_embd=2048、hc=4、NG_HC_DIM=8192、
+ * NG_HIST=9、KU=8），filter 校验宿主几何与启动覆盖一致，否则回退原生。
+ * blocks_for 辅助（与 prefill/kernels.cu:140 同式）。 */
+static inline size_t ace_blocks_for(long long n) {
+    return n <= 0 ? 0 : (size_t)((n + 255) / 256);
+}
+
+/* history_advance_kernel(float* history, const float* normalized)：
+ * 原生唯一启动点 ple.cu:213，grid=(NG_HC_DIM+255)/256、block 256。
+ * ACE 烘入 NG_HC_DIM=8192、NG_HIST=9。 */
+int moe_hist_advance_filter(const void*, const size_t grid[3], const size_t block[3],
+                            void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_embd != 2048 || g.hc != 4) return 0;
+    if (grid[0] != (8192 + 255) / 256) return 0;
+    return 1;
+}
+
+/* gather_rows16_kernel(x, src, dst, n, width)：blocks_for(n*(width/8))、256。
+ * width 烘入语义为任意 8 的倍数（per-row uint4 数运行期），无需几何校验。 */
+int moe_gather_rows16_filter(const void*, const size_t grid[3], const size_t block[3],
+                             void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[2]) return 0;   /* x、src、dst（src 可空时原生亦不启动） */
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const long long n = *(const long long*)args[3];
+    const long long width = *(const long long*)args[4];
+    if (n < 1 || width <= 0 || width % 8 != 0) return 0;
+    if (grid[0] != ace_blocks_for(n * (width / 8))) return 0;
+    return 1;
+}
+
+/* swiglu_pair4_kernel<false>（g, u, h16, n4）：blocks_for(n4)、256。
+ * n4 为运行期参数，输出覆盖恰由启动决定，无需几何校验。 */
+int moe_swiglu_pair4_filter(const void*, const size_t grid[3], const size_t block[3],
+                            void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const long long n4 = *(const long long*)args[3];
+    if (n4 < 1) return 0;
+    if (grid[0] != ace_blocks_for(n4)) return 0;
+    return 1;
+}
+
+/* gate_attn_kernel(a, qf, o16, n, ld16)：blocks_for(n)、256。n_head=16、
+ * head_dim=256 烘入（q4_lite CompiledQsaQueryRows 几何，width=16*256=4096），
+ * filter 仅校验启动覆盖。 */
+int moe_gate_attn_filter(const void*, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const long long n = *(const long long*)args[3];
+    if (n < 1) return 0;
+    if (grid[0] != ace_blocks_for(n)) return 0;
+    return 1;
+}
+
+/* conv_residual_kernel(history, normalized, weights, hidden, gated, conv, result)：
+ * 原生唯一启动点 native_ple_postops.cu:372，grid=D/256=32、block 256。
+ * ACE 烘入 D=8192、HISTORY=9、N=2048。 */
+int ple_conv_residual_filter(const void*, const size_t grid[3], const size_t block[3],
+                             void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[4] || !args[5] || !args[6])
+        return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_embd != 2048 || g.hc != 4) return 0;
+    if (grid[0] != 8192 / 256) return 0;
+    return 1;
+}
+
+/* gate_kernel(key, query, gate, scale)：原生启动点 native_ple_postops.cu:368/385/402/423/450，
+ * grid=H（4）或 rows（T 的倍数）、block 512。ACE 烘入 N=2048（8 部分 lane
+ * d=tid+j*512 覆盖 4096>=N，N<=2048 不漏线程；d<N 守卫防越界读）。 */
+int ple_gate_filter(const void*, const size_t grid[3], const size_t block[3],
+                    void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 512 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_embd != 2048) return 0;
+    if (grid[0] < 1) return 0;
+    return 1;
+}
+
+/* rms_rep_kernel(input, gamma, output)：native_ple_postops.cu:383-387，
+ * grid=rows（T 的倍数）、block 1024。ACE 烘入 N=2048、H=4、eps=1e-6。 */
+int ple_rms_rep_filter(const void*, const size_t grid[3], const size_t block[3],
+                       void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 1024 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_embd != 2048 || g.hc != 4) return 0;
+    if (grid[0] < 1) return 0;
+    return 1;
+}
+
+/* weighted_rms_norm<1024>（input, gamma, output, n_cols, eps）：native_gr_norm.cu:103，
+ * 2D grid (n_rows, n_tok)、block 1024；仅 n_cols>=1024 实例走此分支。
+ * ACE 烘入 BlockSize=1024（col 步进），n_cols/eps 运行期直通。 */
+int gr_rms_norm_w1024_filter(const void*, const size_t grid[3], const size_t block[3],
+                             void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 1024 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[2] != 1 || grid[0] < 1 || grid[1] < 1) return 0;
+    const int n_cols = *(const int*)args[3];
+    if (n_cols < 1024) return 0;   /* <1024 走 weighted_rms_norm<256> 实例 */
+    return 1;
+}
+
+/* norm<256>（input, gamma, output, n_cols, eps）：native_qsa.cu:140，
+ * 1D grid (n_rows)、block 256。ACE 烘入 BlockSize=256，n_cols/eps 运行期直通。 */
+int qsa_norm256_filter(const void*, const size_t grid[3], const size_t block[3],
+                       void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const int n_cols = *(const int*)args[3];
+    if (n_cols < 1) return 0;
+    if (grid[0] < 1) return 0;
+    return 1;
+}
+
+/* combine_k_vec4<false,false>（parts4, weights, shared4, output4, n4, sg）：
+ * native_moe.cu:239，grid ((n4+127)/128, n_tok)、block 128。ACE 烘入 KU=8（q4_lite）；
+ * n4=n_embd/4 由启动覆盖决定（parts 布局按 n4 运行期分解，与原生一致）。 */
+int moe_combine_vec4_filter(const void*, const size_t grid[3], const size_t block[3],
+                            void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[3]) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[2] != 1 || grid[0] < 1 || grid[1] < 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_expert_used != 10) return 0;
+    const long long n4 = *(const long long*)args[4];
+    if (n4 < 1 || n4 % 1 != 0) return 0;
+    if (grid[0] != (size_t)((n4 + 127) / 128)) return 0;
+    return 1;
+}
+
+/* moe_combine4_kernel（Dm, slot, w, shared, sg, bo, T, row_sd）：prefill
+ * kernels.cu:6707，blocks_for(T*(N/4))、256。ACE 烘入 N=2048、KU=8（q4_lite）。 */
+int moe_combine4_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[4] || !args[5])
+        return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_embd != 2048 || g.n_expert_used != 10) return 0;
+    const long long T = *(const long long*)args[6];
+    if (T < 1) return 0;
+    if (grid[0] != ace_blocks_for(T * (2048 / 4))) return 0;
+    return 1;
+}
+
+/* route_kernel<8>（logits, ids, wout, T, ld）：prefill kernels.cu:6469，
+ * grid ((T+7)/8)、block 256。ACE 烘入 KU=8（q4_lite）；REG=8 与模板实例一致
+ * （符号即 <8> 实例），ld 运行期直通（每 lane 读 8 个、XOR 树覆盖 256 列，
+ * ld>=256 时安全；route() 传 stride>=n_expert=256）。 */
+int route_top8_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_expert_used != 10) return 0;
+    const long long T = *(const long long*)args[3];
+    const long long ld = *(const long long*)args[4];
+    if (T < 1 || ld < 256) return 0;
+    if (grid[0] != (size_t)((T + 7) / 8)) return 0;
+    return 1;
+}
+
+/* route_topk_logits_w64<256,8>（logits, ids, weights, n_tok）：native_router.cu:389，
+ * grid ((n_tok+3)/4)、block dim3(64, min(n_tok,4))。ACE 烘入 NE=256、K=8、V=4。
+ * 仅 STRATA_HIP_GFX906 构建编译此实例（符号存在即该构建）。NE/K 为模板实例
+ * 常量（K=8 即 q4_lite n_expert_used），与宿主几何解耦，不校验 KU。 */
+int route_topk_w64_filter(const void*, const size_t grid[3], const size_t block[3],
+                          void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 64 || shared_mem != 0) return 0;
+    if (block[1] < 1 || block[1] > 4 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1 || grid[0] < 1) return 0;
+    const int n_tok = *(const int*)args[3];
+    if (n_tok < 1) return 0;
+    if (block[1] != (size_t)(n_tok < 4 ? n_tok : 4)) return 0;
+    if (grid[0] != (size_t)((n_tok + 3) / 4)) return 0;
+    return 1;
+}
+
+/* bf16_f32_mmvf_kernel<256>（x, w, y, n_in, fast, n_out）：native_bf16.cu:2419，
+ * grid=grid_pad(n_out, 256)、block 256。ACE 与原生同走运行期分支
+ * （(fast&4)&&n_in==2048 / fast&&n_in==2560 / 通用），无烘入几何；
+ * grid_pad 在 256 线程块下恒等，覆盖即 n_out 上取整。 */
+int bf16_mmvf256_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const int n_in = *(const int*)args[3];
+    const int n_out = *(const int*)args[5];
+    if (n_in < 1 || n_out < 1) return 0;
+    if (grid[0] != (size_t)((n_out + 255) / 256)) return 0;
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -1191,6 +1422,21 @@ void register_migrations() {
     static const int gr_pre_gated_args[6] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(float)};
     static const int gr_post_multi_args[10] = {0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int),
                                                (int)sizeof(float), 8, 8, 8};
+    /* 9a：MoE decode / PLE / 路由 / bf16 GEMV 族（全直通，签名与原生 ABI 一致） */
+    static const int hist_adv_args[2] = {0, 0};
+    static const int gather16_args[5] = {0, 0, 0, (int)sizeof(long long), (int)sizeof(long long)};
+    static const int gate_attn_args[5] = {0, 0, 0, (int)sizeof(long long), (int)sizeof(long long)};
+    static const int swiglu_p4_args[4] = {0, 0, 0, (int)sizeof(long long)};
+    static const int conv_res_args[7] = {0, 0, 0, 0, 0, 0, 0};
+    static const int ple_gate_args[4] = {0, 0, 0, (int)sizeof(float)};
+    static const int rms_rep_args[3] = {0, 0, 0};
+    static const int wnorm1024_args[5] = {0, 0, 0, (int)sizeof(int), (int)sizeof(float)};
+    static const int norm256_args[5] = {0, 0, 0, (int)sizeof(int), (int)sizeof(float)};
+    static const int comb_vec4_args[6] = {0, 0, 0, 0, (int)sizeof(long long), 0};
+    static const int comb4_args[8] = {0, 0, 0, 0, 0, 0, (int)sizeof(long long), 0};
+    static const int route8_args[5] = {0, 0, 0, (int)sizeof(long long), (int)sizeof(long long)};
+    static const int topk64_args[4] = {0, 0, 0, (int)sizeof(int)};
+    static const int mmvf_args[6] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int)};
 
     const migration_entry_t table[] = {
         /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
@@ -1386,6 +1632,36 @@ void register_migrations() {
          strata_ace_get_gr_pre_gated_plain, ACE_DTYPE_FLOAT32, gr_pre_gated_args, 6, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_110post_multiEPKfS3_S3_Pfiifxxx",
          strata_ace_get_gr_post_multi, ACE_DTYPE_FLOAT32, gr_post_multi_args, 10, nullptr},
+        /* 9a：MoE decode / PLE / 路由 / bf16 GEMV 族（q4_lite 实测启动清单；
+         * 全直通 ABI，ACE 内核烘入编译几何 + filter 校验，不一致回退原生） */
+        {"_ZN6strata7kernels12_GLOBAL__N_122history_advance_kernelEPfPKf",
+         strata_ace_get_moe_hist_advance, ACE_DTYPE_FLOAT32, hist_adv_args, 2, moe_hist_advance_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_120gather_rows16_kernelEPKtPKiPtll",
+         strata_ace_get_moe_gather_rows16, ACE_DTYPE_FLOAT32, gather16_args, 5, moe_gather_rows16_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_116gate_attn_kernelEPKfS3_Ptll",
+         strata_ace_get_moe_gate_attn, ACE_DTYPE_FLOAT32, gate_attn_args, 5, moe_gate_attn_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_119swiglu_pair4_kernelILb0EEEvPK15HIP_vector_typeIfLj4EES6_PS3_IjLj2EEl",
+         strata_ace_get_moe_swiglu_pair4, ACE_DTYPE_FLOAT32, swiglu_p4_args, 4, moe_swiglu_pair4_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_120conv_residual_kernelEPKfS3_PKtS3_S3_PfS6_",
+         strata_ace_get_ple_conv_residual, ACE_DTYPE_FLOAT32, conv_res_args, 7, ple_conv_residual_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_111gate_kernelEPKfS3_Pff",
+         strata_ace_get_ple_gate, ACE_DTYPE_FLOAT32, ple_gate_args, 4, ple_gate_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_114rms_rep_kernelEPKfS3_Pf",
+         strata_ace_get_ple_rms_rep, ACE_DTYPE_FLOAT32, rms_rep_args, 3, ple_rms_rep_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_117weighted_rms_normILi1024EEEvPKfS4_Pfif",
+         strata_ace_get_gr_rms_norm_w1024, ACE_DTYPE_FLOAT32, wnorm1024_args, 5, gr_rms_norm_w1024_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_14normILi256EEEvPKfS4_Pfif",
+         strata_ace_get_qsa_norm256, ACE_DTYPE_FLOAT32, norm256_args, 5, qsa_norm256_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_114combine_k_vec4ILb0ELb0EEEvPK15HIP_vector_typeIfLj4EEPKfS6_PS4_lS8_",
+         strata_ace_get_moe_combine_vec4, ACE_DTYPE_FLOAT32, comb_vec4_args, 6, moe_combine_vec4_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_119moe_combine4_kernelEPKfPKiS3_PK15HIP_vector_typeIfLj4EES3_PS7_lS3_",
+         strata_ace_get_moe_combine4, ACE_DTYPE_FLOAT32, comb4_args, 8, moe_combine4_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_112route_kernelILi8EEEvPKfPiPfll",
+         strata_ace_get_route_top8, ACE_DTYPE_FLOAT32, route8_args, 5, route_top8_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_121route_topk_logits_w64ILi256ELi8EEEvPKfPiPfi",
+         strata_ace_get_route_topk_w64, ACE_DTYPE_FLOAT32, topk64_args, 4, route_topk_w64_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_120bf16_f32_mmvf_kernelILi256EEEvPKfPKtPfiii",
+         strata_ace_get_bf16_mmvf256, ACE_DTYPE_FLOAT32, mmvf_args, 6, bf16_mmvf256_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

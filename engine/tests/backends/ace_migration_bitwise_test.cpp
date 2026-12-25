@@ -101,6 +101,21 @@ ace_kernel_t strata_ace_get_gr_down_silu(void);
 ace_kernel_t strata_ace_get_gr_pre_gated_fused(void);
 ace_kernel_t strata_ace_get_gr_pre_gated_plain(void);
 ace_kernel_t strata_ace_get_gr_post_multi(void);
+/* 9a：MoE decode / PLE / 路由 / bf16 GEMV 族 */
+ace_kernel_t strata_ace_get_moe_hist_advance(void);
+ace_kernel_t strata_ace_get_moe_gather_rows16(void);
+ace_kernel_t strata_ace_get_moe_gate_attn(void);
+ace_kernel_t strata_ace_get_moe_swiglu_pair4(void);
+ace_kernel_t strata_ace_get_ple_conv_residual(void);
+ace_kernel_t strata_ace_get_ple_gate(void);
+ace_kernel_t strata_ace_get_ple_rms_rep(void);
+ace_kernel_t strata_ace_get_gr_rms_norm_w1024(void);
+ace_kernel_t strata_ace_get_qsa_norm256(void);
+ace_kernel_t strata_ace_get_moe_combine_vec4(void);
+ace_kernel_t strata_ace_get_moe_combine4(void);
+ace_kernel_t strata_ace_get_route_top8(void);
+ace_kernel_t strata_ace_get_route_topk_w64(void);
+ace_kernel_t strata_ace_get_bf16_mmvf256(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -156,7 +171,16 @@ extern "C" void strata_mbt_pullin_prefill_kernels(void)
 /* native_mmvq 对象（q8p_wave 16 个内核描述符所在）：引用其导出的简单符号拉入 */
 extern "C" void strata_mbt_pullin_native_mmvq(void)
     __asm__("_ZN6strata7kernels17native_q8_1_bytesEii");
-__attribute__((used)) void* const strata_mbt_force_pullin[8] = {
+/* 9a 三个对象（history_advance / route_topk_logits_w64 / combine_k_vec4 描述符所在）：
+ * ple.cu.o、native_router.cu.o、native_moe.cu.o，各引用一个全局导出符号拉入。
+ * （ple_postops/gr_postops/qsa 等其余 9a 内核对象已被既有 pullin 拉入。） */
+extern "C" void strata_mbt_pullin_ple(void)
+    __asm__("_ZN6strata7kernels19ple_history_advanceEPfPKfPv");
+extern "C" void strata_mbt_pullin_native_router(void)
+    __asm__("_ZN6strata7kernels25native_router_set_enabledEb");
+extern "C" void strata_mbt_pullin_native_moe(void)
+    __asm__("_ZN6strata7kernels30native_moe_combine_set_enabledEb");
+__attribute__((used)) void* const strata_mbt_force_pullin[11] = {
     reinterpret_cast<void*>(&strata_mbt_pullin_gdn),
     reinterpret_cast<void*>(&strata_mbt_pullin_shared_expert),
     reinterpret_cast<void*>(&strata_mbt_pullin_ple_postops),
@@ -165,6 +189,9 @@ __attribute__((used)) void* const strata_mbt_force_pullin[8] = {
     reinterpret_cast<void*>(&strata_mbt_pullin_prefill_gemm),
     reinterpret_cast<void*>(&strata_mbt_pullin_prefill_kernels),
     reinterpret_cast<void*>(&strata_mbt_pullin_native_mmvq),
+    reinterpret_cast<void*>(&strata_mbt_pullin_ple),
+    reinterpret_cast<void*>(&strata_mbt_pullin_native_router),
+    reinterpret_cast<void*>(&strata_mbt_pullin_native_moe),
 };
 
 /* ---------------------------------------------------------------------------
@@ -1854,6 +1881,581 @@ static void test_swiglu_il(uint64_t seed) {
 }
 
 /* ===========================================================================
+ * 9a：MoE decode / PLE / 路由 / bf16 GEMV 族（14 内核，q4_lite 几何烘入 +
+ *     原生 ABI 直通）。输入含极端值（大/小幅度、±0、NaN、Inf）覆盖边界。
+ * =========================================================================== */
+
+/* 14a. history_advance_kernel(float* history, const float* normalized)
+ * 原生唯一启动点 ple.cu:213：grid=(8192+255)/256=32、block 256。
+ * ACE 烘入 NG_HC_DIM=8192、NG_HIST=9。history 为 shift-in-place 列（9 行），
+ * 两侧以同一 history 初值启动后 memcmp。 */
+static void test_moe_hist_advance(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_122history_advance_kernelEPfPKf";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] hist_adv: symbol not resolved\n"); ++g_fail; return; }
+    const size_t chan = 8192, rows = 9;
+    Rng r(seed);
+    std::vector<float> norm(chan), hist0(chan * rows), histA(hist0.size()), histB(hist0.size());
+    for (auto& x : norm) x = r.uni(-4.0f, 4.0f);
+    for (auto& x : hist0) x = r.uni(-2.0f, 2.0f);
+    histA = hist0; histB = hist0;
+    Dbf d_norm = dalloc(chan * 4), d_hist = dalloc(chan * rows * 4);
+    dwrite(d_norm, norm.data(), chan * 4);
+    void* na[2] = {&d_hist.p, &d_norm.p};
+    void* aa[2] = {&d_hist.p, &d_norm.p};
+    static const int asz[2] = {0, 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_moe_hist_advance();
+    S.grid[0] = 32; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 2;
+    /* 两次启动分别写 A/B：history 是 in-place，故各用独立缓冲、同初值 */
+    dwrite(d_hist, histA.data(), histA.size() * 4);
+    launch_native(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(histA.data(), d_hist, histA.size() * 4);
+    dwrite(d_hist, histB.data(), histB.size() * 4);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(histB.data(), d_hist, histB.size() * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "chan=8192 hist=9 grid=(32,1,1)");
+    report("moe_hist_advance", shape, cmp_f32(histA.data(), histB.data(), histA.size()),
+           "ACE 烘入 NG_HC_DIM=8192/NG_HIST=9；shift-in-place 列逐位一致");
+    dfree(d_norm); dfree(d_hist);
+}
+
+/* 14b. gather_rows16_kernel(x, src, dst, n, width)：blocks_for(n*(width/8))、256。 */
+static void test_moe_gather_rows16(int n, int width, uint64_t seed) {
+    const char* sym = "_ZN6strata7prefill12_GLOBAL__N_120gather_rows16_kernelEPKtPKiPtll";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gather16: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t xelems = (size_t)n * width;
+    std::vector<unsigned short> x(xelems);
+    for (auto& v : x) v = static_cast<unsigned short>(r.u32());   // 随机位模式（含 bf16 极端值）
+    std::vector<int32_t> src(n);
+    for (int i = 0; i < n; ++i) src[i] = static_cast<int>(r.u32() % (unsigned)n);  // 行号 0..n-1，读取在界内
+    std::vector<unsigned short> dn((size_t)n * width, 0xAA), da((size_t)n * width, 0xAA);
+    long long n64 = n, w64 = width;
+    Dbf d_x = dalloc(xelems * 2), d_src = dalloc(n * 4), d_dn = dalloc(dn.size() * 2), d_da = dalloc(da.size() * 2);
+    dwrite(d_x, x.data(), xelems * 2);
+    dwrite(d_src, src.data(), n * 4);
+    void* na[5] = {&d_x.p, &d_src.p, &d_dn.p, &n64, &w64};
+    void* aa[5] = {&d_x.p, &d_src.p, &d_da.p, &n64, &w64};
+    static const int asz[5] = {0, 0, 0, 8, 8};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_moe_gather_rows16();
+    S.grid[0] = (size_t)((n * (width / 8) + 255) / 256); S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(dn.data(), d_dn, dn.size() * 2);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(da.data(), d_da, da.size() * 2);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "n=%d width=%d grid=(%lu,1,1)", n, width, static_cast<unsigned long>(S.grid[0]));
+    report("moe_gather_rows16", shape, cmp_u16(dn.data(), da.data(), dn.size()),
+           "uint4 行收集；随机 bf16 位模式逐位一致");
+    dfree(d_x); dfree(d_src); dfree(d_dn); dfree(d_da);
+}
+
+/* 14c. conv_residual_kernel(history, normalized, weights, hidden, gated, conv, result)
+ * 原生唯一启动点 native_ple_postops.cu:372：grid=D/256=32、block 256。 */
+static void test_ple_conv_residual(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_120conv_residual_kernelEPKfS3_PKtS3_S3_PfS6_";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] conv_res: symbol not resolved\n"); ++g_fail; return; }
+    const size_t D = 8192, hist = 9;
+    Rng r(seed);
+    std::vector<float> history(D * hist), normalized(D), hidden(D), gated(D);
+    std::vector<unsigned short> w16(D * 4);
+    for (auto& v : history) v = r.uni(-3.0f, 3.0f);
+    for (auto& v : normalized) v = r.uni(-6.0f, 6.0f);
+    for (auto& v : hidden) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : gated) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : w16) v = static_cast<unsigned short>(r.u32() & 0x7BFF);  // 有限 bf16 位模式
+    std::vector<float> convA(D), convB(D), resA(D), resB(D);
+    Dbf d_hist = dalloc(D * hist * 4), d_norm = dalloc(D * 4), d_w = dalloc(D * 4 * 2),
+        d_hid = dalloc(D * 4), d_gat = dalloc(D * 4);
+    Dbf d_cvA = dalloc(D * 4), d_rsA = dalloc(D * 4), d_cvB = dalloc(D * 4), d_rsB = dalloc(D * 4);
+    dwrite(d_hist, history.data(), D * hist * 4);
+    dwrite(d_norm, normalized.data(), D * 4);
+    dwrite(d_w, w16.data(), D * 4 * 2);
+    dwrite(d_hid, hidden.data(), D * 4);
+    dwrite(d_gat, gated.data(), D * 4);
+    void* na[7] = {&d_hist.p, &d_norm.p, &d_w.p, &d_hid.p, &d_gat.p, &d_cvA.p, &d_rsA.p};
+    void* aa[7] = {&d_hist.p, &d_norm.p, &d_w.p, &d_hid.p, &d_gat.p, &d_cvB.p, &d_rsB.p};
+    static const int asz[7] = {0, 0, 0, 0, 0, 0, 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_ple_conv_residual();
+    S.grid[0] = 32; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 7;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(convA.data(), d_cvA, D * 4); dread(resA.data(), d_rsA, D * 4);
+    dread(convB.data(), d_cvB, D * 4); dread(resB.data(), d_rsB, D * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "D=8192 hist=9 grid=(32,1,1)");
+    CmpResult Rc = cmp_f32(convA.data(), convB.data(), D), Rr = cmp_f32(resA.data(), resB.data(), D);
+    Rr.elems = Rc.elems + Rr.elems; Rr.n_bit_diff = Rc.n_bit_diff + Rr.n_bit_diff;
+    Rr.n_numeric = Rc.n_numeric + Rr.n_numeric; Rr.n_signed_zero = Rc.n_signed_zero + Rr.n_signed_zero;
+    Rr.n_nan_pair = Rc.n_nan_pair + Rr.n_nan_pair;
+    report("ple_conv_residual", shape, Rr,
+           "ACE 烘入 D=8192/HISTORY=9；显式 __fmul_rn/__fadd_rn 链 + 精确 expf sigmoid");
+    dfree(d_hist); dfree(d_norm); dfree(d_w); dfree(d_hid); dfree(d_gat);
+    dfree(d_cvA); dfree(d_rsA); dfree(d_cvB); dfree(d_rsB);
+}
+
+/* 14d. gate_kernel(key, query, gate, scale)：grid=rows、block 512。ACE 烘入 N=2048。 */
+static void test_ple_gate(int rows, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_111gate_kernelEPKfS3_Pff";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] ple_gate: symbol not resolved\n"); ++g_fail; return; }
+    const size_t N = 2048;
+    Rng r(seed);
+    std::vector<float> key((size_t)rows * N), query((size_t)rows * N);
+    for (auto& v : key) v = r.uni(-3.0f, 3.0f);
+    for (auto& v : query) v = r.uni(-3.0f, 3.0f);
+    std::vector<float> gA(rows, 0.0f), gB(rows, 0.0f);
+    Dbf d_key = dalloc(key.size() * 4), d_q = dalloc(query.size() * 4),
+        d_gA = dalloc(rows * 4), d_gB = dalloc(rows * 4);
+    dwrite(d_key, key.data(), key.size() * 4);
+    dwrite(d_q, query.data(), query.size() * 4);
+    float scale = 1.0f / std::sqrt(2048.0f);
+    void* na[4] = {&d_key.p, &d_q.p, &d_gA.p, &scale};
+    void* aa[4] = {&d_key.p, &d_q.p, &d_gB.p, &scale};
+    static const int asz[4] = {0, 0, 0, 4};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_ple_gate();
+    S.grid[0] = (size_t)rows; S.block[0] = 512;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 4;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(gA.data(), d_gA, rows * 4);
+    dread(gB.data(), d_gB, rows * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "rows=%d N=2048 grid=(%d,1,1)", rows, rows);
+    report("ple_gate", shape, cmp_f32(gA.data(), gB.data(), rows),
+           "ACE 烘入 N=2048；8 部分 lane 显式 __fmul_rn + XOR 树 + 精确 expf 符号 sigmoid");
+    dfree(d_key); dfree(d_q); dfree(d_gA); dfree(d_gB);
+}
+
+/* 14e. rms_rep_kernel(input, gamma, output)：grid=rows、block 1024。ACE 烘入 N=2048/H=4/eps=1e-6。 */
+static void test_ple_rms_rep(int rows, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_114rms_rep_kernelEPKfS3_Pf";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] rms_rep: symbol not resolved\n"); ++g_fail; return; }
+    const size_t N = 2048;
+    Rng r(seed);
+    std::vector<float> input((size_t)rows * N), gamma((size_t)4 * N);
+    for (auto& v : input) v = r.uni(-3.0f, 3.0f);
+    for (auto& v : gamma) v = r.uni(0.5f, 1.5f);
+    std::vector<float> oA((size_t)rows * N), oB((size_t)rows * N);
+    Dbf d_in = dalloc(input.size() * 4), d_g = dalloc(gamma.size() * 4),
+        d_oA = dalloc(oA.size() * 4), d_oB = dalloc(oB.size() * 4);
+    dwrite(d_in, input.data(), input.size() * 4);
+    dwrite(d_g, gamma.data(), gamma.size() * 4);
+    void* na[3] = {&d_in.p, &d_g.p, &d_oA.p};
+    void* aa[3] = {&d_in.p, &d_g.p, &d_oB.p};
+    static const int asz[3] = {0, 0, 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_ple_rms_rep();
+    S.grid[0] = (size_t)rows; S.block[0] = 1024;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 3;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, oA.size() * 4);
+    dread(oB.data(), d_oB, oB.size() * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "rows=%d N=2048 grid=(%d,1,1)", rows, rows);
+    report("ple_rms_rep", shape, cmp_f32(oA.data(), oB.data(), oA.size()),
+           "ACE 烘入 N=2048/H=4/eps=1e-6；contract 平方和 + krsqrt + 普通乘输出链");
+    dfree(d_in); dfree(d_g); dfree(d_oA); dfree(d_oB);
+}
+
+/* 14f. weighted_rms_norm<1024>（input, gamma, output, n_cols, eps）：2D grid (n_rows, n_tok)、block 1024。 */
+static void test_gr_rms_norm_w1024(int n_rows, int n_tok, int n_cols, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_117weighted_rms_normILi1024EEEvPKfS4_Pfif";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] wnorm1024: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t rows = (size_t)n_rows * n_tok, cols = (size_t)n_cols;
+    std::vector<float> input(rows * cols), gamma((size_t)n_rows * cols);
+    for (auto& v : input) v = r.uni(-3.0f, 3.0f);
+    for (auto& v : gamma) v = r.uni(0.5f, 1.5f);
+    std::vector<float> oA(rows * cols), oB(rows * cols);
+    Dbf d_in = dalloc(input.size() * 4), d_g = dalloc(gamma.size() * 4),
+        d_oA = dalloc(oA.size() * 4), d_oB = dalloc(oB.size() * 4);
+    dwrite(d_in, input.data(), input.size() * 4);
+    dwrite(d_g, gamma.data(), gamma.size() * 4);
+    int nc = n_cols; float eps = 1e-6f;
+    void* na[5] = {&d_in.p, &d_g.p, &d_oA.p, &nc, &eps};
+    void* aa[5] = {&d_in.p, &d_g.p, &d_oB.p, &nc, &eps};
+    static const int asz[5] = {0, 0, 0, 4, 4};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_gr_rms_norm_w1024();
+    S.grid[0] = (size_t)n_rows; S.grid[1] = (size_t)n_tok; S.block[0] = 1024;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, oA.size() * 4);
+    dread(oB.data(), d_oB, oB.size() * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "n_rows=%d n_tok=%d n_cols=%d grid=(%d,%d,1)",
+                  n_rows, n_tok, n_cols, n_rows, n_tok);
+    report("gr_rms_norm_w1024", shape, cmp_f32(oA.data(), oB.data(), oA.size()),
+           "2D grid row=BID_Y*GRID_X+BID_X；BlockSize=1024 烘入，n_cols/eps 运行期直通");
+    dfree(d_in); dfree(d_g); dfree(d_oA); dfree(d_oB);
+}
+
+/* 14g. norm<256>（input, gamma, output, n_cols, eps）：1D grid (n_rows)、block 256。 */
+static void test_qsa_norm256(int n_rows, int n_cols, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_14normILi256EEEvPKfS4_Pfif";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] norm256: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t rows = (size_t)n_rows, cols = (size_t)n_cols;
+    std::vector<float> input(rows * cols), gamma(cols);
+    for (auto& v : input) v = r.uni(-3.0f, 3.0f);
+    for (auto& v : gamma) v = r.uni(0.5f, 1.5f);
+    std::vector<float> oA(rows * cols), oB(rows * cols);
+    Dbf d_in = dalloc(input.size() * 4), d_g = dalloc(gamma.size() * 4),
+        d_oA = dalloc(oA.size() * 4), d_oB = dalloc(oB.size() * 4);
+    dwrite(d_in, input.data(), input.size() * 4);
+    dwrite(d_g, gamma.data(), gamma.size() * 4);
+    int nc = n_cols; float eps = 1e-6f;
+    void* na[5] = {&d_in.p, &d_g.p, &d_oA.p, &nc, &eps};
+    void* aa[5] = {&d_in.p, &d_g.p, &d_oB.p, &nc, &eps};
+    static const int asz[5] = {0, 0, 0, 4, 4};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_qsa_norm256();
+    S.grid[0] = rows; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, oA.size() * 4);
+    dread(oB.data(), d_oB, oB.size() * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "n_rows=%d n_cols=%d grid=(%d,1,1)", n_rows, n_cols, n_rows);
+    report("qsa_norm256", shape, cmp_f32(oA.data(), oB.data(), oA.size()),
+           "BlockSize=256 烘入（8 warp 二级归约 lane<8），n_cols/eps 运行期直通");
+    dfree(d_in); dfree(d_g); dfree(d_oA); dfree(d_oB);
+}
+
+/* 14h. swiglu_pair4_kernel<false>（g, u, h16, n4）：blocks_for(n4)、256。
+ * __expf 快速 sigmoid + hf_sat 饱和（ACE strata_ace_exp_fast/hf_sat 对齐）。 */
+static void test_moe_swiglu_pair4(int n4, uint64_t seed) {
+    const char* sym = "_ZN6strata7prefill12_GLOBAL__N_119swiglu_pair4_kernelILb0EEEvPK15HIP_vector_typeIfLj4EES6_PS3_IjLj2EEl";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] swiglu_p4: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t elems = (size_t)n4 * 4;
+    std::vector<float> g(elems), u(elems);
+    for (auto& v : g) v = r.uni(-30.0f, 30.0f);   // 覆盖 __expf 饱和两侧
+    for (auto& v : u) v = r.uni(-3.0f, 3.0f);
+    std::vector<unsigned int> hA((size_t)n4 * 2, 0), hB((size_t)n4 * 2, 0);
+    Dbf d_g = dalloc(elems * 4), d_u = dalloc(elems * 4), d_hA = dalloc(hA.size() * 4), d_hB = dalloc(hB.size() * 4);
+    dwrite(d_g, g.data(), elems * 4);
+    dwrite(d_u, u.data(), elems * 4);
+    long long n64 = n4;
+    void* na[4] = {&d_g.p, &d_u.p, &d_hA.p, &n64};
+    void* aa[4] = {&d_g.p, &d_u.p, &d_hB.p, &n64};
+    static const int asz[4] = {0, 0, 0, 8};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_moe_swiglu_pair4();
+    S.grid[0] = (size_t)((n4 + 255) / 256); S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 4;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(hA.data(), d_hA, hA.size() * 4);
+    dread(hB.data(), d_hB, hB.size() * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "n4=%d grid=(%lu,1,1)", n4, static_cast<unsigned long>(S.grid[0]));
+    report("moe_swiglu_pair4", shape, cmp_bytes(hA.data(), hB.data(), hA.size() * 4),
+           "__expf 快速 sigmoid + hf_sat；float4/uint2 分解为标量逐位一致");
+    dfree(d_g); dfree(d_u); dfree(d_hA); dfree(d_hB);
+}
+
+/* 14i. gate_attn_kernel(a, qf, o16, n, ld16)：blocks_for(n)、256。
+ * ACE 烘入 n_head=16/head_dim=256（q4_lite CompiledQsaQueryRows 几何，width=4096）。 */
+static void test_moe_gate_attn(int T, uint64_t seed) {
+    const char* sym = "_ZN6strata7prefill12_GLOBAL__N_116gate_attn_kernelEPKfS3_Ptll";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gate_attn: symbol not resolved\n"); ++g_fail; return; }
+    const long long heads = 16, hd = 256, width = heads * hd;
+    const long long n = (long long)T * width;
+    const long long qf_elems = (long long)T * 2 * width;
+    const long long ld16 = width;   // output_stride（ld16>0 取 ld16）
+    Rng r(seed);
+    std::vector<float> a((size_t)n), qf((size_t)qf_elems);
+    for (auto& v : a) v = r.uni(-4.0f, 4.0f);
+    for (auto& v : qf) v = r.uni(-4.0f, 4.0f);
+    std::vector<unsigned short> oA((size_t)T * ld16, 0xAA), oB((size_t)T * ld16, 0xAA);
+    Dbf d_a = dalloc((size_t)n * 4), d_qf = dalloc((size_t)qf_elems * 4),
+        d_oA = dalloc(oA.size() * 2), d_oB = dalloc(oB.size() * 2);
+    dwrite(d_a, a.data(), (size_t)n * 4);
+    dwrite(d_qf, qf.data(), (size_t)qf_elems * 4);
+    long long n64 = n, ld64 = ld16;
+    void* na[5] = {&d_a.p, &d_qf.p, &d_oA.p, &n64, &ld64};
+    void* aa[5] = {&d_a.p, &d_qf.p, &d_oB.p, &n64, &ld64};
+    static const int asz[5] = {0, 0, 0, 8, 8};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_moe_gate_attn();
+    S.grid[0] = (size_t)((n + 255) / 256); S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, oA.size() * 2);
+    dread(oB.data(), d_oB, oB.size() * 2);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "T=%d n=%lld grid=(%lu,1,1)", T, n, static_cast<unsigned long>(S.grid[0]));
+    report("moe_gate_attn", shape, cmp_u16(oA.data(), oB.data(), oA.size()),
+           "ACE 烘入 16/256（q4_lite width=4096）；qo=(i/256)*512+i%256、gate=qf[qo+256]，精确 expf sigmoid");
+    dfree(d_a); dfree(d_qf); dfree(d_oA); dfree(d_oB);
+}
+
+/* 14j. combine_k_vec4<false,false>（parts4, weights, shared4, output4, n4, sg）：
+ * grid ((n4+127)/128, n_tok)、block 128。ACE 烘入 KU=8（q4_lite）。 */
+static void test_moe_combine_vec4(int n_tok, int n_embd, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_114combine_k_vec4ILb0ELb0EEEvPK15HIP_vector_typeIfLj4EEPKfS6_PS4_lS8_";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] comb_vec4: symbol not resolved\n"); ++g_fail; return; }
+    const long long n4 = n_embd / 4, ku = 8;
+    const size_t parts_elems = (size_t)n_tok * ku * n4 * 4;
+    Rng r(seed);
+    std::vector<float> parts(parts_elems), weights((size_t)n_tok * ku);
+    for (auto& v : parts) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : weights) v = r.uni(0.0f, 1.0f);
+    std::vector<float> oA((size_t)n_tok * n4 * 4), oB(oA.size());
+    Dbf d_p = dalloc(parts_elems * 4), d_w = dalloc(weights.size() * 4),
+        d_oA = dalloc(oA.size() * 4), d_oB = dalloc(oB.size() * 4);
+    dwrite(d_p, parts.data(), parts_elems * 4);
+    dwrite(d_w, weights.data(), weights.size() * 4);
+    long long n464 = n4;
+    void* null_sg = nullptr;
+    void* na[6] = {&d_p.p, &d_w.p, &null_sg, &d_oA.p, &n464, &null_sg};
+    void* aa[6] = {&d_p.p, &d_w.p, &null_sg, &d_oB.p, &n464, &null_sg};
+    static const int asz[6] = {0, 0, 0, 0, 8, 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_moe_combine_vec4();
+    S.grid[0] = (size_t)((n4 + 127) / 128); S.grid[1] = (size_t)n_tok; S.block[0] = 128;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 6;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, oA.size() * 4);
+    dread(oB.data(), d_oB, oB.size() * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "n_tok=%d n_embd=%d grid=(%lu,%d,1)", n_tok, n_embd,
+                  static_cast<unsigned long>(S.grid[0]), n_tok);
+    report("moe_combine_vec4", shape, cmp_f32(oA.data(), oB.data(), oA.size()),
+           "ACE 烘入 KU=8（q4_lite）；首乘积普通舍入 + 7 个 fmaf 链（ZADD/GATED=false）");
+    dfree(d_p); dfree(d_w); dfree(d_oA); dfree(d_oB);
+}
+
+/* 14k. moe_combine4_kernel（Dm, slot, w, shared, sg, bo, T, row_sd）：
+ * blocks_for(T*(N/4))、256。ACE 烘入 N=2048/KU=8（q4_lite）。row_sd 两态（null/非空）。 */
+static void test_moe_combine4(int T, bool use_row_sd, uint64_t seed) {
+    const char* sym = "_ZN6strata7prefill12_GLOBAL__N_119moe_combine4_kernelEPKfPKiS3_PK15HIP_vector_typeIfLj4EES3_PS7_lS3_";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] comb4: symbol not resolved\n"); ++g_fail; return; }
+    const long long N = 2048, ku = 8;
+    const size_t nq = (size_t)T * (N / 4);          // float4 索引数
+    Rng r(seed);
+    std::vector<int32_t> slot((size_t)T * ku);
+    for (size_t i = 0; i < slot.size(); ++i) slot[i] = static_cast<int32_t>(r.u32() % 64);  // 行号 0..63
+    std::vector<float> w((size_t)T * ku), shared(nq * 4), sg(T);
+    for (auto& v : w) v = r.uni(0.0f, 1.0f);
+    for (auto& v : shared) v = r.uni(-1.0f, 1.0f);
+    for (auto& v : sg) v = r.uni(-2.0f, 2.0f);
+    std::vector<float> Dm(64 * N);
+    for (auto& v : Dm) v = r.uni(-2.0f, 2.0f);
+    std::vector<float> row_sd;
+    if (use_row_sd) { row_sd.resize(64); for (auto& v : row_sd) v = r.uni(0.5f, 1.5f); }
+    std::vector<float> boA(nq * 4), boB(nq * 4);
+    Dbf d_dm = dalloc(Dm.size() * 4), d_slot = dalloc(slot.size() * 4), d_w = dalloc(w.size() * 4),
+        d_sh = dalloc(shared.size() * 4), d_sg = dalloc(sg.size() * 4),
+        d_boA = dalloc(boA.size() * 4), d_boB = dalloc(boB.size() * 4), d_sd = use_row_sd ? dalloc(row_sd.size() * 4) : Dbf {};
+    dwrite(d_dm, Dm.data(), Dm.size() * 4);
+    dwrite(d_slot, slot.data(), slot.size() * 4);
+    dwrite(d_w, w.data(), w.size() * 4);
+    dwrite(d_sh, shared.data(), shared.size() * 4);
+    dwrite(d_sg, sg.data(), sg.size() * 4);
+    if (use_row_sd) dwrite(d_sd, row_sd.data(), row_sd.size() * 4);
+    long long T64 = T;
+    void* sd_ptr = use_row_sd ? (void*)d_sd.p : nullptr;
+    void* na[8] = {&d_dm.p, &d_slot.p, &d_w.p, &d_sh.p, &d_sg.p, &d_boA.p, &T64, &sd_ptr};
+    void* aa[8] = {&d_dm.p, &d_slot.p, &d_w.p, &d_sh.p, &d_sg.p, &d_boB.p, &T64, &sd_ptr};
+    static const int asz[8] = {0, 0, 0, 0, 0, 0, 8, 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_moe_combine4();
+    S.grid[0] = (nq + 255) / 256; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 8;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(boA.data(), d_boA, boA.size() * 4);
+    dread(boB.data(), d_boB, boB.size() * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "T=%d row_sd=%d grid=(%lu,1,1)", T, use_row_sd ? 1 : 0,
+                  static_cast<unsigned long>(S.grid[0]));
+    report("moe_combine4", shape, cmp_f32(boA.data(), boB.data(), boA.size()),
+           "ACE 烘入 N=2048/KU=8（q4_lite）；slot 间接 + fmaf 链 + sigm 门控（row_sd 可选）");
+    dfree(d_dm); dfree(d_slot); dfree(d_w); dfree(d_sh); dfree(d_sg); dfree(d_boA); dfree(d_boB);
+    if (use_row_sd) dfree(d_sd);
+}
+
+/* 14l. route_kernel<8>（logits, ids, wout, T, ld）：grid ((T+7)/8)、256。
+ * ACE 烘入 KU=8（q4_lite）；softmax（精确 expf）+ 8 轮 warp top-k。含 NaN/并列/极端值。 */
+static void test_route_top8(int T, uint64_t seed) {
+    const char* sym = "_ZN6strata7prefill12_GLOBAL__N_112route_kernelILi8EEEvPKfPiPfll";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] route8: symbol not resolved\n"); ++g_fail; return; }
+    const long long ld = 256, ku = 8;
+    Rng r(seed);
+    std::vector<float> logits((size_t)T * ld);
+    for (auto& v : logits) v = r.uni(-8.0f, 8.0f);
+    /* 注入边界：NaN、±Inf、并列、±0、极端幅度 */
+    for (int t = 0; t < T; ++t) {
+        float* row = logits.data() + (size_t)t * ld;
+        if (t % 7 == 0) { row[3] = std::numeric_limits<float>::quiet_NaN(); row[100] = row[3]; }
+        if (t % 5 == 0) { row[7] = -std::numeric_limits<float>::infinity(); row[9] = row[7]; }
+        if (t % 3 == 0) { row[0] = 0.0f; row[1] = -0.0f; }
+        if (t % 11 == 0) { row[50] = 1e30f; row[51] = -1e30f; }
+    }
+    std::vector<int32_t> idsA((size_t)T * ku, -1), idsB(idsA.size(), -1);
+    std::vector<float> wA((size_t)T * ku, 0.0f), wB(wA.size(), 0.0f);
+    Dbf d_lg = dalloc(logits.size() * 4), d_idA = dalloc(idsA.size() * 4), d_idB = dalloc(idsB.size() * 4),
+        d_wA = dalloc(wA.size() * 4), d_wB = dalloc(wB.size() * 4);
+    dwrite(d_lg, logits.data(), logits.size() * 4);
+    long long T64 = T, ld64 = ld;
+    void* na[5] = {&d_lg.p, &d_idA.p, &d_wA.p, &T64, &ld64};
+    void* aa[5] = {&d_lg.p, &d_idB.p, &d_wB.p, &T64, &ld64};
+    static const int asz[5] = {0, 0, 0, 8, 8};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_route_top8();
+    S.grid[0] = (size_t)((T + 7) / 8); S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(idsA.data(), d_idA, idsA.size() * 4);
+    dread(idsB.data(), d_idB, idsB.size() * 4);
+    dread(wA.data(), d_wA, wA.size() * 4);
+    dread(wB.data(), d_wB, wB.size() * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "T=%d ld=256 grid=(%lu,1,1)", T, static_cast<unsigned long>(S.grid[0]));
+    CmpResult Ri = cmp_bytes(idsA.data(), idsB.data(), idsA.size() * 4);
+    CmpResult Rw = cmp_f32(wA.data(), wB.data(), wA.size());
+    Rw.elems = Ri.elems + Rw.elems; Rw.n_bit_diff = Ri.n_bit_diff + Rw.n_bit_diff;
+    Rw.n_numeric = Ri.n_numeric + Rw.n_numeric; Rw.n_signed_zero = Ri.n_signed_zero + Ri.n_signed_zero;
+    Rw.n_nan_pair = Ri.n_nan_pair + Ri.n_nan_pair;
+    report("route_top8", shape, Rw,
+           "ACE 烘入 KU=8（q4_lite）；softmax+8 轮 warp top-k（NaN→-FLT_MAX、最小 id 胜平局）");
+    dfree(d_lg); dfree(d_idA); dfree(d_idB); dfree(d_wA); dfree(d_wB);
+}
+
+/* 14m. route_topk_logits_w64<256,8>（logits, ids, weights, n_tok）：
+ * grid ((n_tok+3)/4)、block dim3(64, min(n_tok,4))。ACE 烘入 NE=256/K=8/V=4。 */
+static void test_route_topk_w64(int n_tok, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_121route_topk_logits_w64ILi256ELi8EEEvPKfPiPfi";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] topk64: symbol not resolved\n"); ++g_fail; return; }
+    const int NE = 256, K = 8;
+    Rng r(seed);
+    std::vector<float> logits((size_t)n_tok * NE);
+    for (auto& v : logits) v = r.uni(-8.0f, 8.0f);
+    for (int t = 0; t < n_tok; ++t) {
+        float* row = logits.data() + (size_t)t * NE;
+        if (t % 3 == 0) { row[5] = std::numeric_limits<float>::quiet_NaN(); row[6] = row[5]; }
+        if (t % 4 == 0) { row[10] = -std::numeric_limits<float>::infinity(); row[11] = row[10]; }
+        if (t % 2 == 0) { row[0] = 0.0f; row[1] = -0.0f; }
+    }
+    std::vector<int32_t> idsA((size_t)n_tok * K, -1), idsB(idsA.size(), -1);
+    std::vector<float> wA((size_t)n_tok * K, 0.0f), wB(wA.size(), 0.0f);
+    Dbf d_lg = dalloc(logits.size() * 4), d_idA = dalloc(idsA.size() * 4), d_idB = dalloc(idsB.size() * 4),
+        d_wA = dalloc(wA.size() * 4), d_wB = dalloc(wB.size() * 4);
+    dwrite(d_lg, logits.data(), logits.size() * 4);
+    int n_tok32 = n_tok;
+    void* na[4] = {&d_lg.p, &d_idA.p, &d_wA.p, &n_tok32};
+    void* aa[4] = {&d_lg.p, &d_idB.p, &d_wB.p, &n_tok32};
+    static const int asz[4] = {0, 0, 0, 4};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_route_topk_w64();
+    S.grid[0] = (size_t)((n_tok + 3) / 4); S.block[0] = 64; S.block[1] = (size_t)(n_tok < 4 ? n_tok : 4);
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 4;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(idsA.data(), d_idA, idsA.size() * 4);
+    dread(idsB.data(), d_idB, idsB.size() * 4);
+    dread(wA.data(), d_wA, wA.size() * 4);
+    dread(wB.data(), d_wB, wB.size() * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "n_tok=%d NE=256 K=8 grid=(%lu,%lu,1)", n_tok,
+                  static_cast<unsigned long>(S.grid[0]), static_cast<unsigned long>(S.block[1]));
+    CmpResult Ri = cmp_bytes(idsA.data(), idsB.data(), idsA.size() * 4);
+    CmpResult Rw = cmp_f32(wA.data(), wB.data(), wA.size());
+    Rw.elems = Ri.elems + Rw.elems; Rw.n_bit_diff = Ri.n_bit_diff + Rw.n_bit_diff;
+    Rw.n_numeric = Ri.n_numeric + Rw.n_numeric; Rw.n_signed_zero = Ri.n_signed_zero + Ri.n_signed_zero;
+    Rw.n_nan_pair = Ri.n_nan_pair + Ri.n_nan_pair;
+    report("route_topk_w64", shape, Rw,
+           "ACE 烘入 NE=256/K=8/V=4；64-lane XOR 树 + route_key 保序键 + 精确 expf 归一");
+    dfree(d_lg); dfree(d_idA); dfree(d_idB); dfree(d_wA); dfree(d_wB);
+}
+
+/* 14n. bf16_f32_mmvf_kernel<256>（x, w, y, n_in, fast, n_out）：grid_pad(n_out,256)、256。
+ * 三分支：Q4（fast&4 && n_in==2048）/ 2560 展开（fast && n_in==2560）/ 通用循环。 */
+static void test_bf16_mmvf256(int n_in, int n_out, int fast, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_120bf16_f32_mmvf_kernelILi256EEEvPKfPKtPfiii";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] mmvf256: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t w_elems = (size_t)n_out * n_in;
+    std::vector<float> x(n_in);
+    for (auto& v : x) v = r.uni(-3.0f, 3.0f);
+    std::vector<unsigned short> w(w_elems);
+    for (auto& v : w) {
+        /* 有限 bf16 位模式：指数域非全 1（排除 Inf/NaN），尾数随机 */
+        unsigned short e = static_cast<unsigned short>(r.u32() & 0x7F);   // 指数低 7 位
+        unsigned short m = static_cast<unsigned short>(r.u32() & 0x3FF);  // 尾数
+        unsigned short sign = (r.u32() & 1u) ? 0x8000u : 0u;
+        v = static_cast<unsigned short>((static_cast<unsigned int>(e) << 7) | m | sign);
+    }
+    std::vector<float> yA(n_out, 0.0f), yB(n_out, 0.0f);
+    Dbf d_x = dalloc(n_in * 4), d_w = dalloc(w_elems * 2), d_yA = dalloc(n_out * 4), d_yB = dalloc(n_out * 4);
+    dwrite(d_x, x.data(), n_in * 4);
+    dwrite(d_w, w.data(), w_elems * 2);
+    int ni = n_in, fa = fast, no = n_out;
+    void* na[6] = {&d_x.p, &d_w.p, &d_yA.p, &ni, &fa, &no};
+    void* aa[6] = {&d_x.p, &d_w.p, &d_yB.p, &ni, &fa, &no};
+    static const int asz[6] = {0, 0, 0, 4, 4, 4};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_bf16_mmvf256();
+    S.grid[0] = (size_t)((n_out + 255) / 256); S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 6;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(yA.data(), d_yA, n_out * 4);
+    dread(yB.data(), d_yB, n_out * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "n_in=%d n_out=%d fast=%d grid=(%lu,1,1)", n_in, n_out, fast,
+                  static_cast<unsigned long>(S.grid[0]));
+    report("bf16_mmvf256", shape, cmp_f32(yA.data(), yB.data(), n_out),
+           "三分支（Q4 2048 / 2560 展开 / 通用）同序 fma 链 + 32-lane XOR 树归约");
+    dfree(d_x); dfree(d_w); dfree(d_yA); dfree(d_yB);
+}
+
+/* ===========================================================================
  * 13.（信息性）native_swiglu_quantize_q8_1_kernel：迁移表未启用（除法/指数 1-ULP 敏感）。
  *     原生 __fdividef 快速除法 vs ACE IEEE 除法；仅报告差异规模，不计入退出码。
  * =========================================================================== */
@@ -2276,6 +2878,33 @@ int main() {
 
     /* 第四批：GR postops（down_silu / pre_gated x2 / post_multi） */
     test_gr_postops(0x0B1C0013ull);
+
+    /* 9a：MoE decode / PLE / 路由 / bf16 GEMV 族（q4_lite 实测启动清单 14 内核） */
+    test_moe_hist_advance(0x9A010001ull);
+    test_moe_gather_rows16(6, 2048, 0x9A020002ull);
+    test_moe_gather_rows16(17, 640, 0x9A030003ull);   // 非 2 幂 width + 尾块
+    test_ple_conv_residual(0x9A040004ull);
+    test_ple_gate(4, 0x9A050005ull);
+    test_ple_gate(12, 0x9A060006ull);
+    test_ple_rms_rep(8, 0x9A070007ull);
+    test_gr_rms_norm_w1024(4, 2, 2048, 0x9A080008ull);
+    test_gr_rms_norm_w1024(3, 1, 2560, 0x9A090009ull);
+    test_qsa_norm256(6, 2048, 0x9A0A000Aull);
+    test_moe_swiglu_pair4(4096, 0x9A160016ull);
+    test_moe_swiglu_pair4(257, 0x9A170017ull);        // 尾块（n4 非 256 整数倍）
+    test_moe_gate_attn(2, 0x9A180018ull);
+    test_moe_gate_attn(3, 0x9A190019ull);
+    test_moe_combine_vec4(2, 2048, 0x9A0B000Bull);
+    test_moe_combine_vec4(5, 640, 0x9A0C000Cull);
+    test_moe_combine4(3, false, 0x9A0D000Dull);
+    test_moe_combine4(7, true, 0x9A0E000Eull);        // row_sd 缩放路径
+    test_route_top8(1, 0x9A0F000Full);
+    test_route_top8(13, 0x9A100010ull);
+    test_route_topk_w64(1, 0x9A110011ull);
+    test_route_topk_w64(9, 0x9A120012ull);
+    test_bf16_mmvf256(2048, 2560, 4, 0x9A130013ull);   // Q4 分支（fast&4）
+    test_bf16_mmvf256(2560, 512, 1, 0x9A140014ull);    // 2560 展开分支
+    test_bf16_mmvf256(2048, 300, 0, 0x9A150015ull);    // 通用循环分支
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");
