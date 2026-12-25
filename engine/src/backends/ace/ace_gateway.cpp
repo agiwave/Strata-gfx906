@@ -119,6 +119,8 @@ ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void);
 ace_kernel_t strata_ace_get_block_scores(void);
 /* 9b：QSA block_scores_multi_kernel */
 ace_kernel_t strata_ace_get_block_scores_multi(void);
+/* 9b：QSA block_topk_reg_kernel<33> */
+ace_kernel_t strata_ace_get_block_topk_reg33(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -1457,6 +1459,21 @@ int block_scores_multi_filter(const void*, const size_t grid[3], const size_t bl
     return 1;
 }
 
+/* QSA block_topk_reg_kernel<33>（qsa_select.cu:1654）：
+ * 签名 (const float* scores, const int32_t* steps, int64_t max_blocks,
+ *       int64_t cap, int32_t* ids)
+ * grid=(nq,1,1), block=(1024,1,1), shared_mem=0。 */
+int block_topk_reg33_filter(const void*, const size_t grid[3], const size_t block[3],
+                            void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[4]) return 0;
+    if (block[0] != 1024 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[0] < 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    const long long max_blocks = *(const long long*)args[2];
+    const long long cap = *(const long long*)args[3];
+    if (max_blocks < 1 || cap < 1) return 0;
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -1558,6 +1575,8 @@ void register_migrations() {
     static const int block_scores_args[6] = {0, 0, 0, 0, (int)sizeof(long long), 0};
     /* 9b：QSA block_scores_multi（适配器展平为单个按值结构参数） */
     static const int bs_multi_args[1] = {(int)sizeof(AceBlockScoresMultiArgs)};
+    /* 9b：QSA block_topk_reg_kernel<33>（scores, steps, max_blocks:int64, cap:int64, ids） */
+    static const int topk_reg33_args[5] = {0, 0, (int)sizeof(long long), (int)sizeof(long long), 0};
 
     const migration_entry_t table[] = {
         /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
@@ -1799,6 +1818,10 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_125block_scores_multi_kernelEPKfS3_S3_PKiilPfbNS0_12QsaScoreRowsE",
          strata_ace_get_block_scores_multi, ACE_DTYPE_FLOAT32, bs_multi_args, 1,
          block_scores_multi_filter, adapt_bs_multi},
+        /* 9b：QSA block_topk_reg_kernel<33>（4-pass radix select + 寄存器 key） */
+        {"_ZN6strata7kernels12_GLOBAL__N_121block_topk_reg_kernelILi33EEEvPKfPKillPi",
+         strata_ace_get_block_topk_reg33, ACE_DTYPE_FLOAT32, topk_reg33_args, 5,
+         block_topk_reg33_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

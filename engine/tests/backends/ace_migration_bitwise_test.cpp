@@ -24,6 +24,7 @@
 #include "strata/core/geometry.hpp"           // kCompiledGeometry（broadcast/post/swiglu_il 的编译几何）
 #include "strata/kernels/iq_kernels.hpp"      // NativeExpertLayout（9b down_multi_tq）
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -132,6 +133,7 @@ ace_kernel_t strata_ace_get_i8_put_record(void);
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void);
 ace_kernel_t strata_ace_get_block_scores(void);
 ace_kernel_t strata_ace_get_block_scores_multi(void);
+ace_kernel_t strata_ace_get_block_topk_reg33(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -3227,6 +3229,63 @@ static void test_block_scores_multi(int nq, int n_bid, int tail, int max_blocks,
 }
 
 /* ===========================================================================
+ * 9b：QSA block_topk_reg_kernel<33>（qsa_select.cu:1654）
+ * 签名：(const float* scores, const int32_t* steps, int64_t max_blocks,
+ *        int64_t cap, int32_t* ids)
+ * grid=(nq,1,1), block=(1024,1,1), shared_mem=0
+ * =========================================================================== */
+static void test_block_topk_reg33(int nq, int n_bid, int tail, int width, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_121block_topk_reg_kernelILi33EEEvPKfPKillPi";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] block_topk_reg33: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const int n_kv = n_bid * 4 + tail;
+    const int max_blocks = n_bid + 2;
+    const int cap = (n_kv > width ? n_kv : width) + 8;
+    std::vector<float> scores((size_t)nq * max_blocks);
+    for (auto& v : scores) {
+        const unsigned p = r.u32() % 24;
+        if (p == 0) v = std::numeric_limits<float>::quiet_NaN();
+        else if (p == 1) v = -0.0f;
+        else if (p == 2) v = 0.0f;
+        else if (p == 3) v = std::numeric_limits<float>::infinity();
+        else v = roundf(r.uni(-8.0f, 8.0f) * 2.0f) * 0.5f;  /* 离散值制造大量平局 */
+    }
+    std::vector<int> steps((size_t)nq * 4);
+    for (int qi = 0; qi < nq; ++qi) {
+        steps[qi * 4 + 0] = n_kv - 1;
+        steps[qi * 4 + 1] = n_kv;
+        steps[qi * 4 + 2] = n_bid;
+        steps[qi * 4 + 3] = width;
+    }
+    const size_t out_elems = (size_t)nq * cap;
+    std::vector<int> idsA(out_elems, -1), idsB(out_elems, -1);
+    Dbf d_sc = dalloc(scores.size() * 4), d_st = dalloc(steps.size() * 4),
+        d_idsA = dalloc(out_elems * 4), d_idsB = dalloc(out_elems * 4);
+    dwrite(d_sc, scores.data(), scores.size() * 4);
+    dwrite(d_st, steps.data(), steps.size() * 4);
+    long long mb = max_blocks, cp = cap;
+    void* na[5] = {&d_sc.p, &d_st.p, &mb, &cp, &d_idsA.p};
+    void* aa[5] = {&d_sc.p, &d_st.p, &mb, &cp, &d_idsB.p};
+    static const int asz[5] = {0, 0, (int)sizeof(long long), (int)sizeof(long long), 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_block_topk_reg33();
+    S.grid[0] = (size_t)nq; S.block[0] = 1024;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(idsA.data(), d_idsA, out_elems * 4);
+    dread(idsB.data(), d_idsB, out_elems * 4);
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "nq=%d n_kv=%d width=%d max_blocks=%d",
+                  nq, n_kv, width, max_blocks);
+    report("block_topk_reg33", shape, cmp_bytes(idsA.data(), idsB.data(), out_elems * sizeof(int)),
+           "QSA 4-pass radix select + 加权直方图 + 平局低索引优先");
+    dfree(d_sc); dfree(d_st); dfree(d_idsA); dfree(d_idsB);
+}
+
+/* ===========================================================================
  * main
  * =========================================================================== */
 int main() {
@@ -3393,6 +3452,12 @@ int main() {
     test_block_scores_multi(4, 20, 0, 32, 0, 0, 0x9B0B000Bull);   // early_exit=0, own=0, 无尾块惩罚
     test_block_scores_multi(6, 13, 2, 24, 1, 0, 0x9B0C000Cull);   // early_exit=1, 尾块惩罚
     test_block_scores_multi(3, 9, 3, 16, 0, 1, 0x9B0D000Dull);    // own=1（ScoreRows 逐 query 键）
+
+    /* 9b：QSA block_topk_reg_kernel<33> */
+    test_block_topk_reg33(2, 60, 2, 40, 0x9B0E000Eull);      // per=1，多平局 + NaN/±0/±inf
+    test_block_topk_reg33(3, 300, 1, 128, 0x9B0F000Full);    // nb=301 > 256，跨 warp，尾块权重=1
+    test_block_topk_reg33(2, 1400, 3, 512, 0x9B100010ull);   // per=2（跨 1024 线程行）
+    test_block_topk_reg33(2, 10, 0, 60, 0x9B110011ull);      // n_kv<=width，identity 快路径
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");
