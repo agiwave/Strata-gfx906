@@ -22,6 +22,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/verify_kernels.hpp"  // GdnGroups（第六批 GDN groups 适配器的第 16 参布局）
+#include "strata/kernels/mrope.hpp"         // RopeTab（9i rope 按值参数布局）
 #include <hip/hip_runtime.h>
 
 #include <string>
@@ -145,6 +146,10 @@ ace_kernel_t strata_ace_get_norm_rope_qk(void);
 ace_kernel_t strata_ace_get_kv_ring(void);
 ace_kernel_t strata_ace_get_attn_merge(void);
 ace_kernel_t strata_ace_get_attn_part(void);
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt8(void);
+ace_kernel_t strata_ace_get_resident_plan(void);
+ace_kernel_t strata_ace_get_apply_rope(void);
+ace_kernel_t strata_ace_get_rms_rope_rows(void);
 /* 9f：prefill 超连接族（gr_silu4 / gr_mix_r / gr_write_norm_rs） */
 ace_kernel_t strata_ace_get_gr_silu4(void);
 ace_kernel_t strata_ace_get_gr_mix_r(void);
@@ -1819,6 +1824,69 @@ int gr_write_norm_rs_filter(const void*, const size_t grid[3], const size_t bloc
 }
 
 
+
+/* 9i：bf16 GEMV NT=8 / resident_plan / apply<false> / rms_rope_rows<false> */
+int bf16_mmvf_multi256_nt8_filter(const void*, const size_t grid[3], const size_t block[3],
+                                  void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[2] || !args[3]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[2] || !*(void* const*)args[3]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    const int n_in = *(const int*)args[5];
+    const int n_tok = *(const int*)args[6];
+    if (n_in <= 0 || (n_in % 2) != 0) return 0;
+    if (n_tok < 1 || n_tok > 8) return 0;
+    return 1;
+}
+
+int resident_plan_filter(const void*, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[3] || !args[5] || !args[8]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[3] ||
+        !*(void* const*)args[5] || !*(void* const*)args[8]) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] != 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    const int n = *(const int*)args[1];
+    const int k = *(const int*)args[2];
+    const int n_expert = *(const int*)args[4];
+    const long long blob = *(const long long*)args[7];
+    const long long capx = *(const long long*)args[9];
+    if (n < 1 || n > 128 || k < 1 || n_expert < 1 || blob < 1 || capx < 1) return 0;
+    return 1;
+}
+
+int apply_rope_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !args[11]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[11]) return 0;
+    if (block[0] != 32 && block[0] != 128) return 0;
+    if (block[1] != 1 || block[2] != 1) return 0;
+    if (grid[2] != 1) return 0;
+    const int rows = *(const int*)args[2];
+    const int width = *(const int*)args[3];
+    const int n_rot = *(const int*)args[4];
+    if (rows < 1 || width <= 0 || (width % 2) != 0) return 0;
+    if (n_rot <= 0 || n_rot > width || (n_rot % 2) != 0) return 0;
+    if (grid[0] < 1 || grid[1] != (size_t)rows) return 0;
+    return 1;
+}
+
+int rms_rope_rows_filter(const void*, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[3] || !args[5]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[3] || !*(void* const*)args[5]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    const long long heads = *(const long long*)args[6];
+    const long long dim = *(const long long*)args[7];
+    if (heads < 1 || dim < 64 || dim > 256) return 0;
+    return 1;
+}
+
 /* 9h：dflash2 norm_rope_qk / kv_ring / attn_merge<false> / attn_part */
 int norm_rope_qk_filter(const void*, const size_t grid[3], const size_t block[3],
                         void** args, size_t shared_mem, void*) {
@@ -2072,6 +2140,24 @@ void register_migrations() {
                                            (int)sizeof(int), (int)sizeof(int), (int)sizeof(int), (int)sizeof(int),
                                            0, (int)sizeof(int), 0, 0, (int)sizeof(int),
                                            (int)sizeof(int), (int)sizeof(int)};
+    /* 9i：bf16 GEMV NT=8 / resident_plan / apply<false> / rms_rope_rows<false> */
+    static const int bf16_mmvf_multi256_nt8_args[8] = {0, (int)sizeof(long long), 0, 0,
+                                                       (int)sizeof(long long), (int)sizeof(int),
+                                                       (int)sizeof(int), (int)sizeof(int)};
+    static const int resident_plan_args[13] = {0, (int)sizeof(int), (int)sizeof(int), 0,
+                                               (int)sizeof(int), 0, 0, (int)sizeof(long long),
+                                               0, (int)sizeof(long long), 0, (int)sizeof(int), 0};
+    static const int apply_rope_args[14] = {0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int),
+                                            (int)sizeof(float), (int)sizeof(float), (int)sizeof(float),
+                                            (int)sizeof(float), (int)sizeof(float), (int)sizeof(float),
+                                            0, 0, (int)sizeof(strata::kernels::RopeTab)};
+    static const int rms_rope_rows_args[18] = {0, (int)sizeof(long long), (int)sizeof(long long), 0,
+                                               (int)sizeof(long long), 0, (int)sizeof(long long),
+                                               (int)sizeof(long long), (int)sizeof(float),
+                                               (int)sizeof(long long), (int)sizeof(float), (int)sizeof(float),
+                                               (int)sizeof(float), (int)sizeof(float), (int)sizeof(float),
+                                               (int)sizeof(float), 0,
+                                               (int)sizeof(strata::kernels::RopeTab)};
     /* 9f：prefill 超连接族（经适配器打包为单个按值结构参数） */
     static const int gr_silu4_args[1] = {(int)sizeof(AceGrSilu4Args)};
     static const int gr_mix_r_args[1] = {(int)sizeof(AceGrMixArgs)};
@@ -2388,6 +2474,18 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_116attn_part_kernelEPKfS3_S3_S3_S3_PKiiiiiPfiPKlS5_bii",
          strata_ace_get_attn_part, ACE_DTYPE_FLOAT32, attn_part_args, 17,
          attn_part_filter, adapt_attn_part},
+        /* 9i：bf16 GEMV NT=8 / resident_plan / apply<false> / rms_rope_rows<false> */
+        {"_ZN6strata7kernels12_GLOBAL__N_126bf16_f32_mmvf_multi_kernelILi256ELi8ELb0ELb0EEEvPKflPKtPfliii",
+         strata_ace_get_bf16_mmvf_multi256_nt8, ACE_DTYPE_FLOAT32,
+         bf16_mmvf_multi256_nt8_args, 8, bf16_mmvf_multi256_nt8_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_120resident_plan_kernelILi128ELb0EEEvPKiiiS4_iPKhPKyxPixPjjPVj",
+         strata_ace_get_resident_plan, ACE_DTYPE_FLOAT32, resident_plan_args, 13,
+         resident_plan_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_15applyILb0EEEvPKfPfiiiffffffPKiS7_NS0_7RopeTabE",
+         strata_ace_get_apply_rope, ACE_DTYPE_FLOAT32, apply_rope_args, 14, apply_rope_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_120rms_rope_rows_kernelILb0EEEvPKfllPflS4_llflffffffPKiNS_7kernels7RopeTabE",
+         strata_ace_get_rms_rope_rows, ACE_DTYPE_FLOAT32, rms_rope_rows_args, 18,
+         rms_rope_rows_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;
