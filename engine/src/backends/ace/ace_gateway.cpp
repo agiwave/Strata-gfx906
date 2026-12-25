@@ -127,6 +127,8 @@ ace_kernel_t strata_ace_get_block_topk(void);
 ace_kernel_t strata_ace_get_kv_append_q8(void);
 /* 9c：KV gather int8 反量化（kv_gather_q8_kernel） */
 ace_kernel_t strata_ace_get_kv_gather_q8(void);
+/* 9c：QSA indexer_key_append_kernel */
+ace_kernel_t strata_ace_get_indexer_key_append(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -1563,6 +1565,23 @@ int kv_gather_q8_filter(const void*, const size_t grid[3], const size_t block[3]
     return 1;
 }
 
+/* QSA indexer_key_append_kernel（qsa.cu:187）：15 参 ABI，
+ * grid=(1,1,1), block=(idx_dim,1,1), shared_mem=idx_dim*8B。
+ * ACE 内核内静态声明 s_mean[128]，filter 限定生产几何 idx_dim=128/r=4/n_rot=64，
+ * 网关经 drop_shared 透传 0 动态共享内存。 */
+int indexer_key_append_filter(const void*, const size_t grid[3], const size_t block[3],
+                              void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[3] || !args[5] || !args[6] ||
+        !args[7] || !args[8] || !args[12] || !args[13]) return 0;
+    if (grid[0] != 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 1024) return 0;
+    const int idx_dim = *(const int*)args[9];
+    const int r = *(const int*)args[10];
+    const int n_rot = *(const int*)args[11];
+    if (idx_dim != 128 || r != 4 || n_rot != 64) return 0;
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -1674,6 +1693,10 @@ void register_migrations() {
     static const int kv_gather_q8_args[13] = {0, 0, 0, 0, 0, 0, 0,
                                               (int)sizeof(int), (int)sizeof(int), (int)sizeof(int),
                                               0, 0, (int)sizeof(bool)};
+    /* 9c：QSA indexer_key_append（15 参直通） */
+    static const int indexer_append_args[15] = {0, 0, (int)sizeof(int), 0, (int)sizeof(float),
+                                                0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int),
+                                                (int)sizeof(int), 0, 0, 0};
 
     const migration_entry_t table[] = {
         /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
@@ -1932,6 +1955,10 @@ void register_migrations() {
         /* 9c：--kv int8 gather 反量化（attention 读取选中 KV cell） */
         {"_ZN6strata7kernels12_GLOBAL__N_119kv_gather_q8_kernelEPKaS3_PKtS5_PKiS7_S7_iiiPtS8_b",
          strata_ace_get_kv_gather_q8, ACE_DTYPE_FLOAT32, kv_gather_q8_args, 13, kv_gather_q8_filter},
+        /* 9c：QSA indexer_key_append（double 精度 rms + 块完成 RoPE） */
+        {"_ZN6strata7kernels12_GLOBAL__N_125indexer_key_append_kernelEPKfPKiiS3_fPfS6_S6_PiiiiS3_S3_S5_",
+         strata_ace_get_indexer_key_append, ACE_DTYPE_FLOAT32, indexer_append_args, 15,
+         indexer_key_append_filter, nullptr, true},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

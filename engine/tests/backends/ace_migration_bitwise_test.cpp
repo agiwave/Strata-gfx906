@@ -51,6 +51,9 @@ __attribute__((used)) static const void* const g_qsa_select_anchor =
 extern "C" void _ZN6strata7kernels17kv_append_q8_stepEPaS1_PtS2_PKiS4_PKfS6_RKNS0_9QsaShapesEPvPKNS0_11KvHostPoolsE();
 __attribute__((used)) static const void* const g_kv_q8_anchor =
     reinterpret_cast<const void*>(&_ZN6strata7kernels17kv_append_q8_stepEPaS1_PtS2_PKiS4_PKfS6_RKNS0_9QsaShapesEPvPKNS0_11KvHostPoolsE);
+extern "C" void _ZN6strata7kernels18indexer_key_appendEPKfPKiiS2_fRKNS0_17QsaIndexerBuffersERKNS0_9QsaShapesES2_S2_Pv();
+__attribute__((used)) static const void* const g_qsa_anchor =
+    reinterpret_cast<const void*>(&_ZN6strata7kernels18indexer_key_appendEPKfPKiiS2_fRKNS0_17QsaIndexerBuffersERKNS0_9QsaShapesES2_S2_Pv);
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
 #define STRATA_ACE_BACKEND_DEFAULT "hip"
@@ -140,6 +143,7 @@ ace_kernel_t strata_ace_get_block_topk_reg33(void);
 ace_kernel_t strata_ace_get_block_topk(void);
 ace_kernel_t strata_ace_get_kv_append_q8(void);
 ace_kernel_t strata_ace_get_kv_gather_q8(void);
+ace_kernel_t strata_ace_get_indexer_key_append(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -421,6 +425,7 @@ struct LaunchSpec {
     void** ace_args = nullptr;     // 同约定（GDN 与原生参数表不同，其余仅输出缓冲指针不同）
     const int* ace_sizes = nullptr;
     int nargs = 0;
+    size_t shared_mem = 0;  // 原生动态共享内存字节数（ACE 侧用静态 shared 时为 0）
 };
 
 static void launch_native(const LaunchSpec& S) {
@@ -428,7 +433,7 @@ static void launch_native(const LaunchSpec& S) {
         S.native_fn,
         dim3(static_cast<unsigned>(S.grid[0]), static_cast<unsigned>(S.grid[1]), static_cast<unsigned>(S.grid[2])),
         dim3(static_cast<unsigned>(S.block[0]), static_cast<unsigned>(S.block[1]), static_cast<unsigned>(S.block[2])),
-        S.native_args, 0, g_stream);
+        S.native_args, S.shared_mem, g_stream);
     if (e != hipSuccess) {
         std::fprintf(stderr, "  [native] __real_hipLaunchKernel failed: %s\n", hipGetErrorString(e));
         std::exit(3);
@@ -3540,6 +3545,106 @@ static void test_kv_gather_q8(uint64_t seed) {
 }
 
 /* ===========================================================================
+ * 9c：QSA indexer_key_append_kernel（qsa.cu:187）
+ * 15 参 ABI：(raw, pos_dev, int pos_base, w_k_norm, float eps,
+ *             tail, dead, pooled, block_pos, int idx_dim, int r, int n_rot,
+ *             cos_tab, sin_tab, mtab)
+ * grid=(1,1,1), block=(128,1,1), shared_mem=1024
+ * =========================================================================== */
+static void test_indexer_key_append(bool use_mtab, int pos_base, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_125indexer_key_append_kernelEPKfPKiiS3_fPfS6_S6_PiiiiS3_S3_S5_";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] indexer_key_append: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const int idx_dim = 128, r_blk = 4, n_rot = 64, half = n_rot / 2;
+    const int max_pos = 16, n_blocks = 3;
+    float eps = 1e-6f;
+    std::vector<float> w_k_norm(idx_dim);
+    for (auto& v : w_k_norm) v = r.uni(0.5f, 1.5f);
+    std::vector<float> cos_tab(max_pos * half), sin_tab(max_pos * half);
+    for (auto& v : cos_tab) v = r.uni(-1.0f, 1.0f);
+    for (auto& v : sin_tab) v = r.uni(-1.0f, 1.0f);
+    std::vector<int> mtab(max_pos * 3);
+    for (auto& v : mtab) v = (int)(r.u32() % max_pos);
+    const size_t tail_elems = (size_t)(r_blk - 1) * idx_dim;
+    const size_t pooled_elems = (size_t)(n_blocks + 2) * idx_dim;
+    std::vector<float> tailA(tail_elems, 0.0f), tailB(tail_elems, 0.0f),
+                       deadA(idx_dim, 0.0f), deadB(idx_dim, 0.0f),
+                       pooledA(pooled_elems, 0.0f), pooledB(pooled_elems, 0.0f);
+    std::vector<int> bpA(1, -1), bpB(1, -1);
+    std::vector<float> raw(idx_dim);
+    std::vector<int> pos_dev(1, 0);
+    Dbf d_raw = dalloc(idx_dim * 4), d_pos = dalloc(4),
+        d_w = dalloc(w_k_norm.size() * 4), d_cos = dalloc(cos_tab.size() * 4),
+        d_sin = dalloc(sin_tab.size() * 4), d_mtab = dalloc(mtab.size() * 4),
+        d_tailA = dalloc(tail_elems * 4), d_tailB = dalloc(tail_elems * 4),
+        d_deadA = dalloc(idx_dim * 4), d_deadB = dalloc(idx_dim * 4),
+        d_poolA = dalloc(pooled_elems * 4), d_poolB = dalloc(pooled_elems * 4),
+        d_bpA = dalloc(4), d_bpB = dalloc(4);
+    dwrite(d_w, w_k_norm.data(), w_k_norm.size() * 4);
+    dwrite(d_cos, cos_tab.data(), cos_tab.size() * 4);
+    dwrite(d_sin, sin_tab.data(), sin_tab.size() * 4);
+    dwrite(d_mtab, mtab.data(), mtab.size() * 4);
+    dwrite(d_tailA, tailA.data(), tail_elems * 4);
+    dwrite(d_tailB, tailB.data(), tail_elems * 4);
+    dwrite(d_deadA, deadA.data(), idx_dim * 4);
+    dwrite(d_deadB, deadB.data(), idx_dim * 4);
+    dwrite(d_poolA, pooledA.data(), pooled_elems * 4);
+    dwrite(d_poolB, pooledB.data(), pooled_elems * 4);
+    dwrite(d_bpA, bpA.data(), 4);
+    dwrite(d_bpB, bpB.data(), 4);
+    int pb = pos_base, id = idx_dim, rb = r_blk, nr = n_rot;
+    void* mtab_ptr = use_mtab ? (void*)d_mtab.p : nullptr;
+    static const int asz[15] = {0, 0, (int)sizeof(int), 0, (int)sizeof(float),
+                                0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int),
+                                (int)sizeof(int), 0, 0, 0};
+    for (int pos = 0; pos < n_blocks * r_blk; ++pos) {
+        for (auto& v : raw) v = r.uni(-2.0f, 2.0f);
+        pos_dev[0] = pos;
+        dwrite(d_raw, raw.data(), idx_dim * 4);
+        dwrite(d_pos, pos_dev.data(), 4);
+        void* na[15] = {&d_raw.p, &d_pos.p, &pb, &d_w.p, &eps,
+                        &d_tailA.p, &d_deadA.p, &d_poolA.p, &d_bpA.p,
+                        &id, &rb, &nr, &d_cos.p, &d_sin.p, &mtab_ptr};
+        void* aa[15] = {&d_raw.p, &d_pos.p, &pb, &d_w.p, &eps,
+                        &d_tailB.p, &d_deadB.p, &d_poolB.p, &d_bpB.p,
+                        &id, &rb, &nr, &d_cos.p, &d_sin.p, &mtab_ptr};
+        LaunchSpec S {};
+        S.native_fn = fn; S.ace_fn = strata_ace_get_indexer_key_append();
+        S.grid[0] = 1; S.block[0] = 128; S.shared_mem = 1024;
+        S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 15;
+        launch_native(S);
+        launch_ace(S);
+        HIP_CHECK(hipStreamSynchronize(g_stream));
+    }
+    dread(tailA.data(), d_tailA, tail_elems * 4);
+    dread(tailB.data(), d_tailB, tail_elems * 4);
+    dread(deadA.data(), d_deadA, idx_dim * 4);
+    dread(deadB.data(), d_deadB, idx_dim * 4);
+    dread(pooledA.data(), d_poolA, pooled_elems * 4);
+    dread(pooledB.data(), d_poolB, pooled_elems * 4);
+    dread(bpA.data(), d_bpA, 4);
+    dread(bpB.data(), d_bpB, 4);
+    std::vector<unsigned char> bufA, bufB;
+    auto app = [](std::vector<unsigned char>& dst, const void* src, size_t bytes) {
+        const unsigned char* p = (const unsigned char*)src;
+        dst.insert(dst.end(), p, p + bytes);
+    };
+    app(bufA, tailA.data(), tail_elems * 4); app(bufB, tailB.data(), tail_elems * 4);
+    app(bufA, deadA.data(), idx_dim * 4); app(bufB, deadB.data(), idx_dim * 4);
+    app(bufA, pooledA.data(), pooled_elems * 4); app(bufB, pooledB.data(), pooled_elems * 4);
+    app(bufA, bpA.data(), 4); app(bufB, bpB.data(), 4);
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "use_mtab=%d pos_base=%d n_blocks=%d",
+                  use_mtab ? 1 : 0, pos_base, n_blocks);
+    report("indexer_key_append", shape, cmp_bytes(bufA.data(), bufB.data(), bufA.size()),
+           "double 精度均值/rms + 块完成 RoPE + 备用键（顺序 12 token）");
+    Dbf* bufs[] = {&d_raw, &d_pos, &d_w, &d_cos, &d_sin, &d_mtab,
+                   &d_tailA, &d_tailB, &d_deadA, &d_deadB, &d_poolA, &d_poolB, &d_bpA, &d_bpB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
+/* ===========================================================================
  * main
  * =========================================================================== */
 int main() {
@@ -3721,6 +3826,8 @@ int main() {
     test_kv_append_q8(false, 0x9C010001ull);
     test_kv_append_q8(true, 0x9C020002ull);
     test_kv_gather_q8(0x9C030003ull);
+    test_indexer_key_append(false, 0, 0x9C040004ull);       // 无 mtab，pos_base=0
+    test_indexer_key_append(true, 7, 0x9C050005ull);        // 带 mrope 表，pos_base=7
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");

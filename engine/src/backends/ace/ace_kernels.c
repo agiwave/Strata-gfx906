@@ -3843,6 +3843,66 @@ ACE_KERNEL(ace_kv_gather_q8,
     }
 )
 
+/* indexer_key_append_kernel（qsa.cu:187）：QSA 索引器键追加 + 块完成时的 pooling/RoPE。
+ * 每块 128 线程（idx_dim=128）、grid=(1,1,1)、shared=idx_dim*8B；
+ * 位置从 pos_dev 设备读取（图捕获安全），pos==0 写 dead/pooled[0] 备用键，
+ * slot==r-1 时以 double 精度求块均值与 inv-rms，写出 pooled[b]、备用行 pooled[b+1]，
+ * 并对完成行做 NEOX RoPE 旋转。filter 限定生产几何 idx_dim=128、r=4、n_rot=64。 */
+ACE_KERNEL(ace_indexer_key_append,
+    void ace_indexer_key_append(const float* raw, const int* pos_dev, int pos_base,
+                                const float* w_k_norm, float eps, float* tail, float* dead,
+                                float* pooled, int* block_pos, int idx_dim, int r, int n_rot,
+                                const float* cos_tab, const float* sin_tab, const int* mtab) {
+        ACE_SHARED(double, s_mean, 128);
+        const int d = LID_X;
+        const int pos = pos_dev[0];
+        const int slot = pos % r;
+        if (slot < r - 1) tail[(size_t)slot * idx_dim + d] = raw[d];
+        if (pos == 0) {
+            double p = (double)raw[d];
+            double ss = 0.0;
+            for (int i = 0; i < idx_dim; ++i) {
+                const double v = (double)raw[i];
+                ss += v * v;
+            }
+            const double inv = 1.0 / sqrt(ss / (double)idx_dim + (double)eps);
+            float y = (float)(p * inv * (double)w_k_norm[d]);
+            if (d < n_rot) y *= cos_tab[d % (n_rot / 2)];
+            dead[d] = y;
+            pooled[d] = y;
+        }
+        if (slot != r - 1) return;
+        BARRIER();
+        double m = 0.0;
+        for (int j = 0; j < r - 1; ++j) m += (double)tail[(size_t)j * idx_dim + d];
+        m += (double)raw[d];
+        m = m / (double)r;
+        s_mean[d] = m;
+        BARRIER();
+        double ss = 0.0;
+        for (int i = 0; i < idx_dim; ++i) ss += s_mean[i] * s_mean[i];
+        const double inv = 1.0 / sqrt(ss / (double)idx_dim + (double)eps);
+        const int b = pos / r;
+        pooled[(size_t)b * idx_dim + d] = (float)(m * inv * (double)w_k_norm[d]);
+        pooled[(size_t)(b + 1) * idx_dim + d] = dead[d];
+        if (d == 0) *block_pos = pos_base + b * r;
+        BARRIER();
+        const int half = n_rot / 2;
+        if (d < half) {
+            float* row = pooled + (size_t)b * idx_dim;
+            const int rp = pos_base + b * r;
+            const int mp = mtab ? mtab[(size_t)rp * 3 + (d % 3)] : rp;
+            const size_t toff = (size_t)mp * half;
+            const float a = row[d];
+            const float bb = row[half + d];
+            const float c = cos_tab[toff + d];
+            const float s = sin_tab[toff + d];
+            row[d] = a * c - bb * s;
+            row[half + d] = a * s + bb * c;
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_moe_combine_vec4(void) { return _ace_get_ace_moe_combine_vec4(); }
 ace_kernel_t strata_ace_get_moe_combine4(void) { return _ace_get_ace_moe_combine4(); }
 ace_kernel_t strata_ace_get_route_top8(void) { return _ace_get_ace_route_top8(); }
@@ -3857,3 +3917,4 @@ ace_kernel_t strata_ace_get_block_topk_reg33(void) { return _ace_get_ace_block_t
 ace_kernel_t strata_ace_get_block_topk(void) { return _ace_get_ace_block_topk(); }
 ace_kernel_t strata_ace_get_kv_append_q8(void) { return _ace_get_ace_kv_append_q8(); }
 ace_kernel_t strata_ace_get_kv_gather_q8(void) { return _ace_get_ace_kv_gather_q8(); }
+ace_kernel_t strata_ace_get_indexer_key_append(void) { return _ace_get_ace_indexer_key_append(); }
