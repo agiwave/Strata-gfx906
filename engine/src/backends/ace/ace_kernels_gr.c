@@ -675,3 +675,66 @@ ACE_KERNEL(ace_gr_norm_fast,
     }
 )
 ace_kernel_t strata_ace_get_gr_norm_fast(void) { return _ace_get_ace_gr_norm_fast(); }
+
+/* 9r：gr_down_multi_kernel<2048,8,false>（STRATA_GR_SPLIT=0 && GR_FUSE=0 路径）。
+ * 原生 TILEV=2048 经动态共享内存暂存 [T][2048]（最高 64 KiB）；ACE 采用
+ * TILEV=1024（静态 32 KiB，规避 gfx906 48 KiB 静态上限）。tile 仅改变暂存粒度，
+ * lane 的 chunk 序列 lane+32*q 随 tile 严格递增，8-fma 链与 32-lane XOR 归约
+ * 顺序完全不变，故与原生逐位一致。 */
+ACE_KERNEL(ace_gr_down_multi,
+    void ace_gr_down_multi(strata_ace_gr_t m) {
+        const int t = LID;
+        const int lane = t & 31;
+        const int warp = t >> 5;
+        const int nt = m.ntok;
+        const int D = m.N * m.HC;
+        const int DOWN_BLOCKS = m.LR / 8;
+        const int inject_block = BID_X == DOWN_BLOCKS;
+        const int row = inject_block ? warp : BID_X * 8 + warp;
+        const int active = !(inject_block && (m.w_inject == 0 || warp >= m.HC));
+        const unsigned short* wmat = inject_block ? m.w_inject : m.w_down;
+        const size_t row0 = (size_t)(active ? row : 0) * (size_t)D;
+        ACE_SHARED(float, tile, 8192);   /* [8][1024] = 32 KiB */
+        float acc[8];
+        for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
+        for (int base = 0; base < D; base += 1024) {
+            unsigned int wv[4][4];
+            if (active) {
+                for (int q = 0; q < 4; ++q) {
+                    const unsigned int* p4 = (const unsigned int*)wmat +
+                        (row0 + (size_t)base + (size_t)(lane + 32 * q) * 8) / 2;
+                    wv[q][0] = p4[0]; wv[q][1] = p4[1]; wv[q][2] = p4[2]; wv[q][3] = p4[3];
+                }
+            }
+            BARRIER();
+            for (int i = t; i < nt * 1024; i += BSIZE) {
+                const int k = i / 1024;
+                const int off = i - k * 1024;
+                tile[k * 1024 + off] = m.xn[(size_t)k * (size_t)D + (size_t)base + (size_t)off];
+            }
+            BARRIER();
+            if (!active) continue;
+            for (int q = 0; q < 4; ++q) {
+                const int j = lane + 32 * q;
+                for (int k = 0; k < 8; ++k) {
+                    if (k >= nt) break;
+                    acc[k] += strata_ace_dot8_u4(wv[q][0], wv[q][1], wv[q][2], wv[q][3],
+                                                 tile + k * 1024 + j * 8);
+                }
+            }
+        }
+        if (!active) return;
+        float s[8];
+        for (int k = 0; k < 8; ++k)
+            s[k] = k < nt ? strata_ace_warp_sum_xor(acc[k]) : 0.0f;   /* 全 32 lane 参与 XOR shuffle */
+        for (int k = 0; k < 8; ++k) {
+            if (k >= nt || lane != k) continue;
+            if (inject_block) m.inject_out[k][row] = s[k];
+            else {
+                const float x = s[k] / (float)m.HC;
+                m.lo[k][row] = x / (1.0f + strata_ace_exp_fast(-x));
+            }
+        }
+    }
+)
+ace_kernel_t strata_ace_get_gr_down_multi(void) { return _ace_get_ace_gr_down_multi(); }

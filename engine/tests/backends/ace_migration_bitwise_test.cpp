@@ -205,6 +205,7 @@ ace_kernel_t strata_ace_get_df2_topk_merge(void);
 ace_kernel_t strata_ace_get_df2_select_pair_q4(void);
 ace_kernel_t strata_ace_get_gr_norm_fast(void);
 ace_kernel_t strata_ace_get_embed_rows(void);
+ace_kernel_t strata_ace_get_gr_down_multi(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -5821,6 +5822,65 @@ static void test_embed_rows(int ty, uint64_t seed) {
     dfree(d_tbl); dfree(d_tok); dfree(d_oA); dfree(d_oB);
 }
 
+/* 9r：gr_down_multi_kernel<2048,8,false>（按值 GrMulti 直启 vs ACE 打包镜像） */
+static void test_gr_down_multi(int T, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_120gr_down_multi_kernelILi2048ELi8ELb0EEEvNS1_7GrMultiE";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gr_down_multi: symbol not resolved\n"); ++g_fail; return; }
+    const int N = 2048, HC = 4, LR = 256, D = N * HC;
+    Rng r(seed);
+    std::vector<float> xn((size_t)T * D);
+    for (auto& v : xn) v = r.uni(-1.0f, 1.0f);
+    std::vector<unsigned short> wd((size_t)LR * D), wi((size_t)HC * D);
+    for (auto& v : wd) { float f = r.uni(-0.5f, 0.5f); unsigned int u; std::memcpy(&u, &f, 4); v = (unsigned short)(u >> 16); }
+    for (auto& v : wi) { float f = r.uni(-0.5f, 0.5f); unsigned int u; std::memcpy(&u, &f, 4); v = (unsigned short)(u >> 16); }
+    const size_t lo_elems = (size_t)T * LR;
+    const size_t inj_elems = (size_t)T * HC;
+    Dbf d_xn = dalloc(xn.size() * 4), d_wd = dalloc(wd.size() * 2), d_wi = dalloc(wi.size() * 2),
+        d_loN = dalloc(lo_elems * 4), d_loA = dalloc(lo_elems * 4),
+        d_inN = dalloc(inj_elems * 4), d_inA = dalloc(inj_elems * 4);
+    dwrite(d_xn, xn.data(), xn.size() * 4);
+    dwrite(d_wd, wd.data(), wd.size() * 2);
+    dwrite(d_wi, wi.data(), wi.size() * 2);
+    GrMultiMbt mn {};
+    AceGrMbt ma {};
+    ma.eps = 1e-6f; ma.N = N; ma.HC = HC; ma.LR = LR; ma.ntok = T; ma.fuse = 0;
+    ma.xn = (float*)d_xn.p; ma.w_down = (const unsigned short*)d_wd.p;
+    ma.w_inject = (const unsigned short*)d_wi.p;
+    for (int t = 0; t < 8; ++t) {
+        const int k = t < T ? t : 0;
+        strata::kernels::FusedGrArgs& a = mn.a[t];
+        a.w_down = (const uint16_t*)d_wd.p;
+        a.w_inject = (const uint16_t*)d_wi.p;
+        a.lo = (float*)d_loN.p + (size_t)k * LR;
+        a.inject_out = (float*)d_inN.p + (size_t)k * HC;
+        a.eps = 1e-6f;
+        ma.lo[t] = (float*)d_loA.p + (size_t)k * LR;
+        ma.inject_out[t] = (float*)d_inA.p + (size_t)k * HC;
+    }
+    mn.xn = (float*)d_xn.p; mn.T = T; mn.fuse = false;
+    void* na[1] = {&mn};
+    void* aa[1] = {&ma};
+    int asz[1] = {(int)sizeof(AceGrMbt)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_gr_down_multi();
+    S.grid[0] = LR / 8 + 1; S.grid[1] = 1; S.grid[2] = 1; S.block[0] = 256;
+    S.shared_mem = (size_t)T * 2048 * 4;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 1;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    std::vector<float> loN(lo_elems), loA(lo_elems), inN(inj_elems), inA(inj_elems);
+    dread(loN.data(), d_loN, lo_elems * 4); dread(loA.data(), d_loA, lo_elems * 4);
+    dread(inN.data(), d_inN, inj_elems * 4); dread(inA.data(), d_inA, inj_elems * 4);
+    char shape[64], name[64];
+    std::snprintf(shape, sizeof(shape), "T=%d N=%d HC=%d LR=%d", T, N, HC, LR);
+    std::snprintf(name, sizeof(name), "gr_down_multi/lo");
+    report(name, shape, cmp_f32(loN.data(), loA.data(), lo_elems), "sigmoid(dot/HC) 逐位");
+    std::snprintf(name, sizeof(name), "gr_down_multi/inject");
+    report(name, shape, cmp_f32(inN.data(), inA.data(), inj_elems), "inject_out 逐位");
+    dfree(d_xn); dfree(d_wd); dfree(d_wi);
+    dfree(d_loN); dfree(d_loA); dfree(d_inN); dfree(d_inA);
+}
+
 /* ===========================================================================
  * main
  * =========================================================================== */
@@ -6144,6 +6204,9 @@ int main() {
     test_embed_rows(13, 0xA06C0002ull);
     test_embed_rows(14, 0xA06C0003ull);
     test_embed_rows(23, 0xA06C0004ull);
+    /* 9r：gr_down_multi_kernel<2048,8,false> */
+    test_gr_down_multi(2, 0xA06D0001ull);
+    test_gr_down_multi(8, 0xA06D0002ull);
     test_swiglu_quantize(0x5A81000Aull);
 
     std::printf("\n==== 总结 ====\n");

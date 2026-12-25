@@ -87,6 +87,7 @@ ace_kernel_t strata_ace_get_ace_q8p_wave_nc7_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc8_l4(void);
 ace_kernel_t strata_ace_get_gr_norm_split_fast(void);
 ace_kernel_t strata_ace_get_gr_norm_fast(void);
+ace_kernel_t strata_ace_get_gr_down_multi(void);
 ace_kernel_t strata_ace_get_embed_rows(void);
 ace_kernel_t strata_ace_get_gr_up_fast(void);
 ace_kernel_t strata_ace_get_gr_down_split(void);
@@ -513,6 +514,19 @@ int gr_norm_fast_filter(const void* func, const size_t grid[3], const size_t blo
     const auto& g = strata::core::kCompiledGeometry;
     if (g.n_embd != 2048 || grid[0] != (size_t)m->T || grid[1] != 1) return 0;
     return 1;
+}
+
+/* 9r：gr_down_multi_kernel<2048,8,false>（TILEV=2048，原生动态共享内存 T*2048*4）。
+ * ACE 以 TILEV=1024 静态共享内存逐位等价实现，drop_shared=true 丢弃原生 dsm。 */
+int gr_down_multi_filter(const void* func, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (!gr_common_ok(func, grid, block, args, shared_mem)) return 0;
+    const GrMultiMirror* m = (const GrMultiMirror*)args[0];
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.hc_lr != 256) return 0;   /* DOWN_BLOCKS = LR/8 = 32 -> grid.x = 33 */
+    if (grid[0] != (size_t)(g.hc_lr / 8 + 1) || grid[1] != 1 || grid[2] != 1) return 0;
+    return shared_mem == (size_t)m->T * 2048 * 4 ? 1 : 0;
 }
 
 int gr_down_split_filter(const void* func, const size_t grid[3], const size_t block[3],
@@ -2777,6 +2791,8 @@ void register_migrations() {
          strata_ace_get_gr_norm_split_fast, ACE_DTYPE_FLOAT32, gr_args, 1, gr_norm_filter, adapt_gr},
         {"_ZN6strata7kernels12_GLOBAL__N_119gr_norm_fast_kernelENS1_7GrMultiE",
          strata_ace_get_gr_norm_fast, ACE_DTYPE_FLOAT32, gr_args, 1, gr_norm_fast_filter, adapt_gr},
+        {"_ZN6strata7kernels12_GLOBAL__N_120gr_down_multi_kernelILi2048ELi8ELb0EEEvNS1_7GrMultiE",
+         strata_ace_get_gr_down_multi, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_multi_filter, adapt_gr, true},
         {"_ZN6strata7kernels12_GLOBAL__N_120gr_down_split_kernelILi9ELb1EEEvNS1_7GrMultiE",
          strata_ace_get_gr_down_split, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_split_filter, adapt_gr, true},
         {"_ZN6strata7kernels12_GLOBAL__N_120gr_down_split_kernelILi9ELb0EEEvNS1_7GrMultiE",
