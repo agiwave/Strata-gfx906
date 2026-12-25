@@ -179,6 +179,10 @@ ace_kernel_t strata_ace_get_dequant_gu_h16(void);
 ace_kernel_t strata_ace_get_q8p_repack(void);
 ace_kernel_t strata_ace_get_conv_residual_batch(void);
 ace_kernel_t strata_ace_get_gdn_conv_commit_layers(void);
+/* 9n：dflash2 topk_part / topk_merge / select_pair<Q4> */
+ace_kernel_t strata_ace_get_df2_topk_part(void);
+ace_kernel_t strata_ace_get_df2_topk_merge(void);
+ace_kernel_t strata_ace_get_df2_select_pair_q4(void);
 /* 9f：prefill 超连接族（gr_silu4 / gr_mix_r / gr_write_norm_rs） */
 ace_kernel_t strata_ace_get_gr_silu4(void);
 ace_kernel_t strata_ace_get_gr_mix_r(void);
@@ -2078,6 +2082,37 @@ int gdn_conv_commit_layers_filter(const void*, const size_t grid[3], const size_
     return grid[0] == (size_t)((C + 255) / 256) && grid[2] == 1 ? 1 : 0;
 }
 
+/* 9n：dflash2 topk_part / topk_merge / select_pair<Q4> */
+int df2_topk_part_filter(const void*, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[2] || !args[3]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[2] || !*(void* const*)args[3]) return 0;
+    const int n = *(const int*)args[1];
+    if (n <= 0 || (n + 63) / 64 > 4096) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    return grid[1] == 64 && grid[2] == 1 ? 1 : 0;
+}
+
+int df2_topk_merge_filter(const void*, const size_t grid[3], const size_t block[3],
+                          void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 5; ++i)
+        if (!args[i] || !*(void* const*)args[i]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    return grid[1] == 1 && grid[2] == 1 ? 1 : 0;
+}
+
+int df2_select_pair_q4_filter(const void*, const size_t grid[3], const size_t block[3],
+                              void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 8; ++i)
+        if (i != 5 && (!args[i] || !*(void* const*)args[i])) return 0;
+    if (*(const int*)args[5] != 256) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    return grid[1] == 1 && grid[2] == 1 ? 1 : 0;
+}
+
 /* 9j：mapped 拷贝 / rope 表 / dflash2 行工具 / logits 非有限 / iota / PLE 批 */
 int copy_from_mapped_filter(const void*, const size_t grid[3], const size_t block[3],
                             void** args, size_t shared_mem, void*) {
@@ -2534,6 +2569,10 @@ void register_migrations() {
     static const int gdn_conv_commit_layers_args[6] = {0, (int)sizeof(long long), 0,
                                                        (int)sizeof(long long),
                                                        (int)sizeof(int), 0};
+    /* 9n */
+    static const int df2_topk_part_args[4] = {0, (int)sizeof(int), 0, 0};
+    static const int df2_topk_merge_args[5] = {0, 0, 0, 0, 0};
+    static const int df2_select_pair_args[8] = {0, 0, 0, 0, 0, (int)sizeof(int), 0, 0};
     /* 9f：prefill 超连接族（经适配器打包为单个按值结构参数） */
     static const int gr_silu4_args[1] = {(int)sizeof(AceGrSilu4Args)};
     static const int gr_mix_r_args[1] = {(int)sizeof(AceGrMixArgs)};
@@ -2944,6 +2983,16 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_129gdn_conv_commit_layers_kernelEPfxPKfxiPKi",
          strata_ace_get_gdn_conv_commit_layers, ACE_DTYPE_FLOAT32, gdn_conv_commit_layers_args, 6,
          gdn_conv_commit_layers_filter},
+        /* 9n */
+        {"_ZN6strata7kernels12_GLOBAL__N_116topk_part_kernelEPKfiPfPi",
+         strata_ace_get_df2_topk_part, ACE_DTYPE_FLOAT32, df2_topk_part_args, 4,
+         df2_topk_part_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_117topk_merge_kernelEPKfPKiS5_PfPi",
+         strata_ace_get_df2_topk_merge, ACE_DTYPE_FLOAT32, df2_topk_merge_args, 5,
+         df2_topk_merge_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_118select_pair_kernelILb1EEEvPKfS4_PKiPKtS8_iS6_Pf",
+         strata_ace_get_df2_select_pair_q4, ACE_DTYPE_FLOAT32, df2_select_pair_args, 8,
+         df2_select_pair_q4_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

@@ -199,6 +199,9 @@ ace_kernel_t strata_ace_get_gr_norm_rs_f16(void);
 ace_kernel_t strata_ace_get_q8p_repack(void);
 ace_kernel_t strata_ace_get_conv_residual_batch(void);
 ace_kernel_t strata_ace_get_gdn_conv_commit_layers(void);
+ace_kernel_t strata_ace_get_df2_topk_part(void);
+ace_kernel_t strata_ace_get_df2_topk_merge(void);
+ace_kernel_t strata_ace_get_df2_select_pair_q4(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -5569,6 +5572,116 @@ static void test_gdn_conv_commit_layers(int C, int n, uint64_t seed) {
     dfree(d_hA); dfree(d_hB); dfree(d_qkv); dfree(d_n);
 }
 
+/* 9n：dflash2 topk_part / topk_merge / select_pair<true>（Q4_0 码本） */
+static void test_df2_topk_part(int rows, int n, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_116topk_part_kernelEPKfiPfPi";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] df2_topk_part: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<float> logits = rand_vec(r, (size_t)rows * n, -6.0f, 6.0f);
+    size_t elems = (size_t)rows * 64 * 16;
+    std::vector<float> vA(elems, -999.0f), vB(elems, -999.0f);
+    std::vector<int> iA(elems, -999), iB(elems, -999);
+    Dbf d_l = dalloc(logits.size() * 4);
+    Dbf d_vA = dalloc(elems * 4), d_vB = dalloc(elems * 4);
+    Dbf d_iA = dalloc(elems * 4), d_iB = dalloc(elems * 4);
+    dwrite(d_l, logits.data(), logits.size() * 4);
+    int nv = n;
+    void* na[4] = {&d_l.p, &nv, &d_vA.p, &d_iA.p};
+    void* aa[4] = {&d_l.p, &nv, &d_vB.p, &d_iB.p};
+    static const int asz[4] = {0, 4, 0, 0};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_df2_topk_part();
+    S.grid[0] = rows; S.grid[1] = 64; S.grid[2] = 1; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 4;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(vA.data(), d_vA, elems * 4); dread(vB.data(), d_vB, elems * 4);
+    dread(iA.data(), d_iA, elems * 4); dread(iB.data(), d_iB, elems * 4);
+    char shape[64]; std::snprintf(shape, sizeof(shape), "rows=%d n=%d", rows, n);
+    bool ok = cmp_f32(vA.data(), vB.data(), elems).ok() &&
+              cmp_bytes(iA.data(), iB.data(), elems * 4).ok();
+    CmpResult out; out.n_bit_diff = ok ? 0 : 1; out.elems = elems * 2;
+    report("df2_topk_part", shape, out, "dflash2 分块 top-16");
+    dfree(d_l); dfree(d_vA); dfree(d_vB); dfree(d_iA); dfree(d_iB);
+}
+
+static void test_df2_topk_merge(int rows, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_117topk_merge_kernelEPKfPKiS5_PfPi";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] df2_topk_merge: symbol not resolved\n"); ++g_fail; return; }
+    const size_t NC = 64 * 16;
+    Rng r(seed);
+    std::vector<float> cval = rand_vec(r, (size_t)rows * NC, -6.0f, 6.0f);
+    std::vector<int> cidx((size_t)rows * NC);
+    for (auto& v : cidx) v = (int)r.u32() % 6000;
+    for (int t = 0; t < rows; ++t)
+        for (int q = 0; q < 7; ++q) cidx[(size_t)t * NC + r.u32() % NC] = -1;
+    std::vector<float> vA((size_t)rows * 16, -999.0f), vB((size_t)rows * 16, -999.0f);
+    std::vector<int> tA((size_t)rows * 16, -999), tB((size_t)rows * 16, -999);
+    Dbf d_cv = dalloc(cval.size() * 4), d_ci = dalloc(cidx.size() * 4);
+    Dbf d_vA = dalloc(vA.size() * 4), d_vB = dalloc(vB.size() * 4);
+    Dbf d_tA = dalloc(tA.size() * 4), d_tB = dalloc(tB.size() * 4);
+    dwrite(d_cv, cval.data(), cval.size() * 4); dwrite(d_ci, cidx.data(), cidx.size() * 4);
+    void* null_p = nullptr;
+    void* na[5] = {&d_cv.p, &d_ci.p, &null_p, &d_vA.p, &d_tA.p};
+    void* aa[5] = {&d_cv.p, &d_ci.p, &null_p, &d_vB.p, &d_tB.p};
+    static const int asz[5] = {0, 0, 0, 0, 0};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_df2_topk_merge();
+    S.grid[0] = rows; S.grid[1] = 1; S.grid[2] = 1; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(vA.data(), d_vA, vA.size() * 4); dread(vB.data(), d_vB, vB.size() * 4);
+    dread(tA.data(), d_tA, tA.size() * 4); dread(tB.data(), d_tB, tB.size() * 4);
+    char shape[64]; std::snprintf(shape, sizeof(shape), "rows=%d", rows);
+    bool ok = cmp_f32(vA.data(), vB.data(), vA.size()).ok() &&
+              cmp_bytes(tA.data(), tB.data(), tA.size() * 4).ok();
+    CmpResult out; out.n_bit_diff = ok ? 0 : 1; out.elems = vA.size() * 2;
+    report("df2_topk_merge", shape, out, "dflash2 分块 top-16 归并");
+    dfree(d_cv); dfree(d_ci); dfree(d_vA); dfree(d_vB); dfree(d_tA); dfree(d_tB);
+}
+
+static void test_df2_select_pair_q4(int rows, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_118select_pair_kernelILb1EEEvPKfS4_PKiPKtS8_iS6_Pf";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] df2_select_pair_q4: symbol not resolved\n"); ++g_fail; return; }
+    const int rank = 256, rb = rank / 32 * 18;
+    const int nblocks = 1 + (rows - 1) * 16;
+    Rng r(seed);
+    std::vector<float> hp = rand_vec(r, (size_t)rows * rank, -2.0f, 2.0f);
+    std::vector<float> unary = rand_vec(r, (size_t)rows * 16, -3.0f, 3.0f);
+    std::vector<int> tok((size_t)rows * 16);
+    for (auto& v : tok) v = (int)r.u32() % (rows * 16);
+    int anchor = (int)r.u32() % (rows * 16);
+    std::vector<unsigned char> cb((size_t)rows * 16 * rb);
+    for (auto& v : cb) v = (unsigned char)r.u32();
+    /* Q4_0 码本每个 18B 块的 d 用安全 half，避免 f16 溢出噪声 */
+    for (size_t b = 0; b < cb.size() / rb; ++b) {
+        const unsigned short d = dequant_safe_half(r);
+        cb[b * rb + 0] = (unsigned char)(d & 0xFFu);
+        cb[b * rb + 1] = (unsigned char)(d >> 8);
+    }
+    std::vector<float> pA((size_t)nblocks * 16, -999.0f), pB((size_t)nblocks * 16, -999.0f);
+    Dbf d_hp = dalloc(hp.size() * 4), d_un = dalloc(unary.size() * 4);
+    Dbf d_tok = dalloc(tok.size() * 4), d_anc = dalloc(4);
+    Dbf d_cb = dalloc(cb.size());
+    Dbf d_pA = dalloc(pA.size() * 4), d_pB = dalloc(pB.size() * 4);
+    dwrite(d_hp, hp.data(), hp.size() * 4); dwrite(d_un, unary.data(), unary.size() * 4);
+    dwrite(d_tok, tok.data(), tok.size() * 4); dwrite(d_anc, &anchor, 4);
+    dwrite(d_cb, cb.data(), cb.size());
+    int rkv = rank;
+    void* na[8] = {&d_hp.p, &d_un.p, &d_tok.p, &d_cb.p, &d_cb.p, &rkv, &d_anc.p, &d_pA.p};
+    void* aa[8] = {&d_hp.p, &d_un.p, &d_tok.p, &d_cb.p, &d_cb.p, &rkv, &d_anc.p, &d_pB.p};
+    static const int asz[8] = {0, 0, 0, 0, 0, 4, 0, 0};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_df2_select_pair_q4();
+    S.grid[0] = nblocks; S.grid[1] = 1; S.grid[2] = 1; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 8;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(pA.data(), d_pA, pA.size() * 4); dread(pB.data(), d_pB, pB.size() * 4);
+    char shape[64]; std::snprintf(shape, sizeof(shape), "rows=%d nblocks=%d", rows, nblocks);
+    report("df2_select_pair_q4", shape, cmp_f32(pA.data(), pB.data(), pA.size()),
+           "dflash2 Q4_0 码本 pair 分数");
+    dfree(d_hp); dfree(d_un); dfree(d_tok); dfree(d_anc); dfree(d_cb); dfree(d_pA); dfree(d_pB);
+}
+
 /* ===========================================================================
  * main
  * =========================================================================== */
@@ -5875,6 +5988,13 @@ int main() {
     test_conv_residual_batch(5, 0xA0690008ull);
     test_gdn_conv_commit_layers(1024, 3, 0xA0690009ull);
     test_gdn_conv_commit_layers(8192, 1, 0xA069000Aull);
+    /* 9n：dflash2 topk_part / topk_merge / select_pair<Q4> */
+    test_df2_topk_part(2, 6000, 0xA06A0001ull);
+    test_df2_topk_part(1, 3000, 0xA06A0002ull);
+    test_df2_topk_merge(2, 0xA06A0003ull);
+    test_df2_topk_merge(1, 0xA06A0004ull);
+    test_df2_select_pair_q4(2, 0xA06A0005ull);
+    test_df2_select_pair_q4(3, 0xA06A0006ull);
     test_swiglu_quantize(0x5A81000Aull);
 
     std::printf("\n==== 总结 ====\n");
