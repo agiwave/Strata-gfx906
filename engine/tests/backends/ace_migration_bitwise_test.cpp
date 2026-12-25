@@ -22,6 +22,7 @@
 
 #include "strata/kernels/verify_kernels.hpp"  // GdnGroups（GDN 第 16 参按值传递的真实布局）
 #include "strata/core/geometry.hpp"           // kCompiledGeometry（broadcast/post/swiglu_il 的编译几何）
+#include "strata/kernels/iq_kernels.hpp"      // NativeExpertLayout（9b down_multi_tq）
 
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <elf.h>
+
+using strata::kernels::NativeExpertLayout;
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
 #define STRATA_ACE_BACKEND_DEFAULT "hip"
@@ -116,6 +119,9 @@ ace_kernel_t strata_ace_get_moe_combine4(void);
 ace_kernel_t strata_ace_get_route_top8(void);
 ace_kernel_t strata_ace_get_route_topk_w64(void);
 ace_kernel_t strata_ace_get_bf16_mmvf256(void);
+/* 9b */
+ace_kernel_t strata_ace_get_native_down_multi_tq(void);
+ace_kernel_t strata_ace_get_i8_put_record(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -2455,6 +2461,226 @@ static void test_bf16_mmvf256(int n_in, int n_out, int fast, uint64_t seed) {
     dfree(d_x); dfree(d_w); dfree(d_yA); dfree(d_yB);
 }
 
+
+/* ===========================================================================
+ * 9b：i8_put_record 直拷内核（<<<1,128>>>，I8RecArg 512B 按值 + dst + nw）
+ * =========================================================================== */
+static void test_i8_put_record(uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_120i8_put_record_kernelENS1_8I8RecArgEPji";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] i8_put_record: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    /* 合成 128 个随机 uint32（512B I8RecArg） */
+    const int nw_choices[3] = {128, 64, 33};
+    for (int ci = 0; ci < 3; ++ci) {
+        const int nw = nw_choices[ci];
+        std::vector<unsigned int> src(128);
+        for (auto& v : src) v = r.u32();
+        std::vector<unsigned int> dA(128, 0xDEADBEEF), dB(128, 0xDEADBEEF);
+        Dbf d_src = dalloc(512), d_dA = dalloc(512), d_dB = dalloc(512);
+        dwrite(d_src, src.data(), 512);
+        /* native: <<<1,128>>> */
+        void* na[3] = {&d_src.p, &d_dA.p, nullptr};
+        unsigned int nw_val = (unsigned int)nw;
+        void* na2[3] = {&d_src.p, &d_dA.p, &nw_val};
+        (void)na;
+        /* ACE */
+        unsigned int nw_b = (unsigned int)nw;
+        void* aa[3] = {&d_src.p, &d_dB.p, &nw_b};
+        static const int asz[3] = {512, 0, 4};
+        LaunchSpec S {};
+        S.native_fn = fn; S.ace_fn = strata_ace_get_i8_put_record();
+        S.grid[0] = 1; S.block[0] = 128;
+        S.native_args = na2; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 3;
+        launch_native(S);
+        launch_ace(S);
+        HIP_CHECK(hipStreamSynchronize(g_stream));
+        dread(dA.data(), d_dA, 512);
+        dread(dB.data(), d_dB, 512);
+        char shape[64];
+        std::snprintf(shape, sizeof(shape), "nw=%d", nw);
+        CmpResult R;
+        R.elems = (size_t)nw;
+        /* 逐位对比 nw 个 uint32 */
+        size_t ndiff = 0;
+        for (int i = 0; i < nw; ++i)
+            if (dA[(size_t)i] != dB[(size_t)i]) ++ndiff;
+        R.n_bit_diff = ndiff;
+        report("i8_put_record", shape, R,
+               "512B 按值 I8RecArg 直拷 dst[0..nw)");
+        dfree(d_src); dfree(d_dA); dfree(d_dB);
+    }
+}
+
+/* ===========================================================================
+ * 9b：native_down_multi_kernel<149,true,false,false>（TQP-149 Gyro-L down）
+ * 合成 block_tqp7 权重 + block_q8_1 激活，对比原生与 ACE 逐位输出。
+ * =========================================================================== */
+struct AceDnMirror {
+    const unsigned long long* grp_ptr;
+    const int* grp_start;
+    const int* n_groups;
+    const int* ent_dst;
+    const unsigned char* hq;
+    float* out;
+    /* strata_ace_nel_t 镜像 */
+    int gu_type, d_type;
+    long long n_embd, n_ff;
+    unsigned long long gu_row, d_row, up_off, down_off, bytes, tail_off;
+    int had_block, gu_nib;
+    const float* d_signs;
+    int td;
+};
+static_assert(sizeof(AceDnMirror) == 144, "AceDnMirror must match AceDnArgs/strata_ace_dn_t");
+
+static void test_down_multi_tq(int n_embd, int n_ff, int n_entries, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi149ELb1ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] down_multi_tq: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const int nb = n_ff / 128;           /* TQP blocks per row */
+    const int hb = n_ff / 32;            /* q8_1 blocks per entry */
+    const size_t d_row = (size_t)nb * 58;   /* bytes per weight row */
+    const size_t hstride = (size_t)hb * 36; /* bytes per activation entry */
+    const size_t blob_bytes = (size_t)n_embd * d_row;
+    const size_t hq_bytes = (size_t)n_entries * hstride;
+    const size_t out_elems = (size_t)n_entries * n_embd;
+
+    /* 合成权重 blob：每行 nb 个 block_tqp7（58B each） */
+    std::vector<unsigned char> blob(blob_bytes);
+    for (size_t i = 0; i < blob_bytes; ++i) blob[i] = (unsigned char)r.u32();
+    /* 确保 d 字段为有限 half（指数域非全1）：每 58B 块的前 2 字节 */
+    for (int row = 0; row < n_embd; ++row) {
+        for (int kbx = 0; kbx < nb; ++kbx) {
+            size_t off = (size_t)row * d_row + (size_t)kbx * 58;
+            unsigned short e = (unsigned short)(r.u32() & 0x7F);  /* 指数低7位 */
+            unsigned short m = (unsigned short)(r.u32() & 0x3FF); /* 尾数 */
+            unsigned short sign = (r.u32() & 1u) ? 0x8000u : 0u;
+            unsigned short hv = (unsigned short)((e << 7) | m | sign);
+            blob[off] = (unsigned char)(hv & 0xFF);
+            blob[off + 1] = (unsigned char)(hv >> 8);
+        }
+    }
+
+    /* 合成激活 hq：每 entry hb 个 block_q8_1（36B each） */
+    std::vector<unsigned char> hq(hq_bytes);
+    for (size_t i = 0; i < hq_bytes; ++i) hq[i] = (unsigned char)r.u32();
+    /* 确保 ds 字段为有限 half */
+    for (int e = 0; e < n_entries; ++e) {
+        for (int k = 0; k < hb; ++k) {
+            size_t off = (size_t)e * hstride + (size_t)k * 36;
+            unsigned short e2 = (unsigned short)(r.u32() & 0x7F);
+            unsigned short m2 = (unsigned short)(r.u32() & 0x3FF);
+            unsigned short sign2 = (r.u32() & 1u) ? 0x8000u : 0u;
+            unsigned short hv2 = (unsigned short)((e2 << 7) | m2 | sign2);
+            hq[off] = (unsigned char)(hv2 & 0xFF);
+            hq[off + 1] = (unsigned char)(hv2 >> 8);
+        }
+    }
+
+    /* 布局与分组 */
+    std::vector<unsigned long long> grp_ptr(1);  /* 1 group */
+    grp_ptr[0] = 0;  /* blob device pointer will be set later */
+    std::vector<int> grp_start(2);
+    grp_start[0] = 0; grp_start[1] = n_entries;
+    int ng = 1;
+    std::vector<int> ent_dst(n_entries);
+    for (int i = 0; i < n_entries; ++i) ent_dst[i] = i;
+
+    /* NativeExpertLayout */
+    NativeExpertLayout L {};
+    L.gu_type = -1; L.d_type = 149;
+    L.n_embd = n_embd; L.n_ff = n_ff;
+    L.gu_row = 0; L.d_row = d_row;
+    L.up_off = 0; L.down_off = 0;
+    L.bytes = blob_bytes; L.tail_off = 0;
+    L.had_block = 0; L.gu_nib = false; L.d_signs = nullptr;
+
+    /* 分配设备缓冲 */
+    Dbf d_blob = dalloc(blob_bytes);
+    Dbf d_hq = dalloc(hq_bytes);
+    Dbf d_grp_ptr = dalloc(sizeof(unsigned long long));
+    Dbf d_grp_start = dalloc(2 * sizeof(int));
+    Dbf d_ng = dalloc(sizeof(int));
+    Dbf d_ent_dst = dalloc(n_entries * sizeof(int));
+    Dbf d_L = dalloc(sizeof(NativeExpertLayout));
+    Dbf d_outA = dalloc(out_elems * 4);
+    Dbf d_outB = dalloc(out_elems * 4);
+
+    dwrite(d_blob, blob.data(), blob_bytes);
+    dwrite(d_hq, hq.data(), hq_bytes);
+    dwrite(d_grp_start, grp_start.data(), 2 * sizeof(int));
+    dwrite(d_ng, &ng, sizeof(int));
+    dwrite(d_ent_dst, ent_dst.data(), n_entries * sizeof(int));
+    dwrite(d_L, &L, sizeof(NativeExpertLayout));
+
+    /* grp_ptr 需要设备地址：先写 0 到主机，再用 dwrite 写设备指针 */
+    unsigned long long grp_val = (unsigned long long)d_blob.p;
+    dwrite(d_grp_ptr, &grp_val, sizeof(unsigned long long));
+
+    /* native launch: NativeExpertLayout L 是按值参数，传主机侧结构体指针 */
+    void* na[7] = {&d_grp_ptr.p, &d_grp_start.p, &d_ng.p, &d_ent_dst.p, &d_hq.p, &L, &d_outA.p};
+    const size_t grid0 = (size_t)((n_embd + 7) / 8);
+    LaunchSpec SN {};
+    SN.native_fn = fn;
+    SN.grid[0] = grid0; SN.block[0] = 256;
+    SN.native_args = na;
+    SN.nargs = 7;
+    /* native 不需要 ace 字段 */
+    hipError_t e = __real_hipLaunchKernel(
+        fn, dim3((unsigned)grid0, 1, 1), dim3(256, 1, 1), na, 0, g_stream);
+    if (e != hipSuccess) {
+        std::fprintf(stderr, "  [native] down_multi_tq launch failed: %s\n", hipGetErrorString(e));
+        ++g_fail; return;
+    }
+
+    /* ACE launch：构造镜像结构 */
+    AceDnMirror m {};
+    m.grp_ptr = (const unsigned long long*)d_grp_ptr.p;
+    m.grp_start = (const int*)d_grp_start.p;
+    m.n_groups = (const int*)d_ng.p;
+    m.ent_dst = (const int*)d_ent_dst.p;
+    m.hq = (const unsigned char*)d_hq.p;
+    m.out = (float*)d_outB.p;
+    m.gu_type = -1; m.d_type = 149;
+    m.n_embd = n_embd; m.n_ff = n_ff;
+    m.gu_row = 0; m.d_row = d_row;
+    m.up_off = 0; m.down_off = 0;
+    m.bytes = blob_bytes; m.tail_off = 0;
+    m.had_block = 0; m.gu_nib = 0; m.d_signs = nullptr;
+    m.td = 149;
+
+    /* ACE 需要设备指针的 arg 用 ace_buffer_wrap；镜像结构按值传 */
+    ace_launch_config_t cfg {};
+    cfg.grid[0] = grid0; cfg.grid[1] = 1; cfg.grid[2] = 1;
+    cfg.block[0] = 256; cfg.block[1] = 1; cfg.block[2] = 1;
+    cfg.shared_mem = 0;
+    cfg.dtype2 = ACE_DTYPE_AUTO;
+    void* processed[1];
+    int sizes[1];
+    processed[0] = &m;
+    sizes[0] = (int)sizeof(AceDnMirror);
+    ace_kernel_t ak = strata_ace_get_native_down_multi_tq();
+    ace_error_t ae = ace_kernel_launch_async(g_dev, ak, ACE_DTYPE_FLOAT32, &cfg,
+                                             processed, sizes, 1, g_ast);
+    if (ae != ACE_OK) {
+        std::fprintf(stderr, "  [ace] down_multi_tq launch failed: %s\n", ace_error_string(ae));
+        ++g_fail; return;
+    }
+
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    std::vector<float> oA(out_elems), oB(out_elems);
+    dread(oA.data(), d_outA, out_elems * 4);
+    dread(oB.data(), d_outB, out_elems * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "n_embd=%d n_ff=%d entries=%d grid=(%lu,1,1)",
+                  n_embd, n_ff, n_entries, (unsigned long)grid0);
+    report("down_multi_tq", shape, cmp_f32(oA.data(), oB.data(), (int)out_elems),
+           "TQP-149 dot7 + warp_sum_xor 逐位等价");
+    dfree(d_blob); dfree(d_hq); dfree(d_grp_ptr); dfree(d_grp_start);
+    dfree(d_ng); dfree(d_ent_dst); dfree(d_L); dfree(d_outA); dfree(d_outB);
+}
+
 /* ===========================================================================
  * 13.（信息性）native_swiglu_quantize_q8_1_kernel：迁移表未启用（除法/指数 1-ULP 敏感）。
  *     原生 __fdividef 快速除法 vs ACE IEEE 除法；仅报告差异规模，不计入退出码。
@@ -2905,6 +3131,12 @@ int main() {
     test_bf16_mmvf256(2048, 2560, 4, 0x9A130013ull);   // Q4 分支（fast&4）
     test_bf16_mmvf256(2560, 512, 1, 0x9A140014ull);    // 2560 展开分支
     test_bf16_mmvf256(2048, 300, 0, 0x9A150015ull);    // 通用循环分支
+
+    /* 9b：i8_put_record + TQP-149 down_multi */
+    test_i8_put_record(0x9B010001ull);
+    test_down_multi_tq(8, 128, 1, 0x9B020002ull);       // 最小几何：1 block/row, 1 entry
+    test_down_multi_tq(16, 256, 3, 0x9B030003ull);      // 多 block + 尾组（n=3）
+    test_down_multi_tq(16, 256, 5, 0x9B040004ull);      // 尾组 n=1（GRP_NC=4 步进）
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");

@@ -110,6 +110,9 @@ ace_kernel_t strata_ace_get_moe_combine4(void);
 ace_kernel_t strata_ace_get_route_top8(void);
 ace_kernel_t strata_ace_get_route_topk_w64(void);
 ace_kernel_t strata_ace_get_bf16_mmvf256(void);
+/* 9b：TQP-149 down_multi + i8_put_record */
+ace_kernel_t strata_ace_get_native_down_multi_tq(void);
+ace_kernel_t strata_ace_get_i8_put_record(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -651,6 +654,29 @@ int moe_down_multi_kq_filter(const void*, const size_t grid[3], const size_t blo
     if (L->d_type != 12 && L->d_type != 13 && L->d_type != 14) return 0;
     if (L->n_ff % 256 != 0) return 0;
     if (grid[0] != (size_t)((L->n_embd + 7) / 8)) return 0;
+    return 1;
+}
+
+/* 9b：TQP-149 down_multi filter（Gyro-L pair trellis，qk=128 → n_ff%128==0） */
+int moe_down_multi_tq_filter(const void*, const size_t grid[3], const size_t block[3],
+                             void** args, size_t shared_mem, void*) {
+    if (!moe_common_ok(grid, block, args, shared_mem)) return 0;
+    const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
+    if (L->d_type != 149) return 0;
+    if (L->n_ff % 128 != 0) return 0;
+    if (grid[0] != (size_t)((L->n_embd + 7) / 8)) return 0;
+    return 1;
+}
+
+/* 9b：i8_put_record 直拷 filter（<<<1,128>>>、smem=0、nw∈[1,128]） */
+int i8_put_record_filter(const void*, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (grid[0] != 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1) return 0;
+    if (shared_mem != 0) return 0;
+    const int nw = *(const int*)args[2];
+    if (nw < 1 || nw > 128) return 0;
     return 1;
 }
 
@@ -1437,6 +1463,8 @@ void register_migrations() {
     static const int route8_args[5] = {0, 0, 0, (int)sizeof(long long), (int)sizeof(long long)};
     static const int topk64_args[4] = {0, 0, 0, (int)sizeof(int)};
     static const int mmvf_args[6] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int)};
+    /* 9b：i8_put_record 直通（I8RecArg 512B 按值 + dst 指针 + nw int） */
+    static const int i8rec_args[3] = {512, 0, (int)sizeof(int)};
 
     const migration_entry_t table[] = {
         /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
@@ -1662,6 +1690,12 @@ void register_migrations() {
          strata_ace_get_route_topk_w64, ACE_DTYPE_FLOAT32, topk64_args, 4, route_topk_w64_filter},
         {"_ZN6strata7kernels12_GLOBAL__N_120bf16_f32_mmvf_kernelILi256EEEvPKfPKtPfiii",
          strata_ace_get_bf16_mmvf256, ACE_DTYPE_FLOAT32, mmvf_args, 6, bf16_mmvf256_filter},
+        /* 9b：i8_put_record 直拷（I8RecArg 512B 按值直通，无需适配器） */
+        {"_ZN6strata7kernels12_GLOBAL__N_120i8_put_record_kernelENS1_8I8RecArgEPji",
+         strata_ace_get_i8_put_record, ACE_DTYPE_FLOAT32, i8rec_args, 3, i8_put_record_filter},
+        /* 9b：TQP-149 down_multi（Gyro-L pair trellis，复用 adapt_dn_kq 适配器） */
+        {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi149ELb1ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf",
+         strata_ace_get_native_down_multi_tq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_multi_tq_filter, adapt_dn_kq},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;
