@@ -204,6 +204,7 @@ ace_kernel_t strata_ace_get_df2_topk_part(void);
 ace_kernel_t strata_ace_get_df2_topk_merge(void);
 ace_kernel_t strata_ace_get_df2_select_pair_q4(void);
 ace_kernel_t strata_ace_get_gr_norm_fast(void);
+ace_kernel_t strata_ace_get_embed_rows(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -5769,6 +5770,57 @@ static void test_gr_norm_fast(int T, bool apply, uint64_t seed) {
     dfree(d_rsN); dfree(d_rsA); dfree(d_xnN); dfree(d_xnA);
 }
 
+/* 9q：embed_rows_kernel（fp32 反量化 token embedding，ty=12/13/14/23） */
+static void test_embed_rows(int ty, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_117embed_rows_kernelEiPKhmPKilPf";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] embed_rows: symbol not resolved\n"); ++g_fail; return; }
+    const int stride = (ty == 12) ? 144 : (ty == 13) ? 176 : (ty == 14) ? 210 : 136;
+    const int n_sb = 4, n_tok = 2, n_rows = 4;
+    const int n_embd = n_sb * 256;
+    const size_t row_bytes = (size_t)n_sb * stride;
+    Rng r(seed);
+    std::vector<unsigned char> table(n_rows * row_bytes);
+    for (int row = 0; row < n_rows; ++row) {
+        for (int b = 0; b < n_sb; ++b) {
+            unsigned char* p = table.data() + (size_t)row * row_bytes + (size_t)b * stride;
+            for (int j = 0; j < stride; ++j) p[j] = (unsigned char)r.u32();
+            const unsigned short d0 = dequant_safe_half(r);
+            const unsigned short d1 = dequant_safe_half(r);
+            const int doff = (ty == 14) ? 208 : 0;
+            p[doff + 0] = (unsigned char)(d0 & 0xFFu);
+            p[doff + 1] = (unsigned char)(d0 >> 8);
+            if (ty == 12 || ty == 13) {
+                p[2] = (unsigned char)(d1 & 0xFFu);
+                p[3] = (unsigned char)(d1 >> 8);
+            }
+        }
+    }
+    std::vector<int> tokens = {3, 1};
+    const size_t out_elems = (size_t)n_tok * n_embd;
+    Dbf d_tbl = dalloc(table.size()), d_tok = dalloc(tokens.size() * 4),
+        d_oA = dalloc(out_elems * 4), d_oB = dalloc(out_elems * 4);
+    dwrite(d_tbl, table.data(), table.size());
+    dwrite(d_tok, tokens.data(), tokens.size() * 4);
+    int tyv = ty;
+    size_t rb = row_bytes;
+    long long ne = n_embd;
+    void* na[6] = {&tyv, &d_tbl.p, &rb, &d_tok.p, &ne, &d_oA.p};
+    void* aa[6] = {&tyv, &d_tbl.p, &rb, &d_tok.p, &ne, &d_oB.p};
+    static const int asz[6] = {(int)sizeof(int), 0, (int)sizeof(size_t), 0, (int)sizeof(long long), 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_embed_rows();
+    S.grid[0] = n_sb; S.grid[1] = n_tok; S.grid[2] = 1; S.block[0] = 32;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 6;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    std::vector<float> oA(out_elems), oB(out_elems);
+    dread(oA.data(), d_oA, out_elems * 4); dread(oB.data(), d_oB, out_elems * 4);
+    char shape[64];
+    std::snprintf(shape, sizeof(shape), "ty=%d n_tok=%d n_embd=%d", ty, n_tok, n_embd);
+    report("embed_rows", shape, cmp_f32(oA.data(), oB.data(), out_elems), "fp32 token embedding 反量化");
+    dfree(d_tbl); dfree(d_tok); dfree(d_oA); dfree(d_oB);
+}
+
 /* ===========================================================================
  * main
  * =========================================================================== */
@@ -6087,6 +6139,11 @@ int main() {
     test_gdn_ab(8, 0, 0xA06B0002ull, 8);
     test_gr_norm_fast(2, true, 0xA06B0003ull);
     test_gr_norm_fast(3, false, 0xA06B0004ull);
+    /* 9q：embed_rows fp32 反量化 */
+    test_embed_rows(12, 0xA06C0001ull);
+    test_embed_rows(13, 0xA06C0002ull);
+    test_embed_rows(14, 0xA06C0003ull);
+    test_embed_rows(23, 0xA06C0004ull);
     test_swiglu_quantize(0x5A81000Aull);
 
     std::printf("\n==== 总结 ====\n");

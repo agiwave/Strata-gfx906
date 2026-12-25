@@ -87,6 +87,7 @@ ace_kernel_t strata_ace_get_ace_q8p_wave_nc7_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc8_l4(void);
 ace_kernel_t strata_ace_get_gr_norm_split_fast(void);
 ace_kernel_t strata_ace_get_gr_norm_fast(void);
+ace_kernel_t strata_ace_get_embed_rows(void);
 ace_kernel_t strata_ace_get_gr_up_fast(void);
 ace_kernel_t strata_ace_get_gr_down_split(void);
 ace_kernel_t strata_ace_get_gr_down_finish(void);
@@ -2144,6 +2145,20 @@ int df2_select_pair_q4_filter(const void*, const size_t grid[3], const size_t bl
     return grid[1] == 1 && grid[2] == 1 ? 1 : 0;
 }
 
+/* 9q：embed_rows_kernel（iq_kernels.cu:6557，grid=(n_embd/256, n_tok)，block=32）。
+ * ty 仅放行 Q4_K/Q5_K/Q6_K/IQ4_XS（其余 GGUF 类型未实现 float 反量化）。 */
+int embed_rows_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (block[0] != 32 || block[1] != 1 || block[2] != 1 || grid[2] != 1) return 0;
+    if (grid[0] < 1 || grid[1] < 1) return 0;
+    if (!args[1] || !args[3] || !args[5]) return 0;
+    if (!*(const void* const*)args[1] || !*(const void* const*)args[3] ||
+        !*(const void* const*)args[5]) return 0;
+    const int ty = *(const int*)args[0];
+    return (ty == 12 || ty == 13 || ty == 14 || ty == 23) ? 1 : 0;
+}
+
 /* 9j：mapped 拷贝 / rope 表 / dflash2 行工具 / logits 非有限 / iota / PLE 批 */
 int copy_from_mapped_filter(const void*, const size_t grid[3], const size_t block[3],
                             void** args, size_t shared_mem, void*) {
@@ -2604,6 +2619,9 @@ void register_migrations() {
     static const int df2_topk_part_args[4] = {0, (int)sizeof(int), 0, 0};
     static const int df2_topk_merge_args[5] = {0, 0, 0, 0, 0};
     static const int df2_select_pair_args[8] = {0, 0, 0, 0, 0, (int)sizeof(int), 0, 0};
+    /* 9q */
+    static const int embed_rows_args[6] = {(int)sizeof(int), 0, (int)sizeof(size_t),
+                                           0, (int)sizeof(long long), 0};
     /* 9f：prefill 超连接族（经适配器打包为单个按值结构参数） */
     static const int gr_silu4_args[1] = {(int)sizeof(AceGrSilu4Args)};
     static const int gr_mix_r_args[1] = {(int)sizeof(AceGrMixArgs)};
@@ -3028,6 +3046,10 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_118select_pair_kernelILb1EEEvPKfS4_PKiPKtS8_iS6_Pf",
          strata_ace_get_df2_select_pair_q4, ACE_DTYPE_FLOAT32, df2_select_pair_args, 8,
          df2_select_pair_q4_filter},
+        /* 9q：token embedding 反量化（ty=12/13/14/23） */
+        {"_ZN6strata7kernels12_GLOBAL__N_117embed_rows_kernelEiPKhmPKilPf",
+         strata_ace_get_embed_rows, ACE_DTYPE_FLOAT32, embed_rows_args, 6,
+         embed_rows_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

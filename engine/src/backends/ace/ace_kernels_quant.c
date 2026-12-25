@@ -567,3 +567,17 @@ ACE_KERNEL(ace_q8p_repack,
 )
 
 ace_kernel_t strata_ace_get_q8p_repack(void) { return _ace_get_ace_q8p_repack(); }
+
+/* 9q：embed_rows_kernel（iq_kernels.cu:6557，token embedding 反量化到 fp32）。
+ * grid=(n_embd/256, n_tok)，block=32；每 block 经 dq_dispatch<float> 处理一个 256 元素
+ * 超块。ty 仅放行 Q4_K/Q5_K/Q6_K/IQ4_XS（Qwen4 生产 token embedding 为 Q5_K）。 */
+ACE_KERNEL(ace_embed_rows,
+    void ace_embed_rows(int ty, const unsigned char* table, unsigned long row_bytes,
+                        const int* tokens, long long n_embd, float* y) {
+        const int t = BID_Y;
+        const long long b = BID_X;
+        const unsigned char* row = table + (size_t)tokens[t] * row_bytes;
+        strata_ace_embed_f32(ty, row, b, y + (size_t)t * (size_t)n_embd + b * 256, LID_X);
+    }
+)
+ace_kernel_t strata_ace_get_embed_rows(void) { return _ace_get_ace_embed_rows(); }
