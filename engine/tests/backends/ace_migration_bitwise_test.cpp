@@ -131,6 +131,7 @@ ace_kernel_t strata_ace_get_native_down_multi_tq(void);
 ace_kernel_t strata_ace_get_i8_put_record(void);
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void);
 ace_kernel_t strata_ace_get_block_scores(void);
+ace_kernel_t strata_ace_get_block_scores_multi(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -3108,6 +3109,124 @@ static void test_block_scores(int nq, int n_bid, int tail, int max_blocks, uint6
 }
 
 /* ===========================================================================
+ * 9b：QSA block_scores_multi_kernel（qsa_select.cu:2664）
+ * 签名：(const float* pooled, const float* dead, const float* q_idx,
+ *        const int32_t* steps, int nq, int64_t max_blocks, float* out,
+ *        bool early_exit, QsaScoreRows srow 按值 136B)
+ * grid=(256,1,1), block=(256,1,1), shared_mem=0
+ * =========================================================================== */
+struct TestQsaScoreRows {
+    const float* pooled[8];
+    const float* dead[8];
+    int n;
+};
+static_assert(sizeof(TestQsaScoreRows) == 136, "QsaScoreRows ABI");
+
+struct TestBsMultiArgs {
+    const float* pooled;
+    const float* dead;
+    const float* q_idx;
+    const int* steps;
+    int nq;
+    long long max_blocks;
+    float* out;
+    int early_exit;
+    const float* row_pooled[8];
+    const float* row_dead[8];
+    int srow_n;
+};
+
+static void test_block_scores_multi(int nq, int n_bid, int tail, int max_blocks,
+                                    int early_exit, int own_rows, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_125block_scores_multi_kernelEPKfS3_S3_PKiilPfbNS0_12QsaScoreRowsE";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] block_scores_multi: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<float> pooled((size_t)max_blocks * 128);
+    for (auto& v : pooled) v = r.uni(-2.0f, 2.0f);
+    std::vector<float> dead(128);
+    for (auto& v : dead) v = r.uni(-2.0f, 2.0f);
+    std::vector<float> q_idx((size_t)nq * 512);
+    for (auto& v : q_idx) v = r.uni(-2.0f, 2.0f);
+    std::vector<int> steps((size_t)nq * 4);
+    for (int qi = 0; qi < nq; ++qi) {
+        const int bid = n_bid - (qi & 1);
+        const int tk = (qi & 1) ? ((tail + 1) & 3) : tail;
+        const int kv = bid * 4 + tk;
+        steps[qi * 4 + 0] = kv - 1;
+        steps[qi * 4 + 1] = kv;
+        steps[qi * 4 + 2] = bid;
+        steps[qi * 4 + 3] = 32;
+    }
+    std::vector<std::vector<float>> row_pool, row_dead;
+    std::vector<Dbf> d_row_pool, d_row_dead;
+    TestQsaScoreRows srow {};
+    srow.n = own_rows ? nq : 0;
+    if (own_rows) {
+        row_pool.resize(nq); row_dead.resize(nq);
+        d_row_pool.resize(nq); d_row_dead.resize(nq);
+        for (int qi = 0; qi < nq; ++qi) {
+            row_pool[qi].resize((size_t)max_blocks * 128);
+            for (auto& v : row_pool[qi]) v = r.uni(-2.0f, 2.0f);
+            row_dead[qi].resize(128);
+            for (auto& v : row_dead[qi]) v = r.uni(-2.0f, 2.0f);
+            d_row_pool[qi] = dalloc(row_pool[qi].size() * 4);
+            d_row_dead[qi] = dalloc(128 * 4);
+            dwrite(d_row_pool[qi], row_pool[qi].data(), row_pool[qi].size() * 4);
+            dwrite(d_row_dead[qi], row_dead[qi].data(), 128 * 4);
+            srow.pooled[qi] = (const float*)d_row_pool[qi].p;
+            srow.dead[qi] = (const float*)d_row_dead[qi].p;
+        }
+    }
+    const size_t out_elems = (size_t)nq * max_blocks;
+    std::vector<float> outA(out_elems, -777.0f), outB(out_elems, -777.0f);
+    Dbf d_pooled = dalloc(pooled.size() * 4), d_dead = dalloc(dead.size() * 4),
+        d_q = dalloc(q_idx.size() * 4), d_steps = dalloc(steps.size() * 4),
+        d_outA = dalloc(out_elems * 4), d_outB = dalloc(out_elems * 4);
+    dwrite(d_pooled, pooled.data(), pooled.size() * 4);
+    dwrite(d_dead, dead.data(), dead.size() * 4);
+    dwrite(d_q, q_idx.data(), q_idx.size() * 4);
+    dwrite(d_steps, steps.data(), steps.size() * 4);
+    long long mb = max_blocks;
+    bool ee = early_exit != 0;
+    TestBsMultiArgs packed {};
+    packed.pooled = (const float*)d_pooled.p;
+    packed.dead = (const float*)d_dead.p;
+    packed.q_idx = (const float*)d_q.p;
+    packed.steps = (const int*)d_steps.p;
+    packed.nq = nq;
+    packed.max_blocks = max_blocks;
+    packed.out = (float*)d_outB.p;
+    packed.early_exit = early_exit;
+    packed.srow_n = srow.n;
+    for (int qi = 0; qi < nq; ++qi) {
+        packed.row_pooled[qi] = srow.pooled[qi];
+        packed.row_dead[qi] = srow.dead[qi];
+    }
+    void* na[9] = {&d_pooled.p, &d_dead.p, &d_q.p, &d_steps.p, &nq, &mb, &d_outA.p, &ee, &srow};
+    void* aa[1] = {&packed};
+    static const int asz[1] = {(int)sizeof(TestBsMultiArgs)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_block_scores_multi();
+    S.grid[0] = 256; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 1;  /* ACE 侧仅 1 个按值结构参数；launch_native 直接透传 na[9] */
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(outA.data(), d_outA, out_elems * 4);
+    dread(outB.data(), d_outB, out_elems * 4);
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "nq=%d n_bid=%d tail=%d max_blocks=%d early=%d own=%d",
+                  nq, n_bid, tail, max_blocks, early_exit, own_rows);
+    report("block_scores_multi", shape, cmp_f32(outA.data(), outB.data(), out_elems),
+           "QSA 固定 256 CTA 多 query 块评分 + early_exit + ScoreRows");
+    dfree(d_pooled); dfree(d_dead); dfree(d_q); dfree(d_steps); dfree(d_outA); dfree(d_outB);
+    for (int qi = 0; qi < nq; ++qi) {
+        if (own_rows) { dfree(d_row_pool[qi]); dfree(d_row_dead[qi]); }
+    }
+}
+
+/* ===========================================================================
  * main
  * =========================================================================== */
 int main() {
@@ -3269,6 +3388,11 @@ int main() {
     test_block_scores(2, 10, 0, 16, 0x9B080008ull);     // 无尾块惩罚（n_kv % 4 == 0）
     test_block_scores(3, 7, 2, 16, 0x9B090009ull);      // 尾块惩罚 + 奇偶 query 差异化
     test_block_scores(1, 33, 1, 40, 0x9B0A000Aull);     // 跨多 grid.x 块 + b>=max_blocks 保护
+
+    /* 9b：QSA block_scores_multi_kernel */
+    test_block_scores_multi(4, 20, 0, 32, 0, 0, 0x9B0B000Bull);   // early_exit=0, own=0, 无尾块惩罚
+    test_block_scores_multi(6, 13, 2, 24, 1, 0, 0x9B0C000Cull);   // early_exit=1, 尾块惩罚
+    test_block_scores_multi(3, 9, 3, 16, 0, 1, 0x9B0D000Dull);    // own=1（ScoreRows 逐 query 键）
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");

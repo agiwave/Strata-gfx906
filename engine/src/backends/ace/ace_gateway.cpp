@@ -117,6 +117,8 @@ ace_kernel_t strata_ace_get_i8_put_record(void);
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void);
 /* 9b：QSA block_scores_kernel */
 ace_kernel_t strata_ace_get_block_scores(void);
+/* 9b：QSA block_scores_multi_kernel */
+ace_kernel_t strata_ace_get_block_scores_multi(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -1407,6 +1409,54 @@ int block_scores_filter(const void*, const size_t grid[3], const size_t block[3]
     return 1;
 }
 
+/* QSA block_scores_multi_kernel（qsa_select.cu:2664）：native 9 参 ABI
+ * (pooled, dead, q_idx, steps, int nq, int64 max_blocks, out, bool early_exit,
+ *  QsaScoreRows srow 按值 136B) 展平为单个按值结构参数，规避 1B bool 与
+ * 136B 按值结构体的窄参 ABI 细节。QsaScoreRows 布局：[pooled[8], dead[8], int n]。 */
+struct AceBlockScoresMultiArgs {
+    const float* pooled;
+    const float* dead;
+    const float* q_idx;
+    const int* steps;
+    int nq;
+    long long max_blocks;
+    float* out;
+    int early_exit;
+    const float* row_pooled[8];
+    const float* row_dead[8];
+    int srow_n;
+};
+static_assert(sizeof(AceBlockScoresMultiArgs) <= sizeof(AceGrArgs),
+              "block_scores_multi packed args must fit in the gateway scratch (AceGrArgs)");
+
+void adapt_bs_multi(void** args, void* scratch) {
+    AceBlockScoresMultiArgs* d = (AceBlockScoresMultiArgs*)scratch;
+    d->pooled = *(const float**)args[0];
+    d->dead = *(const float**)args[1];
+    d->q_idx = *(const float**)args[2];
+    d->steps = *(const int**)args[3];
+    d->nq = *(const int*)args[4];
+    d->max_blocks = *(const long long*)args[5];
+    d->out = *(float**)args[6];
+    d->early_exit = *(const bool*)args[7] ? 1 : 0;
+    const char* srow = (const char*)args[8];
+    std::memcpy(d->row_pooled, srow, 64);
+    std::memcpy(d->row_dead, srow + 64, 64);
+    std::memcpy(&d->srow_n, srow + 128, 4);
+    args[0] = scratch;
+}
+
+int block_scores_multi_filter(const void*, const size_t grid[3], const size_t block[3],
+                              void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[6] || !args[8]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[0] < 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    const int nq = *(const int*)args[4];
+    const long long max_blocks = *(const long long*)args[5];
+    if (nq < 1 || nq > 8 || max_blocks < 1) return 0;
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -1506,6 +1556,8 @@ void register_migrations() {
                                                (int)sizeof(int), (int)sizeof(int)};
     /* 9b：QSA block_scores（pooled, dead, q_idx, steps, max_blocks:int64, out） */
     static const int block_scores_args[6] = {0, 0, 0, 0, (int)sizeof(long long), 0};
+    /* 9b：QSA block_scores_multi（适配器展平为单个按值结构参数） */
+    static const int bs_multi_args[1] = {(int)sizeof(AceBlockScoresMultiArgs)};
 
     const migration_entry_t table[] = {
         /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
@@ -1743,6 +1795,10 @@ void register_migrations() {
         /* 9b：QSA block_scores_kernel（每 warp 一 block，4 head 点积 + ReLU） */
         {"_ZN6strata7kernels12_GLOBAL__N_119block_scores_kernelEPKfS3_S3_PKilPf",
          strata_ace_get_block_scores, ACE_DTYPE_FLOAT32, block_scores_args, 6, block_scores_filter},
+        /* 9b：QSA block_scores_multi_kernel（固定 256 CTA 多 query 块评分） */
+        {"_ZN6strata7kernels12_GLOBAL__N_125block_scores_multi_kernelEPKfS3_S3_PKiilPfbNS0_12QsaScoreRowsE",
+         strata_ace_get_block_scores_multi, ACE_DTYPE_FLOAT32, bs_multi_args, 1,
+         block_scores_multi_filter, adapt_bs_multi},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

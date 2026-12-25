@@ -3336,6 +3336,83 @@ ACE_KERNEL(ace_block_scores,
     }
 )
 
+/* block_scores_multi_kernel（qsa_select.cu:2664）：固定 grid 扫描全部 block，
+ * 每个 (block, query) 与 block_scores_kernel 同序 4-head 点积 + XOR 归约 + ReLU。
+ * native 9 参 ABI 经适配器展平为单个按值结构参数，规避 bool(1B) 与
+ * QsaScoreRows(136B 按值) 的窄参 ABI 细节。grid=(256,1,1), block=256, shared=0。 */
+ACE_KERNEL(ace_block_scores_multi,
+    typedef struct {
+        const float* pooled;
+        const float* dead;
+        const float* q_idx;
+        const int* steps;
+        int nq;
+        long long max_blocks;
+        float* out;
+        int early_exit;
+        const float* row_pooled[8];
+        const float* row_dead[8];
+        int srow_n;
+    } strata_ace_bs_multi_t;
+    void ace_block_scores_multi(strata_ace_bs_multi_t a) {
+        const int nq = a.nq;
+        const long long max_blocks = a.max_blocks;
+        const int own = a.srow_n > 0;
+        const int t = LID_X;
+        ACE_SHARED(float, qs, 4096);
+        ACE_SHARED(long long, s_nkv, 8);
+        ACE_SHARED(long long, s_nbid, 8);
+        if (!a.early_exit) {
+            for (int i = t; i < nq * 512; i += 256) qs[i] = a.q_idx[i];
+        }
+        if (t < nq) {
+            s_nkv[t] = (long long)a.steps[t * 4 + 1];
+            s_nbid[t] = (long long)a.steps[t * 4 + 2];
+        }
+        BARRIER();
+        long long top = 0;
+        for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
+        if (a.early_exit) {
+            if ((long long)BID_X * 8 > top) return;
+            for (int i = t; i < nq * 512; i += 256) qs[i] = a.q_idx[i];
+            BARRIER();
+        }
+        const int lane = t & 31;
+        const long long wstride = (long long)GRID_X * 8;
+        for (long long b = (long long)BID_X * 8 + (t >> 5);
+             b <= top && b < max_blocks; b += wstride) {
+            for (int qi = 0; qi < nq; ++qi) {
+                const long long n_bid = s_nbid[qi];
+                if (b > n_bid) continue;
+                const float* key;
+                if (own) {
+                    key = (b == n_bid) ? (a.row_dead[qi] + lane * 4)
+                                       : (a.row_pooled[qi] + b * 128 + lane * 4);
+                } else {
+                    key = (b == n_bid) ? (a.dead + lane * 4)
+                                       : (a.pooled + b * 128 + lane * 4);
+                }
+                const float kx = key[0];
+                const float ky = key[1];
+                const float kz = key[2];
+                const float kw = key[3];
+                const float* q = qs + qi * 512 + lane * 4;
+                float score = 0.0f;
+                for (int h = 0; h < 4; ++h) {
+                    const float* qh = q + h * 128;
+                    float d = kx * qh[0] + ky * qh[1] + kz * qh[2] + kw * qh[3];
+                    d = strata_ace_warp_sum_xor(d);
+                    score += d > 0.0f ? d : 0.0f;
+                }
+                if (lane == 0) {
+                    if (b == n_bid && s_nkv[qi] % 4 != 0) score += 1e9f;
+                    a.out[qi * max_blocks + b] = score;
+                }
+            }
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_moe_combine_vec4(void) { return _ace_get_ace_moe_combine_vec4(); }
 ace_kernel_t strata_ace_get_moe_combine4(void) { return _ace_get_ace_moe_combine4(); }
 ace_kernel_t strata_ace_get_route_top8(void) { return _ace_get_ace_route_top8(); }
@@ -3345,3 +3422,4 @@ ace_kernel_t strata_ace_get_native_down_multi_tq(void) { return _ace_get_ace_nat
 ace_kernel_t strata_ace_get_i8_put_record(void) { return _ace_get_ace_i8_put_record(); }
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void) { return _ace_get_ace_bf16_mmvf_multi256_nt2(); }
 ace_kernel_t strata_ace_get_block_scores(void) { return _ace_get_ace_block_scores(); }
+ace_kernel_t strata_ace_get_block_scores_multi(void) { return _ace_get_ace_block_scores_multi(); }
