@@ -113,6 +113,8 @@ ace_kernel_t strata_ace_get_bf16_mmvf256(void);
 /* 9b：TQP-149 down_multi + i8_put_record */
 ace_kernel_t strata_ace_get_native_down_multi_tq(void);
 ace_kernel_t strata_ace_get_i8_put_record(void);
+/* 9b：bf16_f32_mmvf_multi<256,2,true,false>（NT=2 多 token GEMV） */
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -1372,6 +1374,22 @@ int bf16_mmvf256_filter(const void*, const size_t grid[3], const size_t block[3]
     return 1;
 }
 
+/* bf16_f32_mmvf_multi_kernel<256,2,true,false>（x, ldx, w, y, ldy, n_in, n_tok, fast）：
+ * native_bf16.cu:155。grid=(n_out,1,1)、block=(256,1,1)。
+ * ldx/ldy 为 int64_t 按值（args[1]/args[4] 各 8 字节），n_in/n_tok/fast 为 int（args[5..7] 各 4 字节）。
+ * GRID_T=false → grid[1]==1；EXACT_T=true → n_tok>=2（内核无条件处理 2 token）。 */
+int bf16_mmvf_multi_nt2_filter(const void*, const size_t grid[3], const size_t block[3],
+                               void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[2] || !args[3]) return 0;  /* x, w, y non-null */
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const int n_in = *(const int*)args[5];
+    const int n_tok = *(const int*)args[6];
+    if (n_in < 2 || n_tok < 2) return 0;
+    if (grid[0] < 1) return 0;  /* n_out = grid[0]，每块一行输出 */
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -1465,6 +1483,10 @@ void register_migrations() {
     static const int mmvf_args[6] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int)};
     /* 9b：i8_put_record 直通（I8RecArg 512B 按值 + dst 指针 + nw int） */
     static const int i8rec_args[3] = {512, 0, (int)sizeof(int)};
+    /* 9b：bf16_f32_mmvf_multi<256,2,true,false>（x, ldx, w, y, ldy, n_in, n_tok, fast） */
+    static const int mmvf_multi_nt2_args[8] = {0, (int)sizeof(long long), 0, 0,
+                                               (int)sizeof(long long), (int)sizeof(int),
+                                               (int)sizeof(int), (int)sizeof(int)};
 
     const migration_entry_t table[] = {
         /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
@@ -1696,6 +1718,9 @@ void register_migrations() {
         /* 9b：TQP-149 down_multi（Gyro-L pair trellis，复用 adapt_dn_kq 适配器） */
         {"_ZN6strata7kernels12_GLOBAL__N_124native_down_multi_kernelILi149ELb1ELb0ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf",
          strata_ace_get_native_down_multi_tq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_multi_tq_filter, adapt_dn_kq},
+        /* 9b：bf16_f32_mmvf_multi<256,2,true,false>（NT=2 多 token GEMV，直通 8 参） */
+        {"_ZN6strata7kernels12_GLOBAL__N_126bf16_f32_mmvf_multi_kernelILi256ELi2ELb1ELb0EEEvPKflPKtPfliii",
+         strata_ace_get_bf16_mmvf_multi256_nt2, ACE_DTYPE_FLOAT32, mmvf_multi_nt2_args, 8, bf16_mmvf_multi_nt2_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

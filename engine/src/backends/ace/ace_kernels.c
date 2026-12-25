@@ -3216,6 +3216,91 @@ ACE_KERNEL(ace_i8_put_record,
     }
 )
 
+/* bf16_f32_mmvf_multi_kernel<256,2,true,false>（native_bf16.cu:155）：NT=2 的
+ * bf16 权重 × f32 激活多 token GEMV。每块一行输出、256 线程，2 个 token 并行。
+ * 原生 8 参 ABI：(x, ldx, w, y, ldy, n_in, n_tok, fast)，ldx/ldy 为 int64_t 按值。
+ * GRID_T=false → token0=0；EXACT_T=true → 2 token 无条件处理。
+ * 三分支：Q4W((fast&4)&&n_in==2048) / 2560 展开(fast&&n_in==2560) / 通用循环。
+ * CHK 诊断分支省略（不影响输出）。
+ * 归约：per-token 32-lane XOR 树 → shared partials[2][32]（8 warp）→ 32-lane XOR 树。
+ * grid=(n_out,1,1), block=(256,1,1)。 */
+ACE_KERNEL(ace_bf16_mmvf_multi256_nt2,
+    void ace_bf16_mmvf_multi256_nt2(const float* x, long long ldx,
+                                     const unsigned short* w, float* y,
+                                     long long ldy, int n_in, int n_tok, int fast) {
+        (void)n_tok;  /* EXACT_T=true: 2 tokens always processed */
+        const int t = LID_X;
+        const unsigned int* weights2 = (const unsigned int*)(w + (long long)BID_X * n_in);
+        ACE_SHARED(float, partials, 64);  /* partials[2][32] flattened */
+        if (t < 32) { partials[t] = 0.0f; partials[32 + t] = 0.0f; }
+        BARRIER();
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        if ((fast & 4) != 0 && n_in == 2048) {
+            unsigned int wv[4];
+            float x0v[8];
+            float x1v[8];
+            for (int qq = 0; qq < 4; ++qq) {
+                wv[qq] = weights2[t + qq * 256];
+                x0v[2 * qq] = x[(t + qq * 256) * 2];
+                x0v[2 * qq + 1] = x[(t + qq * 256) * 2 + 1];
+                x1v[2 * qq] = x[ldx + (t + qq * 256) * 2];
+                x1v[2 * qq + 1] = x[ldx + (t + qq * 256) * 2 + 1];
+            }
+            for (int qq = 0; qq < 4; ++qq) {
+                float wf0 = strata_ace_u32_as_f32((wv[qq] & 0xffffu) << 16);
+                float wf1 = strata_ace_u32_as_f32(wv[qq] & 0xffff0000u);
+                acc0 = k_fma(wf0, x0v[2 * qq], acc0);
+                acc0 = k_fma(wf1, x0v[2 * qq + 1], acc0);
+                acc1 = k_fma(wf0, x1v[2 * qq], acc1);
+                acc1 = k_fma(wf1, x1v[2 * qq + 1], acc1);
+            }
+        } else if (fast != 0 && n_in == 2560) {
+            unsigned int wv[5];
+            float x0v[10];
+            float x1v[10];
+            for (int qq = 0; qq < 5; ++qq) {
+                wv[qq] = weights2[t + qq * 256];
+                x0v[2 * qq] = x[(t + qq * 256) * 2];
+                x0v[2 * qq + 1] = x[(t + qq * 256) * 2 + 1];
+                x1v[2 * qq] = x[ldx + (t + qq * 256) * 2];
+                x1v[2 * qq + 1] = x[ldx + (t + qq * 256) * 2 + 1];
+            }
+            for (int qq = 0; qq < 5; ++qq) {
+                float wf0 = strata_ace_u32_as_f32((wv[qq] & 0xffffu) << 16);
+                float wf1 = strata_ace_u32_as_f32(wv[qq] & 0xffff0000u);
+                acc0 = k_fma(wf0, x0v[2 * qq], acc0);
+                acc0 = k_fma(wf1, x0v[2 * qq + 1], acc0);
+                acc1 = k_fma(wf0, x1v[2 * qq], acc1);
+                acc1 = k_fma(wf1, x1v[2 * qq + 1], acc1);
+            }
+        } else {
+            for (int pair = t; pair < n_in / 2; pair += 256) {
+                const unsigned int weight = weights2[pair];
+                float wf0 = strata_ace_u32_as_f32((weight & 0xffffu) << 16);
+                float wf1 = strata_ace_u32_as_f32(weight & 0xffff0000u);
+                acc0 = k_fma(wf0, x[pair * 2], acc0);
+                acc0 = k_fma(wf1, x[pair * 2 + 1], acc0);
+                acc1 = k_fma(wf0, x[ldx + pair * 2], acc1);
+                acc1 = k_fma(wf1, x[ldx + pair * 2 + 1], acc1);
+            }
+        }
+        /* per-token warp sum + block reduce */
+        acc0 = strata_ace_warp_sum_xor(acc0);
+        acc1 = strata_ace_warp_sum_xor(acc1);
+        if ((t & 31) == 0) { partials[t / 32] = acc0; partials[32 + t / 32] = acc1; }
+        BARRIER();
+        if (t < 32) {
+            acc0 = strata_ace_warp_sum_xor(partials[t]);
+            acc1 = strata_ace_warp_sum_xor(partials[32 + t]);
+        }
+        if (t == 0) {
+            y[BID_X] = acc0;
+            y[ldy + BID_X] = acc1;
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_moe_combine_vec4(void) { return _ace_get_ace_moe_combine_vec4(); }
 ace_kernel_t strata_ace_get_moe_combine4(void) { return _ace_get_ace_moe_combine4(); }
 ace_kernel_t strata_ace_get_route_top8(void) { return _ace_get_ace_route_top8(); }
@@ -3223,3 +3308,4 @@ ace_kernel_t strata_ace_get_route_topk_w64(void) { return _ace_get_ace_route_top
 ace_kernel_t strata_ace_get_bf16_mmvf256(void) { return _ace_get_ace_bf16_mmvf256(); }
 ace_kernel_t strata_ace_get_native_down_multi_tq(void) { return _ace_get_ace_native_down_multi_tq(); }
 ace_kernel_t strata_ace_get_i8_put_record(void) { return _ace_get_ace_i8_put_record(); }
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void) { return _ace_get_ace_bf16_mmvf_multi256_nt2(); }

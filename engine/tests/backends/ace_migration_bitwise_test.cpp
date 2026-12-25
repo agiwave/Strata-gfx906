@@ -122,6 +122,7 @@ ace_kernel_t strata_ace_get_bf16_mmvf256(void);
 /* 9b */
 ace_kernel_t strata_ace_get_native_down_multi_tq(void);
 ace_kernel_t strata_ace_get_i8_put_record(void);
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -2986,6 +2987,60 @@ static void test_gr_postops(uint64_t seed) {
 }
 
 /* ===========================================================================
+ * 9b：bf16_f32_mmvf_multi_kernel<256,2,true,false>（NT=2 多 token GEMV）
+ * 签名：(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+ *         int n_in, int n_tok, int fast)
+ * grid=(n_out,1,1), block=(256,1,1)
+ * =========================================================================== */
+static void test_bf16_mmvf_multi_nt2(int n_in, int n_out, int n_tok, int fast, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_126bf16_f32_mmvf_multi_kernelILi256ELi2ELb1ELb0EEEvPKflPKtPfliii";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] mmvf_multi_nt2: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    /* x: n_tok × ldx floats（ldx = n_in，连续布局） */
+    const int64_t ldx = n_in;
+    const int64_t ldy = n_out;
+    const size_t x_elems = (size_t)n_tok * ldx;
+    const size_t w_elems = (size_t)n_out * n_in;
+    const size_t y_elems = (size_t)n_tok * ldy;
+    std::vector<float> x(x_elems);
+    for (auto& v : x) v = r.uni(-3.0f, 3.0f);
+    std::vector<unsigned short> w(w_elems);
+    for (auto& v : w) {
+        unsigned short e = static_cast<unsigned short>(r.u32() & 0x7F);
+        unsigned short m = static_cast<unsigned short>(r.u32() & 0x3FF);
+        unsigned short sign = (r.u32() & 1u) ? 0x8000u : 0u;
+        v = static_cast<unsigned short>((static_cast<unsigned int>(e) << 7) | m | sign);
+    }
+    std::vector<float> yA(y_elems, 0.0f), yB(y_elems, 0.0f);
+    Dbf d_x = dalloc(x_elems * 4), d_w = dalloc(w_elems * 2),
+        d_yA = dalloc(y_elems * 4), d_yB = dalloc(y_elems * 4);
+    dwrite(d_x, x.data(), x_elems * 4);
+    dwrite(d_w, w.data(), w_elems * 2);
+    int ni = n_in, nt = n_tok, fa = fast;
+    long long ldx_val = ldx, ldy_val = ldy;
+    /* native args: x, ldx, w, y, ldy, n_in, n_tok, fast */
+    void* na[8] = {&d_x.p, &ldx_val, &d_w.p, &d_yA.p, &ldy_val, &ni, &nt, &fa};
+    void* aa[8] = {&d_x.p, &ldx_val, &d_w.p, &d_yB.p, &ldy_val, &ni, &nt, &fa};
+    static const int asz[8] = {0, 8, 0, 0, 8, 4, 4, 4};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_bf16_mmvf_multi256_nt2();
+    S.grid[0] = (size_t)n_out; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 8;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(yA.data(), d_yA, y_elems * 4);
+    dread(yB.data(), d_yB, y_elems * 4);
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "n_in=%d n_out=%d n_tok=%d fast=%d",
+                  n_in, n_out, n_tok, fast);
+    report("bf16_mmvf_multi_nt2", shape, cmp_f32(yA.data(), yB.data(), y_elems),
+           "NT=2 多 token GEMV 三分支 + per-token XOR 树归约");
+    dfree(d_x); dfree(d_w); dfree(d_yA); dfree(d_yB);
+}
+
+/* ===========================================================================
  * main
  * =========================================================================== */
 int main() {
@@ -3137,6 +3192,11 @@ int main() {
     test_down_multi_tq(8, 128, 1, 0x9B020002ull);       // 最小几何：1 block/row, 1 entry
     test_down_multi_tq(16, 256, 3, 0x9B030003ull);      // 多 block + 尾组（n=3）
     test_down_multi_tq(16, 256, 5, 0x9B040004ull);      // 尾组 n=1（GRP_NC=4 步进）
+
+    /* 9b：bf16_f32_mmvf_multi<256,2,true,false>（NT=2 多 token GEMV） */
+    test_bf16_mmvf_multi_nt2(2048, 2560, 2, 4, 0x9B050005ull);   // Q4 分支（fast&4, n_in==2048）
+    test_bf16_mmvf_multi_nt2(2560, 512, 2, 1, 0x9B060006ull);    // 2560 展开分支
+    test_bf16_mmvf_multi_nt2(2048, 300, 2, 0, 0x9B070007ull);    // 通用循环分支
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");
