@@ -565,14 +565,16 @@ void fill_nel(AceNelArgs* d, const NativeExpertLayout* s) {
 
 void adapt_gu_kq(void** args, void* scratch) {
     AceGuArgs* d = (AceGuArgs*)scratch;
+    /* hipLaunchKernel 的 args[k] 指向第 k 个参数的值存储：指针参数须解引用一次，
+     * 按值结构体参数 L（args[5]）本身即为结构体首址，直接取址。 */
     const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
-    const unsigned long long* grp_ptr = (const unsigned long long*)args[0];
-    const int* grp_start = (const int*)args[1];
-    const int* n_groups = (const int*)args[2];
-    const int* ent_tok = (const int*)args[3];
-    const unsigned char* xq = (const unsigned char*)args[4];
-    float* gate = (float*)args[6];
-    float* up = (float*)args[7];
+    const unsigned long long* grp_ptr = *(const unsigned long long**)args[0];
+    const int* grp_start = *(const int**)args[1];
+    const int* n_groups = *(const int**)args[2];
+    const int* ent_tok = *(const int**)args[3];
+    const unsigned char* xq = *(const unsigned char**)args[4];
+    float* gate = *(float**)args[6];
+    float* up = *(float**)args[7];
     d->grp_ptr = grp_ptr; d->grp_start = grp_start; d->n_groups = n_groups;
     d->ent_tok = ent_tok; d->xq = xq; d->gate = gate; d->up = up;
     fill_nel(&d->L, L);
@@ -583,12 +585,12 @@ void adapt_gu_kq(void** args, void* scratch) {
 void adapt_dn_kq(void** args, void* scratch) {
     AceDnArgs* d = (AceDnArgs*)scratch;
     const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
-    const unsigned long long* grp_ptr = (const unsigned long long*)args[0];
-    const int* grp_start = (const int*)args[1];
-    const int* n_groups = (const int*)args[2];
-    const int* ent_dst = (const int*)args[3];
-    const unsigned char* hq = (const unsigned char*)args[4];
-    float* out = (float*)args[6];
+    const unsigned long long* grp_ptr = *(const unsigned long long**)args[0];
+    const int* grp_start = *(const int**)args[1];
+    const int* n_groups = *(const int**)args[2];
+    const int* ent_dst = *(const int**)args[3];
+    const unsigned char* hq = *(const unsigned char**)args[4];
+    float* out = *(float**)args[6];
     d->grp_ptr = grp_ptr; d->grp_start = grp_start; d->n_groups = n_groups;
     d->ent_dst = ent_dst; d->hq = hq; d->out = out;
     fill_nel(&d->L, L);
@@ -600,13 +602,13 @@ void adapt_dn_kq(void** args, void* scratch) {
 void adapt_gu_iq(void** args, void* scratch, int rpb) {
     AceGuIqArgs* d = (AceGuIqArgs*)scratch;
     const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
-    d->base.grp_ptr = (const unsigned long long*)args[0];
-    d->base.grp_start = (const int*)args[1];
-    d->base.n_groups = (const int*)args[2];
-    d->base.ent_tok = (const int*)args[3];
-    d->base.xq = (const unsigned char*)args[4];
-    d->base.gate = (float*)args[6];
-    d->base.up = (float*)args[7];
+    d->base.grp_ptr = *(const unsigned long long**)args[0];
+    d->base.grp_start = *(const int**)args[1];
+    d->base.n_groups = *(const int**)args[2];
+    d->base.ent_tok = *(const int**)args[3];
+    d->base.xq = *(const unsigned char**)args[4];
+    d->base.gate = *(float**)args[6];
+    d->base.up = *(float**)args[7];
     fill_nel(&d->base.L, L);
     d->base.tg = L->gu_type;
     d->rpb = rpb;
@@ -618,12 +620,12 @@ void adapt_gu_iq64(void** args, void* scratch) { adapt_gu_iq(args, scratch, 64);
 void adapt_dn_lds(void** args, void* scratch) {
     AceDnLdsArgs* d = (AceDnLdsArgs*)scratch;
     const NativeExpertLayout* L = (const NativeExpertLayout*)args[5];
-    d->base.grp_ptr = (const unsigned long long*)args[0];
-    d->base.grp_start = (const int*)args[1];
-    d->base.n_groups = (const int*)args[2];
-    d->base.ent_dst = (const int*)args[3];
-    d->base.hq = (const unsigned char*)args[4];
-    d->base.out = (float*)args[6];
+    d->base.grp_ptr = *(const unsigned long long**)args[0];
+    d->base.grp_start = *(const int**)args[1];
+    d->base.n_groups = *(const int**)args[2];
+    d->base.ent_dst = *(const int**)args[3];
+    d->base.hq = *(const unsigned char**)args[4];
+    d->base.out = *(float**)args[6];
     fill_nel(&d->base.L, L);
     d->base.td = L->d_type;
     d->rpb = 64;
@@ -1617,12 +1619,10 @@ struct migration_entry_t {
 void register_migrations() {
     /* 第六批：GDN groups 路径 4 条目共用单参数（按值打包结构） */
     static const int gdn_step_args[1] = {(int)sizeof(AceGdnStepArgs)};
-    /* 第七批：GDN conv_l2 族（multi 9 参 / groups 8 参按值结构，均经适配器打包） */
-    static const int conv_multi_args[9] = {0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int),
-                                           (int)sizeof(float), (int)sizeof(int), (int)sizeof(bool)};
-    static const int conv_groups_args[8] = {(int)sizeof(strata::kernels::GdnConvGroups), 0, 0, 0,
-                                            (int)sizeof(int), (int)sizeof(int),
-                                            (int)sizeof(float), (int)sizeof(bool)};
+    /* 第七批：GDN conv_l2 族（multi 9 参 / groups 8 参经适配器打包为单个按值
+     * AceConvArgs；ACE 内核签名为 void ace_gdn_conv_l2(strata_ace_conv_t a)，
+     * 故网关侧 nargs=1、arg_sizes[0]=sizeof(AceConvArgs)）。 */
+    static const int conv_args[1] = {(int)sizeof(AceConvArgs)};
     /* 第八批：GDN ab（按值打包）+ prefill 三内核（直通） */
     static const int ab_args[1] = {(int)sizeof(AceAbArgs)};
     static const int gates4_args[6] = {0, 0, 0, 0, 0, (int)sizeof(long long)};
@@ -1720,9 +1720,9 @@ void register_migrations() {
          * 每 slot 独立 conv 历史）共享 ACE 内核 ace_gdn_conv_l2（运行期 grp_n
          * 分支）。adapt 条目注册网关时 filter 传 nullptr（args 已被适配器改写）。 */
         {"_ZN6strata7kernels12_GLOBAL__N_124gdn_conv_l2_multi_kernelEPfPKfS4_S2_iifib",
-         strata_ace_get_gdn_conv_l2, ACE_DTYPE_FLOAT32, conv_multi_args, 9, conv_multi_filter, adapt_conv_multi},
+         strata_ace_get_gdn_conv_l2, ACE_DTYPE_FLOAT32, conv_args, 1, conv_multi_filter, adapt_conv_multi},
         {"_ZN6strata7kernels12_GLOBAL__N_125gdn_conv_l2_groups_kernelENS0_13GdnConvGroupsEPKfS4_Pfiifb",
-         strata_ace_get_gdn_conv_l2, ACE_DTYPE_FLOAT32, conv_groups_args, 8, conv_groups_filter, adapt_conv_groups},
+         strata_ace_get_gdn_conv_l2, ACE_DTYPE_FLOAT32, conv_args, 1, conv_groups_filter, adapt_conv_groups},
         /* 第八批：GDN ab 投影 <1,true>/<2,true>（decode 热路径；NARROW 模板常量
          * 由薄适配器写入 max_t）+ prefill GDN 三内核（q4_lite 几何烘焙 + filter
          * 校验；Qwen4 实测启动清单收敛批次） */
@@ -1873,15 +1873,17 @@ void register_migrations() {
         /* 第三批补充：IQ4_XS(23) gate/up 与 gfx906 默认 LDS 布局（em0=7，rpb=64） */
         {"_ZN6strata7kernels12_GLOBAL__N_116native_gu_kernelILi23EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfSB_",
          strata_ace_get_native_gu_iq4xs, ACE_DTYPE_FLOAT32, moe_gu_iq_args, 1, moe_gu_iq_kernel_filter, adapt_gu_iq8},
-        {"_ZN6strata7kernels12_GLOBAL__N_120native_gu_lds_kernelILi23ELi1ELb1EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfSB_",
+        /* 显式实例化的 LDS 内核在最终可执行文件中为全局 V 符号（无匿名命名空间前缀），
+         * 与 __wrap_hipLaunchKernel 收到的 function_address 一致。 */
+        {"_ZN6strata7kernels20native_gu_lds_kernelILi23ELi1ELb1EEEvPKyPKiS5_S5_PK10block_q8_1NS0_18NativeExpertLayoutEPfSA_",
          strata_ace_get_native_gu_iq4xs, ACE_DTYPE_FLOAT32, moe_gu_iq_args, 1, moe_gu_lds_iq_filter, adapt_gu_iq64, true},
-        {"_ZN6strata7kernels12_GLOBAL__N_120native_gu_lds_kernelILi23ELi1ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfSB_",
+        {"_ZN6strata7kernels20native_gu_lds_kernelILi23ELi1ELb0EEEvPKyPKiS5_S5_PK10block_q8_1NS0_18NativeExpertLayoutEPfSA_",
          strata_ace_get_native_gu_iq4xs, ACE_DTYPE_FLOAT32, moe_gu_iq_args, 1, moe_gu_lds_iq_filter, adapt_gu_iq64, true},
-        {"_ZN6strata7kernels12_GLOBAL__N_122native_down_lds_kernelILi12ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfS6_",
+        {"_ZN6strata7kernels22native_down_lds_kernelILi12ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS5_S5_PK10block_q8_1NS0_18NativeExpertLayoutEPfS5_",
          strata_ace_get_native_down_lds_kq, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
-        {"_ZN6strata7kernels12_GLOBAL__N_122native_down_lds_kernelILi13ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfS6_",
+        {"_ZN6strata7kernels22native_down_lds_kernelILi13ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS5_S5_PK10block_q8_1NS0_18NativeExpertLayoutEPfS5_",
          strata_ace_get_native_down_lds_kq, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
-        {"_ZN6strata7kernels12_GLOBAL__N_122native_down_lds_kernelILi14ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfS6_",
+        {"_ZN6strata7kernels22native_down_lds_kernelILi14ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS5_S5_PK10block_q8_1NS0_18NativeExpertLayoutEPfS5_",
          strata_ace_get_native_down_lds_kq, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
         /* 第四批：GR postops（native_gr_postops.cu，elementwise，几何全参数传入） */
         {"_ZN6strata7kernels12_GLOBAL__N_19down_siluEPfif",
