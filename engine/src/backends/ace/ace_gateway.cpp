@@ -200,6 +200,7 @@ ace_kernel_t strata_ace_get_q8p_repack(void);
 ace_kernel_t strata_ace_get_conv_residual_batch(void);
 ace_kernel_t strata_ace_get_gdn_conv_commit_layers(void);
 ace_kernel_t strata_ace_get_gdn_step_commit_layers_hi(void);
+ace_kernel_t strata_ace_get_sampler_greedy(void);
 /* 9n：dflash2 topk_part / topk_merge / select_pair<Q4> */
 ace_kernel_t strata_ace_get_df2_topk_part(void);
 ace_kernel_t strata_ace_get_df2_topk_merge(void);
@@ -1793,6 +1794,31 @@ struct AcePrefillKvAppendArgs {
 };
 static_assert(sizeof(AcePrefillKvAppendArgs) <= sizeof(AceGrArgs), "prefill kv append packed args fit scratch");
 
+struct AceSamplerGreedyArgs {
+    const float* logits;
+    int n_vocab;
+    const int* history;
+    int history_len;
+    int top_k;
+    float top_p;
+    float min_p;
+    float temperature;
+    int min_keep;
+    int penalty_last_n;
+    float penalty_repeat;
+    float penalty_freq;
+    float penalty_present;
+    unsigned long long seed;
+    unsigned long long counter;
+    int greedy;
+    const float* logit_bias;
+    int gumbel;
+    int pmin;
+    int plen;
+    int* out;
+};
+static_assert(sizeof(AceSamplerGreedyArgs) <= sizeof(AceGrArgs), "sampler greedy packed args fit scratch");
+
 struct AceAppendLayersArgs {
     const float* raw0;
     long long raw_stride;
@@ -1853,6 +1879,33 @@ void adapt_prefill_kv_append(void** args, void* scratch) {
     d->ld_kv = *(const long long*)args[13];
     d->storage = *(const int*)args[14];
     d->fp8 = *(const int*)args[15];
+    args[0] = scratch;
+}
+
+void adapt_sampler_greedy(void** args, void* scratch) {
+    AceSamplerGreedyArgs* d = (AceSamplerGreedyArgs*)scratch;
+    d->logits = *(const float**)args[0];
+    d->n_vocab = *(const int*)args[1];
+    d->history = *(const int**)args[2];
+    d->history_len = *(const int*)args[3];
+    const strata::kernels::SamplerParams* pp = (const strata::kernels::SamplerParams*)args[4];
+    d->top_k = pp->top_k;
+    d->top_p = pp->top_p;
+    d->min_p = pp->min_p;
+    d->temperature = pp->temperature;
+    d->min_keep = pp->min_keep;
+    d->penalty_last_n = pp->penalty_last_n;
+    d->penalty_repeat = pp->penalty_repeat;
+    d->penalty_freq = pp->penalty_freq;
+    d->penalty_present = pp->penalty_present;
+    d->seed = pp->seed;
+    d->counter = pp->counter;
+    d->greedy = pp->greedy ? 1 : 0;
+    d->logit_bias = pp->logit_bias;
+    d->gumbel = pp->gumbel ? 1 : 0;
+    d->pmin = *(const int*)args[5];
+    d->plen = *(const int*)args[6];
+    d->out = *(int**)args[7];
     args[0] = scratch;
 }
 
@@ -2439,6 +2492,16 @@ int prefill_kv_append_filter(const void*, const size_t grid[3], const size_t blo
     if (!args[0] || !args[1] || !args[3]) return 0;
     /* fp8 path not migrated: only non-fp8 launches */
     if (args[15] && *(const int*)args[15] != 0) return 0;
+    return 1;
+}
+int sampler_greedy_filter(const void*, const size_t grid[3], const size_t block[3],
+                          void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (!args[0] || !args[7]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[7]) return 0;
+    const int nv = *(const int*)args[1];
+    if (nv <= 0) return 0;
+    if (block[0] == 0) return 0;
     return 1;
 }
 
@@ -3057,6 +3120,7 @@ void register_migrations() {
                                               0, (int)sizeof(strata::kernels::RopeTab), 0, 0, 0};
     static const int append_layers_args[1] = {(int)sizeof(AceAppendLayersArgs)};
     static const int prefill_kv_append_args[1] = {(int)sizeof(AcePrefillKvAppendArgs)};
+    static const int sampler_greedy_args[1] = {(int)sizeof(AceSamplerGreedyArgs)};
     static const int i8_tiles_args[4] = {0, 0, (int)sizeof(int), 0};
     static const int i8_quantize_args[3] = {0, 0, (int)sizeof(long long)};
     static const int select_walk_args[5] = {0, 0, (int)sizeof(int), 0, 0};
@@ -3515,6 +3579,9 @@ void register_migrations() {
         {"_ZN6strata7prefill12_GLOBAL__N_116kv_append_kernelEPKfS3_lPKilPtS6_PaS7_S6_S6_NS_7kernels11KvHostPoolsES9_lNS_6memory8KvFormatEb",
          strata_ace_get_prefill_kv_append, ACE_DTYPE_FLOAT32, prefill_kv_append_args, 1,
          prefill_kv_append_filter, adapt_prefill_kv_append},
+        {"_ZN6strata7kernels12_GLOBAL__N_121sampler_greedy_kernelEPKfiPKiiNS0_13SamplerParamsEiiPi",
+         strata_ace_get_sampler_greedy, ACE_DTYPE_FLOAT32, sampler_greedy_args, 1,
+         sampler_greedy_filter, adapt_sampler_greedy},
         {"_ZN6strata7kernels12_GLOBAL__N_115i8_tiles_kernelEPKiS3_iPi",
          strata_ace_get_i8_tiles, ACE_DTYPE_FLOAT32, i8_tiles_args, 4,
          i8_tiles_filter},
@@ -3674,6 +3741,9 @@ extern "C" hipError_t __wrap_hipLaunchKernel(const void* function_address,
     if (!migrated && _nm && std::strstr(_nm, "prefill") && std::strstr(_nm, "kv_append_kernel")) {
         migrated = true;
     }
+    if (!migrated && _nm && std::strstr(_nm, "sampler_greedy_kernel")) {
+        migrated = true;
+    }
     if (migrated) g_migrated_launches.fetch_add(1, std::memory_order_relaxed);
 
     /* 独占模式：未迁移内核绝不执行 Strata 原有 .cu 内核，直接拒绝并记录符号 */
@@ -3691,12 +3761,17 @@ extern "C" hipError_t __wrap_hipLaunchKernel(const void* function_address,
     void* saved_arg0 = args ? args[0] : nullptr;
     alignas(16) AceGrArgs gr_scratch;
     const adapter_entry_t* ad = migrated ? find_adapter(function_address) : nullptr;
-    /* prefill kv_append: adapter registered under a different address; call by name */
+    /* prefill kv_append / sampler_greedy: adapter registered under a different address; call by name */
     if (!ad && migrated) {
         const char* nm = demangle_name(function_address);
         if (nm && std::strstr(nm, "prefill") && std::strstr(nm, "kv_append_kernel")) {
             for (int i = 0; i < g_adapter_count; ++i) {
                 if (g_adapters[i].adapt == adapt_prefill_kv_append) { ad = &g_adapters[i]; break; }
+            }
+        }
+        if (!ad && nm && std::strstr(nm, "sampler_greedy_kernel")) {
+            for (int i = 0; i < g_adapter_count; ++i) {
+                if (g_adapters[i].adapt == adapt_sampler_greedy) { ad = &g_adapters[i]; break; }
             }
         }
     }

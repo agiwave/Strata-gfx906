@@ -1128,6 +1128,32 @@ ACE_DEVICE_LIB(strata_ace_dequant,
  * register_hot_kernels() 显式调用本空函数，确保设备库在 main 前完成注册。 */
 void strata_ace_kernels_devlib_pullin(void) {}
 
+ACE_DEVICE_LIB(strata_ace_sampler,
+    typedef struct {
+        const float* logits;
+        int n_vocab;
+        const int* history;
+        int history_len;
+        int top_k;
+        float top_p;
+        float min_p;
+        float temperature;
+        int min_keep;
+        int penalty_last_n;
+        float penalty_repeat;
+        float penalty_freq;
+        float penalty_present;
+        unsigned long long seed;
+        unsigned long long counter;
+        int greedy;
+        const float* logit_bias;
+        int gumbel;
+        int pmin;
+        int plen;
+        int* out;
+    } strata_ace_sampler_greedy_args_t;
+)
+
 ACE_DEVICE_LIB(strata_ace_prefill_kv,
     typedef struct {
         const float* K;
