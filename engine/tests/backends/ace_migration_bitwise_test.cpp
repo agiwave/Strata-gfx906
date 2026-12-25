@@ -278,7 +278,9 @@ extern "C" void strata_mbt_pullin_qsa_append_tail(void)
     __asm__("_ZN6strata7kernels25native_qsa_indexer_appendEPKfPKiiS2_fRKNS0_17QsaIndexerBuffersERKNS0_9QsaShapesElRKNS0_11RopeScalingEPv");
 /* 9o：fused_gr.cu.o（gr_norm_fast_kernel 描述符所在）由其导出的 fused_gr_supported 拉入 */
 extern "C" void strata_mbt_pullin_fused_gr(void) __asm__("_ZN6strata7kernels18fused_gr_supportedElll");
-__attribute__((used)) void* const strata_mbt_force_pullin[16] = {
+/* 9p：ace_kernels.c.o 只含公共设备库，需锚定其 devlib_pullin 符号保证 constructor 执行 */
+extern "C" void strata_ace_kernels_devlib_pullin(void);
+__attribute__((used)) void* const strata_mbt_force_pullin[17] = {
     reinterpret_cast<void*>(&strata_mbt_pullin_gdn),
     reinterpret_cast<void*>(&strata_mbt_pullin_shared_expert),
     reinterpret_cast<void*>(&strata_mbt_pullin_ple_postops),
@@ -295,6 +297,7 @@ __attribute__((used)) void* const strata_mbt_force_pullin[16] = {
     reinterpret_cast<void*>(&strata_mbt_pullin_iota),
     reinterpret_cast<void*>(&strata_mbt_pullin_qsa_append_tail),
     reinterpret_cast<void*>(&strata_mbt_pullin_fused_gr),
+    reinterpret_cast<void*>(&strata_ace_kernels_devlib_pullin),
 };
 
 /* ---------------------------------------------------------------------------

@@ -45,6 +45,7 @@
 
 extern "C" {
 const void* strata_ace_gdn_native_func(int all_out);
+void strata_ace_kernels_devlib_pullin(void);
 ace_kernel_t strata_ace_get_gdn_step_norm_multi(void);
 ace_kernel_t strata_ace_get_gdn_step_norm_groups(void);
 ace_kernel_t strata_ace_get_gdn_conv_l2(void);
@@ -3066,6 +3067,7 @@ void register_hot_kernels() {
     if (hot && std::strcmp(hot, "none") == 0) return;
     register_migrations();
     (void)strata_ace_gdn_native_func;  /* 保留既有导出兼容 */
+    strata_ace_kernels_devlib_pullin(); /* 锚定 ace_kernels.c.o：确保公共设备库 constructor 执行 */
 }
 
 void gateway_bootstrap() {

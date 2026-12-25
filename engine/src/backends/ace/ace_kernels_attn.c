@@ -1,0 +1,828 @@
+/* src/backends/ace/ace_kernels_attn.c - Strata 推理算子的 ACE_KERNEL 移植（按功能域拆分）。
+ * 本文件只含 ACE_KERNEL 与 getter，公共设备库统一由 ace_kernels.c 注入，
+ * 保证跨翻译单元的 helper 注册顺序与单一文件实现完全一致。 */
+#include "ace.h"
+#include <math.h>
+
+ACE_KERNEL(ace_kv_append_q8,
+    typedef struct {
+        signed char* k_q;
+        signed char* v_q;
+        unsigned short* k_scale;
+        unsigned short* v_scale;
+        const int* table;
+        const int* step;
+        const float* kcur;
+        const float* vcur;
+        int kv_heads;
+        int head_dim;
+        int page_size;
+        const void* host[8];
+        int step_stride;
+        int cur_stride;
+    } strata_ace_kv_append_q8_t;
+    void ace_kv_append_q8(strata_ace_kv_append_q8_t a) {
+        ACE_SHARED(float, warp_max, 2);
+        const int j = BID_Z >> 1;
+        const int* step = a.step + (size_t)j * a.step_stride;
+        const float* kcur = a.kcur + (size_t)j * a.cur_stride;
+        const float* vcur = a.vcur + (size_t)j * a.cur_stride;
+        const long long pos = (long long)step[0];
+        const int h = BID_X;
+        const int g = BID_Y;
+        const int t = LID_X;
+        const int is_v = (BID_Z & 1) != 0;
+        const int groups = a.head_dim / 64;
+        const float x = (is_v ? vcur : kcur)[(size_t)h * a.head_dim + (size_t)g * 64 + t];
+        float amax_w = fabsf(x);
+        for (int o = 16; o > 0; o >>= 1) amax_w = fmaxf(amax_w, k_shuffle_xor_w(amax_w, o, 32));
+        if ((t & 31) == 0) warp_max[t >> 5] = amax_w;
+        BARRIER();
+        const float amax = fmaxf(warp_max[0], warp_max[1]);
+        const unsigned short sbits = strata_ace_f16_from_f32(amax / 127.0f);
+        const float sf = strata_ace_f32_from_f16(sbits);
+        int q = 0;
+        if (sf > 0.0f) {
+            q = (int)rintf(x / sf);
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        }
+        const long long page = (long long)a.table[pos / a.page_size];
+        if (page >= 0) {
+            const long long row = (page * a.kv_heads + h) * a.page_size + (pos % a.page_size);
+            (is_v ? a.v_q : a.k_q)[(size_t)row * a.head_dim + (size_t)g * 64 + t] = (signed char)q;
+            if (t == 0) (is_v ? a.v_scale : a.k_scale)[(size_t)row * groups + g] = sbits;
+        }
+        signed char* hk_q = (signed char*)a.host[2];
+        if (hk_q != 0) {
+            const long long row = ((pos / a.page_size) * a.kv_heads + h) * a.page_size + (pos % a.page_size);
+            (is_v ? (signed char*)a.host[3] : hk_q)[(size_t)row * a.head_dim + (size_t)g * 64 + t] = (signed char)q;
+            if (t == 0)
+                (is_v ? (unsigned short*)a.host[5] : (unsigned short*)a.host[4])[(size_t)row * groups + g] = sbits;
+        }
+    }
+)
+
+/* kv_gather_q8_kernel（kv_q8.cu:198）：--kv int8 的 attention gather 反量化。
+ * 一线程 4 个连续元素，读 ids[id] 对应的 KV cell 与 64 值组的 fp16 scale，
+ * (float)code * scale → 软件 RNE f16 写入 k_scratch / v_scratch。
+ * grid=(ceil(total/256),1,1), block=256, shared_mem=0；fp8 分支由 filter 排除。 */
+ACE_KERNEL(ace_kv_gather_q8,
+    void ace_kv_gather_q8(const signed char* k_q, const signed char* v_q,
+                          const unsigned short* k_scale, const unsigned short* v_scale,
+                          const int* table, const int* ids, const int* step,
+                          int kv_heads, int head_dim, int page_size,
+                          unsigned short* k_scratch, unsigned short* v_scratch) {
+        const long long n_ids = (long long)step[3];  /* kStepWidth */
+        const int per = head_dim / 4;
+        const long long total = n_ids * kv_heads * (long long)per;
+        const long long i = (long long)BID_X * 256 + LID_X;
+        if (i >= total) return;
+        const long long id = i / (kv_heads * (long long)per);
+        const int rem = (int)(i % (kv_heads * (long long)per));
+        const int h = rem / per;
+        const int q4 = rem - h * per;
+        const int cell = ids[id];
+        const long long page = (long long)table[cell / page_size];
+        const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+        const int d = q4 * 4;
+        const int groups = head_dim / 64;
+        const float ks = strata_ace_f32_from_f16(k_scale[(size_t)row * groups + d / 64]);
+        const float vs = strata_ace_f32_from_f16(v_scale[(size_t)row * groups + d / 64]);
+        const signed char* kc = k_q + (size_t)row * head_dim + d;
+        const signed char* vc = v_q + (size_t)row * head_dim + d;
+        const long long dst = (id * kv_heads + h) * (long long)per + q4;
+        unsigned short* ko = k_scratch + dst * 4;
+        unsigned short* vo = v_scratch + dst * 4;
+        ko[0] = strata_ace_f16_from_f32((float)kc[0] * ks);
+        ko[1] = strata_ace_f16_from_f32((float)kc[1] * ks);
+        ko[2] = strata_ace_f16_from_f32((float)kc[2] * ks);
+        ko[3] = strata_ace_f16_from_f32((float)kc[3] * ks);
+        vo[0] = strata_ace_f16_from_f32((float)vc[0] * vs);
+        vo[1] = strata_ace_f16_from_f32((float)vc[1] * vs);
+        vo[2] = strata_ace_f16_from_f32((float)vc[2] * vs);
+        vo[3] = strata_ace_f16_from_f32((float)vc[3] * vs);
+    }
+)
+
+/* indexer_key_append_kernel（qsa.cu:187）：QSA 索引器键追加 + 块完成时的 pooling/RoPE。
+ * 每块 128 线程（idx_dim=128）、grid=(1,1,1)、shared=idx_dim*8B；
+ * 位置从 pos_dev 设备读取（图捕获安全），pos==0 写 dead/pooled[0] 备用键，
+ * slot==r-1 时以 double 精度求块均值与 inv-rms，写出 pooled[b]、备用行 pooled[b+1]，
+ * 并对完成行做 NEOX RoPE 旋转。filter 限定生产几何 idx_dim=128、r=4、n_rot=64。 */
+ACE_KERNEL(ace_indexer_key_append,
+    void ace_indexer_key_append(const float* raw, const int* pos_dev, int pos_base,
+                                const float* w_k_norm, float eps, float* tail, float* dead,
+                                float* pooled, int* block_pos, int idx_dim, int r, int n_rot,
+                                const float* cos_tab, const float* sin_tab, const int* mtab) {
+        ACE_SHARED(double, s_mean, 128);
+        const int d = LID_X;
+        const int pos = pos_dev[0];
+        const int slot = pos % r;
+        if (slot < r - 1) tail[(size_t)slot * idx_dim + d] = raw[d];
+        if (pos == 0) {
+            double p = (double)raw[d];
+            double ss = 0.0;
+            for (int i = 0; i < idx_dim; ++i) {
+                const double v = (double)raw[i];
+                ss += v * v;
+            }
+            const double inv = 1.0 / sqrt(ss / (double)idx_dim + (double)eps);
+            float y = (float)(p * inv * (double)w_k_norm[d]);
+            if (d < n_rot) y *= cos_tab[d % (n_rot / 2)];
+            dead[d] = y;
+            pooled[d] = y;
+        }
+        if (slot != r - 1) return;
+        BARRIER();
+        double m = 0.0;
+        for (int j = 0; j < r - 1; ++j) m += (double)tail[(size_t)j * idx_dim + d];
+        m += (double)raw[d];
+        m = m / (double)r;
+        s_mean[d] = m;
+        BARRIER();
+        double ss = 0.0;
+        for (int i = 0; i < idx_dim; ++i) ss += s_mean[i] * s_mean[i];
+        const double inv = 1.0 / sqrt(ss / (double)idx_dim + (double)eps);
+        const int b = pos / r;
+        pooled[(size_t)b * idx_dim + d] = (float)(m * inv * (double)w_k_norm[d]);
+        pooled[(size_t)(b + 1) * idx_dim + d] = dead[d];
+        if (d == 0) *block_pos = pos_base + b * r;
+        BARRIER();
+        const int half = n_rot / 2;
+        if (d < half) {
+            float* row = pooled + (size_t)b * idx_dim;
+            const int rp = pos_base + b * r;
+            const int mp = mtab ? mtab[(size_t)rp * 3 + (d % 3)] : rp;
+            const size_t toff = (size_t)mp * half;
+            const float a = row[d];
+            const float bb = row[half + d];
+            const float c = cos_tab[toff + d];
+            const float s = sin_tab[toff + d];
+            row[d] = a * c - bb * s;
+            row[half + d] = a * s + bb * c;
+        }
+    }
+)
+
+/* dflash2 gemm_rows_kernel<4,1,8> / <4,4,4>：按值 Df2Segs 直通 ABI，块 128 */
+ACE_KERNEL(ace_df2_gemm_rows_r1,
+    void ace_df2_gemm_rows_r1(strata_ace_df2segs_t segs, const signed char* xq,
+                              const float* xd, int n_in, int ncols) {
+        strata_ace_df2_gemm_rows_body(segs, xq, xd, n_in, ncols, 1);
+    }
+)
+ACE_KERNEL(ace_df2_gemm_rows_r4,
+    void ace_df2_gemm_rows_r4(strata_ace_df2segs_t segs, const signed char* xq,
+                              const float* xd, int n_in, int ncols) {
+        strata_ace_df2_gemm_rows_body(segs, xq, xd, n_in, ncols, 4);
+    }
+)
+
+/* dflash2 conv_quant_kernel：conv（无残差）后直接 planar 量化，块 256（8 warp，每 warp 一 32-block） */
+ACE_KERNEL(ace_conv_quant,
+    void ace_conv_quant(const float* x, const float* dyn, int dyn_stride,
+                        const float* base, int H, int group,
+                        signed char* xq, float* xd, int block_len) {
+        const int blk = BID_X * 8 + (LID >> 5);
+        const int b = BID_Y;
+        const int lane = LID & 31;
+        if (blk * 32 >= H) return;
+        const int local_b = (block_len > 0) ? (b % block_len) : b;
+        const int c = blk * 32 + lane;
+        const int groups = H / group;
+        const float b0 = base[c];
+        const float b1 = (local_b > 0) ? base[H + c] : 0.0f;
+        float acc = (b0 + dyn[(size_t) b * dyn_stride + c / group]) * x[(size_t) b * H + c];
+        if (local_b > 0) {
+            const float k1 = b1 + dyn[(size_t) b * dyn_stride + groups + c / group];
+            acc = k_fma(k1, x[(size_t) (b - 1) * H + c], acc);
+        }
+        strata_ace_df2_quant_block(acc, blk, b, H, xq, xd);
+    }
+)
+
+/* dflash2 conv_rms_quant_kernel：h += conv(x)，再对 h 做 RMS norm -> xn（可选）与 planar 量化，
+ * 块 1024（32 warp，连续 warp id = warp + j*32，j=0..6，DF2_CONV_TILES=7）。 */
+ACE_KERNEL(ace_conv_rms_quant,
+    void ace_conv_rms_quant(const float* x, const float* dyn, int dyn_stride,
+                            const float* base, float* h, const float* gamma,
+                            float* xn, int H, int group, float eps,
+                            signed char* xq, float* xd, int block_len) {
+        const int b = BID_X;
+        const int warp = LID >> 5;
+        const int lane = LID & 31;
+        const int local_b = (block_len > 0) ? (b % block_len) : b;
+        const int groups = H / group;
+        const int nb = H / 32;
+        ACE_SHARED(float, red, 32);
+        float v[7];
+        float ss = 0.0f;
+        for (int j = 0; j < 7; ++j) {
+            const int blk = warp + j * 32;
+            v[j] = 0.0f;
+            if (blk < nb) {
+                const int c = blk * 32 + lane;
+                float acc = 0.0f;
+                for (int o = 0; o < 2; ++o) {
+                    if (local_b - o < 0) continue;
+                    const float k = base[o * H + c] + dyn[(size_t) b * dyn_stride + o * groups + c / group];
+                    acc = k_fma(k, x[(size_t) (b - o) * H + c], acc);
+                }
+                v[j] = h[(size_t) b * H + c] + acc;
+                h[(size_t) b * H + c] = v[j];
+                ss += v[j] * v[j];
+            }
+        }
+        ss = strata_ace_warp_sum_xor(ss);
+        if (lane == 0) red[warp] = ss;
+        BARRIER();
+        float tot = 0.0f;
+        for (int w = 0; w < 32; ++w) tot += red[w];
+        const float scale = krsqrt(tot / (float) H + eps);
+        for (int j = 0; j < 7; ++j) {
+            const int blk = warp + j * 32;
+            if (blk < nb) {
+                const int c = blk * 32 + lane;
+                const float y = v[j] * scale * gamma[c];
+                if (xn) xn[(size_t) b * H + c] = y;
+                strata_ace_df2_quant_block(y, blk, b, H, xq, xd);
+            }
+        }
+    }
+)
+
+/* ============================================================================
+ * 9g：dflash2 q8_tile / swiglu_quant / quant_rows / rms_quant（DF2 平面量化族）
+ * ========================================================================== */
+ACE_KERNEL(ace_q8_tile,
+    void ace_q8_tile(const unsigned char* blocks, signed char* qs, unsigned short* dpl,
+                     int n_in, long long count) {
+        const long long b = (long long)BID_X * BSIZE_X + LID_X;
+        if (b >= count) return;
+        const int nb = n_in / 32;
+        const long long row = b / nb;
+        const int blk = (int)(b % nb);
+        const long long g = row / 8;
+        const int r = (int)(row % 8);
+        const int st = blk / 16;
+        const int bi = blk % 16;
+        const unsigned char* src = blocks + b * 34;
+        const unsigned short dh = (unsigned short)src[0] | ((unsigned short)src[1] << 8);
+        dpl[(g * 8 * nb) + (long long)st * 128 + r * 16 + bi] = dh;
+        signed char* o = qs + g * 8 * n_in + (long long)st * 4096 + r * 512 + bi * 32;
+        for (int i = 0; i < 32; ++i) o[i] = (signed char)src[2 + i];
+    }
+)
+
+ACE_KERNEL(ace_df2_swiglu_quant,
+    void ace_df2_swiglu_quant(const float* gate, const float* up, int I,
+                              signed char* xq, float* xd) {
+        const int blk = BID_X * 8 + (LID_X >> 5);
+        const int b = BID_Y;
+        const int lane = LID_X & 31;
+        if (blk * 32 >= I) return;
+        const long long i = (long long)b * I + blk * 32 + lane;
+        const float g = gate[i];
+        const float v = g / (1.0f + strata_ace_exp_fast(-g)) * up[i];
+        strata_ace_df2_quant_block(v, blk, b, I, xq, xd);
+    }
+)
+
+ACE_KERNEL(ace_df2_quant_rows,
+    void ace_df2_quant_rows(const float* x, int K, signed char* xq, float* xd) {
+        const int blk = BID_X * 8 + (LID_X >> 5);
+        const int col = BID_Y;
+        const int lane = LID_X & 31;
+        if (blk * 32 >= K) return;
+        const float v = x[(long long)col * K + blk * 32 + lane];
+        strata_ace_df2_quant_block(v, blk, col, K, xq, xd);
+    }
+)
+
+ACE_KERNEL(ace_df2_rms_quant,
+    void ace_df2_rms_quant(const float* h, const float* gamma, float* xn,
+                           int N, float eps, signed char* xq, float* xd) {
+        ACE_SHARED(float, red, 8);
+        const int col = BID_X;
+        const int tid = LID_X;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        float ss = 0.0f;
+        for (int i = tid; i < N; i += 256) {
+            const float v = h[(long long)col * N + i];
+            ss += v * v;
+        }
+        ss = strata_ace_warp_sum_xor(ss);
+        if (lane == 0) red[warp] = ss;
+        BARRIER();
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += red[w];
+        const float scale = krsqrt(tot / (float)N + eps);
+        for (int blk = warp; blk * 32 < N; blk += 8) {
+            const int i = blk * 32 + lane;
+            const float v = h[(long long)col * N + i] * scale * gamma[i];
+            if (xn) xn[(long long)col * N + i] = v;
+            strata_ace_df2_quant_block(v, blk, col, N, xq, xd);
+        }
+    }
+)
+
+/* ============================================================================
+ * 9h：dflash2 KV/attention 主链（norm_rope_qk / kv_ring / attn_part / attn_merge<false>）
+ *
+ * norm_rope_qk_kernel: block 128 (HD)，grid (rows, q_heads+k_heads)；RMSNorm(32-lane
+ *   XOR 归约) + rope 表旋转。kv_ring_kernel: 同上 K norm+rope 写入环形槽，V 直写。
+ * attn_part_kernel: grid (groups*nsplit, 17)、block 128，每 chunk 128 keys、内部 32-key
+ *   tile；S=QK^T 4x4 寄存器块、online softmax（4-lane 组）、O+=PV 4x8，写 part 的 130-float
+ *   行 [m, l, O128]。attn_merge_kernel<false>: block 128，按 chunk 合并 part、归一化并
+ *   quant_block 写 q8/q8_1 平面。仅 variant==0（默认）路径。
+ * ========================================================================== */
+ACE_KERNEL(ace_norm_rope_qk,
+    void ace_norm_rope_qk(const float* q_, const float* k_, const float* gq, const float* gk,
+                          const float* table, float* qo, float* ko, int q_heads, int k_heads, float eps) {
+        ACE_SHARED(float, red, 4);
+        ACE_SHARED(float, y, 128);
+        const int r = BID_X;
+        const int hh = BID_Y;
+        const int d = LID_X;
+        const int isq = hh < q_heads;
+        const int h = isq ? hh : hh - q_heads;
+        const int heads = isq ? q_heads : k_heads;
+        const float* in = isq ? q_ : k_;
+        const float* gamma = isq ? gq : gk;
+        float* out = isq ? qo : ko;
+        const float gval = gamma[d];
+        const long long idx = ((long long)r * heads + h) * 128 + d;
+        const float x = in[idx];
+        float ss = x * x;
+        ss = strata_ace_warp_sum_xor(ss);
+        if ((d & 31) == 0) red[d >> 5] = ss;
+        BARRIER();
+        const float v = x * krsqrt((red[0] + red[1] + red[2] + red[3]) / 128.0f + eps) * gval;
+        y[d] = v;
+        BARRIER();
+        const int i = d & 63;
+        const float c = table[(r * 2 + 0) * 64 + i];
+        const float sn = table[(r * 2 + 1) * 64 + i];
+        out[idx] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
+    }
+)
+
+ACE_KERNEL(ace_kv_ring,
+    void ace_kv_ring(const float* kin_, const float* vin_, const float* gk, const int* pos_,
+                     const float* table_, float* kring_, float* vring_, int slots, int heads, float eps,
+                     long long* tag_, const int* epoch_ptr_) {
+        ACE_SHARED(float, red, 4);
+        ACE_SHARED(float, y, 128);
+        const int r = BID_X;
+        const int h = BID_Y;
+        const int d = LID_X;
+        const float gval = gk[d];
+        const long long base = ((long long)r * heads + h) * 128 + d;
+        const float x = kin_[base];
+        float ss = x * x;
+        ss = strata_ace_warp_sum_xor(ss);
+        if ((d & 31) == 0) red[d >> 5] = ss;
+        BARRIER();
+        const float v = x * krsqrt((red[0] + red[1] + red[2] + red[3]) / 128.0f + eps) * gval;
+        y[d] = v;
+        BARRIER();
+        const int i = d & 63;
+        const float c = table_[(r * 2 + 0) * 64 + i];
+        const float sn = table_[(r * 2 + 1) * 64 + i];
+        const int slot = pos_[r] % slots;
+        const long long at = ((long long)h * slots + slot) * 128 + d;
+        kring_[at] = d < 64 ? v * c - y[d + 64] * sn : v * c + y[d - 64] * sn;
+        vring_[at] = vin_[base];
+        if (tag_ != nullptr && h == 0 && d == 0)
+            tag_[slot] = ((long long)*epoch_ptr_ << 32) | (long long)pos_[r];
+    }
+)
+
+ACE_KERNEL(ace_attn_merge,
+    void ace_attn_merge(const float* part, const int* anchor_pos, int window,
+                        signed char* xq, float* xd, int block_rows) {
+        const int a = BID_X;
+        const int per_group = block_rows * 4;
+        const int qgroup = a / per_group;
+        const int qi_g = a % per_group;
+        const int row = qi_g >> 2;
+        const int g = qi_g & 3;
+        const int d = LID_X;
+        const int nsplit = block_rows >> 3;
+        const int pidx = (qgroup * nsplit + (row >> 3)) * 32 + ((row & 7) * 4 + g);
+        const int s = *anchor_pos;
+        const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+        const int nkeys = (s - lo) + block_rows;
+        int nchunks = (nkeys + 127) / 128;
+        if (nchunks > 17) nchunks = 17;
+        float M = -__builtin_inff();
+        for (int c = 0; c < nchunks; ++c) {
+            const float mc = part[((long long)c * GRID_X + pidx) * 130];
+            M = kmax(M, mc);
+        }
+        float L = 0.0f;
+        float o = 0.0f;
+        for (int c = 0; c < nchunks; ++c) {
+            const float* p = part + ((long long)c * GRID_X + pidx) * 130;
+            const float mc = p[0];
+            const float w = (mc == -__builtin_inff()) ? 0.0f : strata_ace_exp_fast(mc - M);
+            L = k_fma(p[1], w, L);
+            o = k_fma(p[2 + d], w, o);
+        }
+        const int q_heads = GRID_X / block_rows;
+        strata_ace_df2_quant_block(L > 0.0f ? o / L : 0.0f,
+                                   (qgroup * 4 + g) * 4 + (d >> 5), row, q_heads * 128, xq, xd);
+    }
+)
+
+ace_kernel_t strata_ace_get_q8_tile(void) { return _ace_get_ace_q8_tile(); }
+ace_kernel_t strata_ace_get_df2_swiglu_quant(void) { return _ace_get_ace_df2_swiglu_quant(); }
+ace_kernel_t strata_ace_get_df2_quant_rows(void) { return _ace_get_ace_df2_quant_rows(); }
+ace_kernel_t strata_ace_get_df2_rms_quant(void) { return _ace_get_ace_df2_rms_quant(); }
+ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void) { return _ace_get_ace_df2_gemm_rows_r1(); }
+ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void) { return _ace_get_ace_df2_gemm_rows_r4(); }
+ace_kernel_t strata_ace_get_conv_quant(void) { return _ace_get_ace_conv_quant(); }
+ace_kernel_t strata_ace_get_conv_rms_quant(void) { return _ace_get_ace_conv_rms_quant(); }
+ace_kernel_t strata_ace_get_kv_append_q8(void) { return _ace_get_ace_kv_append_q8(); }
+ace_kernel_t strata_ace_get_kv_gather_q8(void) { return _ace_get_ace_kv_gather_q8(); }
+ace_kernel_t strata_ace_get_indexer_key_append(void) { return _ace_get_ace_indexer_key_append(); }
+/* ==========================================================================
+ * 9j：mapped 拷贝 / rope 表 / dflash2 行工具 / logits 非有限 / iota / PLE 批
+ *
+ * 以下内核逐位复刻原生实现（纯搬运、整数索引或固定几何常量）：
+ *   - copy_from_mapped / copy_i32_from_mapped：宿主映射内存到设备拷贝（float4/int32）；
+ *   - rope_inv / rope_table_inv：dflash2 逆频率与旋转表（HD=128，64 线程/行）；
+ *   - tap_rows / copy_rows_strided / copy_indexed / gather_rows<uint4>：行拷贝/汇聚；
+ *   - wait_flag_ge：自旋等待旗标（仅 1 线程）；
+ *   - logits_nonfinite：按 16 块检查每行 logits 指数全 1（NaN/Inf）；
+ *   - iota：下标填充；
+ *   - broadcast_streams / broadcast_batch / history_batch：PLE 批流广播与历史行更新
+ *     （broadcast_batch / history_batch 烘入 q4_lite 几何 N=2048, H=4, D=8192, HISTORY=9，
+ *     网关 filter 校验宿主 kCompiledGeometry 一致）。
+ * ========================================================================== */
+ACE_KERNEL(ace_copy_from_mapped,
+    void ace_copy_from_mapped(float* dst, const volatile float* src, long long n4) {
+        float* d = (float*)dst;
+        const volatile float* s = (const volatile float*)src;
+        for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < n4;
+             i += (long long)GRID_X * BSIZE_X) {
+            const long long o = i * 4;
+            const float v0 = s[o];
+            const float v1 = s[o + 1];
+            const float v2 = s[o + 2];
+            const float v3 = s[o + 3];
+            d[o] = v0; d[o + 1] = v1; d[o + 2] = v2; d[o + 3] = v3;
+        }
+    }
+)
+
+ACE_KERNEL(ace_copy_i32_from_mapped,
+    void ace_copy_i32_from_mapped(int* dst, const volatile int* src, long long n) {
+        int* d = (int*)dst;
+        const volatile int* s = (const volatile int*)src;
+        for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < n;
+             i += (long long)GRID_X * BSIZE_X)
+            d[i] = s[i];
+    }
+)
+
+ACE_KERNEL(ace_rope_inv,
+    void ace_rope_inv(float theta, double* inv) {
+        const int i = LID_X;
+        inv[i] = pow((double)theta, -(double)(2 * i) / 128.0);
+    }
+)
+
+ACE_KERNEL(ace_rope_table_inv,
+    void ace_rope_table_inv(const int* pos, int rows, const double* inv_tab, float* table) {
+        const int r = BID_X;
+        const int i = LID_X;
+        if (r >= rows) return;
+        const double inv = inv_tab[i];
+        double ang = (double)pos[r] * inv;
+        const double two_pi = 6.283185307179586476925286766559;
+        ang -= two_pi * rint(ang / two_pi);
+        const float s = sinf((float)ang);
+        const float c = cosf((float)ang);
+        table[(r * 2 + 0) * 64 + i] = c;
+        table[(r * 2 + 1) * 64 + i] = s;
+    }
+)
+
+ACE_KERNEL(ace_tap_rows,
+    void ace_tap_rows(const float* R, float* out, long long out_stride, long long n, int hc) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        const int r = BID_Y;
+        if (i >= n) return;
+        float s = 0.0f;
+        for (int c = 0; c < hc; ++c) s += R[((unsigned long long)r * (unsigned long long)hc + (unsigned long long)c) * (unsigned long long)n + (unsigned long long)i];
+        out[(unsigned long long)r * (unsigned long long)out_stride + (unsigned long long)i] = s / (float)hc;
+    }
+)
+
+ACE_KERNEL(ace_copy_rows_strided,
+    void ace_copy_rows_strided(float* dst, const float* src, long long rows, int w4, int src_w4) {
+        float* d = (float*)dst;
+        const float* s = (const float*)src;
+        const long long total = rows * (long long)w4;
+        for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < total;
+             i += (long long)GRID_X * BSIZE_X) {
+            const long long r = i / (long long)w4;
+            const long long c = i - r * (long long)w4;
+            const long long so = (r * (long long)src_w4 + c) * 4;
+            const long long doff = i * 4;
+            d[doff] = s[so]; d[doff + 1] = s[so + 1];
+            d[doff + 2] = s[so + 2]; d[doff + 3] = s[so + 3];
+        }
+    }
+)
+
+ACE_KERNEL(ace_copy_indexed,
+    void ace_copy_indexed(float* dst, const float* src, long long stride, const int* index, long long n) {
+        const int idx = *index;
+        if (idx < 0) return;
+        for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < n;
+             i += (long long)GRID_X * BSIZE_X)
+            dst[i] = src[(unsigned long long)idx * (unsigned long long)stride + (unsigned long long)i];
+    }
+)
+
+ACE_KERNEL(ace_gather_rows_u4,
+    void ace_gather_rows_u4(const unsigned int* src, long long row_e, const int* ids,
+                            long long n, unsigned int* dst) {
+        const long long total = n * row_e;
+        for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < total;
+             i += (long long)GRID_X * BSIZE_X) {
+            const long long r = i / row_e;
+            const long long o = i - r * row_e;
+            const long long si = (long long)ids[r] * row_e + o;
+            dst[i * 4] = src[si * 4];
+            dst[i * 4 + 1] = src[si * 4 + 1];
+            dst[i * 4 + 2] = src[si * 4 + 2];
+            dst[i * 4 + 3] = src[si * 4 + 3];
+        }
+    }
+)
+
+ACE_KERNEL(ace_wait_flag_ge,
+    void ace_wait_flag_ge(const volatile unsigned int* flag, unsigned int value) {
+        while (*flag < value) {
+        }
+        k_threadfence_system();
+    }
+)
+
+ACE_KERNEL(ace_logits_nonfinite,
+    void ace_logits_nonfinite(const float* logits, int n, int per_block, unsigned int* flags) {
+        ACE_SHARED(int, s_or, 1);
+        const int row = BID_Y;
+        const int b = BID_X;
+        const float* l = logits + (unsigned long long)row * (unsigned long long)n;
+        const int lo = b * per_block;
+        const int hi_raw = lo + per_block;
+        const int hi = hi_raw < n ? hi_raw : n;
+        int bad = 0;
+        for (int v = lo + LID_X; v < hi; v += BSIZE_X)
+            bad |= ((strata_ace_f32_as_u32(l[v]) & 0x7f800000u) == 0x7f800000u) ? 1 : 0;
+        if (LID_X == 0) s_or[0] = 0;
+        BARRIER();
+        if (bad) atomic_or(&s_or[0], 1);
+        BARRIER();
+        bad = s_or[0] != 0;
+        if (LID_X == 0) flags[row * 16 + b] = bad ? 1u : 0u;
+    }
+)
+
+ACE_KERNEL(ace_iota,
+    void ace_iota(int* dst, long long n) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i < n) dst[i] = (int)i;
+    }
+)
+
+ACE_KERNEL(ace_broadcast_streams,
+    void ace_broadcast_streams(const float* x, float* R, long long n, int hc) {
+        const int t = BID_Y;
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= n * hc) return;
+        R[(unsigned long long)t * (unsigned long long)n * (unsigned long long)hc + (unsigned long long)i] =
+            x[(unsigned long long)t * (unsigned long long)n + (unsigned long long)(i % n)];
+    }
+)
+
+ACE_KERNEL(ace_broadcast_batch,
+    void ace_broadcast_batch(const float* value, const float* gate, float* gated, int Tlen) {
+        const unsigned long long i = (unsigned long long)BID_X * (unsigned long long)BSIZE_X + (unsigned long long)LID_X;
+        if (i >= (unsigned long long)Tlen * 8192ull) return;
+        const unsigned long long t = i / 8192ull;
+        const unsigned long long d = i % 8192ull;
+        gated[i] = strata_ace_fmul_rn(value[t * 2048ull + d % 2048ull], gate[t * 4ull + d / 2048ull]);
+    }
+)
+
+ACE_KERNEL(ace_history_batch,
+    void ace_history_batch(float* history, const float* normalized, int Tlen) {
+        const int c = BID_X * BSIZE_X + LID_X;
+        if (c >= 8192) return;
+        float h[9];
+        for (int r = 0; r < 9; ++r) {
+            const int p = Tlen - 9 + r;
+            h[r] = p >= 0 ? normalized[(unsigned long long)p * 8192ull + (unsigned long long)c]
+                          : history[(unsigned long long)c * 9ull + (unsigned long long)(Tlen + r)];
+        }
+        for (int r = 0; r < 9; ++r)
+            history[(unsigned long long)c * 9ull + (unsigned long long)r] = h[r];
+    }
+)
+
+ACE_KERNEL(ace_append_tail,
+    void ace_append_tail(const float* raw, long long n, long long p0, float* tail) {
+        const int s = BID_X;
+        const int d = LID_X;
+        if (d >= 128) return;
+        const long long last = p0 + n - 1;
+        const long long cell = last - ((last % 4) - s + 4) % 4;
+        if (cell < p0) return;
+        tail[s * 128 + d] = k_f16_to_f32(k_f32_to_f16(raw[(cell - p0) * 128 + d]));
+    }
+)
+
+ace_kernel_t strata_ace_get_norm_rope_qk(void) { return _ace_get_ace_norm_rope_qk(); }
+ace_kernel_t strata_ace_get_kv_ring(void) { return _ace_get_ace_kv_ring(); }
+ace_kernel_t strata_ace_get_attn_merge(void) { return _ace_get_ace_attn_merge(); }
+ace_kernel_t strata_ace_get_copy_from_mapped(void) { return _ace_get_ace_copy_from_mapped(); }
+ace_kernel_t strata_ace_get_copy_i32_from_mapped(void) { return _ace_get_ace_copy_i32_from_mapped(); }
+ace_kernel_t strata_ace_get_rope_inv(void) { return _ace_get_ace_rope_inv(); }
+ace_kernel_t strata_ace_get_rope_table_inv(void) { return _ace_get_ace_rope_table_inv(); }
+ace_kernel_t strata_ace_get_tap_rows(void) { return _ace_get_ace_tap_rows(); }
+ace_kernel_t strata_ace_get_copy_rows_strided(void) { return _ace_get_ace_copy_rows_strided(); }
+ace_kernel_t strata_ace_get_copy_indexed(void) { return _ace_get_ace_copy_indexed(); }
+ace_kernel_t strata_ace_get_gather_rows_u4(void) { return _ace_get_ace_gather_rows_u4(); }
+ace_kernel_t strata_ace_get_wait_flag_ge(void) { return _ace_get_ace_wait_flag_ge(); }
+ace_kernel_t strata_ace_get_logits_nonfinite(void) { return _ace_get_ace_logits_nonfinite(); }
+ace_kernel_t strata_ace_get_iota(void) { return _ace_get_ace_iota(); }
+ace_kernel_t strata_ace_get_broadcast_streams(void) { return _ace_get_ace_broadcast_streams(); }
+ace_kernel_t strata_ace_get_broadcast_batch(void) { return _ace_get_ace_broadcast_batch(); }
+ace_kernel_t strata_ace_get_history_batch(void) { return _ace_get_ace_history_batch(); }
+ace_kernel_t strata_ace_get_append_tail(void) { return _ace_get_ace_append_tail(); }
+ACE_KERNEL(ace_df2_topk_part,
+    void ace_df2_topk_part(const float* logits, int n, float* cval, int* cidx) {
+        ACE_SHARED(float, vals, 4096);
+        ACE_SHARED(float, wv, 8);
+        ACE_SHARED(int, wi, 8);
+        ACE_SHARED(int, win, 1);
+        const int row = BID_X;
+        const int blk = BID_Y;
+        const int tid = LID_X;
+        const int cs = (n + 63) / 64;
+        const int c0 = blk * cs;
+        const int c1 = c0 + cs < n ? c0 + cs : n;
+        const float neg_inf = strata_ace_u32_as_f32(0xff800000u);   /* -INFINITY：ACE JIT 无 math.h 宏 */
+        float my_v = neg_inf;
+        int my_i = 0x7fffffff;
+        for (int i = tid; i < cs; i += 256) {
+            const float lv = (c0 + i < c1) ? logits[(size_t)row * n + c0 + i] : neg_inf;
+            vals[i] = lv;
+            if (lv > my_v || (lv == my_v && i < my_i)) { my_v = lv; my_i = i; }
+        }
+        BARRIER();
+        for (int k = 0; k < 16; ++k) {
+            if (k > 0 && win[0] >= 0 && (win[0] & 255) == tid) {
+                my_v = neg_inf;
+                my_i = 0x7fffffff;
+                for (int i = tid; i < cs; i += 256)
+                    if (vals[i] > my_v || (vals[i] == my_v && i < my_i)) { my_v = vals[i]; my_i = i; }
+            }
+            float bv = my_v;
+            int bi = my_i;
+            for (int o = 16; o >= 1; o >>= 1) {
+                const float ov = k_shuffle_xor_w(bv, o, 32);
+                const int oi = (int)k_shuffle_xor_w(bi, o, 32);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; }
+            BARRIER();
+            if (tid == 0) {
+                float v = wv[0];
+                int ix = wi[0];
+                for (int w = 1; w < 8; ++w)
+                    if (wv[w] > v || (wv[w] == v && wi[w] < ix)) { v = wv[w]; ix = wi[w]; }
+                const size_t o = ((size_t)row * 64 + blk) * 16 + k;
+                cval[o] = v;
+                cidx[o] = v == neg_inf ? -1 : c0 + ix;
+                win[0] = (v != neg_inf) ? ix : -1;
+                if (v != neg_inf) vals[ix] = neg_inf;
+            }
+            BARRIER();
+        }
+    }
+)
+
+ACE_KERNEL(ace_df2_topk_merge,
+    void ace_df2_topk_merge(const float* cval, const int* cidx, const int* idx_map,
+                            float* val, int* tok) {
+        ACE_SHARED(float, sv, 1024);
+        ACE_SHARED(int, si, 1024);
+        ACE_SHARED(float, wv, 8);
+        ACE_SHARED(int, wi, 8);
+        ACE_SHARED(int, wp, 8);
+        ACE_SHARED(int, win_p, 1);
+        const int row = BID_X;
+        const int tid = LID_X;
+        const float neg_inf = strata_ace_u32_as_f32(0xff800000u);   /* -INFINITY：ACE JIT 无 math.h 宏 */
+        float my_v = neg_inf;
+        int my_i = 0x7fffffff;
+        int my_p = -1;
+        for (int i = tid; i < 1024; i += 256) {
+            const float lv = cval[(size_t)row * 1024 + i];
+            const int li = cidx[(size_t)row * 1024 + i];
+            sv[i] = lv;
+            si[i] = li;
+            if (li >= 0 && (lv > my_v || (lv == my_v && li < my_i))) {
+                my_v = lv; my_i = li; my_p = i;
+            }
+        }
+        BARRIER();
+        for (int k = 0; k < 16; ++k) {
+            if (k > 0 && win_p[0] >= 0 && (win_p[0] & 255) == tid) {
+                my_v = neg_inf; my_i = 0x7fffffff; my_p = -1;
+                for (int i = tid; i < 1024; i += 256)
+                    if (si[i] >= 0 && (sv[i] > my_v || (sv[i] == my_v && si[i] < my_i))) {
+                        my_v = sv[i]; my_i = si[i]; my_p = i;
+                    }
+            }
+            float bv = my_v;
+            int bi = my_i;
+            int bp = my_p;
+            for (int o = 16; o >= 1; o >>= 1) {
+                const float ov = k_shuffle_xor_w(bv, o, 32);
+                const int oi = (int)k_shuffle_xor_w(bi, o, 32);
+                const int op = (int)k_shuffle_xor_w(bp, o, 32);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
+            }
+            if ((tid & 31) == 0) { wv[tid >> 5] = bv; wi[tid >> 5] = bi; wp[tid >> 5] = bp; }
+            BARRIER();
+            if (tid == 0) {
+                float v = wv[0];
+                int ix = wi[0];
+                int p = wp[0];
+                for (int w = 1; w < 8; ++w)
+                    if (wv[w] > v || (wv[w] == v && wi[w] < ix)) { v = wv[w]; ix = wi[w]; p = wp[w]; }
+                val[(size_t)row * 16 + k] = v;
+                tok[(size_t)row * 16 + k] = p >= 0 ? (idx_map ? idx_map[ix] : ix) : 0;
+                win_p[0] = p;
+                if (p >= 0) si[p] = -1;
+            }
+            BARRIER();
+        }
+    }
+)
+
+ACE_KERNEL(ace_df2_select_pair_q4,
+    void ace_df2_select_pair_q4(const float* hp, const float* unary, const int* tok,
+                                const unsigned short* pred_cb, const unsigned short* succ_cb,
+                                int rank, const int* anchor_tok, float* pair_sc) {
+        ACE_SHARED(float, vp, 256);
+        const int b = BID_X;
+        const int tid = LID_X;
+        const int w = tid >> 5;
+        const int lane = tid & 31;
+        const int i = (b == 0) ? 0 : (1 + (b - 1) / 16);
+        const int prev = (b == 0) ? *anchor_tok : tok[(i - 1) * 16 + ((b - 1) % 16)];
+        const int rb = (rank / 32) * 18;
+        const unsigned char* prow = (const unsigned char*)pred_cb + (size_t)prev * rb;
+        const unsigned char* pblk = prow + (size_t)(tid >> 5) * 18;
+        const float pd = k_f16_to_f32(strata_ace_ld_u16(pblk));
+        const int pj = tid & 31;
+        const int pbyte = pblk[2 + (pj & 15)];
+        vp[tid] = (float)((pj < 16 ? (pbyte & 15) : (pbyte >> 4)) - 8) * pd * hp[(size_t)i * rank + tid];
+        BARRIER();
+        float out_s[2];
+        for (int jj = 0; jj < 2; ++jj) {
+            const int j = w * 2 + jj;
+            const int t = tok[i * 16 + j];
+            const unsigned char* srow = (const unsigned char*)succ_cb + (size_t)t * rb;
+            float acc = 0.0f;
+            for (int e = 0; e < 8; ++e) {
+                const int idx = lane * 8 + e;
+                const unsigned char* blk = srow + (size_t)(idx >> 5) * 18;
+                const float d = k_f16_to_f32(strata_ace_ld_u16(blk));
+                const int j0 = idx & 31;
+                const int byte = blk[2 + (j0 & 15)];
+                const float sv = (float)((j0 < 16 ? (byte & 15) : (byte >> 4)) - 8) * d;
+                acc = k_fma(sv, vp[idx], acc);
+            }
+            acc = strata_ace_warp_sum_xor(acc);
+            out_s[jj] = unary[i * 16 + j] + acc;
+        }
+        if (lane == 0) {
+            pair_sc[(size_t)b * 16 + w * 2] = out_s[0];
+            pair_sc[(size_t)b * 16 + w * 2 + 1] = out_s[1];
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_df2_topk_part(void) { return _ace_get_ace_df2_topk_part(); }
+ace_kernel_t strata_ace_get_df2_topk_merge(void) { return _ace_get_ace_df2_topk_merge(); }
+ace_kernel_t strata_ace_get_df2_select_pair_q4(void) { return _ace_get_ace_df2_select_pair_q4(); }

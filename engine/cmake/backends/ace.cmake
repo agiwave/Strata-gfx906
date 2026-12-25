@@ -87,12 +87,21 @@ target_compile_definitions(strata_ace PRIVATE
 # 都自动带上 __wrap_hipLaunchKernel 与热算子 getter，无静态库循环依赖。
 find_path(_strata_ace_hip_inc hip/hip_runtime.h HINTS /opt/rocm /usr/local /usr PATH_SUFFIXES include)
 if(TARGET strata_kernels)
+  set(_strata_ace_kernel_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_kernels.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_kernels_gdn.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_kernels_quant.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_kernels_gr.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_kernels_moe.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_kernels_tq.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_kernels_attn.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_kernels_gemv.c")
   target_sources(strata_kernels PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_gateway.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_kernels.c")
+    ${_strata_ace_kernel_sources})
   set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_gateway.cpp"
                               PROPERTIES LANGUAGE CXX)
-  set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ace_kernels.c"
+  set_source_files_properties(${_strata_ace_kernel_sources}
                               PROPERTIES LANGUAGE C)
   target_link_libraries(strata_kernels PUBLIC strata_ace_runtime)
   target_compile_definitions(strata_kernels PRIVATE
