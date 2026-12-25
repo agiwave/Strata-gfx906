@@ -164,6 +164,14 @@ ace_kernel_t strata_ace_get_iota(void);
 ace_kernel_t strata_ace_get_broadcast_streams(void);
 ace_kernel_t strata_ace_get_broadcast_batch(void);
 ace_kernel_t strata_ace_get_history_batch(void);
+ace_kernel_t strata_ace_get_gr_broadcast(void);
+ace_kernel_t strata_ace_get_gr_write(void);
+ace_kernel_t strata_ace_get_gr_norm_rs(void);
+ace_kernel_t strata_ace_get_to_bf16(void);
+ace_kernel_t strata_ace_get_append_tail(void);
+ace_kernel_t strata_ace_get_i8_tiles(void);
+ace_kernel_t strata_ace_get_i8_quantize(void);
+ace_kernel_t strata_ace_get_select_walk(void);
 /* 9f：prefill 超连接族（gr_silu4 / gr_mix_r / gr_write_norm_rs） */
 ace_kernel_t strata_ace_get_gr_silu4(void);
 ace_kernel_t strata_ace_get_gr_mix_r(void);
@@ -1901,6 +1909,107 @@ int rms_rope_rows_filter(const void*, const size_t grid[3], const size_t block[3
     return 1;
 }
 
+/* 9k：prefill 超连接写/广播/行归约、to_bf16、QSA tail、i8 量化/分块、dflash2 walk */
+int gr_broadcast_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
+    if (strata::core::kCompiledGeometry.n_embd != 2048 || strata::core::kCompiledGeometry.hc != 4) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const long long T = *(const long long*)args[2];
+    if (T <= 0) return 0;
+    return grid[0] == (size_t)((T * 8192 + 255) / 256) ? 1 : 0;
+}
+
+int gr_write_filter(const void*, const size_t grid[3], const size_t block[3],
+                    void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !args[2]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[2]) return 0;
+    if (strata::core::kCompiledGeometry.n_embd != 2048 || strata::core::kCompiledGeometry.hc != 4) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const long long inj_ld = *(const long long*)args[3];
+    const long long T = *(const long long*)args[4];
+    if (T <= 0 || inj_ld <= 0) return 0;
+    return grid[0] == (size_t)((T * 8192 + 255) / 256) ? 1 : 0;
+}
+
+int gr_norm_rs_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 2; ++i)
+        if (!args[i] || !*(void* const*)args[i]) return 0;
+    for (int i = 0; i < 2; ++i)
+        if (!args[3 + i] || !*(void* const*)args[3 + i]) return 0;
+    if (strata::core::kCompiledGeometry.n_embd != 2048 || strata::core::kCompiledGeometry.hc != 4) return 0;
+    if (ace_prefill_f16_active()) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 4 || (grid[0] % 4) != 0 || grid[1] != 1 || grid[2] != 1) return 0;
+    const long long ldx = *(const long long*)args[6];
+    return ldx >= 2048 ? 1 : 0;
+}
+
+int to_bf16_filter(const void*, const size_t grid[3], const size_t block[3],
+                   void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
+    if (ace_prefill_f16_active()) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const long long n = *(const long long*)args[3];
+    if (n <= 0) return 0;
+    long long blocks = (n + 255) / 256;
+    if (blocks > 4096) blocks = 4096;
+    return grid[0] == (size_t)blocks ? 1 : 0;
+}
+
+int append_tail_filter(const void*, const size_t grid[3], const size_t block[3],
+                       void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[3]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[3]) return 0;
+    if (strata::core::kCompiledGeometry.idx_key_dim != 128 || strata::core::kCompiledGeometry.idx_block != 4) return 0;
+    if (grid[0] != 3 || grid[1] != 1 || grid[2] != 1) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1) return 0;
+    const long long n = *(const long long*)args[1];
+    const long long p0 = *(const long long*)args[2];
+    return n > 0 && p0 >= 0 ? 1 : 0;
+}
+
+int i8_tiles_filter(const void*, const size_t grid[3], const size_t block[3],
+                    void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !args[3]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[3]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] != 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    return *(const int*)args[2] > 0 ? 1 : 0;
+}
+
+int i8_quantize_filter(const void*, const size_t grid[3], const size_t block[3],
+                       void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const long long n = *(const long long*)args[2];
+    if (n <= 0 || (n % 32) != 0) return 0;
+    return grid[0] == (size_t)((n + 255) / 256) ? 1 : 0;
+}
+
+int select_walk_filter(const void*, const size_t grid[3], const size_t block[3],
+                       void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !args[3] || !args[4]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] ||
+        !*(void* const*)args[3] || !*(void* const*)args[4]) return 0;
+    if (block[0] != 32 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] != 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    return *(const int*)args[2] >= 1 ? 1 : 0;
+}
+
 /* 9j：mapped 拷贝 / rope 表 / dflash2 行工具 / logits 非有限 / iota / PLE 批 */
 int copy_from_mapped_filter(const void*, const size_t grid[3], const size_t block[3],
                             void** args, size_t shared_mem, void*) {
@@ -2337,6 +2446,16 @@ void register_migrations() {
     static const int broadcast_streams_args[4] = {0, 0, (int)sizeof(long long), (int)sizeof(int)};
     static const int broadcast_batch_args[4] = {0, 0, 0, (int)sizeof(int)};
     static const int history_batch_args[3] = {0, 0, (int)sizeof(int)};
+    /* 9k：prefill 超连接写/广播/行归约、to_bf16、QSA tail、i8 量化/分块、dflash2 walk */
+    static const int gr_broadcast_args[3] = {0, 0, (int)sizeof(long long)};
+    static const int gr_write_args[5] = {0, 0, 0, (int)sizeof(long long), (int)sizeof(long long)};
+    static const int gr_norm_rs_args[8] = {0, 0, (int)sizeof(float), 0, 0, 0,
+                                           (int)sizeof(long long), (int)sizeof(int)};
+    static const int to_bf16_args[4] = {0, 0, 0, (int)sizeof(long long)};
+    static const int append_tail_args[4] = {0, (int)sizeof(long long), (int)sizeof(long long), 0};
+    static const int i8_tiles_args[4] = {0, 0, (int)sizeof(int), 0};
+    static const int i8_quantize_args[3] = {0, 0, (int)sizeof(long long)};
+    static const int select_walk_args[5] = {0, 0, (int)sizeof(int), 0, 0};
     /* 9f：prefill 超连接族（经适配器打包为单个按值结构参数） */
     static const int gr_silu4_args[1] = {(int)sizeof(AceGrSilu4Args)};
     static const int gr_mix_r_args[1] = {(int)sizeof(AceGrMixArgs)};
@@ -2705,6 +2824,31 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_120history_batch_kernelEPfPKfi",
          strata_ace_get_history_batch, ACE_DTYPE_FLOAT32, history_batch_args, 3,
          history_batch_filter},
+        /* 9k：prefill 超连接写/广播/行归约、to_bf16、QSA tail、i8 量化/分块、dflash2 walk */
+        {"_ZN6strata7prefill12_GLOBAL__N_119gr_broadcast_kernelEPKfPfl",
+         strata_ace_get_gr_broadcast, ACE_DTYPE_FLOAT32, gr_broadcast_args, 3,
+         gr_broadcast_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_115gr_write_kernelEPfPKfS4_ll",
+         strata_ace_get_gr_write, ACE_DTYPE_FLOAT32, gr_write_args, 5,
+         gr_write_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_117gr_norm_rs_kernelEPKfS3_fPfPtS5_li",
+         strata_ace_get_gr_norm_rs, ACE_DTYPE_FLOAT32, gr_norm_rs_args, 8,
+         gr_norm_rs_filter},
+        {"_ZN6strata7prefill12_GLOBAL__N_114to_bf16_kernelEPKfPtS4_l",
+         strata_ace_get_to_bf16, ACE_DTYPE_FLOAT32, to_bf16_args, 4,
+         to_bf16_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_111append_tailEPKfllPf",
+         strata_ace_get_append_tail, ACE_DTYPE_FLOAT32, append_tail_args, 4,
+         append_tail_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_115i8_tiles_kernelEPKiS3_iPi",
+         strata_ace_get_i8_tiles, ACE_DTYPE_FLOAT32, i8_tiles_args, 4,
+         i8_tiles_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_118i8_quantize_kernelEPKfP10block_q8_1x",
+         strata_ace_get_i8_quantize, ACE_DTYPE_FLOAT32, i8_quantize_args, 3,
+         i8_quantize_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_118select_walk_kernelEPKfPKiiPiPf",
+         strata_ace_get_select_walk, ACE_DTYPE_FLOAT32, select_walk_args, 5,
+         select_walk_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

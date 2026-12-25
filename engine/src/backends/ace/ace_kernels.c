@@ -5265,6 +5265,162 @@ ACE_KERNEL(ace_history_batch,
     }
 )
 
+/* ==========================================================================
+ * 9k：prefill 超连接写/广播/行归约、to_bf16、QSA tail、i8 量化/分块、dflash2 walk
+ *
+ * 几何烘入与 9f 一致：N=2048、HC=4、D=8192（filter 校验宿主 kCompiledGeometry）。
+ * gr_norm_rs / to_bf16 走 act16 的 bf16 路径（g_act_f16==0）；prompt_f16 生效时
+ * filter 拒绝并回退原生。i8_quantize 的 block_q8_1 布局为 {float d; int8_t qs[32]}
+ * （36B，ds 写入 FP32 位模式），与原生 i8_expert.cuh 一致。
+ * ========================================================================== */
+ACE_KERNEL(ace_gr_broadcast,
+    void ace_gr_broadcast(const float* e, float* R, long long Tlen) {
+        const long long i = (long long)GID_X;
+        if (i >= Tlen * 8192ll) return;
+        const long long t = i / 8192ll;
+        const long long d = i % 2048ll;
+        R[i] = e[t * 2048ll + d];
+    }
+)
+
+ACE_KERNEL(ace_gr_write,
+    void ace_gr_write(float* R, const float* bo, const float* inj, long long inj_ld, long long Tlen) {
+        const long long i = (long long)GID_X;
+        if (i >= Tlen * 8192ll) return;
+        const long long t = i / 8192ll;
+        const long long c = (i % 8192ll) / 2048ll;
+        const long long d = i % 2048ll;
+        R[i] = k_fma(bo[t * 2048ll + d],
+                     2.0f * strata_ace_sigmoid(inj[t * inj_ld + c] / 4.0f), R[i]);
+    }
+)
+
+ACE_KERNEL(ace_gr_norm_rs,
+    void ace_gr_norm_rs(const float* R, const float* w, float eps, float* rs_out,
+                        unsigned short* xn16, unsigned short* xn16_lo,
+                        long long ldx, int f16img) {
+        ACE_SHARED(float, sh, 32);
+        const long long row = (long long)BID_X;
+        const int c = (int)(row % 4);
+        const float* r = R + row * 2048ll;
+        const long long xo = (row / 4) * ldx + (long long)c * 2048ll;
+        float ss = 0.0f;
+        for (int d = LID_X; d < 2048; d += BSIZE_X) ss += r[d] * r[d];
+        float v = strata_ace_warp_sum_xor(ss);
+        BARRIER();
+        if ((LID_X & 31) == 0) sh[LID_X >> 5] = v;
+        BARRIER();
+        float t = (LID_X < 8) ? sh[LID_X] : 0.0f;
+        if ((LID_X >> 5) == 0) t = strata_ace_warp_sum_xor(t);
+        if (LID_X == 0) sh[0] = t;
+        BARRIER();
+        const float rs = krsqrt(sh[0] / 2048.0f + eps);
+        if (LID_X == 0) rs_out[row] = rs;
+        for (int d = LID_X; d < 2048; d += BSIZE_X) {
+            const float val = r[d] * rs * w[c * 2048 + d];
+            const unsigned short h = strata_ace_bf16_from_f32(val);
+            xn16[xo + d] = f16img ? strata_ace_bf_to_hf_conv(h) : h;
+            if (xn16_lo) xn16_lo[xo + d] = strata_ace_bf_lo(val, h);
+        }
+    }
+)
+
+ACE_KERNEL(ace_to_bf16,
+    void ace_to_bf16(const float* x, unsigned short* y, unsigned short* ylo, long long n) {
+        for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < n;
+             i += (long long)GRID_X * BSIZE_X) {
+            const float val = x[i];
+            const unsigned short h = strata_ace_bf16_from_f32(val);
+            y[i] = h;
+            if (ylo) ylo[i] = strata_ace_bf_lo(val, h);
+        }
+    }
+)
+
+ACE_KERNEL(ace_append_tail,
+    void ace_append_tail(const float* raw, long long n, long long p0, float* tail) {
+        const int s = BID_X;
+        const int d = LID_X;
+        if (d >= 128) return;
+        const long long last = p0 + n - 1;
+        const long long cell = last - ((last % 4) - s + 4) % 4;
+        if (cell < p0) return;
+        tail[s * 128 + d] = k_f16_to_f32(k_f32_to_f16(raw[(cell - p0) * 128 + d]));
+    }
+)
+
+ACE_KERNEL(ace_i8_tiles,
+    void ace_i8_tiles(const int* grp_start, const int* n_groups, int bm, int* tile_off) {
+        ACE_SHARED(int, s, 256);
+        const int ng = *n_groups;
+        const int tid = LID_X;
+        const int per = (ng + 255) / 256;
+        const int g0 = (ng < tid * per) ? ng : (tid * per);
+        const int g1 = (ng < g0 + per) ? ng : (g0 + per);
+        int sum = 0;
+        for (int g = g0; g < g1; ++g) sum += (grp_start[g + 1] - grp_start[g] + bm - 1) / bm;
+        s[tid] = sum;
+        BARRIER();
+        for (int o = 1; o < 256; o <<= 1) {
+            const int v = (tid >= o) ? s[tid - o] : 0;
+            BARRIER();
+            s[tid] += v;
+            BARRIER();
+        }
+        int run = s[tid] - sum;
+        for (int g = g0; g < g1; ++g) {
+            tile_off[g] = run;
+            run += (grp_start[g + 1] - grp_start[g] + bm - 1) / bm;
+        }
+        if (tid == 255) tile_off[ng] = s[255];
+    }
+)
+
+ACE_KERNEL(ace_i8_quantize,
+    void ace_i8_quantize(const float* x, unsigned char* y, long long n) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= n) return;
+        const float xi = x[i];
+        float amax = kabs(xi);
+        for (int o = 16; o > 0; o >>= 1)
+            amax = kmax(amax, strata_ace_shfl_xor(amax, o));
+        const float d_inv = 127.0f / amax;
+        const long long ib = i / 32;
+        const int iqs = (int)(i % 32);
+        unsigned char* b = y + ib * 36;
+        const int code = (amax == 0.0f) ? 0 : (int)roundf(xi * d_inv);
+        b[4 + iqs] = (unsigned char)(signed char)code;
+        if (iqs == 0) {
+            union { float f; unsigned int u; } cv;
+            cv.f = (amax == 0.0f) ? 0.0f : (1.0f / d_inv);
+            b[0] = (unsigned char)(cv.u & 0xffu);
+            b[1] = (unsigned char)((cv.u >> 8) & 0xffu);
+            b[2] = (unsigned char)((cv.u >> 16) & 0xffu);
+            b[3] = (unsigned char)((cv.u >> 24) & 0xffu);
+        }
+    }
+)
+
+ACE_KERNEL(ace_select_walk,
+    void ace_select_walk(const float* pair_sc, const int* tok, int rows,
+                         int* out_tok, float* out_prob) {
+        if (LID_X != 0) return;
+        int b = 0;
+        for (int i = 0; i < rows; ++i) {
+            const float* sc = pair_sc + b * 16;
+            int bj = 0;
+            float bv = sc[0];
+            for (int j = 1; j < 16; ++j)
+                if (sc[j] > bv) { bv = sc[j]; bj = j; }
+            float z = 0.0f;
+            for (int j = 0; j < 16; ++j) z += strata_ace_exp_fast(sc[j] - bv);
+            out_tok[i] = tok[i * 16 + bj];
+            out_prob[i] = 1.0f / z;
+            b = 1 + i * 16 + bj;
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_norm_rope_qk(void) { return _ace_get_ace_norm_rope_qk(); }
 ace_kernel_t strata_ace_get_kv_ring(void) { return _ace_get_ace_kv_ring(); }
 ace_kernel_t strata_ace_get_attn_merge(void) { return _ace_get_ace_attn_merge(); }
@@ -5289,3 +5445,12 @@ ace_kernel_t strata_ace_get_iota(void) { return _ace_get_ace_iota(); }
 ace_kernel_t strata_ace_get_broadcast_streams(void) { return _ace_get_ace_broadcast_streams(); }
 ace_kernel_t strata_ace_get_broadcast_batch(void) { return _ace_get_ace_broadcast_batch(); }
 ace_kernel_t strata_ace_get_history_batch(void) { return _ace_get_ace_history_batch(); }
+
+ace_kernel_t strata_ace_get_gr_broadcast(void) { return _ace_get_ace_gr_broadcast(); }
+ace_kernel_t strata_ace_get_gr_write(void) { return _ace_get_ace_gr_write(); }
+ace_kernel_t strata_ace_get_gr_norm_rs(void) { return _ace_get_ace_gr_norm_rs(); }
+ace_kernel_t strata_ace_get_to_bf16(void) { return _ace_get_ace_to_bf16(); }
+ace_kernel_t strata_ace_get_append_tail(void) { return _ace_get_ace_append_tail(); }
+ace_kernel_t strata_ace_get_i8_tiles(void) { return _ace_get_ace_i8_tiles(); }
+ace_kernel_t strata_ace_get_i8_quantize(void) { return _ace_get_ace_i8_quantize(); }
+ace_kernel_t strata_ace_get_select_walk(void) { return _ace_get_ace_select_walk(); }
