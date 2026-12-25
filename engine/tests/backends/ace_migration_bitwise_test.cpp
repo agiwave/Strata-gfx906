@@ -134,6 +134,7 @@ ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void);
 ace_kernel_t strata_ace_get_block_scores(void);
 ace_kernel_t strata_ace_get_block_scores_multi(void);
 ace_kernel_t strata_ace_get_block_topk_reg33(void);
+ace_kernel_t strata_ace_get_block_topk(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -3234,10 +3235,12 @@ static void test_block_scores_multi(int nq, int n_bid, int tail, int max_blocks,
  *        int64_t cap, int32_t* ids)
  * grid=(nq,1,1), block=(1024,1,1), shared_mem=0
  * =========================================================================== */
-static void test_block_topk_reg33(int nq, int n_bid, int tail, int width, uint64_t seed) {
-    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_121block_topk_reg_kernelILi33EEEvPKfPKillPi";
+static void test_block_topk_impl(bool ref, int nq, int n_bid, int tail, int width, uint64_t seed) {
+    const char* sym = ref
+        ? "_ZN6strata7kernels12_GLOBAL__N_117block_topk_kernelEPKfPKillPi"
+        : "_ZN6strata7kernels12_GLOBAL__N_121block_topk_reg_kernelILi33EEEvPKfPKillPi";
     const void* fn = symresolve::by_name(sym);
-    if (!fn) { std::printf("[ERROR] block_topk_reg33: symbol not resolved\n"); ++g_fail; return; }
+    if (!fn) { std::printf("[ERROR] block_topk(%d): symbol not resolved\n", ref ? 1 : 0); ++g_fail; return; }
     Rng r(seed);
     const int n_kv = n_bid * 4 + tail;
     const int max_blocks = n_bid + 2;
@@ -3269,8 +3272,8 @@ static void test_block_topk_reg33(int nq, int n_bid, int tail, int width, uint64
     void* aa[5] = {&d_sc.p, &d_st.p, &mb, &cp, &d_idsB.p};
     static const int asz[5] = {0, 0, (int)sizeof(long long), (int)sizeof(long long), 0};
     LaunchSpec S {};
-    S.native_fn = fn; S.ace_fn = strata_ace_get_block_topk_reg33();
-    S.grid[0] = (size_t)nq; S.block[0] = 1024;
+    S.native_fn = fn; S.ace_fn = ref ? strata_ace_get_block_topk() : strata_ace_get_block_topk_reg33();
+    S.grid[0] = (size_t)nq; S.block[0] = ref ? 256 : 1024;
     S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
     launch_native(S);
     launch_ace(S);
@@ -3280,9 +3283,17 @@ static void test_block_topk_reg33(int nq, int n_bid, int tail, int width, uint64
     char shape[128];
     std::snprintf(shape, sizeof(shape), "nq=%d n_kv=%d width=%d max_blocks=%d",
                   nq, n_kv, width, max_blocks);
-    report("block_topk_reg33", shape, cmp_bytes(idsA.data(), idsB.data(), out_elems * sizeof(int)),
+    report(ref ? "block_topk" : "block_topk_reg33", shape,
+           cmp_bytes(idsA.data(), idsB.data(), out_elems * sizeof(int)),
            "QSA 4-pass radix select + 加权直方图 + 平局低索引优先");
     dfree(d_sc); dfree(d_st); dfree(d_idsA); dfree(d_idsB);
+}
+
+static void test_block_topk_reg33(int nq, int n_bid, int tail, int width, uint64_t seed) {
+    test_block_topk_impl(false, nq, n_bid, tail, width, seed);
+}
+static void test_block_topk(int nq, int n_bid, int tail, int width, uint64_t seed) {
+    test_block_topk_impl(true, nq, n_bid, tail, width, seed);
 }
 
 /* ===========================================================================
@@ -3458,6 +3469,10 @@ int main() {
     test_block_topk_reg33(3, 300, 1, 128, 0x9B0F000Full);    // nb=301 > 256，跨 warp，尾块权重=1
     test_block_topk_reg33(2, 1400, 3, 512, 0x9B100010ull);   // per=2（跨 1024 线程行）
     test_block_topk_reg33(2, 10, 0, 60, 0x9B110011ull);      // n_kv<=width，identity 快路径
+
+    /* 9b：QSA block_topk_kernel（参照 radix select，256 线程） */
+    test_block_topk(2, 60, 2, 40, 0x9B120012ull);            // per=1，多平局 + NaN/±0/±inf
+    test_block_topk(3, 300, 1, 128, 0x9B130013ull);          // nb=301 > 256，per=2
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");

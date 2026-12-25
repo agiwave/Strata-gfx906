@@ -3564,6 +3564,131 @@ ACE_KERNEL(ace_block_topk_reg33,
     }
 )
 
+/* block_topk_kernel（qsa_select.cu:103）：QSA top-k 参照 radix select。
+ * 每 query 一个 CTA（256 线程），全 CTA 共享一份 256-bin 直方图，4 轮 8-bit
+ * radix 定出第 width 大 cell 的阈值 thr，再按 thr 收集 >thr 与 =thr（平局低索引优先）。
+ * 与 block_topk_reg_kernel<33> 选择规则一致、ids 逐位相同。
+ * grid=(nq,1,1), block=(256,1,1), shared_mem=0。 */
+ACE_KERNEL(ace_block_topk,
+    unsigned int strata_ace_topk_ref_order_key(float s) {
+        const float v = s + 0.0f;
+        if (!(v == v)) return 0u;
+        union { unsigned int u; float f; } cvt;
+        cvt.f = v;
+        const unsigned int b = cvt.u;
+        return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+    }
+    void ace_block_topk(const float* scores, const int* steps, long long max_blocks,
+                        long long cap, int* ids) {
+        ACE_SHARED(int, hist, 256);
+        ACE_SHARED(int, s_a, 256);
+        ACE_SHARED(int, s_b, 256);
+        ACE_SHARED(int, s_digit, 1);
+        ACE_SHARED(int, s_above, 1);
+        const long long qi = BID_X;
+        const int* st = steps + qi * 4;
+        const long long n_kv = (long long)st[1];
+        const long long n_bid = (long long)st[2];
+        const long long width = (long long)st[3];
+        int* out = ids + qi * cap;
+        const int t = LID_X;
+        if (n_kv <= width) {
+            for (long long j = t; j < n_kv; j += 256) out[j] = (int)j;
+            return;
+        }
+        const float* sc = scores + qi * max_blocks;
+        const long long nb = n_bid + 1;
+        const long long per = (nb + 256 - 1) / 256;
+        const long long b0 = (long long)t * per;
+        const long long b1 = (b0 + per < nb) ? (b0 + per) : nb;
+        unsigned int prefix = 0;
+        int above = 0;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (int i = t; i < 256; i += 256) hist[i] = 0;
+            BARRIER();
+            const unsigned int hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+            for (long long b = b0; b < b1; ++b) {
+                const int w = (b < n_bid) ? 4 : (int)(n_kv - n_bid * 4);
+                if (w == 0) continue;
+                const unsigned int k = strata_ace_topk_ref_order_key(sc[b]);
+                if ((k & hi_mask) == (prefix & hi_mask)) atomic_add(&hist[(k >> shift) & 255], w);
+            }
+            BARRIER();
+            if (t == 0) {
+                int cum = above;
+                int d = 255;
+                for (; d > 0; --d) {
+                    if (cum + hist[d] >= width) break;
+                    cum += hist[d];
+                }
+                s_digit[0] = d;
+                s_above[0] = cum;
+            }
+            BARRIER();
+            prefix |= (unsigned int)s_digit[0] << shift;
+            above = s_above[0];
+            BARRIER();
+        }
+        const unsigned int thr = prefix;
+        const long long eq_budget = width - above;
+        int gt = 0;
+        int eq = 0;
+        for (long long b = b0; b < b1; ++b) {
+            const int w = (b < n_bid) ? 4 : (int)(n_kv - n_bid * 4);
+            if (w == 0) continue;
+            const unsigned int k = strata_ace_topk_ref_order_key(sc[b]);
+            if (k > thr) gt += w;
+            else if (k == thr) eq += w;
+        }
+        s_a[t] = gt;
+        s_b[t] = eq;
+        BARRIER();
+        if (t == 0) {
+            int ag = 0;
+            int ae = 0;
+            for (int i = 0; i < 256; ++i) {
+                const int g = s_a[i];
+                const int e = s_b[i];
+                s_a[i] = ag;
+                s_b[i] = ae;
+                ag += g;
+                ae += e;
+            }
+        }
+        BARRIER();
+        const long long eq_before = s_b[t];
+        long long my_eq = eq_budget - eq_before;
+        if (my_eq < 0) my_eq = 0;
+        if (my_eq > eq) my_eq = eq;
+        const int sel = gt + (int)my_eq;
+        BARRIER();
+        s_a[t] = sel;
+        BARRIER();
+        if (t == 0) {
+            int a = 0;
+            for (int i = 0; i < 256; ++i) {
+                const int c = s_a[i];
+                s_a[i] = a;
+                a += c;
+            }
+        }
+        BARRIER();
+        long long wpos = s_a[t];
+        long long eq_left = my_eq;
+        for (long long b = b0; b < b1; ++b) {
+            const int w = (b < n_bid) ? 4 : (int)(n_kv - n_bid * 4);
+            if (w == 0) continue;
+            const unsigned int k = strata_ace_topk_ref_order_key(sc[b]);
+            if (k > thr) {
+                for (int c = 0; c < w; ++c) out[wpos++] = (int)(b * 4 + c);
+            } else if (k == thr) {
+                for (int c = 0; c < w && eq_left > 0; ++c, --eq_left)
+                    out[wpos++] = (int)(b * 4 + c);
+            }
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_moe_combine_vec4(void) { return _ace_get_ace_moe_combine_vec4(); }
 ace_kernel_t strata_ace_get_moe_combine4(void) { return _ace_get_ace_moe_combine4(); }
 ace_kernel_t strata_ace_get_route_top8(void) { return _ace_get_ace_route_top8(); }
@@ -3575,3 +3700,4 @@ ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void) { return _ace_get_ace_b
 ace_kernel_t strata_ace_get_block_scores(void) { return _ace_get_ace_block_scores(); }
 ace_kernel_t strata_ace_get_block_scores_multi(void) { return _ace_get_ace_block_scores_multi(); }
 ace_kernel_t strata_ace_get_block_topk_reg33(void) { return _ace_get_ace_block_topk_reg33(); }
+ace_kernel_t strata_ace_get_block_topk(void) { return _ace_get_ace_block_topk(); }

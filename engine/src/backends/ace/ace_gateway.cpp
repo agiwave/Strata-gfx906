@@ -121,6 +121,8 @@ ace_kernel_t strata_ace_get_block_scores(void);
 ace_kernel_t strata_ace_get_block_scores_multi(void);
 /* 9b：QSA block_topk_reg_kernel<33> */
 ace_kernel_t strata_ace_get_block_topk_reg33(void);
+/* 9b：QSA block_topk_kernel */
+ace_kernel_t strata_ace_get_block_topk(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -1474,6 +1476,18 @@ int block_topk_reg33_filter(const void*, const size_t grid[3], const size_t bloc
     return 1;
 }
 
+/* QSA block_topk_kernel（qsa_select.cu:103）：签名与 reg33 相同，block=(256,1,1)。 */
+int block_topk_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[4]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[0] < 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    const long long max_blocks = *(const long long*)args[2];
+    const long long cap = *(const long long*)args[3];
+    if (max_blocks < 1 || cap < 1) return 0;
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -1577,6 +1591,8 @@ void register_migrations() {
     static const int bs_multi_args[1] = {(int)sizeof(AceBlockScoresMultiArgs)};
     /* 9b：QSA block_topk_reg_kernel<33>（scores, steps, max_blocks:int64, cap:int64, ids） */
     static const int topk_reg33_args[5] = {0, 0, (int)sizeof(long long), (int)sizeof(long long), 0};
+    /* 9b：QSA block_topk_kernel（参照 radix select，256 线程） */
+    static const int topk_args[5] = {0, 0, (int)sizeof(long long), (int)sizeof(long long), 0};
 
     const migration_entry_t table[] = {
         /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
@@ -1822,6 +1838,9 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_121block_topk_reg_kernelILi33EEEvPKfPKillPi",
          strata_ace_get_block_topk_reg33, ACE_DTYPE_FLOAT32, topk_reg33_args, 5,
          block_topk_reg33_filter},
+        /* 9b：QSA block_topk_kernel（单 hist 4-pass radix select，256 线程） */
+        {"_ZN6strata7kernels12_GLOBAL__N_117block_topk_kernelEPKfPKillPi",
+         strata_ace_get_block_topk, ACE_DTYPE_FLOAT32, topk_args, 5, block_topk_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;
