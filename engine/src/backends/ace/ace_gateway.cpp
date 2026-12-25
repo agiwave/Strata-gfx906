@@ -129,6 +129,9 @@ ace_kernel_t strata_ace_get_kv_append_q8(void);
 ace_kernel_t strata_ace_get_kv_gather_q8(void);
 /* 9c：QSA indexer_key_append_kernel */
 ace_kernel_t strata_ace_get_indexer_key_append(void);
+/* 9d：dflash2 gemm_rows_kernel<4,1,8> / <4,4,4> */
+ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void);
+ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -1584,6 +1587,24 @@ int indexer_key_append_filter(const void*, const size_t grid[3], const size_t bl
     return 1;
 }
 
+/* 9d：dflash2 gemm_rows_kernel<4,1,8>/<4,4,4> 的按值 Df2Segs 镜像（sizeof=104） */
+struct AceDf2Seg { const signed char* q; const unsigned short* d; float* y; int n_out; int row0; };
+struct AceDf2Segs { AceDf2Seg s[3]; int n; };
+static_assert(sizeof(AceDf2Seg) == 32 && sizeof(AceDf2Segs) == 104, "df2segs ABI");
+
+int df2_gemm_rows_filter(const void*, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[4]) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[2] != 1 || shared_mem != 0) return 0;
+    const AceDf2Segs* segs = (const AceDf2Segs*)args[0];
+    if (segs->n < 1 || segs->n > 3) return 0;
+    const int n_in = *(const int*)args[3];
+    const int ncols = *(const int*)args[4];
+    if (n_in <= 0 || n_in % 512 != 0 || ncols < 1 || ncols > 8) return 0;
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -1697,6 +1718,9 @@ void register_migrations() {
     static const int indexer_append_args[15] = {0, 0, (int)sizeof(int), 0, (int)sizeof(float),
                                                 0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int),
                                                 (int)sizeof(int), 0, 0, 0};
+    /* 9d：dflash2 gemm_rows（按值 Df2Segs + xq/xd + n_in/ncols，共 5 参） */
+    static const int df2_gemm_args[5] = {(int)sizeof(AceDf2Segs), 0, 0,
+                                         (int)sizeof(int), (int)sizeof(int)};
 
     const migration_entry_t table[] = {
         /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
@@ -1961,6 +1985,13 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_125indexer_key_append_kernelEPKfPKiiS3_fPfS6_S6_PiiiiS3_S3_S5_",
          strata_ace_get_indexer_key_append, ACE_DTYPE_FLOAT32, indexer_append_args, 15,
          indexer_key_append_filter, nullptr, true},
+        /* 9d：dflash2 gemm_rows_kernel<4,1,8>（279 次）与 <4,4,4>（54 次） */
+        {"_ZN6strata7kernels12_GLOBAL__N_116gemm_rows_kernelILi4ELi1ELi8EEEvNS1_7Df2SegsEPKaPKfii",
+         strata_ace_get_df2_gemm_rows_r1, ACE_DTYPE_FLOAT32, df2_gemm_args, 5,
+         df2_gemm_rows_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_116gemm_rows_kernelILi4ELi4ELi4EEEvNS1_7Df2SegsEPKaPKfii",
+         strata_ace_get_df2_gemm_rows_r4, ACE_DTYPE_FLOAT32, df2_gemm_args, 5,
+         df2_gemm_rows_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

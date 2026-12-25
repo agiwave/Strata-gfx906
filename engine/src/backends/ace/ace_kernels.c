@@ -413,6 +413,18 @@ ACE_DEVICE_LIB(strata_ace_common,
  * 执行，保证 common 先注册、先注入。
  * ========================================================================== */
 ACE_DEVICE_LIB(strata_ace_ext,
+    /* dflash2 gemm_rows_kernel 的按值 Df2Segs 镜像（sizeof=104，与宿主逐字段一致） */
+    typedef struct {
+        const signed char* q;
+        const unsigned short* d;   /* __half 位模式 */
+        float* y;
+        int n_out;
+        int row0;
+    } strata_ace_df2seg_t;
+    typedef struct {
+        strata_ace_df2seg_t s[3];
+        int n;
+    } strata_ace_df2segs_t;
     /* vec_dot_q5_K_q8_1（block_q5_K 176B：dm@0, scales@4, qh@16, qs@48） */
     float strata_ace_dot_q5k(const unsigned char* row, const unsigned char* xq, int kbx, int iqs) {
         const unsigned char* b = row + (size_t)kbx * 176;
@@ -627,6 +639,77 @@ ACE_DEVICE_LIB(strata_ace_ext,
     }
     unsigned int strata_ace_shfl_xor64_u(unsigned int v, int m) {
         return k_shuffle_xor_w(v, m, 64);
+    }
+    /* dflash2 gemm_rows_kernel<WARPS=4, R, UNR> 公共体。
+     * s26ts::tsum<R> 与 R 路独立 XOR butterfly 逐位等价；R=1 由 lane 0 写，
+     * R=4 由 lane=((r_out>>1)&1)*16+(r_out&1)*8 写（与 tsum_lane<4> 一致）。
+     * gfx906 无 PDL，省略 pdl_wait/pdl_trigger。 */
+    typedef struct { int x; int y; int z; int w; } strata_ace_i4_t;
+    void strata_ace_df2_gemm_rows_body(strata_ace_df2segs_t segs,
+                                       const signed char* xq, const float* xd,
+                                       int n_in, int ncols, int R) {
+        const int lane = LID & 31;
+        const int warp = LID >> 5;
+        const int SUBS = 8 / R;
+        const int wi = BID_X * 4 + warp;
+        const int row_g = (wi / SUBS) * 8;
+        const int sub = wi % SUBS;
+        strata_ace_df2seg_t sg = segs.s[0];
+        if (segs.n > 1 && row_g >= segs.s[1].row0) sg = segs.s[1];
+        if (segs.n > 2 && row_g >= segs.s[2].row0) sg = segs.s[2];
+        const int row0 = row_g - sg.row0;
+        const int nb = n_in / 32;
+        const int steps = nb / 16;
+        const strata_ace_i4_t* wq = (const strata_ace_i4_t*)(sg.q + (size_t)row0 * n_in)
+                                     + lane + sub * R * 32;
+        const unsigned short* wd = sg.d + (size_t)row0 * nb + (lane >> 1) + sub * R * 16;
+        const strata_ace_i4_t* xv = (const strata_ace_i4_t*)xq + lane;
+        float acc[4][8];
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 8; ++c) acc[r][c] = 0.0f;
+        for (int st = 0; st < steps; ++st) {
+            strata_ace_i4_t w[4];
+            float dw[4];
+            for (int r = 0; r < R; ++r) {
+                const strata_ace_i4_t* wp = wq + (size_t)st * 256 + r * 32;
+                w[r] = *wp;
+                dw[r] = strata_ace_f32_from_f16(wd[(size_t)st * 128 + r * 16]);
+            }
+            float xs[8];
+            for (int c = 0; c < 8; ++c)
+                xs[c] = xd[(size_t)c * nb + st * 16 + (lane >> 1)];
+            for (int c = 0; c < 8; ++c) {
+                const strata_ace_i4_t* xp = xv + (size_t)c * (n_in / 16) + st * 32;
+                const strata_ace_i4_t x = *xp;
+                for (int r = 0; r < R; ++r) {
+                    int isum = strata_ace_dp4a(w[r].x, x.x, 0);
+                    isum = strata_ace_dp4a(w[r].y, x.y, isum);
+                    isum = strata_ace_dp4a(w[r].z, x.z, isum);
+                    isum = strata_ace_dp4a(w[r].w, x.w, isum);
+                    acc[r][c] = k_fma(dw[r] * xs[c], (float)isum, acc[r][c]);
+                }
+            }
+        }
+        for (int c = 0; c < 8; ++c) {
+            if (c >= ncols) break;
+            if (R == 1) {
+                const float sum = strata_ace_warp_sum_xor(acc[0][c]);
+                if (lane == 0) sg.y[(size_t)c * sg.n_out + row0 + sub] = sum;
+            } else {
+                /* s26ts::tsum<4> 的 4 路在全部 lane 上无分支执行；shuffle 归约
+                 * 不能在 lane 分支内做，否则发散导致 XOR butterfly 读错 partner。 */
+                float sums[4];
+                sums[0] = strata_ace_warp_sum_xor(acc[0][c]);
+                sums[1] = strata_ace_warp_sum_xor(acc[1][c]);
+                sums[2] = strata_ace_warp_sum_xor(acc[2][c]);
+                sums[3] = strata_ace_warp_sum_xor(acc[3][c]);
+                for (int r_out = 0; r_out < 4; ++r_out) {
+                    const int write_lane = ((r_out >> 1) & 1) * 16 + (r_out & 1) * 8;
+                    if (lane == write_lane)
+                        sg.y[(size_t)c * sg.n_out + row0 + sub * R + r_out] = sums[r_out];
+                }
+            }
+        }
     }
 )
 
@@ -3903,6 +3986,22 @@ ACE_KERNEL(ace_indexer_key_append,
     }
 )
 
+/* dflash2 gemm_rows_kernel<4,1,8> / <4,4,4>：按值 Df2Segs 直通 ABI，块 128 */
+ACE_KERNEL(ace_df2_gemm_rows_r1,
+    void ace_df2_gemm_rows_r1(strata_ace_df2segs_t segs, const signed char* xq,
+                              const float* xd, int n_in, int ncols) {
+        strata_ace_df2_gemm_rows_body(segs, xq, xd, n_in, ncols, 1);
+    }
+)
+ACE_KERNEL(ace_df2_gemm_rows_r4,
+    void ace_df2_gemm_rows_r4(strata_ace_df2segs_t segs, const signed char* xq,
+                              const float* xd, int n_in, int ncols) {
+        strata_ace_df2_gemm_rows_body(segs, xq, xd, n_in, ncols, 4);
+    }
+)
+
+ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void) { return _ace_get_ace_df2_gemm_rows_r1(); }
+ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void) { return _ace_get_ace_df2_gemm_rows_r4(); }
 ace_kernel_t strata_ace_get_moe_combine_vec4(void) { return _ace_get_ace_moe_combine_vec4(); }
 ace_kernel_t strata_ace_get_moe_combine4(void) { return _ace_get_ace_moe_combine4(); }
 ace_kernel_t strata_ace_get_route_top8(void) { return _ace_get_ace_route_top8(); }

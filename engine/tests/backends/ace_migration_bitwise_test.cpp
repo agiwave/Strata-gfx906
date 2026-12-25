@@ -54,6 +54,9 @@ __attribute__((used)) static const void* const g_kv_q8_anchor =
 extern "C" void _ZN6strata7kernels18indexer_key_appendEPKfPKiiS2_fRKNS0_17QsaIndexerBuffersERKNS0_9QsaShapesES2_S2_Pv();
 __attribute__((used)) static const void* const g_qsa_anchor =
     reinterpret_cast<const void*>(&_ZN6strata7kernels18indexer_key_appendEPKfPKiiS2_fRKNS0_17QsaIndexerBuffersERKNS0_9QsaShapesES2_S2_Pv);
+extern "C" void _ZN6strata7kernels10df2_selectEPKfS2_PKiPKtS6_iiS4_PiPfPvb();
+__attribute__((used)) static const void* const g_dflash2_anchor =
+    reinterpret_cast<const void*>(&_ZN6strata7kernels10df2_selectEPKfS2_PKiPKtS6_iiS4_PiPfPvb);
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
 #define STRATA_ACE_BACKEND_DEFAULT "hip"
@@ -144,6 +147,8 @@ ace_kernel_t strata_ace_get_block_topk(void);
 ace_kernel_t strata_ace_get_kv_append_q8(void);
 ace_kernel_t strata_ace_get_kv_gather_q8(void);
 ace_kernel_t strata_ace_get_indexer_key_append(void);
+ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void);
+ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -3645,6 +3650,84 @@ static void test_indexer_key_append(bool use_mtab, int pos_base, uint64_t seed) 
 }
 
 /* ===========================================================================
+ * 9d：dflash2 gemm_rows_kernel<4,1,8> / <4,4,4> 逐位对比
+ * =========================================================================== */
+struct TestDf2Seg { const signed char* q; const unsigned short* d; float* y; int n_out; int row0; };
+struct TestDf2Segs { TestDf2Seg s[3]; int n; };
+
+static void test_df2_gemm_rows(int R, int rows, int n_in, int ncols, int nseg, uint64_t seed) {
+    const char* sym = (R == 1)
+        ? "_ZN6strata7kernels12_GLOBAL__N_116gemm_rows_kernelILi4ELi1ELi8EEEvNS1_7Df2SegsEPKaPKfii"
+        : "_ZN6strata7kernels12_GLOBAL__N_116gemm_rows_kernelILi4ELi4ELi4EEEvNS1_7Df2SegsEPKaPKfii";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] df2_gemm_rows: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const int nb = n_in / 32, steps = nb / 16;
+    const int seg_rows = rows / nseg, groups = seg_rows / 8;
+    const size_t q_elems = (size_t)groups * steps * 4096;
+    const size_t d_elems = (size_t)seg_rows * nb;
+    const size_t xq_elems = (size_t)ncols * n_in;
+    const size_t xd_elems = (size_t)ncols * nb;
+    const size_t y_elems = (size_t)ncols * seg_rows;   /* 每 seg 独立输出缓冲 */
+    std::vector<signed char> q0(q_elems), q1(q_elems), xq(xq_elems);
+    std::vector<unsigned short> d0(d_elems), d1(d_elems);
+    std::vector<float> xd(xd_elems), yA(nseg * y_elems, -999.0f), yB(nseg * y_elems, -999.0f);
+    for (auto& v : q0) v = (signed char)((int)(r.u32() % 255) - 127);
+    for (auto& v : q1) v = (signed char)((int)(r.u32() % 255) - 127);
+    for (auto& v : xq) v = (signed char)((int)(r.u32() % 255) - 127);
+    for (auto& v : d0) v = (unsigned short)(0x3800u + (r.u32() % 0x0800u));
+    for (auto& v : d1) v = (unsigned short)(0x3800u + (r.u32() % 0x0800u));
+    for (auto& v : xd) v = r.uni(-1.0f, 1.0f);
+    Dbf dq0 = dalloc(q_elems), dq1 = dalloc(q_elems), dxq = dalloc(xq_elems),
+        dd0 = dalloc(d_elems * 2), dd1 = dalloc(d_elems * 2), dxd = dalloc(xd_elems * 4);
+    Dbf dyA[3], dyB[3];
+    for (int g = 0; g < nseg; ++g) {
+        dyA[g] = dalloc(y_elems * 4);
+        dyB[g] = dalloc(y_elems * 4);
+        dwrite(dyA[g], yA.data() + g * y_elems, y_elems * 4);
+        dwrite(dyB[g], yB.data() + g * y_elems, y_elems * 4);
+    }
+    dwrite(dq0, q0.data(), q_elems);
+    dwrite(dq1, q1.data(), q_elems);
+    dwrite(dxq, xq.data(), xq_elems);
+    dwrite(dd0, d0.data(), d_elems * 2);
+    dwrite(dd1, d1.data(), d_elems * 2);
+    dwrite(dxd, xd.data(), xd_elems * 4);
+    TestDf2Segs segsA {}, segsB {};
+    segsA.n = segsB.n = nseg;
+    for (int g = 0; g < nseg; ++g) {
+        const signed char* qp = g == 0 ? (const signed char*)dq0.p : (const signed char*)dq1.p;
+        const unsigned short* dp = g == 0 ? (const unsigned short*)dd0.p : (const unsigned short*)dd1.p;
+        segsA.s[g] = {qp, dp, (float*)dyA[g].p, seg_rows, g * seg_rows};
+        segsB.s[g] = {qp, dp, (float*)dyB[g].p, seg_rows, g * seg_rows};
+    }
+    void* na[5] = {&segsA, &dxq.p, &dxd.p, &n_in, &ncols};
+    void* aa[5] = {&segsB, &dxq.p, &dxd.p, &n_in, &ncols};
+    static const int asz[5] = {(int)sizeof(TestDf2Segs), 0, 0, (int)sizeof(int), (int)sizeof(int)};
+    LaunchSpec S {};
+    S.native_fn = fn;
+    S.ace_fn = (R == 1) ? strata_ace_get_df2_gemm_rows_r1() : strata_ace_get_df2_gemm_rows_r4();
+    S.grid[0] = (size_t)(rows / (R == 1 ? 4 : 16));
+    S.block[0] = 128;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    for (int g = 0; g < nseg; ++g) {
+        dread(yA.data() + g * y_elems, dyA[g], y_elems * 4);
+        dread(yB.data() + g * y_elems, dyB[g], y_elems * 4);
+    }
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "R=%d rows=%d n_in=%d ncols=%d steps=%d nseg=%d",
+                  R, rows, n_in, ncols, steps, nseg);
+    report("df2_gemm_rows", shape, cmp_bytes(yA.data(), yB.data(), yA.size() * 4),
+           "dflash2 Q8_0 tiled GEMV + dp4a + s26ts XOR 树归约（多段独立输出）");
+    Dbf* bufs[] = {&dq0, &dq1, &dxq, &dd0, &dd1, &dxd};
+    for (Dbf* b : bufs) dfree(*b);
+    for (int g = 0; g < nseg; ++g) { dfree(dyA[g]); dfree(dyB[g]); }
+}
+
+/* ===========================================================================
  * main
  * =========================================================================== */
 int main() {
@@ -3828,6 +3911,13 @@ int main() {
     test_kv_gather_q8(0x9C030003ull);
     test_indexer_key_append(false, 0, 0x9C040004ull);       // 无 mtab，pos_base=0
     test_indexer_key_append(true, 7, 0x9C050005ull);        // 带 mrope 表，pos_base=7
+    /* 9d：dflash2 gemm_rows（R=1 / R=4，单段最小对照 + 2 段） */
+    test_df2_gemm_rows(1, 8, 512, 1, 1, 0x9D000000ull);
+    test_df2_gemm_rows(1, 8, 1024, 1, 1, 0x9D000001ull);
+    test_df2_gemm_rows(1, 8, 512, 3, 1, 0x9D000002ull);
+    test_df2_gemm_rows(1, 16, 512, 1, 2, 0x9D000003ull);
+    test_df2_gemm_rows(1, 32, 1024, 3, 2, 0x9D010001ull);
+    test_df2_gemm_rows(4, 32, 1024, 8, 2, 0x9D020002ull);
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");
