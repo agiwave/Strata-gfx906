@@ -132,6 +132,9 @@ ace_kernel_t strata_ace_get_indexer_key_append(void);
 /* 9d：dflash2 gemm_rows_kernel<4,1,8> / <4,4,4> */
 ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void);
 ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void);
+/* 9e：dflash2 conv_quant_kernel / conv_rms_quant_kernel */
+ace_kernel_t strata_ace_get_conv_quant(void);
+ace_kernel_t strata_ace_get_conv_rms_quant(void);
 }
 
 #ifndef STRATA_ACE_BACKEND_DEFAULT
@@ -1605,6 +1608,37 @@ int df2_gemm_rows_filter(const void*, const size_t grid[3], const size_t block[3
     return 1;
 }
 
+/* 9e：dflash2 conv_quant_kernel（grid=(ceil(H/32/8), rows), block=256） */
+int conv_quant_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[3] || !args[6] || !args[7]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[2] != 1 || shared_mem != 0) return 0;
+    const int H = *(const int*)args[4];
+    const int group = *(const int*)args[5];
+    const int block_len = *(const int*)args[8];
+    if (H <= 0 || H % 32 != 0 || H > 7168 || group <= 0 || H % group != 0) return 0;
+    if (block_len > 256) return 0;
+    if (grid[0] != (size_t)((H / 32 + 7) / 8) || grid[1] < 1) return 0;
+    return 1;
+}
+
+/* 9e：dflash2 conv_rms_quant_kernel（grid=(rows), block=1024，DF2_CONV_TILES=7） */
+int conv_rms_quant_filter(const void*, const size_t grid[3], const size_t block[3],
+                          void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[3] || !args[4] || !args[5] ||
+        !args[10] || !args[11]) return 0;
+    if (block[0] != 1024 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1 || shared_mem != 0) return 0;
+    const int H = *(const int*)args[7];
+    const int group = *(const int*)args[8];
+    const int block_len = *(const int*)args[12];
+    if (H <= 0 || H % 32 != 0 || H > 7168 || group <= 0 || H % group != 0) return 0;
+    if (block_len > 256) return 0;
+    if (grid[0] < 1) return 0;
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -1721,6 +1755,12 @@ void register_migrations() {
     /* 9d：dflash2 gemm_rows（按值 Df2Segs + xq/xd + n_in/ncols，共 5 参） */
     static const int df2_gemm_args[5] = {(int)sizeof(AceDf2Segs), 0, 0,
                                          (int)sizeof(int), (int)sizeof(int)};
+    /* 9e：dflash2 conv_quant（9 参）与 conv_rms_quant（13 参）直通参数 */
+    static const int conv_quant_args[9] = {0, 0, (int)sizeof(int), 0, (int)sizeof(int),
+                                           (int)sizeof(int), 0, 0, (int)sizeof(int)};
+    static const int conv_rms_quant_args[13] = {0, 0, (int)sizeof(int), 0, 0, 0, 0,
+                                                (int)sizeof(int), (int)sizeof(int),
+                                                (int)sizeof(float), 0, 0, (int)sizeof(int)};
 
     const migration_entry_t table[] = {
         /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
@@ -1992,6 +2032,13 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_116gemm_rows_kernelILi4ELi4ELi4EEEvNS1_7Df2SegsEPKaPKfii",
          strata_ace_get_df2_gemm_rows_r4, ACE_DTYPE_FLOAT32, df2_gemm_args, 5,
          df2_gemm_rows_filter},
+        /* 9e：dflash2 conv_quant_kernel（90 次）与 conv_rms_quant_kernel（90 次） */
+        {"_ZN6strata7kernels12_GLOBAL__N_117conv_quant_kernelEPKfS3_iS3_iiPaPfi",
+         strata_ace_get_conv_quant, ACE_DTYPE_FLOAT32, conv_quant_args, 9,
+         conv_quant_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_121conv_rms_quant_kernelEPKfS3_iS3_PfS3_S4_iifPaS4_i",
+         strata_ace_get_conv_rms_quant, ACE_DTYPE_FLOAT32, conv_rms_quant_args, 13,
+         conv_rms_quant_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

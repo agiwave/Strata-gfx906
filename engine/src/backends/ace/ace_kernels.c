@@ -393,6 +393,37 @@ ACE_DEVICE_LIB(strata_ace_common,
         const float dmin = k_f16_to_f32(strata_ace_ld_u16(b + 2));
         return d * sumf_d - dmin * sumf_m;
     }
+    /* 单次舍入 float×float → f16（RNE）：float×float 精确乘积在 double 尾数 48 位内
+     * 无舍入表示，直接对 double 做 RNE→f16，消除「先舍入到 float 再转 f16」的双重舍入。
+     * 与原生 hipcc 生成的融合乘加转 f16（gfx906 v_fma_mixlo_f16）逐位等价，
+     * 避免半精度中点处 1-ULP 分歧。纯软件实现，五端一致。 */
+    unsigned short strata_ace_f32_mul_to_f16(float a, float b) {
+        double p = (double)a * (double)b;
+        union { double d; unsigned long long u; } v;
+        v.d = p;
+        const unsigned long long sign = (v.u >> 63) & 1ull;
+        const unsigned long long absu = v.u & 0x7FFFFFFFFFFFFFFFull;
+        const unsigned short s = (unsigned short)(sign << 15);
+        if (absu >= 0x7FF0000000000000ull)
+            return (unsigned short)(s | (absu > 0x7FF0000000000000ull ? 0x7E00u : 0x7C00u));
+        if (absu == 0ull) return s;
+        const int e = (int)(absu >> 52) - 1023;
+        const unsigned long long mant = (absu & 0x000FFFFFFFFFFFFFull) | (1ull << 52);
+        int shift = 42 + (e < -14 ? -14 - e : 0);
+        if (shift >= 64) return s;
+        unsigned long long q = mant >> shift;   /* 正规 1024..2047（含隐含位）；次正规 0..1023 */
+        const unsigned long long rem = mant & ((1ull << shift) - 1ull);
+        const unsigned long long half = 1ull << (shift - 1);
+        if (rem > half || (rem == half && (q & 1ull))) q++;
+        if (e < -14) {
+            if (q >= 1024ull) return (unsigned short)(s | (1u << 10));
+            return (unsigned short)(s | (unsigned short)q);
+        }
+        int E = e + 15;
+        if (q >= 2048ull) { q >>= 1; E++; }
+        if (E >= 31) return (unsigned short)(s | 0x7C00u);
+        return (unsigned short)(s | ((unsigned)E << 10) | (unsigned)(q & 0x3FFull));
+    }
 )
 
 /* ============================================================================
@@ -710,6 +741,24 @@ ACE_DEVICE_LIB(strata_ace_ext,
                 }
             }
         }
+    }
+    /* dflash2 quant_block：每 32 元素一个 block，warp 内 amax=df2_wave_max(fabsf(v))，
+     * d=amax/127，inv=amax>0?127/amax:0，q=__float2int_rn(v*inv) 写入 int8 平面布局。
+     * df2_wave_max 为 5 步 fmaxf+fmaxf(x, XOR-shuffle) 与 strata_ace_warp_max_xor 逐位等价；
+     * __float2int_rn 为 IEEE round-to-nearest-even，宿主侧以 nearbyintf 等价实现。 */
+    void strata_ace_df2_quant_block(float v, int blk, int col, int K,
+                                    signed char* xq, float* xd) {
+        const int lane = LID & 31;
+        const float amax = strata_ace_warp_max_xor(kabs(v));
+        const float d = amax / 127.0f;
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+#if defined(__CUDACC__) || defined(__HIPCC__)
+        const int q = __float2int_rn(v * inv);
+#else
+        const int q = (int)nearbyintf(v * inv);
+#endif
+        xq[(size_t) col * K + blk * 32 + lane] = (signed char) q;
+        if (lane == 0) xd[(size_t) col * (K / 32) + blk] = d;
     }
 )
 
@@ -2559,7 +2608,10 @@ ACE_KERNEL(ace_moe_gather_rows16,
  * ABI），CompiledQsaQueryRows 编译期几何烘入（q4_lite：n_head=16、head_dim=256，
  * width=16*256=4096；filter 仅校验启动覆盖）：query_offset(i) = (i/256)*512 + i%256
  * （只依赖 head_dim），gate 在该 2*head_dim 段末尾（+256）；output_offset(i, ld16)
- * = (i/4096)*ld16 + i%4096。expf 为精确版（strata_ace_exp_acc），乘法链普通舍入。
+ * = (i/4096)*ld16 + i%4096。expf 为精确版（strata_ace_exp_acc），尾乘 hf(a*sig)
+ * 由 hipcc 融合为 gfx906 v_fma_mixlo_f16（float×float 精确积单次舍入到 f16），
+ * ACE 侧以 strata_ace_f32_mul_to_f16 等价实现，避免双重舍入在半精度中点处
+ * 产生 1-ULP 差异（T=7 逐位回归已覆盖）。
  * 注：n_head 必须取 q4_lite 的 16（非 flash_next 默认 24），否则 width 错误、
  * output_offset 在 i>=4096 处与原生发散。 */
 ACE_KERNEL(ace_moe_gate_attn,
@@ -2571,8 +2623,8 @@ ACE_KERNEL(ace_moe_gate_attn,
         const long long qo = (i / 256) * (2 * 256) + i % 256;
         const long long oo = (i / width) * ld16 + i % width;
         const float gate = qf[qo + 256];
-        const float gated = a[i] * (1.0f / (1.0f + strata_ace_exp_acc(-gate)));
-        o16[oo] = (unsigned short)k_f32_to_f16(gated);
+        const float sig = 1.0f / (1.0f + strata_ace_exp_acc(-gate));
+        o16[oo] = strata_ace_f32_mul_to_f16(a[i], sig);
     }
 )
 
@@ -4000,8 +4052,83 @@ ACE_KERNEL(ace_df2_gemm_rows_r4,
     }
 )
 
+/* dflash2 conv_quant_kernel：conv（无残差）后直接 planar 量化，块 256（8 warp，每 warp 一 32-block） */
+ACE_KERNEL(ace_conv_quant,
+    void ace_conv_quant(const float* x, const float* dyn, int dyn_stride,
+                        const float* base, int H, int group,
+                        signed char* xq, float* xd, int block_len) {
+        const int blk = BID_X * 8 + (LID >> 5);
+        const int b = BID_Y;
+        const int lane = LID & 31;
+        if (blk * 32 >= H) return;
+        const int local_b = (block_len > 0) ? (b % block_len) : b;
+        const int c = blk * 32 + lane;
+        const int groups = H / group;
+        const float b0 = base[c];
+        const float b1 = (local_b > 0) ? base[H + c] : 0.0f;
+        float acc = (b0 + dyn[(size_t) b * dyn_stride + c / group]) * x[(size_t) b * H + c];
+        if (local_b > 0) {
+            const float k1 = b1 + dyn[(size_t) b * dyn_stride + groups + c / group];
+            acc = k_fma(k1, x[(size_t) (b - 1) * H + c], acc);
+        }
+        strata_ace_df2_quant_block(acc, blk, b, H, xq, xd);
+    }
+)
+
+/* dflash2 conv_rms_quant_kernel：h += conv(x)，再对 h 做 RMS norm -> xn（可选）与 planar 量化，
+ * 块 1024（32 warp，连续 warp id = warp + j*32，j=0..6，DF2_CONV_TILES=7）。 */
+ACE_KERNEL(ace_conv_rms_quant,
+    void ace_conv_rms_quant(const float* x, const float* dyn, int dyn_stride,
+                            const float* base, float* h, const float* gamma,
+                            float* xn, int H, int group, float eps,
+                            signed char* xq, float* xd, int block_len) {
+        const int b = BID_X;
+        const int warp = LID >> 5;
+        const int lane = LID & 31;
+        const int local_b = (block_len > 0) ? (b % block_len) : b;
+        const int groups = H / group;
+        const int nb = H / 32;
+        ACE_SHARED(float, red, 32);
+        float v[7];
+        float ss = 0.0f;
+        for (int j = 0; j < 7; ++j) {
+            const int blk = warp + j * 32;
+            v[j] = 0.0f;
+            if (blk < nb) {
+                const int c = blk * 32 + lane;
+                float acc = 0.0f;
+                for (int o = 0; o < 2; ++o) {
+                    if (local_b - o < 0) continue;
+                    const float k = base[o * H + c] + dyn[(size_t) b * dyn_stride + o * groups + c / group];
+                    acc = k_fma(k, x[(size_t) (b - o) * H + c], acc);
+                }
+                v[j] = h[(size_t) b * H + c] + acc;
+                h[(size_t) b * H + c] = v[j];
+                ss += v[j] * v[j];
+            }
+        }
+        ss = strata_ace_warp_sum_xor(ss);
+        if (lane == 0) red[warp] = ss;
+        BARRIER();
+        float tot = 0.0f;
+        for (int w = 0; w < 32; ++w) tot += red[w];
+        const float scale = krsqrt(tot / (float) H + eps);
+        for (int j = 0; j < 7; ++j) {
+            const int blk = warp + j * 32;
+            if (blk < nb) {
+                const int c = blk * 32 + lane;
+                const float y = v[j] * scale * gamma[c];
+                if (xn) xn[(size_t) b * H + c] = y;
+                strata_ace_df2_quant_block(y, blk, b, H, xq, xd);
+            }
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void) { return _ace_get_ace_df2_gemm_rows_r1(); }
 ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void) { return _ace_get_ace_df2_gemm_rows_r4(); }
+ace_kernel_t strata_ace_get_conv_quant(void) { return _ace_get_ace_conv_quant(); }
+ace_kernel_t strata_ace_get_conv_rms_quant(void) { return _ace_get_ace_conv_rms_quant(); }
 ace_kernel_t strata_ace_get_moe_combine_vec4(void) { return _ace_get_ace_moe_combine_vec4(); }
 ace_kernel_t strata_ace_get_moe_combine4(void) { return _ace_get_ace_moe_combine4(); }
 ace_kernel_t strata_ace_get_route_top8(void) { return _ace_get_ace_route_top8(); }

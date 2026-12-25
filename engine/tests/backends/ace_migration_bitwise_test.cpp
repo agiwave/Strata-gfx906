@@ -149,6 +149,8 @@ ace_kernel_t strata_ace_get_kv_gather_q8(void);
 ace_kernel_t strata_ace_get_indexer_key_append(void);
 ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void);
 ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void);
+ace_kernel_t strata_ace_get_conv_quant(void);
+ace_kernel_t strata_ace_get_conv_rms_quant(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -2219,7 +2221,7 @@ static void test_moe_swiglu_pair4(int n4, uint64_t seed) {
 
 /* 14i. gate_attn_kernel(a, qf, o16, n, ld16)：blocks_for(n)、256。
  * ACE 烘入 n_head=16/head_dim=256（q4_lite CompiledQsaQueryRows 几何，width=4096）。 */
-static void test_moe_gate_attn(int T, uint64_t seed) {
+static void test_moe_gate_attn(int T, uint64_t seed, float range = 4.0f) {
     const char* sym = "_ZN6strata7prefill12_GLOBAL__N_116gate_attn_kernelEPKfS3_Ptll";
     const void* fn = symresolve::by_name(sym);
     if (!fn) { std::printf("[ERROR] gate_attn: symbol not resolved\n"); ++g_fail; return; }
@@ -2229,8 +2231,8 @@ static void test_moe_gate_attn(int T, uint64_t seed) {
     const long long ld16 = width;   // output_stride（ld16>0 取 ld16）
     Rng r(seed);
     std::vector<float> a((size_t)n), qf((size_t)qf_elems);
-    for (auto& v : a) v = r.uni(-4.0f, 4.0f);
-    for (auto& v : qf) v = r.uni(-4.0f, 4.0f);
+    for (auto& v : a) v = r.uni(-range, range);
+    for (auto& v : qf) v = r.uni(-range, range);
     std::vector<unsigned short> oA((size_t)T * ld16, 0xAA), oB((size_t)T * ld16, 0xAA);
     Dbf d_a = dalloc((size_t)n * 4), d_qf = dalloc((size_t)qf_elems * 4),
         d_oA = dalloc(oA.size() * 2), d_oB = dalloc(oB.size() * 2);
@@ -2252,7 +2254,8 @@ static void test_moe_gate_attn(int T, uint64_t seed) {
     char shape[96];
     std::snprintf(shape, sizeof(shape), "T=%d n=%lld grid=(%lu,1,1)", T, n, static_cast<unsigned long>(S.grid[0]));
     report("moe_gate_attn", shape, cmp_u16(oA.data(), oB.data(), oA.size()),
-           "ACE 烘入 16/256（q4_lite width=4096）；qo=(i/256)*512+i%256、gate=qf[qo+256]，精确 expf sigmoid");
+           "ACE 烘入 16/256（q4_lite width=4096）；qo=(i/256)*512+i%256、gate=qf[qo+256]，"
+           "精确 expf sigmoid + 单次舍入 float×float→f16（v_fma_mixlo_f16 等价）");
     dfree(d_a); dfree(d_qf); dfree(d_oA); dfree(d_oB);
 }
 
@@ -3727,6 +3730,142 @@ static void test_df2_gemm_rows(int R, int rows, int n_in, int ncols, int nseg, u
     for (int g = 0; g < nseg; ++g) { dfree(dyA[g]); dfree(dyB[g]); }
 }
 
+/* 9e：dflash2 conv_quant_kernel（conv 无残差 -> planar 量化） */
+static void test_conv_quant(int H, int group, int rows, int dyn_stride,
+                            int block_len, uint64_t seed) {
+    const char* sym =
+        "_ZN6strata7kernels12_GLOBAL__N_117conv_quant_kernelEPKfS3_iS3_iiPaPfi";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] conv_quant: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t x_elems = (size_t)rows * H;
+    const size_t dyn_elems = (size_t)rows * dyn_stride;
+    const size_t base_elems = (size_t)2 * H;
+    const size_t xd_elems = (size_t)rows * (H / 32);
+    std::vector<float> x(x_elems), dyn(dyn_elems), base(base_elems);
+    std::vector<signed char> xqA(x_elems, 0), xqB(x_elems, 0);
+    std::vector<float> xdA(xd_elems, 0.0f), xdB(xd_elems, 0.0f);
+    for (auto& v : x) v = r.uni(-1.0f, 1.0f);
+    for (auto& v : dyn) v = r.uni(-0.2f, 0.2f);
+    for (auto& v : base) v = r.uni(-0.5f, 0.5f);
+    Dbf dx = dalloc(x_elems * 4), ddyn = dalloc(dyn_elems * 4),
+        dbase = dalloc(base_elems * 4);
+    Dbf dxqA = dalloc(x_elems), dxqB = dalloc(x_elems),
+        dxdA = dalloc(xd_elems * 4), dxdB = dalloc(xd_elems * 4);
+    dwrite(dx, x.data(), x_elems * 4);
+    dwrite(ddyn, dyn.data(), dyn_elems * 4);
+    dwrite(dbase, base.data(), base_elems * 4);
+    void* na[9] = {&dx.p, &ddyn.p, &dyn_stride, &dbase.p, &H, &group,
+                   &dxqA.p, &dxdA.p, &block_len};
+    void* aa[9] = {&dx.p, &ddyn.p, &dyn_stride, &dbase.p, &H, &group,
+                   &dxqB.p, &dxdB.p, &block_len};
+    static const int asz[9] = {0, 0, (int)sizeof(int), 0, (int)sizeof(int),
+                               (int)sizeof(int), 0, 0, (int)sizeof(int)};
+    LaunchSpec S {};
+    S.native_fn = fn;
+    S.ace_fn = strata_ace_get_conv_quant();
+    S.grid[0] = (size_t)((H / 32 + 7) / 8);
+    S.grid[1] = (size_t)rows;
+    S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 9;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(xqA.data(), dxqA, x_elems);
+    dread(xqB.data(), dxqB, x_elems);
+    dread(xdA.data(), dxdA, xd_elems * 4);
+    dread(xdB.data(), dxdB, xd_elems * 4);
+    char shape[128];
+    std::snprintf(shape, sizeof(shape), "H=%d group=%d rows=%d dyn_stride=%d block_len=%d",
+                  H, group, rows, dyn_stride, block_len);
+    report("conv_quant.xq", shape, cmp_bytes(xqA.data(), xqB.data(), x_elems),
+           "dflash2 conv 无残差 -> df2_wave_max quant_block");
+    report("conv_quant.xd", shape, cmp_bytes(xdA.data(), xdB.data(), xd_elems * 4),
+           "dflash2 conv 无残差 -> df2_wave_max quant_block");
+    Dbf* bufs[] = {&dx, &ddyn, &dbase, &dxqA, &dxqB, &dxdA, &dxdB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
+/* 9e：dflash2 conv_rms_quant_kernel（h += conv(x) -> RMS norm -> xn/quant） */
+static void test_conv_rms_quant(int H, int group, int rows, int dyn_stride,
+                                int block_len, bool with_xn, float eps, uint64_t seed) {
+    const char* sym =
+        "_ZN6strata7kernels12_GLOBAL__N_121conv_rms_quant_kernelEPKfS3_iS3_PfS3_S4_iifPaS4_i";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] conv_rms_quant: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t row_elems = (size_t)rows * H;
+    const size_t dyn_elems = (size_t)rows * dyn_stride;
+    const size_t base_elems = (size_t)2 * H;
+    const size_t xd_elems = (size_t)rows * (H / 32);
+    std::vector<float> x(row_elems), dyn(dyn_elems), base(base_elems), gamma(H);
+    std::vector<float> hA(row_elems), hB(row_elems);
+    std::vector<float> xnA(with_xn ? row_elems : 0, 0.0f), xnB(with_xn ? row_elems : 0, 0.0f);
+    std::vector<signed char> xqA(row_elems, 0), xqB(row_elems, 0);
+    std::vector<float> xdA(xd_elems, 0.0f), xdB(xd_elems, 0.0f);
+    for (auto& v : x) v = r.uni(-1.0f, 1.0f);
+    for (auto& v : dyn) v = r.uni(-0.2f, 0.2f);
+    for (auto& v : base) v = r.uni(-0.5f, 0.5f);
+    for (auto& v : gamma) v = r.uni(0.1f, 1.0f);
+    for (auto& v : hA) v = r.uni(-0.5f, 0.5f);
+    hB = hA;
+    Dbf dx = dalloc(row_elems * 4), ddyn = dalloc(dyn_elems * 4),
+        dbase = dalloc(base_elems * 4), dgamma = dalloc(H * 4);
+    Dbf dhA = dalloc(row_elems * 4), dhB = dalloc(row_elems * 4);
+    Dbf dxnA = dalloc(row_elems * 4), dxnB = dalloc(row_elems * 4);
+    Dbf dxqA = dalloc(row_elems), dxqB = dalloc(row_elems),
+        dxdA = dalloc(xd_elems * 4), dxdB = dalloc(xd_elems * 4);
+    dwrite(dx, x.data(), row_elems * 4);
+    dwrite(ddyn, dyn.data(), dyn_elems * 4);
+    dwrite(dbase, base.data(), base_elems * 4);
+    dwrite(dgamma, gamma.data(), H * 4);
+    dwrite(dhA, hA.data(), row_elems * 4);
+    dwrite(dhB, hB.data(), row_elems * 4);
+    float* p_xnA = with_xn ? (float*)dxnA.p : nullptr;
+    float* p_xnB = with_xn ? (float*)dxnB.p : nullptr;
+    void* na[13] = {&dx.p, &ddyn.p, &dyn_stride, &dbase.p, &dhA.p, &dgamma.p, &p_xnA,
+                    &H, &group, &eps, &dxqA.p, &dxdA.p, &block_len};
+    void* aa[13] = {&dx.p, &ddyn.p, &dyn_stride, &dbase.p, &dhB.p, &dgamma.p, &p_xnB,
+                    &H, &group, &eps, &dxqB.p, &dxdB.p, &block_len};
+    static const int asz[13] = {0, 0, (int)sizeof(int), 0, 0, 0, 0,
+                                (int)sizeof(int), (int)sizeof(int), (int)sizeof(float),
+                                0, 0, (int)sizeof(int)};
+    LaunchSpec S {};
+    S.native_fn = fn;
+    S.ace_fn = strata_ace_get_conv_rms_quant();
+    S.grid[0] = (size_t)rows;
+    S.block[0] = 1024;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 13;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(hA.data(), dhA, row_elems * 4);
+    dread(hB.data(), dhB, row_elems * 4);
+    dread(xqA.data(), dxqA, row_elems);
+    dread(xqB.data(), dxqB, row_elems);
+    dread(xdA.data(), dxdA, xd_elems * 4);
+    dread(xdB.data(), dxdB, xd_elems * 4);
+    char shape[160];
+    std::snprintf(shape, sizeof(shape),
+                  "H=%d group=%d rows=%d dyn_stride=%d block_len=%d xn=%d eps=%g",
+                  H, group, rows, dyn_stride, block_len, (int)with_xn, eps);
+    report("conv_rms_quant.h", shape, cmp_bytes(hA.data(), hB.data(), row_elems * 4),
+           "dflash2 h+=conv -> RMS norm -> quant_block");
+    report("conv_rms_quant.xq", shape, cmp_bytes(xqA.data(), xqB.data(), row_elems),
+           "dflash2 h+=conv -> RMS norm -> quant_block");
+    report("conv_rms_quant.xd", shape, cmp_bytes(xdA.data(), xdB.data(), xd_elems * 4),
+           "dflash2 h+=conv -> RMS norm -> quant_block");
+    if (with_xn) {
+        dread(xnA.data(), dxnA, row_elems * 4);
+        dread(xnB.data(), dxnB, row_elems * 4);
+        report("conv_rms_quant.xn", shape, cmp_bytes(xnA.data(), xnB.data(), row_elems * 4),
+               "dflash2 h+=conv -> RMS norm -> quant_block");
+    }
+    Dbf* bufs[] = {&dx, &ddyn, &dbase, &dgamma, &dhA, &dhB, &dxnA, &dxnB,
+                   &dxqA, &dxqB, &dxdA, &dxdB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
 /* ===========================================================================
  * main
  * =========================================================================== */
@@ -3862,6 +4001,8 @@ int main() {
     test_moe_swiglu_pair4(257, 0x9A170017ull);        // 尾块（n4 非 256 整数倍）
     test_moe_gate_attn(2, 0x9A180018ull);
     test_moe_gate_attn(3, 0x9A190019ull);
+    test_moe_gate_attn(7, 0x9A1A001Aull);
+    test_moe_gate_attn(7, 0x9A1B001Bull, 30.0f);
     test_moe_combine_vec4(2, 2048, 0x9A0B000Bull);
     test_moe_combine_vec4(5, 640, 0x9A0C000Cull);
     test_moe_combine4(3, false, 0x9A0D000Dull);
@@ -3918,6 +4059,12 @@ int main() {
     test_df2_gemm_rows(1, 16, 512, 1, 2, 0x9D000003ull);
     test_df2_gemm_rows(1, 32, 1024, 3, 2, 0x9D010001ull);
     test_df2_gemm_rows(4, 32, 1024, 8, 2, 0x9D020002ull);
+    test_conv_quant(2560, 64, 4, 128, 0, 0x9E000001ull);
+    test_conv_quant(2560, 64, 5, 128, 2, 0x9E000002ull);
+    test_conv_quant(1024, 32, 3, 64, 3, 0x9E000003ull);
+    test_conv_rms_quant(2560, 64, 3, 128, 0, true, 1e-5f, 0x9E100001ull);
+    test_conv_rms_quant(2560, 64, 3, 128, 2, false, 1e-5f, 0x9E100002ull);
+    test_conv_rms_quant(6656, 128, 2, 256, 0, true, 1e-6f, 0x9E100003ull);
 
     /* 信息性（不计入退出码） */
     std::printf("\n---- 信息性对比（迁移表未启用） ----\n");
