@@ -169,6 +169,20 @@ ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt8(void);
 ace_kernel_t strata_ace_get_resident_plan(void);
 ace_kernel_t strata_ace_get_apply_rope(void);
 ace_kernel_t strata_ace_get_rms_rope_rows(void);
+ace_kernel_t strata_ace_get_copy_from_mapped(void);
+ace_kernel_t strata_ace_get_copy_i32_from_mapped(void);
+ace_kernel_t strata_ace_get_rope_inv(void);
+ace_kernel_t strata_ace_get_rope_table_inv(void);
+ace_kernel_t strata_ace_get_tap_rows(void);
+ace_kernel_t strata_ace_get_copy_rows_strided(void);
+ace_kernel_t strata_ace_get_copy_indexed(void);
+ace_kernel_t strata_ace_get_gather_rows_u4(void);
+ace_kernel_t strata_ace_get_wait_flag_ge(void);
+ace_kernel_t strata_ace_get_logits_nonfinite(void);
+ace_kernel_t strata_ace_get_iota(void);
+ace_kernel_t strata_ace_get_broadcast_streams(void);
+ace_kernel_t strata_ace_get_broadcast_batch(void);
+ace_kernel_t strata_ace_get_history_batch(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -233,7 +247,13 @@ extern "C" void strata_mbt_pullin_native_router(void)
     __asm__("_ZN6strata7kernels25native_router_set_enabledEb");
 extern "C" void strata_mbt_pullin_native_moe(void)
     __asm__("_ZN6strata7kernels30native_moe_combine_set_enabledEb");
-__attribute__((used)) void* const strata_mbt_force_pullin[11] = {
+extern "C" void strata_mbt_pullin_copy_from_mapped(void)
+    __asm__("_ZN6strata7kernels16copy_from_mappedEPfPKflPv");
+extern "C" void strata_mbt_pullin_copy_i32_mapped(void)
+    __asm__("_ZN6strata7kernels20copy_i32_from_mappedEPiPKilPv");
+extern "C" void strata_mbt_pullin_iota(void)
+    __asm__("_ZN6strata7prefill3mmq4iotaEPilPv");
+__attribute__((used)) void* const strata_mbt_force_pullin[14] = {
     reinterpret_cast<void*>(&strata_mbt_pullin_gdn),
     reinterpret_cast<void*>(&strata_mbt_pullin_shared_expert),
     reinterpret_cast<void*>(&strata_mbt_pullin_ple_postops),
@@ -245,6 +265,9 @@ __attribute__((used)) void* const strata_mbt_force_pullin[11] = {
     reinterpret_cast<void*>(&strata_mbt_pullin_ple),
     reinterpret_cast<void*>(&strata_mbt_pullin_native_router),
     reinterpret_cast<void*>(&strata_mbt_pullin_native_moe),
+    reinterpret_cast<void*>(&strata_mbt_pullin_copy_from_mapped),
+    reinterpret_cast<void*>(&strata_mbt_pullin_copy_i32_mapped),
+    reinterpret_cast<void*>(&strata_mbt_pullin_iota),
 };
 
 /* ---------------------------------------------------------------------------
@@ -4723,6 +4746,361 @@ static void test_rms_rope_rows(int T, int heads, int dim, long long in_hs, long 
 }
 
 /* ===========================================================================
+ * 9j：mapped 拷贝 / rope 表 / dflash2 行工具 / logits 非有限 / iota / PLE 批
+ * =========================================================================== */
+static void test_copy_from_mapped(int n_floats, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels23copy_from_mapped_kernelEP15HIP_vector_typeIfLj4EEPVKS2_l";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] copy_from_mapped: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<float> src = rand_vec(r, (size_t)n_floats, -100.0f, 100.0f);
+    std::vector<float> oA((size_t)n_floats, -1.25f), oB((size_t)n_floats, -1.25f);
+    Dbf d_src = dalloc((size_t)n_floats * 4), d_oA = dalloc((size_t)n_floats * 4), d_oB = dalloc((size_t)n_floats * 4);
+    dwrite(d_src, src.data(), (size_t)n_floats * 4);
+    dwrite(d_oA, oA.data(), (size_t)n_floats * 4); dwrite(d_oB, oB.data(), (size_t)n_floats * 4);
+    long long n4 = (long long)(n_floats / 4);
+    int blocks = (int)((n4 + 255) / 256); if (blocks > 64) blocks = 64;
+    void* na[3] = {&d_oA.p, &d_src.p, &n4};
+    void* aa[3] = {&d_oB.p, &d_src.p, &n4};
+    static const int asz[3] = {0, 0, 8};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_copy_from_mapped();
+    S.grid[0] = (size_t)blocks; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 3;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, (size_t)n_floats * 4); dread(oB.data(), d_oB, (size_t)n_floats * 4);
+    char shape[64]; std::snprintf(shape, sizeof(shape), "n_floats=%d blocks=%d", n_floats, blocks);
+    report("copy_from_mapped", shape, cmp_f32(oA.data(), oB.data(), (size_t)n_floats), "float4 映射拷贝");
+    dfree(d_src); dfree(d_oA); dfree(d_oB);
+}
+
+static void test_copy_i32_from_mapped(int n, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels27copy_i32_from_mapped_kernelEPiPVKil";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] copy_i32_from_mapped: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<int> src((size_t)n);
+    for (int i = 0; i < n; ++i) src[i] = (int)r.u32();
+    std::vector<int> oA((size_t)n, 0x5a5a5a5a), oB((size_t)n, 0x5a5a5a5a);
+    Dbf d_src = dalloc((size_t)n * 4), d_oA = dalloc((size_t)n * 4), d_oB = dalloc((size_t)n * 4);
+    dwrite(d_src, src.data(), (size_t)n * 4);
+    dwrite(d_oA, oA.data(), (size_t)n * 4); dwrite(d_oB, oB.data(), (size_t)n * 4);
+    long long nv = n;
+    int blocks = (int)((n + 127) / 128); if (blocks > 64) blocks = 64;
+    void* na[3] = {&d_oA.p, &d_src.p, &nv};
+    void* aa[3] = {&d_oB.p, &d_src.p, &nv};
+    static const int asz[3] = {0, 0, 8};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_copy_i32_from_mapped();
+    S.grid[0] = (size_t)blocks; S.block[0] = 128;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 3;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, (size_t)n * 4); dread(oB.data(), d_oB, (size_t)n * 4);
+    char shape[64]; std::snprintf(shape, sizeof(shape), "n=%d blocks=%d", n, blocks);
+    report("copy_i32_from_mapped", shape, cmp_bytes(oA.data(), oB.data(), (size_t)n * 4), "int32 映射拷贝");
+    dfree(d_src); dfree(d_oA); dfree(d_oB);
+}
+
+static void test_rope_inv(float theta) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_115rope_inv_kernelEfPd";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] rope_inv: symbol not resolved\n"); ++g_fail; return; }
+    std::vector<double> oA(64, -1.0), oB(64, -1.0);
+    Dbf d_oA = dalloc(64 * 8), d_oB = dalloc(64 * 8);
+    dwrite(d_oA, oA.data(), 64 * 8); dwrite(d_oB, oB.data(), 64 * 8);
+    void* na[2] = {&theta, &d_oA.p};
+    void* aa[2] = {&theta, &d_oB.p};
+    static const int asz[2] = {4, 0};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_rope_inv();
+    S.grid[0] = 1; S.block[0] = 64;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 2;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, 64 * 8); dread(oB.data(), d_oB, 64 * 8);
+    char shape[64]; std::snprintf(shape, sizeof(shape), "theta=%.1f", theta);
+    report("rope_inv", shape, cmp_bytes(oA.data(), oB.data(), 64 * 8), "64 条双精度逆频率");
+    dfree(d_oA); dfree(d_oB);
+}
+
+static void test_rope_table_inv(int rows, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_121rope_table_inv_kernelEPKiiPKdPf";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] rope_table_inv: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<int> pos((size_t)rows);
+    for (int i = 0; i < rows; ++i) pos[i] = (int)(r.u32() % 100000);
+    std::vector<double> inv(64);
+    for (int i = 0; i < 64; ++i) inv[i] = std::pow(10000.0, -(double)(2 * i) / 128.0);
+    std::vector<float> oA((size_t)rows * 128, -2.0f), oB((size_t)rows * 128, -2.0f);
+    Dbf d_pos = dalloc((size_t)rows * 4), d_inv = dalloc(64 * 8);
+    Dbf d_oA = dalloc((size_t)rows * 128 * 4), d_oB = dalloc((size_t)rows * 128 * 4);
+    dwrite(d_pos, pos.data(), (size_t)rows * 4); dwrite(d_inv, inv.data(), 64 * 8);
+    dwrite(d_oA, oA.data(), (size_t)rows * 128 * 4); dwrite(d_oB, oB.data(), (size_t)rows * 128 * 4);
+    int rows_v = rows;
+    void* na[4] = {&d_pos.p, &rows_v, &d_inv.p, &d_oA.p};
+    void* aa[4] = {&d_pos.p, &rows_v, &d_inv.p, &d_oB.p};
+    static const int asz[4] = {0, 4, 0, 0};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_rope_table_inv();
+    S.grid[0] = (size_t)rows; S.block[0] = 64;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 4;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, (size_t)rows * 128 * 4); dread(oB.data(), d_oB, (size_t)rows * 128 * 4);
+    char shape[64]; std::snprintf(shape, sizeof(shape), "rows=%d", rows);
+    report("rope_table_inv", shape, cmp_f32(oA.data(), oB.data(), (size_t)rows * 128), "dflash2 旋转表");
+    dfree(d_pos); dfree(d_inv); dfree(d_oA); dfree(d_oB);
+}
+
+static void test_tap_rows(int rows, long long n, int hc, long long out_stride, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_115tap_rows_kernelEPKfPflli";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] tap_rows: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<float> R = rand_vec(r, (size_t)rows * (size_t)hc * (size_t)n, -5.0f, 5.0f);
+    std::vector<float> oA((size_t)rows * (size_t)out_stride, -7.5f), oB(oA.size(), -7.5f);
+    Dbf d_R = dalloc(R.size() * 4), d_oA = dalloc(oA.size() * 4), d_oB = dalloc(oB.size() * 4);
+    dwrite(d_R, R.data(), R.size() * 4);
+    dwrite(d_oA, oA.data(), oA.size() * 4); dwrite(d_oB, oB.data(), oB.size() * 4);
+    long long n_v = n, st_v = out_stride; int hc_v = hc;
+    void* na[5] = {&d_R.p, &d_oA.p, &st_v, &n_v, &hc_v};
+    void* aa[5] = {&d_R.p, &d_oB.p, &st_v, &n_v, &hc_v};
+    static const int asz[5] = {0, 0, 8, 8, 4};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_tap_rows();
+    S.grid[0] = (size_t)((n + 255) / 256); S.grid[1] = (size_t)rows; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, oA.size() * 4); dread(oB.data(), d_oB, oB.size() * 4);
+    char shape[96]; std::snprintf(shape, sizeof(shape), "rows=%d n=%lld hc=%d stride=%lld", rows, n, hc, out_stride);
+    report("tap_rows", shape, cmp_f32(oA.data(), oB.data(), oA.size()), "hc 均值行");
+    dfree(d_R); dfree(d_oA); dfree(d_oB);
+}
+
+static void test_copy_rows_strided(long long rows, int w4, int src_w4, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_124copy_rows_strided_kernelEP15HIP_vector_typeIfLj4EEPKS3_xii";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] copy_rows_strided: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<float> src = rand_vec(r, (size_t)rows * (size_t)src_w4 * 4, -10.0f, 10.0f);
+    std::vector<float> oA((size_t)rows * (size_t)w4 * 4, -3.0f), oB(oA.size(), -3.0f);
+    Dbf d_src = dalloc(src.size() * 4), d_oA = dalloc(oA.size() * 4), d_oB = dalloc(oB.size() * 4);
+    dwrite(d_src, src.data(), src.size() * 4);
+    dwrite(d_oA, oA.data(), oA.size() * 4); dwrite(d_oB, oB.data(), oB.size() * 4);
+    long long rows_v = rows; int w4_v = w4, sw4_v = src_w4;
+    long long total = rows * (long long)w4;
+    unsigned blocks = (unsigned)((total + 255) / 256); if (blocks > 256) blocks = 256;
+    void* na[5] = {&d_oA.p, &d_src.p, &rows_v, &w4_v, &sw4_v};
+    void* aa[5] = {&d_oB.p, &d_src.p, &rows_v, &w4_v, &sw4_v};
+    static const int asz[5] = {0, 0, 8, 4, 4};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_copy_rows_strided();
+    S.grid[0] = blocks; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, oA.size() * 4); dread(oB.data(), d_oB, oB.size() * 4);
+    char shape[96]; std::snprintf(shape, sizeof(shape), "rows=%lld w4=%d src_w4=%d", rows, w4, src_w4);
+    report("copy_rows_strided", shape, cmp_f32(oA.data(), oB.data(), oA.size()), "行跨步拷贝");
+    dfree(d_src); dfree(d_oA); dfree(d_oB);
+}
+
+static void test_copy_indexed(int idx, long long stride, long long n, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_119copy_indexed_kernelEPfPKflPKil";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] copy_indexed: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<float> src = rand_vec(r, (size_t)((stride > 0 ? stride : 1) * 8), -6.0f, 6.0f);
+    std::vector<float> oA((size_t)n, -9.0f), oB(oA.size(), -9.0f);
+    std::vector<int> index = {idx};
+    Dbf d_src = dalloc(src.size() * 4), d_oA = dalloc(oA.size() * 4), d_oB = dalloc(oB.size() * 4);
+    Dbf d_idx = dalloc(4);
+    dwrite(d_src, src.data(), src.size() * 4);
+    dwrite(d_oA, oA.data(), oA.size() * 4); dwrite(d_oB, oB.data(), oB.size() * 4);
+    dwrite(d_idx, index.data(), 4);
+    long long stride_v = stride, n_v = n;
+    int blocks = (int)((n + 255) / 256); if (blocks < 1) blocks = 1; if (blocks > 64) blocks = 64;
+    void* na[5] = {&d_oA.p, &d_src.p, &stride_v, &d_idx.p, &n_v};
+    void* aa[5] = {&d_oB.p, &d_src.p, &stride_v, &d_idx.p, &n_v};
+    static const int asz[5] = {0, 0, 8, 0, 8};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_copy_indexed();
+    S.grid[0] = (size_t)blocks; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, oA.size() * 4); dread(oB.data(), d_oB, oB.size() * 4);
+    char shape[96]; std::snprintf(shape, sizeof(shape), "idx=%d stride=%lld n=%lld", idx, stride, n);
+    report("copy_indexed", shape, cmp_f32(oA.data(), oB.data(), oA.size()), "按索引整行拷贝");
+    dfree(d_src); dfree(d_oA); dfree(d_oB); dfree(d_idx);
+}
+
+static void test_gather_rows_u4(int n, long long row_e, int max_row, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_118gather_rows_kernelI15HIP_vector_typeIjLj4EEEEvPKT_xPKixPS5_";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gather_rows_u4: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<unsigned int> src((size_t)(max_row + 1) * (size_t)row_e * 4);
+    for (auto& x : src) x = r.u32();
+    std::vector<int> ids((size_t)n);
+    for (int i = 0; i < n; ++i) ids[i] = (int)(r.u32() % (unsigned)(max_row + 1));
+    std::vector<unsigned int> oA((size_t)n * (size_t)row_e * 4, 0xdeadbeefu), oB(oA.size(), 0xdeadbeefu);
+    Dbf d_src = dalloc(src.size() * 4), d_ids = dalloc((size_t)n * 4);
+    Dbf d_oA = dalloc(oA.size() * 4), d_oB = dalloc(oB.size() * 4);
+    dwrite(d_src, src.data(), src.size() * 4); dwrite(d_ids, ids.data(), (size_t)n * 4);
+    dwrite(d_oA, oA.data(), oA.size() * 4); dwrite(d_oB, oB.data(), oB.size() * 4);
+    long long row_e_v = row_e, n_v = n;
+    void* na[5] = {&d_src.p, &row_e_v, &d_ids.p, &n_v, &d_oA.p};
+    void* aa[5] = {&d_src.p, &row_e_v, &d_ids.p, &n_v, &d_oB.p};
+    static const int asz[5] = {0, 8, 0, 8, 0};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_gather_rows_u4();
+    S.grid[0] = 384; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, oA.size() * 4); dread(oB.data(), d_oB, oB.size() * 4);
+    char shape[96]; std::snprintf(shape, sizeof(shape), "n=%d row_e=%lld max_row=%d", n, row_e, max_row);
+    report("gather_rows_u4", shape, cmp_bytes(oA.data(), oB.data(), oA.size() * 4), "uint4 行汇聚");
+    dfree(d_src); dfree(d_ids); dfree(d_oA); dfree(d_oB);
+}
+
+static void test_wait_flag_ge(void) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_119wait_flag_ge_kernelEPVKjj";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] wait_flag_ge: symbol not resolved\n"); ++g_fail; return; }
+    std::vector<unsigned int> init = {7u};
+    std::vector<unsigned int> oA = init, oB = init;
+    Dbf d_fA = dalloc(4), d_fB = dalloc(4);
+    dwrite(d_fA, init.data(), 4); dwrite(d_fB, init.data(), 4);
+    unsigned int value = 5u;
+    void* na[2] = {&d_fA.p, &value};
+    void* aa[2] = {&d_fB.p, &value};
+    static const int asz[2] = {0, 4};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_wait_flag_ge();
+    S.grid[0] = 1; S.block[0] = 1;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 2;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_fA, 4); dread(oB.data(), d_fB, 4);
+    report("wait_flag_ge", "flag=7 value=5", cmp_bytes(oA.data(), oB.data(), 4), "无需等待直接返回");
+    dfree(d_fA); dfree(d_fB);
+}
+
+static void test_logits_nonfinite(int rows, int n, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_123logits_nonfinite_kernelEPKfiiPj";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] logits_nonfinite: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<float> logits = rand_vec(r, (size_t)rows * (size_t)n, -3.0f, 3.0f);
+    logits[(size_t)0 * n + 5] = std::numeric_limits<float>::quiet_NaN();
+    logits[(size_t)1 * n + n - 1] = std::numeric_limits<float>::infinity();
+    logits[(size_t)2 * n + 17] = -std::numeric_limits<float>::infinity();
+    std::vector<unsigned int> oA((size_t)rows * 16, 0x11111111u), oB(oA.size(), 0x11111111u);
+    Dbf d_l = dalloc(logits.size() * 4), d_fA = dalloc(oA.size() * 4), d_fB = dalloc(oB.size() * 4);
+    dwrite(d_l, logits.data(), logits.size() * 4);
+    dwrite(d_fA, oA.data(), oA.size() * 4); dwrite(d_fB, oB.data(), oB.size() * 4);
+    int n_v = n, per_block = (n + 15) / 16;
+    void* na[4] = {&d_l.p, &n_v, &per_block, &d_fA.p};
+    void* aa[4] = {&d_l.p, &n_v, &per_block, &d_fB.p};
+    static const int asz[4] = {0, 4, 4, 0};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_logits_nonfinite();
+    S.grid[0] = 16; S.grid[1] = (size_t)rows; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 4;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_fA, oA.size() * 4); dread(oB.data(), d_fB, oB.size() * 4);
+    char shape[64]; std::snprintf(shape, sizeof(shape), "rows=%d n=%d per_block=%d", rows, n, per_block);
+    report("logits_nonfinite", shape, cmp_bytes(oA.data(), oB.data(), oA.size() * 4), "NaN/Inf 分块标记");
+    dfree(d_l); dfree(d_fA); dfree(d_fB);
+}
+
+static void test_iota(long long n) {
+    const char* sym = "_ZN6strata7prefill3mmq12_GLOBAL__N_111iota_kernelEPil";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] iota: symbol not resolved\n"); ++g_fail; return; }
+    std::vector<int> oA((size_t)n, -1), oB((size_t)n, -1);
+    Dbf d_oA = dalloc((size_t)n * 4), d_oB = dalloc((size_t)n * 4);
+    dwrite(d_oA, oA.data(), (size_t)n * 4); dwrite(d_oB, oB.data(), (size_t)n * 4);
+    long long n_v = n;
+    void* na[2] = {&d_oA.p, &n_v};
+    void* aa[2] = {&d_oB.p, &n_v};
+    static const int asz[2] = {0, 8};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_iota();
+    S.grid[0] = (size_t)((n + 255) / 256); S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 2;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, (size_t)n * 4); dread(oB.data(), d_oB, (size_t)n * 4);
+    char shape[64]; std::snprintf(shape, sizeof(shape), "n=%lld", n);
+    report("iota", shape, cmp_bytes(oA.data(), oB.data(), (size_t)n * 4), "下标填充");
+    dfree(d_oA); dfree(d_oB);
+}
+
+static void test_broadcast_streams(long long n, int hc, int n_tok, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_124broadcast_streams_kernelEPKfPfli";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] broadcast_streams: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<float> x = rand_vec(r, (size_t)n_tok * (size_t)n, -4.0f, 4.0f);
+    size_t out_n = (size_t)n_tok * (size_t)n * (size_t)hc;
+    std::vector<float> oA(out_n, -5.0f), oB(out_n, -5.0f);
+    Dbf d_x = dalloc(x.size() * 4), d_oA = dalloc(out_n * 4), d_oB = dalloc(out_n * 4);
+    dwrite(d_x, x.data(), x.size() * 4);
+    dwrite(d_oA, oA.data(), out_n * 4); dwrite(d_oB, oB.data(), out_n * 4);
+    long long n_v = n; int hc_v = hc;
+    void* na[4] = {&d_x.p, &d_oA.p, &n_v, &hc_v};
+    void* aa[4] = {&d_x.p, &d_oB.p, &n_v, &hc_v};
+    static const int asz[4] = {0, 0, 8, 4};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_broadcast_streams();
+    S.grid[0] = (size_t)((n * (long long)hc + 255) / 256); S.grid[1] = (size_t)n_tok; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 4;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, out_n * 4); dread(oB.data(), d_oB, out_n * 4);
+    char shape[96]; std::snprintf(shape, sizeof(shape), "n=%lld hc=%d n_tok=%d", n, hc, n_tok);
+    report("broadcast_streams", shape, cmp_f32(oA.data(), oB.data(), out_n), "PLE 批流广播");
+    dfree(d_x); dfree(d_oA); dfree(d_oB);
+}
+
+static void test_broadcast_batch(int T, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_122broadcast_batch_kernelEPKfS3_Pfi";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] broadcast_batch: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<float> value = rand_vec(r, (size_t)T * 2048, -3.0f, 3.0f);
+    std::vector<float> gate = rand_vec(r, (size_t)T * 4, -2.0f, 2.0f);
+    size_t out_n = (size_t)T * 8192;
+    std::vector<float> oA(out_n, -6.0f), oB(out_n, -6.0f);
+    Dbf d_v = dalloc(value.size() * 4), d_g = dalloc(gate.size() * 4);
+    Dbf d_oA = dalloc(out_n * 4), d_oB = dalloc(out_n * 4);
+    dwrite(d_v, value.data(), value.size() * 4); dwrite(d_g, gate.data(), gate.size() * 4);
+    dwrite(d_oA, oA.data(), out_n * 4); dwrite(d_oB, oB.data(), out_n * 4);
+    int T_v = T;
+    void* na[4] = {&d_v.p, &d_g.p, &d_oA.p, &T_v};
+    void* aa[4] = {&d_v.p, &d_g.p, &d_oB.p, &T_v};
+    static const int asz[4] = {0, 0, 0, 4};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_broadcast_batch();
+    S.grid[0] = (size_t)(((long long)T * 8192 + 255) / 256); S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 4;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(oA.data(), d_oA, out_n * 4); dread(oB.data(), d_oB, out_n * 4);
+    char shape[64]; std::snprintf(shape, sizeof(shape), "T=%d", T);
+    report("broadcast_batch", shape, cmp_f32(oA.data(), oB.data(), out_n), "value*gate 批门控");
+    dfree(d_v); dfree(d_g); dfree(d_oA); dfree(d_oB);
+}
+
+static void test_history_batch(int T, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_120history_batch_kernelEPfPKfi";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] history_batch: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    std::vector<float> hist0 = rand_vec(r, 8192 * 9, -2.0f, 2.0f);
+    std::vector<float> norm = rand_vec(r, (size_t)T * 8192, -2.0f, 2.0f);
+    std::vector<float> hA = hist0, hB = hist0;
+    Dbf d_n = dalloc(norm.size() * 4);
+    Dbf d_hA = dalloc(hA.size() * 4), d_hB = dalloc(hB.size() * 4);
+    dwrite(d_n, norm.data(), norm.size() * 4);
+    dwrite(d_hA, hA.data(), hA.size() * 4); dwrite(d_hB, hB.data(), hB.size() * 4);
+    int T_v = T;
+    void* na[3] = {&d_hA.p, &d_n.p, &T_v};
+    void* aa[3] = {&d_hB.p, &d_n.p, &T_v};
+    static const int asz[3] = {0, 0, 4};
+    LaunchSpec S {}; S.native_fn = fn; S.ace_fn = strata_ace_get_history_batch();
+    S.grid[0] = 32; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 3;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(hA.data(), d_hA, hA.size() * 4); dread(hB.data(), d_hB, hB.size() * 4);
+    char shape[64]; std::snprintf(shape, sizeof(shape), "T=%d", T);
+    report("history_batch", shape, cmp_f32(hA.data(), hB.data(), hA.size()), "9 行历史更新");
+    dfree(d_n); dfree(d_hA); dfree(d_hB);
+}
+
+/* ===========================================================================
  * main
  * =========================================================================== */
 int main() {
@@ -4968,6 +5346,29 @@ int main() {
     test_rms_rope_rows(3, 4, 128, 128, 0, false, false, 0xA0400001ull);
     test_rms_rope_rows(5, 2, 256, 260, 0, true, true, 0xA0400002ull);
     test_rms_rope_rows(2, 3, 64, 64, 0, false, true, 0xA0400003ull);
+    /* 9j：mapped 拷贝 / rope 表 / dflash2 行工具 / logits 非有限 / iota / PLE 批 */
+    test_copy_from_mapped(8196, 0xA0500001ull);
+    test_copy_from_mapped(1024, 0xA0500002ull);
+    test_copy_i32_from_mapped(7000, 0xA0510001ull);
+    test_rope_inv(10000.0f);
+    test_rope_inv(500000.0f);
+    test_rope_table_inv(7, 0xA0520001ull);
+    test_tap_rows(5, 512, 4, 520, 0xA0530001ull);
+    test_tap_rows(3, 600, 2, 640, 0xA0530002ull);
+    test_copy_rows_strided(37, 16, 20, 0xA0540001ull);
+    test_copy_indexed(3, 300, 100, 0xA0550001ull);
+    test_copy_indexed(-1, 300, 64, 0xA0550002ull);
+    test_gather_rows_u4(8, 4, 20, 0xA0560001ull);
+    test_gather_rows_u4(13, 3, 9, 0xA0560002ull);
+    test_wait_flag_ge();
+    test_logits_nonfinite(3, 520, 0xA0570001ull);
+    test_logits_nonfinite(2, 17, 0xA0570002ull);
+    test_iota(1000);
+    test_broadcast_streams(300, 4, 3, 0xA0580001ull);
+    test_broadcast_batch(2, 0xA0590001ull);
+    test_broadcast_batch(5, 0xA0590002ull);
+    test_history_batch(5, 0xA05A0001ull);
+    test_history_batch(11, 0xA05A0002ull);
     test_swiglu_quantize(0x5A81000Aull);
 
     std::printf("\n==== 总结 ====\n");

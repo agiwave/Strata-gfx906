@@ -150,6 +150,20 @@ ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt8(void);
 ace_kernel_t strata_ace_get_resident_plan(void);
 ace_kernel_t strata_ace_get_apply_rope(void);
 ace_kernel_t strata_ace_get_rms_rope_rows(void);
+ace_kernel_t strata_ace_get_copy_from_mapped(void);
+ace_kernel_t strata_ace_get_copy_i32_from_mapped(void);
+ace_kernel_t strata_ace_get_rope_inv(void);
+ace_kernel_t strata_ace_get_rope_table_inv(void);
+ace_kernel_t strata_ace_get_tap_rows(void);
+ace_kernel_t strata_ace_get_copy_rows_strided(void);
+ace_kernel_t strata_ace_get_copy_indexed(void);
+ace_kernel_t strata_ace_get_gather_rows_u4(void);
+ace_kernel_t strata_ace_get_wait_flag_ge(void);
+ace_kernel_t strata_ace_get_logits_nonfinite(void);
+ace_kernel_t strata_ace_get_iota(void);
+ace_kernel_t strata_ace_get_broadcast_streams(void);
+ace_kernel_t strata_ace_get_broadcast_batch(void);
+ace_kernel_t strata_ace_get_history_batch(void);
 /* 9f：prefill 超连接族（gr_silu4 / gr_mix_r / gr_write_norm_rs） */
 ace_kernel_t strata_ace_get_gr_silu4(void);
 ace_kernel_t strata_ace_get_gr_mix_r(void);
@@ -1887,6 +1901,155 @@ int rms_rope_rows_filter(const void*, const size_t grid[3], const size_t block[3
     return 1;
 }
 
+/* 9j：mapped 拷贝 / rope 表 / dflash2 行工具 / logits 非有限 / iota / PLE 批 */
+int copy_from_mapped_filter(const void*, const size_t grid[3], const size_t block[3],
+                            void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[0] > 64 || grid[1] != 1 || grid[2] != 1) return 0;
+    return *(const long long*)args[2] > 0 ? 1 : 0;
+}
+
+int copy_i32_from_mapped_filter(const void*, const size_t grid[3], const size_t block[3],
+                                void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[0] > 64 || grid[1] != 1 || grid[2] != 1) return 0;
+    return *(const long long*)args[2] > 0 ? 1 : 0;
+}
+
+int rope_inv_filter(const void*, const size_t grid[3], const size_t block[3],
+                    void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[1] || !*(void* const*)args[1]) return 0;
+    if (block[0] != 64 || block[1] != 1 || block[2] != 1) return 0;
+    return grid[0] == 1 && grid[1] == 1 && grid[2] == 1;
+}
+
+int rope_table_inv_filter(const void*, const size_t grid[3], const size_t block[3],
+                          void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[2] || !args[3]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[2] || !*(void* const*)args[3]) return 0;
+    if (block[0] != 64 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1 || grid[0] < 1) return 0;
+    const int rows = *(const int*)args[1];
+    return rows >= 1 && grid[0] >= (size_t)rows ? 1 : 0;
+}
+
+int tap_rows_filter(const void*, const size_t grid[3], const size_t block[3],
+                    void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] < 1 || grid[2] != 1) return 0;
+    const long long n = *(const long long*)args[3];
+    const int hc = *(const int*)args[4];
+    if (n <= 0 || hc <= 0) return 0;
+    return grid[0] == (size_t)((n + 255) / 256) ? 1 : 0;
+}
+
+int copy_rows_strided_filter(const void*, const size_t grid[3], const size_t block[3],
+                             void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[0] > 256 || grid[1] != 1 || grid[2] != 1) return 0;
+    const long long rows = *(const long long*)args[2];
+    const int w4 = *(const int*)args[3];
+    const int src_w4 = *(const int*)args[4];
+    return rows > 0 && w4 > 0 && src_w4 >= w4 ? 1 : 0;
+}
+
+int copy_indexed_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !args[3]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[3]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[0] > 64 || grid[1] != 1 || grid[2] != 1) return 0;
+    return *(const long long*)args[4] > 0 ? 1 : 0;
+}
+
+int gather_rows_u4_filter(const void*, const size_t grid[3], const size_t block[3],
+                          void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[2] || !args[4]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[2] || !*(void* const*)args[4]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    const long long row_e = *(const long long*)args[1];
+    const long long n = *(const long long*)args[3];
+    return row_e > 0 && n >= 0 ? 1 : 0;
+}
+
+int wait_flag_ge_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !*(void* const*)args[0]) return 0;
+    if (block[0] != 1 || block[1] != 1 || block[2] != 1) return 0;
+    return grid[0] == 1 && grid[1] == 1 && grid[2] == 1;
+}
+
+int logits_nonfinite_filter(const void*, const size_t grid[3], const size_t block[3],
+                            void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[3] || !*(void* const*)args[0] || !*(void* const*)args[3]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] != 16 || grid[1] < 1 || grid[2] != 1) return 0;
+    const int n = *(const int*)args[1];
+    const int per_block = *(const int*)args[2];
+    return n > 0 && per_block > 0 ? 1 : 0;
+}
+
+int iota_filter(const void*, const size_t grid[3], const size_t block[3],
+                void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !*(void* const*)args[0]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    const long long n = *(const long long*)args[1];
+    return n > 0 && grid[0] == (size_t)((n + 255) / 256) ? 1 : 0;
+}
+
+int broadcast_streams_filter(const void*, const size_t grid[3], const size_t block[3],
+                             void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] < 1 || grid[2] != 1) return 0;
+    const long long n = *(const long long*)args[2];
+    const int hc = *(const int*)args[3];
+    if (n <= 0 || hc <= 0) return 0;
+    return grid[0] == (size_t)((n * (long long)hc + 255) / 256) ? 1 : 0;
+}
+
+int broadcast_batch_filter(const void*, const size_t grid[3], const size_t block[3],
+                           void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1] || !args[2]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[2]) return 0;
+    if (strata::core::kCompiledGeometry.n_embd != 2048 || strata::core::kCompiledGeometry.hc != 4) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    const int T = *(const int*)args[3];
+    if (T <= 0) return 0;
+    return grid[0] == (size_t)(((long long)T * 8192 + 255) / 256) ? 1 : 0;
+}
+
+int history_batch_filter(const void*, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    if (!args[0] || !args[1]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
+    if (strata::core::kCompiledGeometry.n_embd != 2048 || strata::core::kCompiledGeometry.hc != 4) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] != 32 || grid[1] != 1 || grid[2] != 1) return 0;
+    return *(const int*)args[2] > 0 ? 1 : 0;
+}
+
 /* 9h：dflash2 norm_rope_qk / kv_ring / attn_merge<false> / attn_part */
 int norm_rope_qk_filter(const void*, const size_t grid[3], const size_t block[3],
                         void** args, size_t shared_mem, void*) {
@@ -2158,6 +2321,22 @@ void register_migrations() {
                                                (int)sizeof(float), (int)sizeof(float), (int)sizeof(float),
                                                (int)sizeof(float), 0,
                                                (int)sizeof(strata::kernels::RopeTab)};
+    /* 9j：mapped 拷贝 / rope 表 / dflash2 行工具 / logits 非有限 / iota / PLE 批 */
+    static const int copy_from_mapped_args[3] = {0, 0, (int)sizeof(long long)};
+    static const int copy_i32_from_mapped_args[3] = {0, 0, (int)sizeof(long long)};
+    static const int rope_inv_args[2] = {(int)sizeof(float), 0};
+    static const int rope_table_inv_args[4] = {0, (int)sizeof(int), 0, 0};
+    static const int tap_rows_args[5] = {0, 0, (int)sizeof(long long), (int)sizeof(long long), (int)sizeof(int)};
+    static const int copy_rows_strided_args[5] = {0, 0, (int)sizeof(long long), (int)sizeof(int),
+                                                  (int)sizeof(int)};
+    static const int copy_indexed_args[5] = {0, 0, (int)sizeof(long long), 0, (int)sizeof(long long)};
+    static const int gather_rows_u4_args[5] = {0, (int)sizeof(long long), 0, (int)sizeof(long long), 0};
+    static const int wait_flag_ge_args[2] = {0, (int)sizeof(unsigned int)};
+    static const int logits_nonfinite_args[4] = {0, (int)sizeof(int), (int)sizeof(int), 0};
+    static const int iota_args[2] = {0, (int)sizeof(long long)};
+    static const int broadcast_streams_args[4] = {0, 0, (int)sizeof(long long), (int)sizeof(int)};
+    static const int broadcast_batch_args[4] = {0, 0, 0, (int)sizeof(int)};
+    static const int history_batch_args[3] = {0, 0, (int)sizeof(int)};
     /* 9f：prefill 超连接族（经适配器打包为单个按值结构参数） */
     static const int gr_silu4_args[1] = {(int)sizeof(AceGrSilu4Args)};
     static const int gr_mix_r_args[1] = {(int)sizeof(AceGrMixArgs)};
@@ -2486,6 +2665,46 @@ void register_migrations() {
         {"_ZN6strata7prefill12_GLOBAL__N_120rms_rope_rows_kernelILb0EEEvPKfllPflS4_llflffffffPKiNS_7kernels7RopeTabE",
          strata_ace_get_rms_rope_rows, ACE_DTYPE_FLOAT32, rms_rope_rows_args, 18,
          rms_rope_rows_filter},
+        /* 9j：mapped 拷贝 / rope 表 / dflash2 行工具 / logits 非有限 / iota / PLE 批 */
+        {"_ZN6strata7kernels23copy_from_mapped_kernelEP15HIP_vector_typeIfLj4EEPVKS2_l",
+         strata_ace_get_copy_from_mapped, ACE_DTYPE_FLOAT32, copy_from_mapped_args, 3,
+         copy_from_mapped_filter},
+        {"_ZN6strata7kernels27copy_i32_from_mapped_kernelEPiPVKil",
+         strata_ace_get_copy_i32_from_mapped, ACE_DTYPE_FLOAT32, copy_i32_from_mapped_args, 3,
+         copy_i32_from_mapped_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_115rope_inv_kernelEfPd",
+         strata_ace_get_rope_inv, ACE_DTYPE_FLOAT32, rope_inv_args, 2, rope_inv_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_121rope_table_inv_kernelEPKiiPKdPf",
+         strata_ace_get_rope_table_inv, ACE_DTYPE_FLOAT32, rope_table_inv_args, 4,
+         rope_table_inv_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_115tap_rows_kernelEPKfPflli",
+         strata_ace_get_tap_rows, ACE_DTYPE_FLOAT32, tap_rows_args, 5, tap_rows_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_124copy_rows_strided_kernelEP15HIP_vector_typeIfLj4EEPKS3_xii",
+         strata_ace_get_copy_rows_strided, ACE_DTYPE_FLOAT32, copy_rows_strided_args, 5,
+         copy_rows_strided_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_119copy_indexed_kernelEPfPKflPKil",
+         strata_ace_get_copy_indexed, ACE_DTYPE_FLOAT32, copy_indexed_args, 5,
+         copy_indexed_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_118gather_rows_kernelI15HIP_vector_typeIjLj4EEEEvPKT_xPKixPS5_",
+         strata_ace_get_gather_rows_u4, ACE_DTYPE_FLOAT32, gather_rows_u4_args, 5,
+         gather_rows_u4_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_119wait_flag_ge_kernelEPVKjj",
+         strata_ace_get_wait_flag_ge, ACE_DTYPE_FLOAT32, wait_flag_ge_args, 2,
+         wait_flag_ge_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_123logits_nonfinite_kernelEPKfiiPj",
+         strata_ace_get_logits_nonfinite, ACE_DTYPE_FLOAT32, logits_nonfinite_args, 4,
+         logits_nonfinite_filter},
+        {"_ZN6strata7prefill3mmq12_GLOBAL__N_111iota_kernelEPil",
+         strata_ace_get_iota, ACE_DTYPE_FLOAT32, iota_args, 2, iota_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_124broadcast_streams_kernelEPKfPfli",
+         strata_ace_get_broadcast_streams, ACE_DTYPE_FLOAT32, broadcast_streams_args, 4,
+         broadcast_streams_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_122broadcast_batch_kernelEPKfS3_Pfi",
+         strata_ace_get_broadcast_batch, ACE_DTYPE_FLOAT32, broadcast_batch_args, 4,
+         broadcast_batch_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_120history_batch_kernelEPfPKfi",
+         strata_ace_get_history_batch, ACE_DTYPE_FLOAT32, history_batch_args, 3,
+         history_batch_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;
