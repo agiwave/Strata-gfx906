@@ -1183,6 +1183,7 @@ ACE_KERNEL(ace_gdn_ab,
         if (row >= 2 * a.h_v) return;
         const int is_beta = row >= a.h_v;
         const int r = is_beta ? row - a.h_v : row;
+        const int nt = a.t_n < a.max_t ? a.t_n : a.max_t;   /* EXACT_T=false: t < min(T, MAX_T) */
         const unsigned int* wu = (const unsigned int*)((const unsigned short*)(is_beta ? a.wb : a.wa) + (size_t) r * a.n);
         float acc[8];
         for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
@@ -1195,7 +1196,7 @@ ACE_KERNEL(ace_gdn_ab,
             const unsigned int w1 = wu[j * 4 + 1];
             const unsigned int w2 = wu[j * 4 + 2];
             const unsigned int w3 = wu[j * 4 + 3];
-            for (int t = 0; t < a.max_t; ++t) {
+            for (int t = 0; t < nt; ++t) {
                 const float* xt = a.x + (size_t) t * a.n + j * 8;
                 float av = acc[t];
                 av = k_fma(strata_ace_u32_as_f32(w0 << 16), xt[0], av);
@@ -1209,7 +1210,7 @@ ACE_KERNEL(ace_gdn_ab,
                 acc[t] = av;
             }
         }
-        for (int t = 0; t < a.max_t; ++t) {
+        for (int t = 0; t < nt; ++t) {
             float v = acc[t];
             for (int o = 16; o > 0; o >>= 1)
                 v += strata_ace_shfl_xor(v, o);
@@ -5878,3 +5879,79 @@ ACE_KERNEL(ace_df2_select_pair_q4,
 ace_kernel_t strata_ace_get_df2_topk_part(void) { return _ace_get_ace_df2_topk_part(); }
 ace_kernel_t strata_ace_get_df2_topk_merge(void) { return _ace_get_ace_df2_topk_merge(); }
 ace_kernel_t strata_ace_get_df2_select_pair_q4(void) { return _ace_get_ace_df2_select_pair_q4(); }
+
+/* 9o：gr_norm_fast_kernel（STRATA_GR_FAST=1 的 latency-hidden norm 路径）。
+ * 单 block 单 token，256 线程、float4 步长 1024，8 组 float4 覆盖 D=8192；
+ * 4 路 ss 按 c=i/N 归集，warp_sum 后共享内存 part[8][4] 按 warp 升序求和，
+ * rs = rsqrt(s/N + eps)，最后 xn = (r + bo_prev*gw) * w_norm * rs。
+ * 与原生 gr_norm_fast_kernel（fused_gr.cu:2118）逐位一致，几何由 filter 校验。 */
+ACE_KERNEL(ace_gr_norm_fast,
+    void ace_gr_norm_fast(strata_ace_gr_t m) {
+        const int tok = BID_X;
+        const int t = LID;
+        const int lane = t & 31;
+        const int warp = t >> 5;
+        const int N = m.N;
+        const int HC = m.HC;
+        const int D = N * HC;
+        const int apply = m.apply[tok];
+        float* xn = m.xn + (size_t)tok * D;
+        ACE_SHARED(float, part, 32);   /* WARPS(8) * HC(4) */
+        ACE_SHARED(float, s_rs_buf, 4);
+        float gw[4];
+        for (int c = 0; c < HC; ++c)
+            gw[c] = apply ? 2.0f * strata_ace_sigmoid(m.inj_prev[tok][c] / (float)HC) : 0.0f;
+        float rr[8][4];
+        float gg[8][4];
+        for (int k = 0; k < 8; ++k) {
+            const int i = t * 4 + k * 1024;
+            const float* Rp = m.R[tok] + i;
+            const float* Wp = m.w_norm[tok] + i;
+            rr[k][0] = Rp[0]; rr[k][1] = Rp[1]; rr[k][2] = Rp[2]; rr[k][3] = Rp[3];
+            gg[k][0] = Wp[0]; gg[k][1] = Wp[1]; gg[k][2] = Wp[2]; gg[k][3] = Wp[3];
+            if (apply) {
+                const int c = i / N;
+                const int d = i - c * N;
+                const float* bp = m.bo_prev[tok] + d;
+                rr[k][0] = k_fma(bp[0], gw[c], rr[k][0]);
+                rr[k][1] = k_fma(bp[1], gw[c], rr[k][1]);
+                rr[k][2] = k_fma(bp[2], gw[c], rr[k][2]);
+                rr[k][3] = k_fma(bp[3], gw[c], rr[k][3]);
+            }
+        }
+        float ss[4];
+        for (int c = 0; c < HC; ++c) ss[c] = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            const int c = (t * 4 + k * 1024) / N;
+            const float sq = rr[k][0] * rr[k][0] + rr[k][1] * rr[k][1] +
+                             rr[k][2] * rr[k][2] + rr[k][3] * rr[k][3];
+            for (int cc = 0; cc < HC; ++cc) if (cc == c) ss[cc] += sq;
+            rr[k][0] = rr[k][0] * gg[k][0];
+            rr[k][1] = rr[k][1] * gg[k][1];
+            rr[k][2] = rr[k][2] * gg[k][2];
+            rr[k][3] = rr[k][3] * gg[k][3];
+        }
+        for (int c = 0; c < HC; ++c) {
+            const float v = strata_ace_warp_sum_xor(ss[c]);
+            if (lane == 0) part[warp * HC + c] = v;
+        }
+        BARRIER();
+        if (t < HC) {
+            float s = 0.0f;
+            for (int w = 0; w < 8; ++w) s += part[w * HC + t];
+            s_rs_buf[t] = krsqrt(s / (float)N + m.eps);
+            m.rs[tok][t] = s_rs_buf[t];
+        }
+        BARRIER();
+        for (int k = 0; k < 8; ++k) {
+            const int i = t * 4 + k * 1024;
+            const float sr = s_rs_buf[i / N];
+            float* xp = xn + i;
+            xp[0] = rr[k][0] * sr;
+            xp[1] = rr[k][1] * sr;
+            xp[2] = rr[k][2] * sr;
+            xp[3] = rr[k][3] * sr;
+        }
+    }
+)
+ace_kernel_t strata_ace_get_gr_norm_fast(void) { return _ace_get_ace_gr_norm_fast(); }

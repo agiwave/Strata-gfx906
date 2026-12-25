@@ -85,6 +85,7 @@ ace_kernel_t strata_ace_get_ace_q8p_wave_nc6_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc7_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc8_l4(void);
 ace_kernel_t strata_ace_get_gr_norm_split_fast(void);
+ace_kernel_t strata_ace_get_gr_norm_fast(void);
 ace_kernel_t strata_ace_get_gr_up_fast(void);
 ace_kernel_t strata_ace_get_gr_down_split(void);
 ace_kernel_t strata_ace_get_gr_down_finish(void);
@@ -497,6 +498,18 @@ int gr_norm_filter(const void* func, const size_t grid[3], const size_t block[3]
     const GrMultiMirror* m = (const GrMultiMirror*)args[0];
     const auto& g = strata::core::kCompiledGeometry;
     if (grid[0] != (size_t)m->T || grid[1] != (size_t)g.hc) return 0;
+    return 1;
+}
+
+/* 9o：gr_norm_fast_kernel（STRATA_GR_FAST=1，<<<T,256,0>>>，单 block 单 token，
+ * 8 组 float4 覆盖 D=N*HC=8192）。几何校验 N=2048/HC=4 保证 NQ=8。 */
+int gr_norm_fast_filter(const void* func, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (!gr_common_ok(func, grid, block, args, shared_mem)) return 0;
+    const GrMultiMirror* m = (const GrMultiMirror*)args[0];
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_embd != 2048 || grid[0] != (size_t)m->T || grid[1] != 1) return 0;
     return 1;
 }
 
@@ -1097,6 +1110,7 @@ void adapt_ab_core(void** args, void* scratch, int max_t) {
 }
 void adapt_ab_n1(void** args, void* scratch) { adapt_ab_core(args, scratch, 1); }  /* <1,true>  */
 void adapt_ab_n2(void** args, void* scratch) { adapt_ab_core(args, scratch, 2); }  /* <2,true>  */
+void adapt_ab_n8(void** args, void* scratch) { adapt_ab_core(args, scratch, 8); }  /* <8,false>：MAX_T=8，循环 t < min(T,8) */
 
 /* ab filter（两个 NARROW 实例各一）：block=(64,1,1)、grid=((2*h_v+1)/2,1,1)、
  * n % 8 == 0（通用循环 n/8 语义；Qwen4 n=2048）、T == NARROW（原生 switch
@@ -1128,6 +1142,22 @@ int ab_n2_filter(const void*, const size_t grid[3], const size_t block[3],
     if (n <= 0 || (n % 8) != 0 || h_v < 1) return 0;
     if (grid[0] != (size_t)((2 * h_v + 1) / 2)) return 0;
     return t_n == 2 ? 1 : 0;
+}
+/* 9o：<kVerifyNarrowT=8,false> 为 switch default（n_tok >= 7）启动；ACE 内核以
+ * nt = min(t_n, max_t=8) 精确复现原生 if (!EXACT_T && t >= T) break。 */
+int ab_n8_filter(const void*, const size_t grid[3], const size_t block[3],
+                 void** args, size_t shared_mem, void*) {
+    if (!args) return 0;
+    if (block[0] != 64 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    for (int i = 0; i < 7; ++i)
+        if (!*(const void* const*)args[i]) return 0;
+    const int n = *(const int*)args[7];
+    const int h_v = *(const int*)args[8];
+    const int t_n = *(const int*)args[9];
+    if (n <= 0 || (n % 8) != 0 || h_v < 1 || t_n < 7) return 0;
+    if (grid[0] != (size_t)((2 * h_v + 1) / 2)) return 0;
+    return 1;
 }
 
 /* prefill gates4：block=(256,1,1)、HV=32 烘焙校验（ACE 内核烘入 HV4=8） */
@@ -2613,6 +2643,8 @@ void register_migrations() {
          strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n1_filter, adapt_ab_n1},
         {"_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi2ELb1EEEvPKfPKtS6_S4_S4_PfS7_iiii",
          strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n2_filter, adapt_ab_n2},
+        {"_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi8ELb0EEEvPKfPKtS6_S4_S4_PfS7_iiii",
+         strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n8_filter, adapt_ab_n8},
         {"_ZN6strata7prefill12_GLOBAL__N_117gdn_gates4_kernelEPK15HIP_vector_typeIfLj4EES5_S5_PS3_S6_l",
          strata_ace_get_gdn_gates4, ACE_DTYPE_FLOAT32, gates4_args, 6, gdn_gates4_filter},
         {"_ZN6strata7prefill12_GLOBAL__N_115gdn_conv_kernelEPfPKfS4_S2_l",
@@ -2724,6 +2756,8 @@ void register_migrations() {
         /* gr_*：按值接收 GrMulti，经 adapt_gr 适配为 AceGrArgs */
         {"_ZN6strata7kernels12_GLOBAL__N_125gr_norm_split_fast_kernelENS1_7GrMultiE",
          strata_ace_get_gr_norm_split_fast, ACE_DTYPE_FLOAT32, gr_args, 1, gr_norm_filter, adapt_gr},
+        {"_ZN6strata7kernels12_GLOBAL__N_119gr_norm_fast_kernelENS1_7GrMultiE",
+         strata_ace_get_gr_norm_fast, ACE_DTYPE_FLOAT32, gr_args, 1, gr_norm_fast_filter, adapt_gr},
         {"_ZN6strata7kernels12_GLOBAL__N_120gr_down_split_kernelILi9ELb1EEEvNS1_7GrMultiE",
          strata_ace_get_gr_down_split, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_split_filter, adapt_gr, true},
         {"_ZN6strata7kernels12_GLOBAL__N_120gr_down_split_kernelILi9ELb0EEEvNS1_7GrMultiE",
