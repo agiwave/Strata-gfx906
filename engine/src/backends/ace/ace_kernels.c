@@ -247,13 +247,16 @@ ACE_DEVICE_LIB(strata_ace_common,
         return (unsigned int)k_f32_to_f16(strata_ace_q8_1_finite(d)) |
                ((unsigned int)k_f32_to_f16(strata_ace_q8_1_finite(sum)) << 16);
     }
-    /* SwiGLU 与 native_swiglu_quantize_q8_1_kernel 的逐位表达式：
+    /* SwiGLU 与 native_swiglu_quantize_q8_1_kernel 的表达式一致：
      * __fmul_rn(__fdividef(g, __fadd_rn(1.0f, __expf(-g))), u)。
-     * 该路径对 exp / div 的 1-ULP 差异敏感（快除 vs IEEE 除），必须在
-     * GPU 后端显式使用与原生内核相同的 intrinsic 与显式舍入，不能改写为
-     * 普通 `/` 与 `*`（编译器可能重结合或选择不同除法）。 */
+     * 原生在 GPU 上使用 __expf；ACE 的 HIP 后端已把 __fmul_rn/__fadd_rn
+     * 包装为 contract(off) 的独立舍入（与 CUDA 语义一致）。 */
     float strata_ace_swiglu_q8_1(float g, float u) {
+#if defined(__HIPCC__) || defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__)
+        return __fmul_rn(g / __fadd_rn(1.0f, __expf(-g)), u);
+#else
         return (g / (1.0f + kexp(-g))) * u;
+#endif
     }
     /* Q8_PACKED wave64 GEMV 主体（native_q8_0_packed_wave_kernel 的逐位移植）。
      * 几何：block=256，4 个 64-lane wave；L = 每个 32 元素块占用的 lane 数
@@ -2886,11 +2889,12 @@ ACE_KERNEL(ace_moe_combine_vec4,
     void ace_moe_combine_vec4(const float* parts, const float* weights,
                               const float* shared4, float* output,
                               long long n4, const float* sg) {
-        (void)shared4; (void)sg;
+        (void)sg;
         const long long tk = BID_Y;
         parts += tk * 8 * n4 * 4;
         weights += tk * 8;
         output += tk * n4 * 4;
+        const float* sh = shared4 ? shared4 + tk * n4 * 4 : nullptr;
         const long long c4 = (long long)BID_X * BSIZE_X + LID_X;
         if (c4 >= n4) return;
         const long long b = c4 * 4;
@@ -2906,6 +2910,12 @@ ACE_KERNEL(ace_moe_combine_vec4,
             sy = k_fma(parts[pb + 1], w, sy);
             sz = k_fma(parts[pb + 2], w, sz);
             sw = k_fma(parts[pb + 3], w, sw);
+        }
+        if (sh) {
+            sx += sh[b];
+            sy += sh[b + 1];
+            sz += sh[b + 2];
+            sw += sh[b + 3];
         }
         output[b] = sx;
         output[b + 1] = sy;
@@ -4276,6 +4286,86 @@ ACE_KERNEL(ace_gr_write_norm_rs,
 ace_kernel_t strata_ace_get_gr_silu4(void) { return _ace_get_ace_gr_silu4(); }
 ace_kernel_t strata_ace_get_gr_mix_r(void) { return _ace_get_ace_gr_mix_r(); }
 ace_kernel_t strata_ace_get_gr_write_norm_rs(void) { return _ace_get_ace_gr_write_norm_rs(); }
+/* ============================================================================
+ * 9g：dflash2 q8_tile / swiglu_quant / quant_rows / rms_quant（DF2 平面量化族）
+ * ========================================================================== */
+ACE_KERNEL(ace_q8_tile,
+    void ace_q8_tile(const unsigned char* blocks, signed char* qs, unsigned short* dpl,
+                     int n_in, long long count) {
+        const long long b = (long long)BID_X * BSIZE_X + LID_X;
+        if (b >= count) return;
+        const int nb = n_in / 32;
+        const long long row = b / nb;
+        const int blk = (int)(b % nb);
+        const long long g = row / 8;
+        const int r = (int)(row % 8);
+        const int st = blk / 16;
+        const int bi = blk % 16;
+        const unsigned char* src = blocks + b * 34;
+        const unsigned short dh = (unsigned short)src[0] | ((unsigned short)src[1] << 8);
+        dpl[(g * 8 * nb) + (long long)st * 128 + r * 16 + bi] = dh;
+        signed char* o = qs + g * 8 * n_in + (long long)st * 4096 + r * 512 + bi * 32;
+        for (int i = 0; i < 32; ++i) o[i] = (signed char)src[2 + i];
+    }
+)
+
+ACE_KERNEL(ace_df2_swiglu_quant,
+    void ace_df2_swiglu_quant(const float* gate, const float* up, int I,
+                              signed char* xq, float* xd) {
+        const int blk = BID_X * 8 + (LID_X >> 5);
+        const int b = BID_Y;
+        const int lane = LID_X & 31;
+        if (blk * 32 >= I) return;
+        const long long i = (long long)b * I + blk * 32 + lane;
+        const float g = gate[i];
+        const float v = g / (1.0f + strata_ace_exp_fast(-g)) * up[i];
+        strata_ace_df2_quant_block(v, blk, b, I, xq, xd);
+    }
+)
+
+ACE_KERNEL(ace_df2_quant_rows,
+    void ace_df2_quant_rows(const float* x, int K, signed char* xq, float* xd) {
+        const int blk = BID_X * 8 + (LID_X >> 5);
+        const int col = BID_Y;
+        const int lane = LID_X & 31;
+        if (blk * 32 >= K) return;
+        const float v = x[(long long)col * K + blk * 32 + lane];
+        strata_ace_df2_quant_block(v, blk, col, K, xq, xd);
+    }
+)
+
+ACE_KERNEL(ace_df2_rms_quant,
+    void ace_df2_rms_quant(const float* h, const float* gamma, float* xn,
+                           int N, float eps, signed char* xq, float* xd) {
+        ACE_SHARED(float, red, 8);
+        const int col = BID_X;
+        const int tid = LID_X;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        float ss = 0.0f;
+        for (int i = tid; i < N; i += 256) {
+            const float v = h[(long long)col * N + i];
+            ss += v * v;
+        }
+        ss = strata_ace_warp_sum_xor(ss);
+        if (lane == 0) red[warp] = ss;
+        BARRIER();
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += red[w];
+        const float scale = krsqrt(tot / (float)N + eps);
+        for (int blk = warp; blk * 32 < N; blk += 8) {
+            const int i = blk * 32 + lane;
+            const float v = h[(long long)col * N + i] * scale * gamma[i];
+            if (xn) xn[(long long)col * N + i] = v;
+            strata_ace_df2_quant_block(v, blk, col, N, xq, xd);
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_q8_tile(void) { return _ace_get_ace_q8_tile(); }
+ace_kernel_t strata_ace_get_df2_swiglu_quant(void) { return _ace_get_ace_df2_swiglu_quant(); }
+ace_kernel_t strata_ace_get_df2_quant_rows(void) { return _ace_get_ace_df2_quant_rows(); }
+ace_kernel_t strata_ace_get_df2_rms_quant(void) { return _ace_get_ace_df2_rms_quant(); }
 ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void) { return _ace_get_ace_df2_gemm_rows_r1(); }
 ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void) { return _ace_get_ace_df2_gemm_rows_r4(); }
 ace_kernel_t strata_ace_get_conv_quant(void) { return _ace_get_ace_conv_quant(); }

@@ -136,6 +136,11 @@ ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void);
 /* 9e：dflash2 conv_quant_kernel / conv_rms_quant_kernel */
 ace_kernel_t strata_ace_get_conv_quant(void);
 ace_kernel_t strata_ace_get_conv_rms_quant(void);
+/* 9g：dflash2 q8_tile / swiglu_quant / quant_rows / rms_quant */
+ace_kernel_t strata_ace_get_q8_tile(void);
+ace_kernel_t strata_ace_get_df2_swiglu_quant(void);
+ace_kernel_t strata_ace_get_df2_quant_rows(void);
+ace_kernel_t strata_ace_get_df2_rms_quant(void);
 /* 9f：prefill 超连接族（gr_silu4 / gr_mix_r / gr_write_norm_rs） */
 ace_kernel_t strata_ace_get_gr_silu4(void);
 ace_kernel_t strata_ace_get_gr_mix_r(void);
@@ -1327,7 +1332,7 @@ int moe_combine_vec4_filter(const void*, const size_t grid[3], const size_t bloc
     if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
     if (grid[2] != 1 || grid[0] < 1 || grid[1] < 1) return 0;
     const auto& g = strata::core::kCompiledGeometry;
-    if (g.n_expert_used != 10) return 0;
+    if (g.n_expert_used != 8) return 0;   /* ace_moe_combine_vec4 烘入 KU=8 */
     const long long n4 = *(const long long*)args[4];
     if (n4 < 1 || n4 % 1 != 0) return 0;
     if (grid[0] != (size_t)((n4 + 127) / 128)) return 0;
@@ -1343,7 +1348,7 @@ int moe_combine4_filter(const void*, const size_t grid[3], const size_t block[3]
     if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
     if (grid[1] != 1 || grid[2] != 1) return 0;
     const auto& g = strata::core::kCompiledGeometry;
-    if (g.n_embd != 2048 || g.n_expert_used != 10) return 0;
+    if (g.n_embd != 2048 || g.n_expert_used != 8) return 0;   /* ace_moe_combine4 烘入 KU=8 */
     const long long T = *(const long long*)args[6];
     if (T < 1) return 0;
     if (grid[0] != ace_blocks_for(T * (2048 / 4))) return 0;
@@ -1360,7 +1365,7 @@ int route_top8_filter(const void*, const size_t grid[3], const size_t block[3],
     if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
     if (grid[1] != 1 || grid[2] != 1) return 0;
     const auto& g = strata::core::kCompiledGeometry;
-    if (g.n_expert_used != 10) return 0;
+    if (g.n_expert_used != 8) return 0;   /* ace_route_top8 烘入 KU=8 */
     const long long T = *(const long long*)args[3];
     const long long ld = *(const long long*)args[4];
     if (T < 1 || ld < 256) return 0;
@@ -1397,7 +1402,9 @@ int bf16_mmvf256_filter(const void*, const size_t grid[3], const size_t block[3]
     const int n_in = *(const int*)args[3];
     const int n_out = *(const int*)args[5];
     if (n_in < 1 || n_out < 1) return 0;
-    if (grid[0] != (size_t)((n_out + 255) / 256)) return 0;
+    /* 原生一个 block 计算一行：grid = grid_pad(n_out, 256)，gfx12 填充可能 > n_out；
+     * ACE 内核以 BID_X >= n_out 早退，故 grid[0] >= n_out 即可。 */
+    if (grid[0] < (size_t)n_out) return 0;
     return 1;
 }
 
@@ -1799,6 +1806,51 @@ int gr_write_norm_rs_filter(const void*, const size_t grid[3], const size_t bloc
     return 1;
 }
 
+/* 9g：dflash2 q8_tile/swiglu_quant/quant_rows/rms_quant（DF2 平面量化族） */
+int q8_tile_filter(const void*, const size_t grid[3], const size_t block[3],
+                   void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1 || shared_mem != 0) return 0;
+    const int n_in = *(const int*)args[3];
+    const long long count = *(const long long*)args[4];
+    if (n_in <= 0 || (n_in % 32) != 0 || count < 1) return 0;
+    if (grid[0] != (size_t)((count + 255) / 256)) return 0;
+    return 1;
+}
+
+int df2_swiglu_quant_filter(const void*, const size_t grid[3], const size_t block[3],
+                            void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[3] || !args[4]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[2] != 1 || shared_mem != 0) return 0;
+    const int I = *(const int*)args[2];
+    if (I <= 0 || (I % 32) != 0 || grid[1] < 1) return 0;
+    if (grid[0] != (size_t)((I / 32 + 7) / 8)) return 0;
+    return 1;
+}
+
+int df2_quant_rows_filter(const void*, const size_t grid[3], const size_t block[3],
+                          void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[2] || !args[3]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[2] != 1 || shared_mem != 0) return 0;
+    const int K = *(const int*)args[1];
+    if (K <= 0 || (K % 32) != 0 || grid[1] < 1) return 0;
+    if (grid[0] != (size_t)((K / 32 + 7) / 8)) return 0;
+    return 1;
+}
+
+int df2_rms_quant_filter(const void*, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[5] || !args[6]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[1] != 1 || grid[2] != 1 || shared_mem != 0) return 0;
+    const int N = *(const int*)args[3];
+    if (N <= 0 || (N % 32) != 0 || grid[0] < 1) return 0;
+    return 1;
+}
+
 void register_migrated(const void* native_func, ace_kernel_t kernel,
                        ace_dtype_t dtype, const int* arg_sizes, int nargs,
                        ace_gateway_filter_fn filter, ace_gateway_filter_fn gw_filter) {
@@ -1918,6 +1970,11 @@ void register_migrations() {
     /* 9e：dflash2 conv_quant（9 参）与 conv_rms_quant（13 参）直通参数 */
     static const int conv_quant_args[9] = {0, 0, (int)sizeof(int), 0, (int)sizeof(int),
                                            (int)sizeof(int), 0, 0, (int)sizeof(int)};
+    /* 9g：dflash2 q8_tile/swiglu_quant/quant_rows/rms_quant（直通 ABI） */
+    static const int q8_tile_args[5] = {0, 0, 0, (int)sizeof(int), (int)sizeof(long long)};
+    static const int swiglu_quant_args[5] = {0, 0, (int)sizeof(int), 0, 0};
+    static const int quant_rows_args[4] = {0, (int)sizeof(int), 0, 0};
+    static const int rms_quant_args[7] = {0, 0, 0, (int)sizeof(int), (int)sizeof(float), 0, 0};
     /* 9f：prefill 超连接族（经适配器打包为单个按值结构参数） */
     static const int gr_silu4_args[1] = {(int)sizeof(AceGrSilu4Args)};
     static const int gr_mix_r_args[1] = {(int)sizeof(AceGrMixArgs)};
@@ -2211,6 +2268,18 @@ void register_migrations() {
         {"_ZN6strata7prefill12_GLOBAL__N_123gr_write_norm_rs_kernelEPfPKfS4_lS4_fS2_PtS5_li",
          strata_ace_get_gr_write_norm_rs, ACE_DTYPE_FLOAT32, gr_write_norm_rs_args, 1,
          gr_write_norm_rs_filter, adapt_gr_write_norm_rs},
+        /* 9g：dflash2 q8_tile / swiglu_quant / quant_rows / rms_quant */
+        {"_ZN6strata7kernels12_GLOBAL__N_114q8_tile_kernelEPKhPaP6__halfil",
+         strata_ace_get_q8_tile, ACE_DTYPE_FLOAT32, q8_tile_args, 5, q8_tile_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_119swiglu_quant_kernelEPKfS3_iPaPf",
+         strata_ace_get_df2_swiglu_quant, ACE_DTYPE_FLOAT32, swiglu_quant_args, 5,
+         df2_swiglu_quant_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_117quant_rows_kernelEPKfiPaPf",
+         strata_ace_get_df2_quant_rows, ACE_DTYPE_FLOAT32, quant_rows_args, 4,
+         df2_quant_rows_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_116rms_quant_kernelEPKfS3_PfifPaS4_",
+         strata_ace_get_df2_rms_quant, ACE_DTYPE_FLOAT32, rms_quant_args, 7,
+         df2_rms_quant_filter},
     };
     /* STRATA_ACE_SKIP_SUBSTR 支持 ':' 分隔的多个子串，便于逐批/逐算子隔离诊断 */
     std::vector<std::string> skips;

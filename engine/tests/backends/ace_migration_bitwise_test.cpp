@@ -6,13 +6,12 @@
 //
 // 覆盖网关迁移表（ace_gateway.cpp register_migrations）中可在本测试直接对比的内核：
 // 首批 12 个 + 第三批 q8p_wave x16（NCOLS 1..8 x L 2/4，含 2 个 row_stride padding
-// 形态），外加 native_swiglu_quantize_q8_1（ACE 实现已就绪、迁移表暂未启用）作信息性对比。
+// 形态）、native_swiglu_quantize_q8_1（262144 元素覆盖 1-ULP 敏感输入）等。
 //
 // 判定口径：
 //   - 逐位相等（含 ±0 与 NaN 载荷都必须一致）=> PASS；
 //   - 任何一位不同 => FAIL，报告首个差异元素（双侧位模式）、差异总数与最大 ULP 距离；
 //   - 就地内核（sigmoid_scale_rows_vec4）两侧使用内容相同的独立输出缓冲；
-//   - 信息性对比不计入退出码。
 //
 // 退出码 = 迁移表内核中逐位不相等（或符号缺失）的个数（0 = 迁移全部位级一致）。
 
@@ -156,6 +155,11 @@ ace_kernel_t strata_ace_get_conv_rms_quant(void);
 ace_kernel_t strata_ace_get_gr_silu4(void);
 ace_kernel_t strata_ace_get_gr_mix_r(void);
 ace_kernel_t strata_ace_get_gr_write_norm_rs(void);
+/* 9g：dflash2 量化族 */
+ace_kernel_t strata_ace_get_q8_tile(void);
+ace_kernel_t strata_ace_get_df2_swiglu_quant(void);
+ace_kernel_t strata_ace_get_df2_quant_rows(void);
+ace_kernel_t strata_ace_get_df2_rms_quant(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -486,7 +490,7 @@ static void launch_ace(const LaunchSpec& S) {
 /* ---------------------------------------------------------------------------
  * 报告
  * ------------------------------------------------------------------------- */
-static int g_pass = 0, g_fail = 0, g_info = 0;
+static int g_pass = 0, g_fail = 0;
 
 static void report(const char* name, const char* shape, const CmpResult& R, const char* note) {
     std::printf("[%s] %s", R.ok() ? " PASS " : " FAIL ", name);
@@ -505,18 +509,6 @@ static void report(const char* name, const char* shape, const CmpResult& R, cons
     if (note && note[0]) std::printf("        注：%s\n", note);
     std::fflush(stdout);
     R.ok() ? ++g_pass : ++g_fail;
-}
-
-static void report_info(const char* name, const char* shape, const CmpResult& R, const char* note) {
-    ++g_info;
-    std::printf("[INFO ] %s", name);
-    if (shape && shape[0]) std::printf("  (%s)", shape);
-    std::printf("\n");
-    if (R.ok()) std::printf("        %zu 元素逐位相等\n", R.elems);
-    else std::printf("        %zu/%zu 位不等（数值差 %zu、±0 对 %zu、NaN 对 %zu），最大 ULP %ld\n",
-                     R.n_bit_diff, R.elems, R.n_numeric, R.n_signed_zero, R.n_nan_pair, R.max_ulp);
-    if (note && note[0]) std::printf("        注：%s\n", note);
-    std::fflush(stdout);
 }
 
 /* ---------------------------------------------------------------------------
@@ -2266,7 +2258,7 @@ static void test_moe_gate_attn(int T, uint64_t seed, float range = 4.0f) {
 
 /* 14j. combine_k_vec4<false,false>（parts4, weights, shared4, output4, n4, sg）：
  * grid ((n4+127)/128, n_tok)、block 128。ACE 烘入 KU=8（q4_lite）。 */
-static void test_moe_combine_vec4(int n_tok, int n_embd, uint64_t seed) {
+static void test_moe_combine_vec4(int n_tok, int n_embd, uint64_t seed, bool with_shared = false) {
     const char* sym = "_ZN6strata7kernels12_GLOBAL__N_114combine_k_vec4ILb0ELb0EEEvPK15HIP_vector_typeIfLj4EEPKfS6_PS4_lS8_";
     const void* fn = symresolve::by_name(sym);
     if (!fn) { std::printf("[ERROR] comb_vec4: symbol not resolved\n"); ++g_fail; return; }
@@ -2277,14 +2269,19 @@ static void test_moe_combine_vec4(int n_tok, int n_embd, uint64_t seed) {
     for (auto& v : parts) v = r.uni(-2.0f, 2.0f);
     for (auto& v : weights) v = r.uni(0.0f, 1.0f);
     std::vector<float> oA((size_t)n_tok * n4 * 4), oB(oA.size());
+    std::vector<float> shared((size_t)n_tok * n_embd);
+    for (auto& v : shared) v = r.uni(-2.0f, 2.0f);
+    Dbf d_s = dalloc(shared.size() * 4);
+    dwrite(d_s, shared.data(), shared.size() * 4);
     Dbf d_p = dalloc(parts_elems * 4), d_w = dalloc(weights.size() * 4),
         d_oA = dalloc(oA.size() * 4), d_oB = dalloc(oB.size() * 4);
     dwrite(d_p, parts.data(), parts_elems * 4);
     dwrite(d_w, weights.data(), weights.size() * 4);
     long long n464 = n4;
     void* null_sg = nullptr;
-    void* na[6] = {&d_p.p, &d_w.p, &null_sg, &d_oA.p, &n464, &null_sg};
-    void* aa[6] = {&d_p.p, &d_w.p, &null_sg, &d_oB.p, &n464, &null_sg};
+    void* sh_ptr = with_shared ? d_s.p : nullptr;
+    void* na[6] = {&d_p.p, &d_w.p, &sh_ptr, &d_oA.p, &n464, &null_sg};
+    void* aa[6] = {&d_p.p, &d_w.p, &sh_ptr, &d_oB.p, &n464, &null_sg};
     static const int asz[6] = {0, 0, 0, 0, 8, 0};
     LaunchSpec S {};
     S.native_fn = fn; S.ace_fn = strata_ace_get_moe_combine_vec4();
@@ -2300,7 +2297,7 @@ static void test_moe_combine_vec4(int n_tok, int n_embd, uint64_t seed) {
                   static_cast<unsigned long>(S.grid[0]), n_tok);
     report("moe_combine_vec4", shape, cmp_f32(oA.data(), oB.data(), oA.size()),
            "ACE 烘入 KU=8（q4_lite）；首乘积普通舍入 + 7 个 fmaf 链（ZADD/GATED=false）");
-    dfree(d_p); dfree(d_w); dfree(d_oA); dfree(d_oB);
+    dfree(d_p); dfree(d_w); dfree(d_oA); dfree(d_oB); dfree(d_s);
 }
 
 /* 14k. moe_combine4_kernel（Dm, slot, w, shared, sg, bo, T, row_sd）：
@@ -2721,12 +2718,13 @@ static void test_down_multi_tq(int n_embd, int n_ff, int n_entries, uint64_t see
  * 13.（信息性）native_swiglu_quantize_q8_1_kernel：迁移表未启用（除法/指数 1-ULP 敏感）。
  *     原生 __fdividef 快速除法 vs ACE IEEE 除法；仅报告差异规模，不计入退出码。
  * =========================================================================== */
-static void test_swiglu_quant_info(uint64_t seed) {
+static void test_swiglu_quantize(uint64_t seed) {
     const char* sym = "_ZN6strata7kernels12_GLOBAL__N_134native_swiglu_quantize_q8_1_kernelEPKfS3_PNS1_8Q81BlockEi";
     const void* fn = symresolve::by_name(sym);
-    if (!fn) { std::printf("[ERROR] swiglu_quantize info: symbol not resolved\n"); return; }
+    if (!fn) { std::printf("[ERROR] swiglu_quantize: symbol not resolved\n"); ++g_fail; return; }
 
-    const size_t n = 2048, ybytes = (n / 32) * 36;
+    /* 262144 元素覆盖产生 1-ULP 差异的稀有输入；极值块验证 q8_1_finite 钳制。 */
+    const size_t n = 262144, ybytes = (n / 32) * 36;
     Rng r(seed);
     std::vector<float> gate = rand_vec(r, n, -5.0f, 5.0f), up = rand_vec(r, n, -5.0f, 5.0f);
     gate[100] = 100.0f; up[100] = 1e30f; gate[200] = -100.0f; up[200] = -1e30f;
@@ -2755,8 +2753,8 @@ static void test_swiglu_quant_info(uint64_t seed) {
     char shape[64];
     std::snprintf(shape, sizeof(shape), "n=%zu blocks=%zu", n, n / 32);
     CmpResult R = cmp_bytes(yn.data(), ya.data(), ybytes);
-    report_info("native_swiglu_quantize_q8_1", shape, R,
-                "迁移表未启用（__fdividef vs IEEE 除法的 1-ULP 敏感路径）；仅供下一阶段位级对齐参考");
+    report("native_swiglu_quantize_q8_1", shape, R,
+           "ACE 的 __fmul_rn/__fadd_rn 与原生同样独立舍入（contract off）");
     dfree(d_g); dfree(d_u); dfree(d_yn); dfree(d_ya);
 }
 
@@ -4103,6 +4101,161 @@ static void test_gr_write_norm_rs(int T, long long inj_ld, long long ldx, int f1
     for (Dbf* b : bufs) dfree(*b);
 }
 
+/* 9g：dflash2 q8_tile_kernel（Q8_0 块->平面 qs/dpl） */
+static void test_q8_tile(int n_in, int rows, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_114q8_tile_kernelEPKhPaP6__halfil";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] q8_tile: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const long long count = (long long)rows * (n_in / 32);
+    /* 平面布局以 8 行为一组（r=row%8），组内行不满 8 时仍占满 8 行槽位 */
+    const long long rows8 = (long long)((rows + 7) / 8) * 8;
+    const size_t qs_elems = (size_t)rows8 * n_in;
+    const size_t dpl_elems = (size_t)rows8 * (n_in / 32);
+    std::vector<unsigned char> blocks((size_t)count * 34);
+    for (auto& v : blocks) v = (unsigned char)(r.u32() & 0xffu);
+    std::vector<signed char> qsA(qs_elems, (signed char)0x55), qsB(qs_elems, (signed char)0x55);
+    std::vector<unsigned short> dplA(dpl_elems, 0xAAAA), dplB(dpl_elems, 0xAAAA);
+    Dbf d_blocks = dalloc(blocks.size()), d_qsA = dalloc(qs_elems), d_qsB = dalloc(qs_elems),
+        d_dplA = dalloc(dpl_elems * 2), d_dplB = dalloc(dpl_elems * 2);
+    dwrite(d_blocks, blocks.data(), blocks.size());
+    int n_in_v = n_in;
+    long long count_v = count;
+    void* na[5] = {&d_blocks.p, &d_qsA.p, &d_dplA.p, &n_in_v, &count_v};
+    void* aa[5] = {&d_blocks.p, &d_qsB.p, &d_dplB.p, &n_in_v, &count_v};
+    static const int asz[5] = {0, 0, 0, (int)sizeof(int), (int)sizeof(long long)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_q8_tile();
+    S.grid[0] = (size_t)((count + 255) / 256); S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(qsA.data(), d_qsA, qs_elems); dread(qsB.data(), d_qsB, qs_elems);
+    dread(dplA.data(), d_dplA, dpl_elems * 2); dread(dplB.data(), d_dplB, dpl_elems * 2);
+    char shape[112];
+    std::snprintf(shape, sizeof(shape), "n_in=%d rows=%d count=%lld", n_in, rows, count);
+    report("q8_tile.qs", shape, cmp_bytes(qsA.data(), qsB.data(), qs_elems), "qs 平面重排");
+    report("q8_tile.dpl", shape, cmp_bytes(dplA.data(), dplB.data(), dpl_elems * 2), "d 平面重排");
+    dfree(d_blocks); dfree(d_qsA); dfree(d_qsB); dfree(d_dplA); dfree(d_dplB);
+}
+
+/* 9g：dflash2 swiglu_quant_kernel（silu(gate)*up -> 平面量化） */
+static void test_df2_swiglu_quant(int I, int rows, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_119swiglu_quant_kernelEPKfS3_iPaPf";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] swiglu_quant: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t n = (size_t)rows * I, xd_n = (size_t)rows * (I / 32);
+    std::vector<float> gate(n), up(n);
+    for (auto& v : gate) v = r.uni(-6.0f, 6.0f);
+    for (auto& v : up) v = r.uni(-3.0f, 3.0f);
+    std::vector<signed char> xqA(n, 0), xqB(n, 0);
+    std::vector<float> xdA(xd_n, 0), xdB(xd_n, 0);
+    Dbf d_gate = dalloc(n * 4), d_up = dalloc(n * 4), d_xqA = dalloc(n), d_xqB = dalloc(n),
+        d_xdA = dalloc(xd_n * 4), d_xdB = dalloc(xd_n * 4);
+    dwrite(d_gate, gate.data(), n * 4); dwrite(d_up, up.data(), n * 4);
+    int I_v = I;
+    void* na[5] = {&d_gate.p, &d_up.p, &I_v, &d_xqA.p, &d_xdA.p};
+    void* aa[5] = {&d_gate.p, &d_up.p, &I_v, &d_xqB.p, &d_xdB.p};
+    static const int asz[5] = {0, 0, (int)sizeof(int), 0, 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_df2_swiglu_quant();
+    S.grid[0] = (size_t)((I / 32 + 7) / 8); S.grid[1] = (size_t)rows; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 5;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(xqA.data(), d_xqA, n); dread(xqB.data(), d_xqB, n);
+    dread(xdA.data(), d_xdA, xd_n * 4); dread(xdB.data(), d_xdB, xd_n * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "I=%d rows=%d", I, rows);
+    report("swiglu_quant.xq", shape, cmp_bytes(xqA.data(), xqB.data(), n), " silu*up + quant_block");
+    report("swiglu_quant.xd", shape, cmp_bytes(xdA.data(), xdB.data(), xd_n * 4), "quant_block d");
+    Dbf* bufs[] = {&d_gate, &d_up, &d_xqA, &d_xqB, &d_xdA, &d_xdB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
+/* 9g：dflash2 quant_rows_kernel（rowsxK -> 平面量化） */
+static void test_df2_quant_rows(int K, int cols, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_117quant_rows_kernelEPKfiPaPf";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] quant_rows: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t n = (size_t)cols * K, xd_n = (size_t)cols * (K / 32);
+    std::vector<float> x(n);
+    for (auto& v : x) v = r.uni(-5.0f, 5.0f);
+    std::vector<signed char> xqA(n, 0), xqB(n, 0);
+    std::vector<float> xdA(xd_n, 0), xdB(xd_n, 0);
+    Dbf d_x = dalloc(n * 4), d_xqA = dalloc(n), d_xqB = dalloc(n),
+        d_xdA = dalloc(xd_n * 4), d_xdB = dalloc(xd_n * 4);
+    dwrite(d_x, x.data(), n * 4);
+    int K_v = K;
+    void* na[4] = {&d_x.p, &K_v, &d_xqA.p, &d_xdA.p};
+    void* aa[4] = {&d_x.p, &K_v, &d_xqB.p, &d_xdB.p};
+    static const int asz[4] = {0, (int)sizeof(int), 0, 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_df2_quant_rows();
+    S.grid[0] = (size_t)((K / 32 + 7) / 8); S.grid[1] = (size_t)cols; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 4;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(xqA.data(), d_xqA, n); dread(xqB.data(), d_xqB, n);
+    dread(xdA.data(), d_xdA, xd_n * 4); dread(xdB.data(), d_xdB, xd_n * 4);
+    char shape[96];
+    std::snprintf(shape, sizeof(shape), "K=%d cols=%d", K, cols);
+    report("quant_rows.xq", shape, cmp_bytes(xqA.data(), xqB.data(), n), "quant_block");
+    report("quant_rows.xd", shape, cmp_bytes(xdA.data(), xdB.data(), xd_n * 4), "quant_block d");
+    Dbf* bufs[] = {&d_x, &d_xqA, &d_xqB, &d_xdA, &d_xdB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
+/* 9g：dflash2 rms_quant_kernel（RMS norm -> xn/平面量化） */
+static void test_df2_rms_quant(int N, int rows, bool with_xn, float eps, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_116rms_quant_kernelEPKfS3_PfifPaS4_";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] rms_quant: symbol not resolved\n"); ++g_fail; return; }
+    Rng r(seed);
+    const size_t n = (size_t)rows * N, xd_n = (size_t)rows * (N / 32);
+    std::vector<float> h(n), gamma(N);
+    for (auto& v : h) v = r.uni(-4.0f, 4.0f);
+    for (auto& v : gamma) v = r.uni(0.1f, 1.5f);
+    std::vector<float> xnA(with_xn ? n : 0), xnB(with_xn ? n : 0);
+    std::vector<signed char> xqA(n, 0), xqB(n, 0);
+    std::vector<float> xdA(xd_n, 0), xdB(xd_n, 0);
+    Dbf d_h = dalloc(n * 4), d_gamma = dalloc(N * 4);
+    Dbf d_xnA = dalloc(with_xn ? n * 4 : 16), d_xnB = dalloc(with_xn ? n * 4 : 16);
+    Dbf d_xqA = dalloc(n), d_xqB = dalloc(n), d_xdA = dalloc(xd_n * 4), d_xdB = dalloc(xd_n * 4);
+    dwrite(d_h, h.data(), n * 4); dwrite(d_gamma, gamma.data(), N * 4);
+    void* xn_pA = with_xn ? d_xnA.p : nullptr;
+    void* xn_pB = with_xn ? d_xnB.p : nullptr;
+    int N_v = N;
+    float eps_v = eps;
+    void* na[7] = {&d_h.p, &d_gamma.p, &xn_pA, &N_v, &eps_v, &d_xqA.p, &d_xdA.p};
+    void* aa[7] = {&d_h.p, &d_gamma.p, &xn_pB, &N_v, &eps_v, &d_xqB.p, &d_xdB.p};
+    static const int asz[7] = {0, 0, 0, (int)sizeof(int), (int)sizeof(float), 0, 0};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_df2_rms_quant();
+    S.grid[0] = (size_t)rows; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 7;
+    launch_native(S);
+    launch_ace(S);
+    HIP_CHECK(hipStreamSynchronize(g_stream));
+    dread(xqA.data(), d_xqA, n); dread(xqB.data(), d_xqB, n);
+    dread(xdA.data(), d_xdA, xd_n * 4); dread(xdB.data(), d_xdB, xd_n * 4);
+    char shape[112];
+    std::snprintf(shape, sizeof(shape), "N=%d rows=%d xn=%d eps=%g", N, rows, (int)with_xn, eps);
+    report("rms_quant.xq", shape, cmp_bytes(xqA.data(), xqB.data(), n), "rms + quant_block");
+    report("rms_quant.xd", shape, cmp_bytes(xdA.data(), xdB.data(), xd_n * 4), "quant_block d");
+    if (with_xn) {
+        dread(xnA.data(), d_xnA, n * 4); dread(xnB.data(), d_xnB, n * 4);
+        report("rms_quant.xn", shape, cmp_bytes(xnA.data(), xnB.data(), n * 4), "xn");
+    }
+    Dbf* bufs[] = {&d_h, &d_gamma, &d_xnA, &d_xnB, &d_xqA, &d_xqB, &d_xdA, &d_xdB};
+    for (Dbf* b : bufs) dfree(*b);
+}
+
 /* ===========================================================================
  * main
  * =========================================================================== */
@@ -4242,6 +4395,7 @@ int main() {
     test_moe_gate_attn(7, 0x9A1B001Bull, 30.0f);
     test_moe_combine_vec4(2, 2048, 0x9A0B000Bull);
     test_moe_combine_vec4(5, 640, 0x9A0C000Cull);
+    test_moe_combine_vec4(2, 2048, 0x9A0D000Dull, true);
     test_moe_combine4(3, false, 0x9A0D000Dull);
     test_moe_combine4(7, true, 0x9A0E000Eull);        // row_sd 缩放路径
     test_route_top8(1, 0x9A0F000Full);
@@ -4315,13 +4469,20 @@ int main() {
     test_gr_write_norm_rs(2, 4, 8192, 0, 1, false, true, false, 0x9F030002ull);
     test_gr_write_norm_rs(3, 8, 8448, 1, 1, true, false, true, 0x9F030003ull);
     test_gr_write_norm_rs(2, 4, 8192, 0, 1, true, false, true, 0x9F030004ull);
+    /* 9g：dflash2 q8_tile / swiglu_quant / quant_rows / rms_quant */
+    test_q8_tile(256, 3, 0x9F040001ull);
+    test_q8_tile(2048, 2, 0x9F040002ull);
+    test_df2_swiglu_quant(512, 3, 0x9F050001ull);
+    test_df2_swiglu_quant(4096, 2, 0x9F050002ull);
+    test_df2_quant_rows(1024, 3, 0x9F060001ull);
+    test_df2_quant_rows(2048, 2, 0x9F060002ull);
+    test_df2_rms_quant(2048, 2, true, 1e-6f, 0x9F070001ull);
+    test_df2_rms_quant(4096, 1, false, 1e-5f, 0x9F070002ull);
 
-    /* 信息性（不计入退出码） */
-    std::printf("\n---- 信息性对比（迁移表未启用） ----\n");
-    test_swiglu_quant_info(0x5A81000Aull);
+    test_swiglu_quantize(0x5A81000Aull);
 
     std::printf("\n==== 总结 ====\n");
-    std::printf("迁移表内核：PASS %d / FAIL %d；信息性对比 %d 项\n", g_pass, g_fail, g_info);
+    std::printf("迁移表内核：PASS %d / FAIL %d\n", g_pass, g_fail);
     std::printf("%s\n", g_fail == 0 ? "全部迁移内核逐位一致：迁移成功。"
                                     : "存在逐位不一致的迁移内核：见上方 FAIL 明细（修复依据）。");
     hipDeviceSynchronize();
