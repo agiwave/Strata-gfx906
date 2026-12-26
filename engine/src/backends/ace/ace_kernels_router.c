@@ -8,11 +8,11 @@
 ACE_KERNEL(ace_router_top10_wave,
     void ace_router_top10_wave(const float* logits, int n_tokens, int n_expert, int k,
                                int* ids, float* weights) {
-        /* 每个 token 一个线程块；块大小由宿主取 ceil(n_expert/64)*64（<=512）。
-         * 256 专家时 256 线程占满 gfx906 一个 CU 的 4 个 SIMD，指数并行计算；
+        /* 每个 token 一个线程块；块大小由宿主按 ACE 设备属性（warpSize/max_threads）
+         * 取 ceil_wave(n_expert) 并受 512 共享规模上限约束。内核只用 ACE 宏
+         * BSIZE_X/BID_X/k_wave_size()/k_warp_reduce_*，不假设特定 GPU 波前或 CU。
          * softmax 的升序 double 求和仍由线程 0 串行完成（逐位保持），top-k 用
-         * rank = #(p[f] > p[e]) + #(f < e && p[f] == p[e]) 一次并行求出，
-         * 与重复取最大值的稳定选择顺序逐位等价。 */
+         * rank = #(p[f] > p[e]) + #(f < e && p[f] == p[e]) 一次并行求出。 */
         ACE_SHARED(double, s_ex, 512);
         ACE_SHARED(double, s_tree, 512);
         ACE_SHARED(float, s_p, 512);
@@ -26,11 +26,14 @@ ACE_KERNEL(ace_router_top10_wave,
         const int nthreads = BSIZE_X;
         const float* l = logits + (size_t) t * (size_t) n_expert;
         const float neg_inf = strata_ace_u32_as_f32(0xff800000u);
-        const float lv = tid < n_expert ? l[tid] : neg_inf;
-        if (tid < k) { s_w[tid] = 0.0f; s_id[tid] = 0; }
-        const float mxl = k_wave_size() >= 64
-            ? k_subgroup_reduce_max(lv, 64) : k_subgroup_reduce_max(lv, 32);
-        const int wave = k_wave_size() >= 64 ? 64 : 32;
+        float lv = neg_inf;
+        for (int e = tid; e < n_expert; e += nthreads) {
+            const float x = l[e];
+            if (x > lv) lv = x;
+        }
+        for (int i = tid; i < k; i += nthreads) { s_w[i] = 0.0f; s_id[i] = 0; }
+        const float mxl = k_warp_reduce_max(lv);
+        const int wave = k_wave_size();
         const int nwarps = nthreads / wave;
         const int nlane = tid % wave;
         const int wid = tid / wave;
@@ -38,24 +41,18 @@ ACE_KERNEL(ace_router_top10_wave,
         BARRIER();
         float mx = s_max[0];
         for (int i = 1; i < nwarps; ++i) if (s_max[i] > mx) mx = s_max[i];
-        double ex = 0.0;
-        if (tid < n_expert) {
-            ex = exp((double) lv - (double) mx);
-            s_ex[tid] = ex;
+        double dsum = 0.0;
+        for (int e = tid; e < n_expert; e += nthreads) {
+            const double ex = exp((double) l[e] - (double) mx);
+            s_ex[e] = ex;
+            dsum += ex;
         }
-        double dsum = ex;
-        if (k_wave_size() >= 64) {
-            for (int off = 32; off > 0; off >>= 1)
-                dsum += k_shuffle_xor_w(dsum, off, 64);
-        } else {
-            for (int off = 16; off > 0; off >>= 1)
-                dsum += k_shuffle_xor_w(dsum, off, 32);
-        }
+        dsum = k_warp_reduce_sum(dsum);
         if (nlane == 0) s_tree[wid] = dsum;
         BARRIER();
         double tsum = s_tree[0];
         for (int i = 1; i < nwarps; ++i) tsum += s_tree[i];
-        const double eps = 1.0 / 1099511627776.0;   /* 2^-40，远大于 512 项树归约误差 */
+        const double eps = 1.0 / 1099511627776.0;   /* 2^-40，远大于 512 项归约误差 */
         const float ilo = (float) (1.0 / (tsum * (1.0 - eps)));
         const float ihi = (float) (1.0 / (tsum * (1.0 + eps)));
         const bool fast_ok = (tsum > 0.0 && tsum < 1.0e300 && ilo == ihi);
@@ -68,15 +65,14 @@ ACE_KERNEL(ace_router_top10_wave,
             BARRIER();
         }
         const float inv = fast_ok ? ilo : (float) (1.0 / s_sum[0]);
-        const float pe = tid < n_expert ? (float) (ex * inv) : neg_inf;
-        if (tid < n_expert) s_p[tid] = pe;
+        for (int e = tid; e < n_expert; e += nthreads) s_p[e] = (float) (s_ex[e] * inv);
         BARRIER();
-        if (tid < n_expert) {
+        for (int e = tid; e < n_expert; e += nthreads) {
+            const float pe = s_p[e];
             int rank = 0;
             if (pe == pe) {
-                const int split = tid < n_expert ? tid : n_expert;
                 int f = 0;
-                for (; f + 7 < split; f += 8) {
+                for (; f + 7 < e; f += 8) {
                     const float p0 = s_p[f + 0]; const float p1 = s_p[f + 1];
                     const float p2 = s_p[f + 2]; const float p3 = s_p[f + 3];
                     const float p4 = s_p[f + 4]; const float p5 = s_p[f + 5];
@@ -84,7 +80,7 @@ ACE_KERNEL(ace_router_top10_wave,
                     rank += (p0 >= pe) + (p1 >= pe) + (p2 >= pe) + (p3 >= pe) +
                             (p4 >= pe) + (p5 >= pe) + (p6 >= pe) + (p7 >= pe);
                 }
-                for (; f < split; ++f) rank += (s_p[f] >= pe);
+                for (; f < e; ++f) rank += (s_p[f] >= pe);
                 for (; f + 7 < n_expert; f += 8) {
                     const float p0 = s_p[f + 0]; const float p1 = s_p[f + 1];
                     const float p2 = s_p[f + 2]; const float p3 = s_p[f + 3];
@@ -99,7 +95,7 @@ ACE_KERNEL(ace_router_top10_wave,
             }
             if (rank < k) {
                 s_w[rank] = pe;
-                s_id[rank] = tid;
+                s_id[rank] = e;
             }
         }
         BARRIER();

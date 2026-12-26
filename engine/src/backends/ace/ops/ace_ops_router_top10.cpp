@@ -64,6 +64,35 @@ namespace {
 
 constexpr int RT_MAX_THREADS = 512;
 
+/// Device shape for kernel launch sizing: ACE reports wave width and workgroup limits,
+/// so the block is chosen from hardware rather than a fixed GPU family.
+struct RouterDevShape {
+    int wave = 32;
+    int max_threads = 1024;
+};
+RouterDevShape router_dev_shape() {
+    static thread_local RouterDevShape cache[16];
+    static thread_local bool known[16] = {};
+    int dev = 0;
+    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 16) {
+        (void) strata::rt::last_error();
+        return {};
+    }
+    if (!known[dev]) {
+        strata::rt::DeviceProps p{};
+        RouterDevShape d;
+        if (strata::rt::get_device_properties(&p, dev) == strata::rt::Ok) {
+            if (p.warpSize > 0) d.wave = p.warpSize;
+            if (p.max_threads > 0) d.max_threads = (int) p.max_threads;
+        } else {
+            (void) strata::rt::last_error();
+        }
+        cache[dev] = d;
+        known[dev] = true;
+    }
+    return cache[dev];
+}
+
 /// One BLOCK per token, so the reductions have somewhere to happen.  `n_tokens` is 1 in decode; the grid keeps
 /// the batch case working without a second code path.
 
@@ -156,9 +185,12 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         std::exit(1);
     }
     if (n_expert <= 64 * RW_PER && !std::getenv("STRATA_ROUTER_BLOCK")) {
-        int rthreads = ((n_expert + 63) / 64) * 64;
-        if (rthreads > 512) rthreads = 512;
-        if (rthreads < 64) rthreads = 64;
+        const RouterDevShape shape = router_dev_shape();
+        const int wave = shape.wave > 0 ? shape.wave : 32;
+        int rthreads = ((n_expert + wave - 1) / wave) * wave;
+        if (rthreads < wave) rthreads = wave;
+        if (rthreads > shape.max_threads) rthreads = shape.max_threads;
+        if (rthreads > RT_MAX_THREADS) rthreads = RT_MAX_THREADS;
          ::strata::rt::launch_kernel(::strata_ace_desc_lookup("ace_router_top10_wave", ""), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3(((unsigned) rthreads)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_tokens, n_expert, k,
                                                                                        ids, weights);
         const strata::rt::Error e = strata::rt::last_error();

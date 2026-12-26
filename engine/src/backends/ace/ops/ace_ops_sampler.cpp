@@ -156,11 +156,44 @@ constexpr unsigned kFullMask = 0xFFFFFFFFu;
 // merges the 61 lists and runs the tail.  Exact, because the first k of a union are within the first k of each part
 // and a merge of ordered lists is ordered - the selection order being a strict total order (above).
 constexpr int kSplitPerLane = 8;                                // logits per lane, in registers
-constexpr int kSplitWarpSpan = 32 * kSplitPerLane;              // 256 logits per warp
+constexpr int kSplitWarpSpan = 32 * kSplitPerLane;              // 256 logits per logical 32-lane warp
 constexpr int kSplitWarps = 16;
 constexpr int kSplitBlockSpan = kSplitWarps * kSplitWarpSpan;   // 4,096 logits per block
+constexpr int kSplitPartThreads = 512;                          // 4096 span / 8 per thread (kernel geometry)
 constexpr int kSplitMaxBlocks = 64;                             // lists the merge holds: n_vocab <= 262,144
 constexpr int kSplitMaxRows = 64;                               // rows per split launch (the scratch's bound)
+// Static ACE_SHARED footprints of the two split kernels, checked against ACE device props.
+constexpr size_t kSplitPartShmem = 128u * 4u + 1024u * 4u + 1024u * 4u + 128u;
+constexpr size_t kSplitMergeShmem = 4096u * 4u + 4096u * 4u + 64u * 4u + 64u * 4u + 64u * 8u + 8u * 4u + 2u * 8u + 16u + 256u;
+
+struct SamplerDevShape {
+    int wave = 32;
+    int max_threads = 1024;
+    size_t max_shared = 0;   // 0 = ACE 未报告，按未知处理
+};
+SamplerDevShape sampler_dev_shape() {
+    static thread_local SamplerDevShape cache[16];
+    static thread_local bool known[16] = {};
+    int dev = 0;
+    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 16) {
+        (void) strata::rt::last_error();
+        return {};
+    }
+    if (!known[dev]) {
+        strata::rt::DeviceProps p{};
+        SamplerDevShape d;
+        if (strata::rt::get_device_properties(&p, dev) == strata::rt::Ok) {
+            if (p.warpSize > 0) d.wave = p.warpSize;
+            if (p.max_threads > 0) d.max_threads = (int) p.max_threads;
+            d.max_shared = p.max_shared_memory;
+        } else {
+            (void) strata::rt::last_error();
+        }
+        cache[dev] = d;
+        known[dev] = true;
+    }
+    return cache[dev];
+}
 
 /// Merge `nl` (<= 64) lists of `k` candidates - list L at `lists[L * stride]`, each in the selection order and
 /// padded with sentinels - into their first `k`: `sink(i, value, id)` runs in every lane for i = 0..k-1 with the
@@ -367,15 +400,27 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         // no scratch.
         const int k = sampled_k(p.top_k, n_vocab);
         const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+        const SamplerDevShape sd = sampler_dev_shape();
+        const bool part_hw_ok = sd.wave >= 32 && sd.max_threads >= kSplitPartThreads &&
+                                (kSplitPartThreads % sd.wave) == 0 &&
+                                (sd.max_shared == 0 || sd.max_shared >= kSplitPartShmem);
+        int merge_threads = 128;
+        if (merge_threads < sd.wave) merge_threads = sd.wave;
+        if (merge_threads < k) merge_threads = k;
+        merge_threads = ((merge_threads + sd.wave - 1) / sd.wave) * sd.wave;
+        if (merge_threads > sd.max_threads) merge_threads = sd.max_threads;
+        const bool merge_hw_ok = (merge_threads % sd.wave) == 0 && merge_threads >= sd.wave &&
+                                 merge_threads >= k && merge_threads >= 32 &&
+                                 (sd.max_shared == 0 || sd.max_shared >= kSplitMergeShmem);
         int2* scratch = nullptr;
-        if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
-            !stream_capturing(stream))
+        if (sampled_path() == SampledPath::Split && part_hw_ok && merge_hw_ok &&
+            n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows && !stream_capturing(stream))
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
         if (scratch != nullptr) {
-             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_part_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, (unsigned) n_tokens))), ::strata::rt::to_dim3((kSplitWarps * 32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, k,
+             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_part_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, (unsigned) n_tokens))), ::strata::rt::to_dim3(((unsigned) kSplitPartThreads)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, k,
                                                                  n_blocks, scratch);
-             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_merge_kernel_v0), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), scratch, n_blocks, n_vocab, p, k, out);
+             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_merge_kernel_v0), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3(((unsigned) merge_threads)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), scratch, n_blocks, n_vocab, p, k, out);
         } else {
              ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_one_block_kernel_v0), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((1024)), (size_t)(shmem), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, out);
         }

@@ -26,10 +26,11 @@ ACE_KERNEL(ace_sampler_split_part,
 
     void ace_sampler_split_part(strata_ace_sampler_split_part_args_t a) {
         const int t = BID_Y;
-        const int warp = (int) (LID_X >> 5);
-        const int lane = (int) (LID_X & 31);
+        const int wave = k_wave_size() > 0 ? k_wave_size() : 1;
+        const int lane = (int) (LID_X % wave);
+        const int warp = (int) (LID_X / wave);
         const int blo = (int) BID_X * 4096;
-        const int nwarps = (int) (BSIZE_X >> 5);
+        const int nwarps = (int) (BSIZE_X / wave);
         const float* l = a.logits + (size_t) t * (size_t) a.n_vocab;
 
         const int* hrow = 0;
@@ -56,11 +57,11 @@ ACE_KERNEL(ace_sampler_split_part,
 
         const float NEG = __int_as_float((int) 0xff800000u);
         const float POS = __int_as_float((int) 0x7f800000u);
-        /* 16 warps/block × 256 logits/warp = 4096；每 lane 8 个值，占满 CU 提高占用率。 */
-        const int lo = blo + warp * 256;
+        /* 块跨 4096 logits、每线程固定 8 个值；warp 宽度取自 ACE k_wave_size()。 */
+        const int lo = blo + warp * (8 * wave);
         float s[8];
         for (int j = 0; j < 8; ++j) {
-            const int v = lo + 32 * j + lane;
+            const int v = lo + wave * j + lane;
             float x = NEG;
             if (v < a.n_vocab) {
                 x = l[v];
@@ -70,7 +71,7 @@ ACE_KERNEL(ace_sampler_split_part,
         }
         if (use_bits) {
             for (int j = 0; j < 8; ++j) {
-                const int v = lo + 32 * j + lane;
+                const int v = lo + wave * j + lane;
                 const int b = v - blo;
                 if (v < a.n_vocab && (bits[b >> 5] & (1u << (b & 31)))) {
                     const int cnt = strata_ace_sampler_hist_count(hrow, hlen, v);
@@ -88,7 +89,7 @@ ACE_KERNEL(ace_sampler_split_part,
         ACE_SHARED(int, wl_ids, 1024);
         ACE_SHARED(float, wl_vals, 1024);
         /* 每 lane 8 个值先做 8 元素 bitonic 排序（值降序、下标升序），再在 warp 内
-         * 做 32 路归并：每轮只需 5 步 shuffle + 获胜 lane 寄存器移位。 */
+         * 做整波前归并：每轮只需 log2(wave) 步 shuffle + 获胜 lane 寄存器移位。 */
         float v0 = s[0];
         float v1 = s[1];
         float v2 = s[2];
@@ -97,14 +98,14 @@ ACE_KERNEL(ace_sampler_split_part,
         float v5 = s[5];
         float v6 = s[6];
         float v7 = s[7];
-        int id0 = lo + 0 * 32 + lane;
-        int id1 = lo + 1 * 32 + lane;
-        int id2 = lo + 2 * 32 + lane;
-        int id3 = lo + 3 * 32 + lane;
-        int id4 = lo + 4 * 32 + lane;
-        int id5 = lo + 5 * 32 + lane;
-        int id6 = lo + 6 * 32 + lane;
-        int id7 = lo + 7 * 32 + lane;
+        int id0 = lo + 0 * wave + lane;
+        int id1 = lo + 1 * wave + lane;
+        int id2 = lo + 2 * wave + lane;
+        int id3 = lo + 3 * wave + lane;
+        int id4 = lo + 4 * wave + lane;
+        int id5 = lo + 5 * wave + lane;
+        int id6 = lo + 6 * wave + lane;
+        int id7 = lo + 7 * wave + lane;
         if ((v1 > v0 || (v1 == v0 && id1 < id0))) { float tv=v0; v0=v1; v1=tv; int ti=id0; id0=id1; id1=ti; }
         if ((v2 > v3 || (v2 == v3 && id2 < id3))) { float tv=v2; v2=v3; v3=tv; int ti=id2; id2=id3; id3=ti; }
         if ((v5 > v4 || (v5 == v4 && id5 < id4))) { float tv=v4; v4=v5; v5=tv; int ti=id4; id4=id5; id5=ti; }
@@ -133,9 +134,9 @@ ACE_KERNEL(ace_sampler_split_part,
         for (; i < a.k; ++i) {
             float b0 = v0;
             int i0 = id0;
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = k_shuffle_xor_w(b0, off, 32);
-                const int oi = k_shuffle_xor_w(i0, off, 32);
+            for (int off = wave >> 1; off > 0; off >>= 1) {
+                const float ov = k_shuffle_xor(b0, off);
+                const int oi = k_shuffle_xor(i0, off);
                 if (ov > b0 || (ov == b0 && oi < i0)) { b0 = ov; i0 = oi; }
             }
             if (i0 >= a.n_vocab) break;
@@ -150,13 +151,13 @@ ACE_KERNEL(ace_sampler_split_part,
                 id4 = id5; id5 = id6; id6 = id7; id7 = a.n_vocab;
             }
         }
-        for (int r = i + lane; r < a.k; r += 32) {
+        for (int r = i + lane; r < a.k; r += wave) {
             wl_ids[warp * 64 + r] = a.n_vocab;
             wl_vals[warp * 64 + r] = NEG;
         }
         BARRIER();
 
-        if (LID_X >= 32) return;
+        if (LID_X >= wave) return;
         float hv0 = NEG;
         int hi0 = a.n_vocab;
         int pos0 = 0;
@@ -170,9 +171,9 @@ ACE_KERNEL(ace_sampler_split_part,
         for (int r = 0; r < a.k; ++r) {
             float bv = hv0;
             int bi = hi0;
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = k_shuffle_xor_w(bv, off, 32);
-                const int oi = k_shuffle_xor_w(bi, off, 32);
+            for (int off = wave >> 1; off > 0; off >>= 1) {
+                const float ov = k_shuffle_xor(bv, off);
+                const int oi = k_shuffle_xor(bi, off);
                 if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
             }
             if (LID_X == 0) {
@@ -215,7 +216,8 @@ ACE_KERNEL(ace_sampler_split_merge,
     void ace_sampler_split_merge(strata_ace_sampler_split_merge_args_t a) {
         const int t = BID_X;
         const int tid = LID_X;
-        const int lane = tid & 31;
+        const int wave = k_wave_size() > 0 ? k_wave_size() : 1;
+        const int lane = tid % wave;
         const float NEG = __int_as_float((int) 0xff800000u);
         ACE_SHARED(int, s_id, 4096);
         ACE_SHARED(float, s_val, 4096);
@@ -236,7 +238,7 @@ ACE_KERNEL(ace_sampler_split_merge,
         }
         BARRIER();
 
-        if (tid < 32) {
+        if (tid < wave) {
             const int nb = a.n_blocks;
             const int kk = a.k;
             float hv0 = NEG;
@@ -249,17 +251,17 @@ ACE_KERNEL(ace_sampler_split_merge,
                 hi0 = s_id[lane * kk];
                 hv0 = s_val[lane * kk];
             }
-            if (lane + 32 < nb) {
-                hi1 = s_id[(lane + 32) * kk];
-                hv1 = s_val[(lane + 32) * kk];
+            if (lane + wave < nb) {
+                hi1 = s_id[(lane + wave) * kk];
+                hv1 = s_val[(lane + wave) * kk];
             }
             for (int r = 0; r < kk; ++r) {
                 float bv = hv0;
                 int bi = hi0;
                 if (hv1 > bv || (hv1 == bv && hi1 < bi)) { bv = hv1; bi = hi1; }
-                for (int off = 16; off > 0; off >>= 1) {
-                    const float ov = k_shuffle_xor_w(bv, off, 32);
-                    const int oi = (int) k_shuffle_xor_w(bi, off, 32);
+                for (int off = wave >> 1; off > 0; off >>= 1) {
+                    const float ov = k_shuffle_xor(bv, off);
+                    const int oi = (int) k_shuffle_xor(bi, off);
                     if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
                 }
                 if (lane == 0) {
@@ -279,9 +281,9 @@ ACE_KERNEL(ace_sampler_split_merge,
                     }
                     if (hi1 == bi) {
                         ++pos1;
-                        if (pos1 < kk && lane + 32 < nb) {
-                            hi1 = s_id[(lane + 32) * kk + pos1];
-                            hv1 = s_val[(lane + 32) * kk + pos1];
+                        if (pos1 < kk && lane + wave < nb) {
+                            hi1 = s_id[(lane + wave) * kk + pos1];
+                            hv1 = s_val[(lane + wave) * kk + pos1];
                         } else {
                             hi1 = a.n_vocab;
                             hv1 = NEG;
