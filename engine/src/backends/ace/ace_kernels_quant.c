@@ -723,10 +723,10 @@ ACE_KERNEL(NAME, \
                 minv = 0.0f; \
             } \
             unsigned int* dst = s_w + b * SZW + wr * 36 + wp * 8; \
-            k_vstore4u(dst, 0, q[0], q[1], q[2], q[3]); \
-            k_vstore4u(dst, 1, q[4], q[5], q[6], q[7]); \
+            k_vstore4u_a(dst, 0, q[0], q[1], q[2], q[3]); \
+            k_vstore4u_a(dst, 1, q[4], q[5], q[6], q[7]); \
             unsigned int* rr = s_r + b * SZR + wr * 20 + wp * 4; \
-            k_vstore4u(rr, 0, (unsigned int)m0, (unsigned int)m1, \
+            k_vstore4u_a(rr, 0, (unsigned int)m0, (unsigned int)m1, \
                        strata_ace_f32_bits(base), strata_ace_f32_bits(minv)); \
         }; \
         auto store_a = [&](int b, const unsigned int (&ar)[9]) { \
@@ -734,8 +734,8 @@ ACE_KERNEL(NAME, \
                 const int row = tid >> 2; \
                 const int blk = tid & 3; \
                 const int base = b * SZA + row * 36 + blk * 8; \
-                k_vstore4u(s_a + base, 0, ar[1], ar[2], ar[3], ar[4]); \
-                k_vstore4u(s_a + base, 1, ar[5], ar[6], ar[7], ar[8]); \
+                k_vstore4u_a(s_a + base, 0, ar[1], ar[2], ar[3], ar[4]); \
+                k_vstore4u_a(s_a + base, 1, ar[5], ar[6], ar[7], ar[8]); \
                 s_ad[b * SZD + tid] = strata_ace_u32_as_f32(ar[0]); \
                 if (FT == 12 || FT == 13) { \
                     int sum = k_dot4_i8((int)ar[1], 0x01010101, 0); \
@@ -784,9 +784,9 @@ ACE_KERNEL(NAME, \
                     _Pragma("unroll") \
                     for (int i = 0; i < 2; ++i) { \
                         const int row = tx + 16 * (2 * half + i); \
-                        k_vload4u(Rb, row * 5 + blk, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
-                        k_vload4u(W, row * 9 + blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
-                        k_vload4u(W, row * 9 + blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
+                        k_vload4u_a(Rb, row * 5 + blk, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
+                        k_vload4u_a(W, row * 9 + blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
+                        k_vload4u_a(W, row * 9 + blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
                     } \
                     _Pragma("unroll") \
                     for (int j = 0; j < 8; ++j) { \
@@ -795,8 +795,8 @@ ACE_KERNEL(NAME, \
                             const float ax = Db[arow * 4 + blk]; \
                             unsigned int a0[4]; \
                             unsigned int a1[4]; \
-                            k_vload4u(Ab, arow * 9 + blk * 2, a0[0], a0[1], a0[2], a0[3]); \
-                            k_vload4u(Ab, arow * 9 + blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
+                            k_vload4u_a(Ab, arow * 9 + blk * 2, a0[0], a0[1], a0[2], a0[3]); \
+                            k_vload4u_a(Ab, arow * 9 + blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
                             _Pragma("unroll") \
                             for (int i = 0; i < 2; ++i) { \
                                 int s0 = k_dot4_i8((int)wv0[i][0], (int)a0[0], 0); \
@@ -834,9 +834,9 @@ ACE_KERNEL(NAME, \
                     _Pragma("unroll") \
                     for (int i = 0; i < 4; ++i) { \
                         const int row = tx + 16 * i; \
-                        k_vload4u(Rb, row * 5 + blk, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
-                        k_vload4u(W, row * 9 + blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
-                        k_vload4u(W, row * 9 + blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
+                        k_vload4u_a(Rb, row * 5 + blk, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
+                        k_vload4u_a(W, row * 9 + blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
+                        k_vload4u_a(W, row * 9 + blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
                     } \
                     _Pragma("unroll") \
                     for (int j = 0; j < 4; ++j) { \
@@ -845,8 +845,8 @@ ACE_KERNEL(NAME, \
                             const float ax = Db[arow * 4 + blk]; \
                             unsigned int a0[4]; \
                             unsigned int a1[4]; \
-                            k_vload4u(Ab, arow * 9 + blk * 2, a0[0], a0[1], a0[2], a0[3]); \
-                            k_vload4u(Ab, arow * 9 + blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
+                            k_vload4u_a(Ab, arow * 9 + blk * 2, a0[0], a0[1], a0[2], a0[3]); \
+                            k_vload4u_a(Ab, arow * 9 + blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
                             _Pragma("unroll") \
                             for (int i = 0; i < 4; ++i) { \
                                 int s0 = k_dot4_i8((int)wv0[i][0], (int)a0[0], 0); \
@@ -1229,16 +1229,16 @@ ACE_KERNEL(NAME, \
                 minv = 0.0f; \
             } \
             unsigned int* dst = s_w + b * 2560 + wr * 20 + wp * 8; \
-            k_vstore4u(dst, 0, q[0], q[1], q[2], q[3]); \
-            k_vstore4u(dst, 1, q[4], q[5], q[6], q[7]); \
+            k_vstore4u_a(dst, 0, q[0], q[1], q[2], q[3]); \
+            k_vstore4u_a(dst, 1, q[4], q[5], q[6], q[7]); \
             unsigned int* rr = s_r + b * 1024 + (wp * 128 + wr) * 4; \
-            k_vstore4u(rr, 0, (unsigned int)m0, (unsigned int)m1, \
+            k_vstore4u_a(rr, 0, (unsigned int)m0, (unsigned int)m1, \
                        strata_ace_f32_bits(base), strata_ace_f32_bits(minv)); \
         }; \
         auto store_a = [&](int b, const unsigned int (&ar)[9]) { \
             const int base = b * 2560 + ea * 20 + ba * 8; \
-            k_vstore4u(s_a + base, 0, ar[1], ar[2], ar[3], ar[4]); \
-            k_vstore4u(s_a + base, 1, ar[5], ar[6], ar[7], ar[8]); \
+            k_vstore4u_a(s_a + base, 0, ar[1], ar[2], ar[3], ar[4]); \
+            k_vstore4u_a(s_a + base, 1, ar[5], ar[6], ar[7], ar[8]); \
             const int idx = b * 256 + ba * 128 + ea; \
             s_ad[idx] = strata_ace_u32_as_f32(ar[0]); \
             if (FT == 12 || FT == 13) { \
@@ -1281,9 +1281,9 @@ ACE_KERNEL(NAME, \
                 _Pragma("unroll") \
                 for (int i = 0; i < 4; ++i) { \
                     const int row = lane + 32 * i; \
-                    k_vload4u(Rb, blk * 128 + row, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
-                    k_vload4u(W + row * 20, blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
-                    k_vload4u(W + row * 20, blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
+                    k_vload4u_a(Rb, blk * 128 + row, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
+                    k_vload4u_a(W + row * 20, blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
+                    k_vload4u_a(W + row * 20, blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
                 } \
                 _Pragma("unroll") \
                 for (int j = 0; j < 16; ++j) { \
@@ -1292,8 +1292,8 @@ ACE_KERNEL(NAME, \
                         const float ax = Db[blk * 128 + e]; \
                         unsigned int a0[4]; \
                         unsigned int a1[4]; \
-                        k_vload4u(Ab + e * 20, blk * 2, a0[0], a0[1], a0[2], a0[3]); \
-                        k_vload4u(Ab + e * 20, blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
+                        k_vload4u_a(Ab + e * 20, blk * 2, a0[0], a0[1], a0[2], a0[3]); \
+                        k_vload4u_a(Ab + e * 20, blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
                         _Pragma("unroll") \
                         for (int i = 0; i < 4; ++i) { \
                             int s0 = k_dot4_i8((int)wv0[i][0], (int)a0[0], 0); \
