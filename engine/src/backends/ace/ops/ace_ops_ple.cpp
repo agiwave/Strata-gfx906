@@ -228,23 +228,44 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     }
 
     // The value projection's independent option leaves the nonlinear PLE operations unchanged.
+    const bool direct_value =
+        native_postops && out.value &&
+        !overlap(out.value, (size_t) n_embd * sizeof(float), emb, (size_t) n_embd * sizeof(float)) &&
+        !overlap(out.value, (size_t) n_embd * sizeof(float), hidden, (size_t) hc_dim * sizeof(float)) &&
+        !overlap(out.value, (size_t) n_embd * sizeof(float), hist_rows, (size_t) NG_HIST * hc_dim * sizeof(float));
+    float* value_dst = direct_value ? out.value : d_value;
     if (w.pre_value != nullptr) {
-        strata::rt::memcpy_async(d_value, w.pre_value, (size_t) n_embd * sizeof(float), strata::rt::CopyDeviceToDevice, st);
+        strata::rt::memcpy_async(value_dst, w.pre_value, (size_t) n_embd * sizeof(float), strata::rt::CopyDeviceToDevice, st);
     } else if (native_bf16) {
-        bf16_gemv_fp32_mmvf(emb, w.value_bf16, d_value, n_embd, n_embd, stream);
+        bf16_gemv_fp32_mmvf(emb, w.value_bf16, value_dst, n_embd, n_embd, stream);
     } else {
          ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_to_bf16_kernel_v0), ::strata::rt::to_dim3(((n_embd + THREADS - 1) / THREADS)), ::strata::rt::to_dim3((THREADS)), (size_t)(0), (::strata::rt::Stream)(st), emb, d_emb16, n_embd);
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_gemv_kernel"), ::strata::rt::to_dim3(((n_embd + THREADS - 1) / THREADS)), ::strata::rt::to_dim3((THREADS)), (size_t)(0), (::strata::rt::Stream)(st), d_emb16, w.value_bf16, d_value,
+         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_gemv_kernel"), ::strata::rt::to_dim3(((n_embd + THREADS - 1) / THREADS)), ::strata::rt::to_dim3((THREADS)), (size_t)(0), (::strata::rt::Stream)(st), d_emb16, w.value_bf16, value_dst,
                                                                               n_embd, n_embd);
     }
 
     const float* normalized_key = d_key;
+    const float* value_src = value_dst;
+    const float* gate_src = d_gate;
+    const float* gated_src = d_gated;
+    const float* norm_src = d_norm;
+    const float* conv_src = d_conv;
     if (native_postops) {
-        // The key norm has a distinct destination; temporary query storage can
-        // be reused for normalized gated values after the gate consumes it.
-        NativePlePostopsBuffers buffers{d_query,d_norm,d_gate,d_gated,d_norm,d_conv,out.result};
-        native_ple_postops(d_key,hidden,d_value,hist_rows,w,buffers,stream);
-        normalized_key = d_query;
+        // Wire the requested outputs straight into the fused postops kernel so the
+        // intermediates are written once instead of being copied out afterwards.
+        float* key_dst = out.key ? out.key : d_query;
+        float* gate_dst = out.gate ? out.gate : d_gate;
+        float* gated_dst = out.gated ? out.gated : d_gated;
+        float* norm_dst = out.normalized ? out.normalized : d_norm;
+        float* conv_dst = out.conv ? out.conv : d_conv;
+        float* query_dst = norm_dst;
+        NativePlePostopsBuffers buffers{key_dst,query_dst,gate_dst,gated_dst,norm_dst,conv_dst,out.result};
+        native_ple_postops(d_key,hidden,value_dst,hist_rows,w,buffers,stream);
+        normalized_key = key_dst;
+        gate_src = gate_dst;
+        gated_src = gated_dst;
+        norm_src = norm_dst;
+        conv_src = conv_dst;
     } else {
          ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gate_kernel_v0), ::strata::rt::to_dim3((hc)), ::strata::rt::to_dim3((THREADS)), (size_t)(0), (::strata::rt::Stream)(st), d_key, d_query, d_gate, n_embd, 1.0f / sqrtf((float) n_embd));
          ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bcast_kernel"), ::strata::rt::to_dim3(((hc_dim + THREADS - 1) / THREADS)), ::strata::rt::to_dim3((THREADS)), (size_t)(0), (::strata::rt::Stream)(st), d_value, d_gate, d_gated, n_embd, hc);
@@ -259,16 +280,18 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     // ---- the intermediates the oracle comparison needs.  `key` is the NORMALISED key, because the source's
     //      `cb(key, ...)` capture is after `gnorm`; `value` is the projection before the gate.  Each stage the
     //      oracle records is reproduced here so a mismatch can be attributed instead of guessed at.
-    if (out.key) ck(strata::rt::memcpy_async(out.key, normalized_key, hc_dim * sizeof(float), strata::rt::CopyDeviceToDevice, st), "key");
-    if (out.value)
-        ck(strata::rt::memcpy_async(out.value, d_value, n_embd * sizeof(float), strata::rt::CopyDeviceToDevice, st), "value");
-    if (out.gate) ck(strata::rt::memcpy_async(out.gate, d_gate, hc * sizeof(float), strata::rt::CopyDeviceToDevice, st), "gate");
-    if (out.gated)
-        ck(strata::rt::memcpy_async(out.gated, d_gated, hc_dim * sizeof(float), strata::rt::CopyDeviceToDevice, st), "gated");
-    if (out.normalized)
-        ck(strata::rt::memcpy_async(out.normalized, d_norm, hc_dim * sizeof(float), strata::rt::CopyDeviceToDevice, st), "norm");
-    if (out.conv)
-        ck(strata::rt::memcpy_async(out.conv, d_conv, hc_dim * sizeof(float), strata::rt::CopyDeviceToDevice, st), "conv");
+    if (out.key && normalized_key != out.key)
+        ck(strata::rt::memcpy_async(out.key, normalized_key, hc_dim * sizeof(float), strata::rt::CopyDeviceToDevice, st), "key");
+    if (out.value && value_src != out.value)
+        ck(strata::rt::memcpy_async(out.value, value_src, n_embd * sizeof(float), strata::rt::CopyDeviceToDevice, st), "value");
+    if (out.gate && gate_src != out.gate)
+        ck(strata::rt::memcpy_async(out.gate, gate_src, hc * sizeof(float), strata::rt::CopyDeviceToDevice, st), "gate");
+    if (out.gated && gated_src != out.gated)
+        ck(strata::rt::memcpy_async(out.gated, gated_src, hc_dim * sizeof(float), strata::rt::CopyDeviceToDevice, st), "gated");
+    if (out.normalized && norm_src != out.normalized)
+        ck(strata::rt::memcpy_async(out.normalized, norm_src, hc_dim * sizeof(float), strata::rt::CopyDeviceToDevice, st), "norm");
+    if (out.conv && conv_src != out.conv)
+        ck(strata::rt::memcpy_async(out.conv, conv_src, hc_dim * sizeof(float), strata::rt::CopyDeviceToDevice, st), "conv");
 
     ck(strata::rt::last_error(), "launch");
     // **NO `cudaStreamSynchronize` HERE.**  It was there to make the function self-contained for the parity

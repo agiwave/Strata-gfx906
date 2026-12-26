@@ -111,6 +111,17 @@ void native_ple_postops(const float* projected_key, const float* hidden,
             if (!(i == 1 && j == 4 && b.query == b.normalized) && overlaps(outputs[i], outputs[j]))
                 throw std::invalid_argument("native PLE postops writable spans overlap");
     }
+    if (N == 2048 && H == 4 && D == 8192) {
+        auto st = static_cast<strata::rt::Stream>(stream);
+        ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_ple_postops_fused_kernel_v0),
+                                    strata::rt::Dim3(4), strata::rt::Dim3(1024), 0, st,
+                                    projected_key, hidden, value, history,
+                                    w.norm_key, w.norm_query, w.norm_conv, w.conv1d_f16,
+                                    b.key, b.query, b.gate, b.gated, b.normalized, b.conv, b.result,
+                                    N, NG_RMS_EPS, 1.0f / std::sqrt(float(N)));
+        launch_check();
+        return;
+    }
     native_gr_rms_norm_weighted(projected_key,w.norm_key,b.key,N,H,NG_RMS_EPS,stream);
     native_gr_rms_norm_weighted(hidden,w.norm_query,b.query,N,H,NG_RMS_EPS,stream);
     auto st = static_cast<strata::rt::Stream>(stream);

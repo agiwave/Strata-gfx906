@@ -722,7 +722,183 @@ ACE_KERNEL(ace_qsa_norm256,
         for (int col = tid; col < n_cols; col += 256) output[col] = scale * input[col] * gamma[col];
     }
 )
+ACE_KERNEL(ace_ple_postops_fused,
+    void ace_ple_postops_fused(const float* projected_key, const float* hidden, const float* value,
+                               const float* history, const float* norm_key, const float* norm_query,
+                               const float* norm_conv, const unsigned short* conv_w,
+                               float* key_out, float* query_out, float* gate_out, float* gated_out,
+                               float* norm_out, float* conv_out, float* result_out,
+                               int n_cols, float eps, float scale) {
+        const int tid = LID_X;
+        const int head = BID_X;
+        const int lane = tid % 32;
+        ACE_SHARED(float, skey, 2048);
+        ACE_SHARED(float, squery, 2048);
+        ACE_SHARED(float, sgated, 2048);
+        ACE_SHARED(float, snorm, 2048);
+        ACE_SHARED(float, sums, 64);
+        ACE_SHARED(float, partials, 32);
+        ACE_SHARED(float, ggate, 1);
+        const long long off = (long long)head * 2048;
+        const float* kin = projected_key + off;
+        const float* hin = hidden + off;
+        float pk = 0.0f;
+        float pq = 0.0f;
+        for (int col = tid; col < 2048; col += 1024) {
+            const float xk = kin[col];
+            pk += xk * xk;
+            const float xh = hin[col];
+            pq += xh * xh;
+        }
+        pk = strata_ace_warp_sum_xor(pk);
+        pq = strata_ace_warp_sum_xor(pq);
+        if (lane == 0) {
+            sums[tid / 32] = pk;
+            sums[32 + tid / 32] = pq;
+        }
+        BARRIER();
+        pk = 0.0f;
+        pq = 0.0f;
+        if (lane < 32) {
+            pk = sums[lane];
+            pq = sums[32 + lane];
+        }
+        pk = strata_ace_warp_sum_xor(pk);
+        pq = strata_ace_warp_sum_xor(pq);
+        {
+            const float mean_k = pk / n_cols;
+            const float scale_k = krsqrt(mean_k + eps);
+            const float mean_q = pq / n_cols;
+            const float scale_q = krsqrt(mean_q + eps);
+            const float* kg = norm_key + off;
+            const float* qg = norm_query + off;
+            float* kout = key_out + off;
+            float* qout = query_out + off;
+            float* nout = norm_out + off;
+            for (int col = tid; col < 2048; col += 1024) {
+                const float yk = scale_k * kin[col] * kg[col];
+                skey[col] = yk;
+                kout[col] = yk;
+                const float yq = scale_q * hin[col] * qg[col];
+                squery[col] = yq;
+                if (qout != nout) qout[col] = yq;
+            }
+        }
+        BARRIER();
+        if (tid < 512) {
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            float s2 = 0.0f;
+            float s3 = 0.0f;
+            float s4 = 0.0f;
+            float s5 = 0.0f;
+            float s6 = 0.0f;
+            float s7 = 0.0f;
+            float g0 = 0.0f;
+            float g1 = 0.0f;
+            float g2 = 0.0f;
+            float g3 = 0.0f;
+            float g4 = 0.0f;
+            float g5 = 0.0f;
+            float g6 = 0.0f;
+            float g7 = 0.0f;
+            const int d0 = tid;
+            const int d1 = tid + 512;
+            const int d2 = tid + 1024;
+            const int d3 = tid + 1536;
+            const int d4 = tid + 2048;
+            const int d5 = tid + 2560;
+            const int d6 = tid + 3072;
+            const int d7 = tid + 3584;
+            g0 = d0 < 2048 ? strata_ace_fmul_rn(skey[d0], squery[d0]) : 0.0f;
+            g1 = d1 < 2048 ? strata_ace_fmul_rn(skey[d1], squery[d1]) : 0.0f;
+            g2 = d2 < 2048 ? strata_ace_fmul_rn(skey[d2], squery[d2]) : 0.0f;
+            g3 = d3 < 2048 ? strata_ace_fmul_rn(skey[d3], squery[d3]) : 0.0f;
+            g4 = d4 < 2048 ? strata_ace_fmul_rn(skey[d4], squery[d4]) : 0.0f;
+            g5 = d5 < 2048 ? strata_ace_fmul_rn(skey[d5], squery[d5]) : 0.0f;
+            g6 = d6 < 2048 ? strata_ace_fmul_rn(skey[d6], squery[d6]) : 0.0f;
+            g7 = d7 < 2048 ? strata_ace_fmul_rn(skey[d7], squery[d7]) : 0.0f;
+            s0 += g0;
+            s1 += g1;
+            s2 += g2;
+            s3 += g3;
+            s4 += g4;
+            s5 += g5;
+            s6 += g6;
+            s7 += g7;
+            float sum = 0.0f;
+            sum += s0;
+            sum += s1;
+            sum += s2;
+            sum += s3;
+            sum += s4;
+            sum += s5;
+            sum += s6;
+            sum += s7;
+            sum = strata_ace_warp_sum_xor(sum);
+            if (!lane) partials[tid / 32] = sum;
+        }
+        BARRIER();
+        if (tid < 512) {
+            float sum = lane < 16 ? partials[lane] : 0.0f;
+            sum = strata_ace_warp_sum_xor(sum);
+            if (tid == 0) {
+                const float s = strata_ace_fmadd_rn(scale, sum, 0.0f);
+                const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+                const float sign = (float)((s > 0.0f) - (s < 0.0f));
+                const float gv = 1.0f / (1.0f + strata_ace_exp_acc(-strata_ace_fmul_rn(sign, mag)));
+                gate_out[head] = gv;
+                ggate[0] = gv;
+            }
+        }
+        BARRIER();
+        const float gv = ggate[0];
+        float* gout = gated_out + off;
+        for (int col = tid; col < 2048; col += 1024) {
+            const float y = value[col] * gv;
+            sgated[col] = y;
+            gout[col] = y;
+        }
+        const float* cg = norm_conv + off;
+        float* nout = norm_out + off;
+        float partial = 0.0f;
+        for (int col = tid; col < 2048; col += 1024) {
+            const float x = sgated[col];
+            partial += x * x;
+        }
+        partial = strata_ace_warp_sum_xor(partial);
+        if (lane == 0) sums[tid / 32] = partial;
+        BARRIER();
+        partial = 0.0f;
+        if (lane < 32) partial = sums[lane];
+        partial = strata_ace_warp_sum_xor(partial);
+        {
+            const float mean = partial / n_cols;
+            const float kscale = krsqrt(mean + eps);
+            for (int col = tid; col < 2048; col += 1024) {
+                const float y = kscale * sgated[col] * cg[col];
+                snorm[col] = y;
+                nout[col] = y;
+            }
+        }
+        for (int col = tid; col < 2048; col += 1024) {
+            const long long g = off + col;
+            float csum = 0.0f;
+            for (int idx = 0; idx < 4; ++idx) {
+                const float x = idx == 3 ? snorm[col] : history[g * 9 + 3 * idx];
+                const float w = k_f16_to_f32(conv_w[g * 4 + idx]);
+                const float term = strata_ace_fmul_rn(x, w);
+                csum = idx == 0 ? term : strata_ace_fadd_rn(csum, term);
+            }
+            const float activation = csum / (1.0f + strata_ace_exp_acc(-csum));
+            conv_out[g] = activation;
+            result_out[g] = strata_ace_fadd_rn(hidden[g], strata_ace_fadd_rn(sgated[col], activation));
+        }
+    }
+)
+
 ace_kernel_t strata_ace_get_ple_conv_residual(void) { return _ace_get_ace_ple_conv_residual(); }
+ace_kernel_t strata_ace_get_ple_postops_fused(void) { return _ace_get_ace_ple_postops_fused(); }
 ace_kernel_t strata_ace_get_ple_gate(void) { return _ace_get_ace_ple_gate(); }
 ace_kernel_t strata_ace_get_ple_rms_rep(void) { return _ace_get_ace_ple_rms_rep(); }
 ace_kernel_t strata_ace_get_gr_rms_norm_w1024(void) { return _ace_get_ace_gr_rms_norm_w1024(); }

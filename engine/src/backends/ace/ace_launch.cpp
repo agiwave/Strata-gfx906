@@ -122,6 +122,7 @@ ace_kernel_t strata_ace_get_moe_gather_rows16(void);
 ace_kernel_t strata_ace_get_moe_gate_attn(void);
 ace_kernel_t strata_ace_get_moe_swiglu_pair4(void);
 ace_kernel_t strata_ace_get_ple_conv_residual(void);
+ace_kernel_t strata_ace_get_ple_postops_fused(void);
 ace_kernel_t strata_ace_get_ple_gate(void);
 ace_kernel_t strata_ace_get_ple_rms_rep(void);
 ace_kernel_t strata_ace_get_gr_rms_norm_w1024(void);
@@ -1426,6 +1427,19 @@ int ple_rms_rep_filter(const void*, const size_t grid[3], const size_t block[3],
     const auto& g = strata::core::kCompiledGeometry;
     if (g.n_embd != 2048 || g.hc != 4) return 0;
     if (grid[0] < 1) return 0;
+    return 1;
+}
+
+int ple_postops_fused_filter(const void*, const size_t grid[3], const size_t block[3],
+                             void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 15; ++i)
+        if (!args[i] || !*(void* const*)args[i]) return 0;
+    if (block[0] != 1024 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] != 4 || grid[1] != 1 || grid[2] != 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.n_embd != 2048 || g.hc != 4) return 0;
+    if (!args[15] || *(const int*)args[15] != 2048) return 0;
     return 1;
 }
 
@@ -3420,6 +3434,8 @@ int df2_rms_quant_filter(const void*, const size_t grid[3], const size_t block[3
     static const int swiglu_p4_args[4] = {0, 0, 0, (int)sizeof(long long)};
     static const int conv_res_args[7] = {0, 0, 0, 0, 0, 0, 0};
     static const int ple_gate_args[4] = {0, 0, 0, (int)sizeof(float)};
+    static const int ple_postops_fused_args[18] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                                   (int)sizeof(int), (int)sizeof(float), (int)sizeof(float)};
     static const int rms_rep_args[3] = {0, 0, 0};
     static const int wnorm1024_args[5] = {0, 0, 0, (int)sizeof(int), (int)sizeof(float)};
     static const int norm256_args[5] = {0, 0, 0, (int)sizeof(int), (int)sizeof(float)};
@@ -3862,6 +3878,7 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_sampler_split_merge, ACE_DTYPE_FLOAT32, sampler_split_merge_args, 1, adapt_sampler_split_merge, nullptr, true },
     { strata_ace_get_sampler_one_block, ACE_DTYPE_FLOAT32, sampler_one_block_args, 1, adapt_sampler_one_block, nullptr, true },
     { strata_ace_get_sampler_greedy_merge, ACE_DTYPE_FLOAT32, sampler_greedy_merge_args, 4, nullptr, nullptr, false },
+    { strata_ace_get_ple_postops_fused, ACE_DTYPE_FLOAT32, ple_postops_fused_args, 18, nullptr, ple_postops_fused_filter, false },
 };
 static const int kDescCount = (int)(sizeof(kDescs) / sizeof(kDescs[0]));
 
@@ -4074,6 +4091,7 @@ static const DescKey kKeys[] = {
     { "sampler_split_part_kernel", "", 263 },
     { "sampler_split_merge_kernel", "", 264 },
     { "sampler_greedy_merge_kernel", "", 266 },
+    { "ple_postops_fused_kernel", "", 267 },
     { "sampler_one_block_kernel", "", 265 },
     { "i8_tiles_kernel", "", 200 },
     { "i8_quantize_kernel", "", 201 },
