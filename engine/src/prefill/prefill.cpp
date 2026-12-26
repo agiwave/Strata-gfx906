@@ -70,7 +70,6 @@
 #include "strata/host/expert.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/host/native_expert.hpp"
-// [按 ACE-only 要求移除 native CPU 内核头文件] strata/kernels/cpu/kq_avx512.hpp
 #include "strata/host/pool.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/ngram.hpp"

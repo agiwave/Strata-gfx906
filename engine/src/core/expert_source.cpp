@@ -25,8 +25,6 @@
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
-// [按 ACE-only 要求移除 native CPU 内核头文件] strata/kernels/cpu/kq_avx1.hpp
-// [按 ACE-only 要求移除 native CPU 内核头文件] strata/kernels/cpu/kq_avx2.hpp
 #include "strata/host/pool.hpp"
 #include <signal.h>
 #include <unistd.h>
@@ -3018,7 +3016,7 @@ void RouterLookahead::run() {
         // AVX-only Xeon E5-2687W died here (vpmovzxwd) on its first request.  An estimate only (which experts to
         // prefetch); the order of the additions differs between the three, the output does not depend on it.
         {
-            // 宿主标量路由器估算（仅用于下一层专家预取）；不再调用 native CPU 内核。
+            // 宿主标量路由器估算（仅用于下一层专家预取）。
             const uint16_t* rw = routers_[(size_t) layer].data();
             for (int64_t r = 0; r < n_expert_; ++r) {
                 const uint16_t* wr = rw + (size_t) r * (size_t) n_embd_;

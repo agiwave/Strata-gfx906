@@ -1,4 +1,4 @@
-// src/kernels/cuda/nvfp4_decode_sm120_absent.cpp - Fallback stub when sm_120a/sm_121a is not in CUDA_ARCHITECTURES.
+// ACE-only 构建的 NVFP4 解码兼容 stub（旧 CUDA sm_120 路径已移除）。
 //
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors

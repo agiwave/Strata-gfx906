@@ -296,8 +296,6 @@ void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
 
 // ---- Removed native CPU expert/Q2/i8 compute entry points ----
 
-bool native_experts_available() noexcept { return true; }
-
 // 纯宿主几何/元数据计算：由 GGUF/原生格式类型推导每层专家 blob 的布局（行字节数、偏移、激活格式）。
 // 实际的矩阵运算全部交给 ACE 内核，这里不执行任何 CPU 数值内核。
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
@@ -377,20 +375,6 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
 }
 void native_quant_act(const NativeFmt&, const float*, void*) { cpu_compute_unavailable("native_quant_act"); }
 void native_quant_h(const NativeFmt&, const float*, void*) { cpu_compute_unavailable("native_quant_h"); }
-int native_gu_mt_min(int) { return 1; }
-void native_gu_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) {
-    cpu_compute_unavailable("native_gu_rows");
-}
-void native_down_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) {
-    cpu_compute_unavailable("native_down_rows");
-}
-void native_gu_rows_invariant(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) {
-    cpu_compute_unavailable("native_gu_rows_invariant");
-}
-void native_down_rows_invariant(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) {
-    cpu_compute_unavailable("native_down_rows_invariant");
-}
-
 bool i8_cpu_avx512_supported(int, int) noexcept { return false; }
 void i8_cpu_avx512_quantize(const float*, void*, int) { cpu_compute_unavailable("i8_cpu_avx512_quantize"); }
 void i8_cpu_avx512_expert(int, int, int, int, const uint8_t*, size_t, size_t, size_t, size_t, const void* const*, int,
@@ -414,9 +398,6 @@ void q2_0_gguf_rows_multi_avx2(const uint8_t*, size_t, int, const ActQ* const*, 
 }
 void q2_0_gguf_rows_multi_avx2_legacy(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
     cpu_compute_unavailable("q2_0_gguf_rows_multi_avx2_legacy");
-}
-void q2_0_gguf_rows_multi_avx2_v(bool, const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
-    cpu_compute_unavailable("q2_0_gguf_rows_multi_avx2_v");
 }
 void q2_0_gguf_rows_multi_avx1(const uint8_t*, size_t, int, const ActQ* const*, int, float* const*, int, int) {
     cpu_compute_unavailable("q2_0_gguf_rows_multi_avx1");

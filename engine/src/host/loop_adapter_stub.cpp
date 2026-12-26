@@ -1,5 +1,4 @@
-// src/kernels/loop_adapter_stub.cpp - Unloaded no-op implementation of loop_adapter.hpp for backends that do not
-// compile src/kernels/cuda/loop_adapter.cu (Metal, SYCL, CPU-only builds).
+// ACE-only build 中 loop adapter 未启用：保留无操作实现供宿主接口链接。
 #include "strata/kernels/loop_adapter.hpp"
 
 #include <stdexcept>
@@ -15,7 +14,7 @@ const LoopAdapter& loop_adapter() {
 
 bool loop_adapter_load(const std::string&, int, float, int64_t, int64_t, int64_t, std::string&, std::string& err, bool,
                        int32_t, int32_t) {
-    err = "loop_adapter: --loop-adapter is only supported on CUDA/HIP builds";
+    err = "loop_adapter: --loop-adapter is not available in this ACE-only build";
     return false;
 }
 
@@ -48,37 +47,37 @@ bool loop_split_cyclic(const std::vector<int64_t>&) { return false; }
 std::vector<LoopVisit> build_loop_itinerary(int64_t, int64_t, const std::vector<int64_t>&) { return {}; }
 
 void loop_workspace_entry(const float*, const float*, float*, int, int, void*) {
-    throw std::runtime_error("loop_workspace_entry: --loop-adapter is only supported on CUDA/HIP builds");
+    throw std::runtime_error("loop_workspace_entry: --loop-adapter is not available in this ACE-only build");
 }
 
 void loop_cross_pass_mixer(const float*, const float*, float*, int, int, int, void*) {
-    throw std::runtime_error("loop_cross_pass_mixer: --loop-adapter is only supported on CUDA/HIP builds");
+    throw std::runtime_error("loop_cross_pass_mixer: --loop-adapter is not available in this ACE-only build");
 }
 
 void loop_lora_add(const float*, int, float*, int, int, int64_t, LoopTarget, int, void*) {
-    throw std::runtime_error("loop_lora_add: --loop-adapter is only supported on CUDA/HIP builds");
+    throw std::runtime_error("loop_lora_add: --loop-adapter is not available in this ACE-only build");
 }
 
 void loop_adapter_set_coda(const std::string&) {}
 
 void loop_lora_add_gated(const float*, int, float*, int, int, int64_t, LoopTarget, int, void*, const float*) {
-    throw std::runtime_error("loop_lora_add_gated: --loop-adapter is only supported on CUDA/HIP builds");
+    throw std::runtime_error("loop_lora_add_gated: --loop-adapter is not available in this ACE-only build");
 }
 
 void loop_lora_add_f16(const uint16_t*, int, float*, int, int, int64_t, LoopTarget, int, void*) {
-    throw std::runtime_error("loop_lora_add_f16: --loop-adapter is only supported on CUDA/HIP builds");
+    throw std::runtime_error("loop_lora_add_f16: --loop-adapter is not available in this ACE-only build");
 }
 
 void loop_gdn_ab_epilogue(const float*, const float*, const float*, const float*, float*, float*, int, int, void*) {
-    throw std::runtime_error("loop_gdn_ab_epilogue: --loop-adapter is only supported on CUDA/HIP builds");
+    throw std::runtime_error("loop_gdn_ab_epilogue: --loop-adapter is not available in this ACE-only build");
 }
 
 void loop_cd_hidden(const float*, const float*, float*, float, int, void*) {
-    throw std::runtime_error("loop_cd_hidden: --loop-adapter is only supported on CUDA/HIP builds");
+    throw std::runtime_error("loop_cd_hidden: --loop-adapter is not available in this ACE-only build");
 }
 
 void loop_cd_hidden_per_tok(const float*, const float*, float*, const float*, int, void*) {
-    throw std::runtime_error("loop_cd_hidden_per_tok: --loop-adapter is only supported on CUDA/HIP builds");
+    throw std::runtime_error("loop_cd_hidden_per_tok: --loop-adapter is not available in this ACE-only build");
 }
 
 }  // namespace strata::kernels
