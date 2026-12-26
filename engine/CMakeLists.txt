@@ -149,14 +149,54 @@ set(STRATA_HOST_SOURCES
 )
 
 file(GLOB_RECURSE STRATA_ZSTD_SOURCES CONFIGURE_DEPENDS third_party/zstd-dec/common/*.c third_party/zstd-dec/decompress/*.c)
+
+# ---------------------------------------------------------------------------
+# 计算模块自动发现：扫描 src/modules/* 平级目录生成 module id -> 入口索引。
+# 新增计算模块只需添加平级目录并定义唯一 STRATA_MODULE_ENTRY 入口，无需改公共头或注册表。
+# ---------------------------------------------------------------------------
+file(GLOB STRATA_MODULE_DIRS LIST_DIRECTORIES true CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/modules/*")
+list(SORT STRATA_MODULE_DIRS)
+set(STRATA_MODULE_SOURCES "")
+set(STRATA_MODULES_INDEX_CONTENT
+"// 自动生成：请勿手改。\n#include \"strata/module/module.hpp\"\n#include <cstring>\n\nnamespace {\nstruct Entry { const char* id; const strata::module::ModuleInterface* (*get)() noexcept; };\n")
+set(STRATA_MODULE_IDS "")
+foreach(module_dir IN LISTS STRATA_MODULE_DIRS)
+    if(IS_DIRECTORY "${module_dir}")
+        get_filename_component(module_id "${module_dir}" NAME)
+        list(APPEND STRATA_MODULE_IDS "${module_id}")
+        file(GLOB_RECURSE module_srcs CONFIGURE_DEPENDS "${module_dir}/*.cpp")
+        list(APPEND STRATA_MODULE_SOURCES ${module_srcs})
+        string(APPEND STRATA_MODULES_INDEX_CONTENT
+            "extern \"C\" const strata::module::ModuleInterface* strata_module_entry_${module_id}() noexcept;\n")
+    endif()
+endforeach()
+string(APPEND STRATA_MODULES_INDEX_CONTENT
+"\nconst Entry kEntries[] = {\n")
+foreach(module_id IN LISTS STRATA_MODULE_IDS)
+    string(APPEND STRATA_MODULES_INDEX_CONTENT
+        "    {\"${module_id}\", &strata_module_entry_${module_id}},\n")
+endforeach()
+string(APPEND STRATA_MODULES_INDEX_CONTENT
+"};\n}  // namespace\n\nnamespace strata::module {\nconst ModuleInterface* get(ModuleId id) noexcept {\n    if (id == nullptr) return nullptr;\n    for (const Entry& e : kEntries) {\n        if (std::strcmp(e.id, id) == 0) return e.get();\n    }\n    return nullptr;\n}\n}  // namespace strata::module\n")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/modules_index.cpp" "${STRATA_MODULES_INDEX_CONTENT}")
+
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
-add_executable(strata
+add_library(strata_objs OBJECT
     ${STRATA_HOST_SOURCES}
+    ${STRATA_MODULE_SOURCES}
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/modules_index.cpp
+    src/module/module.cpp
     ${STRATA_ACE_OP_SOURCES}
     ${STRATA_ACE_KERNEL_SOURCES}
     ${STRATA_ZSTD_SOURCES}
 )
-target_compile_options(strata PRIVATE -O2 -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations)
+target_compile_options(strata_objs PRIVATE -O2 -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations)
+add_executable(strata
+    src/program/main.cpp
+    $<TARGET_OBJECTS:strata_objs>
+)
 target_link_libraries(strata PRIVATE ${STRATA_ACE_CORE} dl pthread)
 set_target_properties(strata PROPERTIES
     BUILD_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
@@ -177,4 +217,18 @@ if(STRATA_BUILD_TESTS)
     target_compile_definitions(test_compute_plan PRIVATE STRATA_ENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_options(test_compute_plan PRIVATE -O2)
     add_test(NAME compute_plan COMMAND test_compute_plan)
+
+    add_executable(test_modules
+        tests/module/test_modules.cpp
+        $<TARGET_OBJECTS:strata_objs>
+    )
+    target_include_directories(test_modules PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/strata_geometry)
+    target_compile_definitions(test_modules PRIVATE STRATA_ENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_options(test_modules PRIVATE -O2)
+    target_link_libraries(test_modules PRIVATE ${STRATA_ACE_CORE} dl pthread)
+    set_target_properties(test_modules PROPERTIES
+        BUILD_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
+        INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
+    )
+    add_test(NAME modules COMMAND test_modules)
 endif()
