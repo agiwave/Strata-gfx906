@@ -77,6 +77,7 @@ set(STRATA_HOST_SOURCES
     src/core/expert_source.cpp
     src/core/graph.cpp
     src/core/layer.cpp
+    src/core/qwen4_blocks.cpp
     src/core/layout.cpp
     src/core/mtp.cpp
     src/core/native_dense.cpp

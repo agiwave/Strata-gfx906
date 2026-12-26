@@ -94,6 +94,7 @@
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/qwen4_blocks.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/halo_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
@@ -3445,6 +3446,13 @@ int main(int argc, char** argv) {
     if (const std::string numa = strata::platform::numa_balancing::keep_scanner_off(); !numa.empty())
         std::fprintf(stderr, "%s\n", numa.c_str());
     strata::platform::restore_normal_io_priority();   // #4733: not the low disk priority of the program that started this one
+    // Qwen4 大计算块位级测试 / 性能基线入口（不进入模型加载与 serve）。
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--qwen4-block-test") == 0 || std::strcmp(argv[i], "--qwen4-block-bench") == 0 ||
+            std::strcmp(argv[i], "--qwen4-block-list") == 0) {
+            return strata::core::qwen4_block_main(argc, argv);
+        }
+    }
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
     for (int i = 1; i < argc && i < 3; ++i) {
         if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
