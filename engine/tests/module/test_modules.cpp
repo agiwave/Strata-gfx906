@@ -189,10 +189,13 @@ int main() {
         }
     }
 
-    // 5. 块实现文件已迁入各平级模块目录，src/blocks 仅保留通用投影/graph绑定辅助
-    for (const char* legacy : {"gdn", "qsa", "hyper_connection", "moe", "shared_expert", "ple"}) {
-        CHECK(!fs::exists(root / "src/blocks" / legacy), "legacy block implementation directory removed");
+    // 5. 旧 blocks/** 目录彻底移除，块声明/实现/投影/绑定均由 compute 框架或模块目录承载
+    CHECK(!fs::exists(root / "include/strata/blocks"), "legacy public blocks include directory removed");
+    CHECK(!fs::exists(root / "src/blocks"), "legacy src blocks directory removed");
+    for (const char* mod : {"gated_deltanet", "sparse_attention", "hyper_connection", "mixture_of_experts", "shared_expert", "per_layer_embedding"}) {
+        CHECK(fs::exists(root / "src/modules" / mod / "block.hpp"), "module owns block declaration");
     }
+    CHECK(!fs::exists(root / "include/strata/module/module_any_extra.hpp"), "sanity");
     CHECK(fs::exists(root / "src/modules/gated_deltanet/block.cpp"), "gated_deltanet owns block.cpp");
     CHECK(fs::exists(root / "src/modules/mixture_of_experts/experts.cpp"), "mixture_of_experts owns experts.cpp");
 

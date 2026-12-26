@@ -1,7 +1,7 @@
-// include/strata/blocks/hyper_connection/block.hpp - HyperConnection 计算块（残差读写与流归一化）。
+// src/modules/hyper_connection/block.hpp
 #pragma once
 
-#include "strata/blocks/block.hpp"
+#include "strata/compute/block_common.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
@@ -14,7 +14,7 @@ namespace strata::core {
 struct BlockBuffers;
 }  // namespace strata::core
 
-namespace strata::blocks {
+namespace strata::hyper_connection {
 
 /// 单 token 解码 HC read：一个 half 的残差归一化 / down-up / inject / gated mix（可融合上一 half 写回）。
 struct HcDecodeReadArgs {
@@ -77,4 +77,4 @@ struct HcReadArgs {
 
 bool hc_prefill_read(const HcReadArgs& args);
 
-}  // namespace strata::blocks
+}  // namespace strata::hyper_connection

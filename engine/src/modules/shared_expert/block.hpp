@@ -1,7 +1,7 @@
-// include/strata/blocks/shared_expert/block.hpp - SharedExpert 计算块。
+// src/modules/shared_expert/block.hpp
 #pragma once
 
-#include "strata/blocks/block.hpp"
+#include "strata/compute/block_common.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
@@ -14,7 +14,7 @@ namespace strata::core {
 struct MoEBuffers;
 }  // namespace strata::core
 
-namespace strata::blocks {
+namespace strata::shared_expert_module {
 
 /// 单 token 解码 shared expert：产出写入 buffers.shared（与 prefill 组合共享同一组权重语义）。
 struct SharedExpertDecodeArgs {
@@ -59,4 +59,4 @@ struct SharedExpertArgs {
 bool shared_expert_gate_prefill(const SharedExpertGateArgs& args);
 bool shared_expert_prefill(const SharedExpertArgs& args);
 
-}  // namespace strata::blocks
+}  // namespace strata::shared_expert_module

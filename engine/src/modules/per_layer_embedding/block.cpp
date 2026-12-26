@@ -1,5 +1,5 @@
-// src/blocks/ple/block.cpp - 见 include/strata/blocks/ple/block.hpp。
-#include "strata/blocks/ple/block.hpp"
+// src/modules/per_layer_embedding/block.cpp
+#include "block.hpp"
 
 #include "strata/core/layer.hpp"
 #include "strata/kernels/gr.hpp"
@@ -11,7 +11,7 @@
 #include <algorithm>
 #include <exception>
 
-namespace strata::blocks {
+namespace strata::per_layer_embedding {
 
 bool ple_decode_token(const PleDecodeArgs& args, bool& pending_ffn, std::string& err) {
     const strata::core::PleRun* ple = args.ple;
@@ -84,4 +84,4 @@ bool ple_prefill_batch(strata::prefill::Gemm& gemm, uint8_t* region, const strat
     return true;
 }
 
-}  // namespace strata::blocks
+}  // namespace strata::per_layer_embedding

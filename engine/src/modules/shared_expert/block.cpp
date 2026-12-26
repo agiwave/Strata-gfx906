@@ -1,7 +1,7 @@
-// src/blocks/shared_expert/block.cpp - 见 include/strata/blocks/shared_expert/block.hpp。
-#include "strata/blocks/shared_expert/block.hpp"
+// src/modules/shared_expert/block.cpp
+#include "block.hpp"
 
-#include "strata/blocks/projection.hpp"
+#include "../gemm/projection.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -12,7 +12,8 @@
 
 #include <cstdint>
 
-namespace strata::blocks {
+namespace strata::shared_expert_module {
+using namespace strata::gemm;
 
 bool shared_expert_gate_prefill(const SharedExpertGateArgs& args) {
     const strata::rt::Stream cs = (strata::rt::Stream) args.stream;
@@ -127,4 +128,4 @@ bool shared_expert_decode(const SharedExpertDecodeArgs& args, std::string& err) 
     return true;
 }
 
-}  // namespace strata::blocks
+}  // namespace strata::shared_expert_module

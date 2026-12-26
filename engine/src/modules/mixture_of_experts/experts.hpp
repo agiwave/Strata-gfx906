@@ -1,4 +1,4 @@
-// include/strata/blocks/moe/experts.hpp - 路由专家批量分组/流式执行块入口。
+// src/modules/mixture_of_experts/experts.hpp
 //
 // 把 prefill suffix-batch 路径里内联的“整层所有 token 一次分组 + 专家分批驻留/流式暂存 + fused/FP4/FP8 分派 +
 // combine”收敛为独立计算块入口：块只通过显式参数接收几何、格式、缓冲与 staging 环状态，不依赖 prefill 局部变量。
@@ -11,7 +11,7 @@
 #include <cstdint>
 #include <string>
 
-namespace strata::blocks {
+namespace strata::mixture_of_experts {
 
 struct MoeExpertsBatchArgs {
     // Compile-time shape parameters of the layer.
@@ -70,4 +70,4 @@ struct MoeExpertsBatchArgs {
 /// stage/stream each expert batch once, dispatch the layer's expert kernels, then combine all slots.
 bool moe_experts_batch(MoeExpertsBatchArgs& args);
 
-}  // namespace strata::blocks
+}  // namespace strata::mixture_of_experts

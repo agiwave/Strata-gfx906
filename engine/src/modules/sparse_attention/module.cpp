@@ -1,6 +1,6 @@
 // Sparse Attention 计算模块（当前 QSA 实现；对外唯一入口 strata_module_entry_sparse_attention）。
 #include "strata/module/module.hpp"
-#include "strata/blocks/qsa/block.hpp"
+#include "block.hpp"
 
 #include <new>
 #include <string>
@@ -57,12 +57,12 @@ std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
     std::string err;
     switch (call.op) {
     case 1: {
-        const auto* a = static_cast<const strata::blocks::QsaDecodeArgs*>(call.args);
-        return strata::blocks::qsa_decode_mixer(*a, err) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::sparse_attention::QsaDecodeArgs*>(call.args);
+        return strata::sparse_attention::qsa_decode_mixer(*a, err) ? kOk : kRuntimeError;
     }
     case 2: {
-        const auto* a = static_cast<const strata::blocks::QsaMixerArgs*>(call.args);
-        return strata::blocks::qsa_prefill_mixer(*a) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::sparse_attention::QsaMixerArgs*>(call.args);
+        return strata::sparse_attention::qsa_prefill_mixer(*a) ? kOk : kRuntimeError;
     }
     default:
         return kNotSupported;

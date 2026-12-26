@@ -1,7 +1,7 @@
-// include/strata/blocks/gdn/block.hpp - GDN 计算块（线性注意力 mixer）。
+// src/modules/gated_deltanet/block.hpp
 #pragma once
 
-#include "strata/blocks/block.hpp"
+#include "strata/compute/block_common.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
@@ -14,7 +14,8 @@ namespace strata::core {
 struct GdnBuffers;
 }  // namespace strata::core
 
-namespace strata::blocks {
+namespace strata::gated_deltanet {
+using strata::compute::BlockTiming;
 
 /// 解码 GDN 阶段计时回调（由执行器注入，块内不依赖 prefill 计时器）。
 struct GdnDecodeTiming {
@@ -80,4 +81,4 @@ struct GdnMixerArgs {
 
 bool gdn_prefill_mixer(const GdnMixerArgs& args);
 
-}  // namespace strata::blocks
+}  // namespace strata::gated_deltanet

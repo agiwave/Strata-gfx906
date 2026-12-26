@@ -1,6 +1,6 @@
 // Hyper-Connections（多流残差）计算模块（对外唯一入口 strata_module_entry_hyper_connection）。
 #include "strata/module/module.hpp"
-#include "strata/blocks/hyper_connection/block.hpp"
+#include "block.hpp"
 
 #include <new>
 #include <string>
@@ -45,17 +45,17 @@ std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
     switch (call.op) {
     case 1: {
         std::string err;
-        const auto* a = static_cast<const strata::blocks::HcDecodeReadArgs*>(call.args);
-        return strata::blocks::hc_decode_read(*a, err) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::hyper_connection::HcDecodeReadArgs*>(call.args);
+        return strata::hyper_connection::hc_decode_read(*a, err) ? kOk : kRuntimeError;
     }
     case 2: {
         std::string err;
-        const auto* a = static_cast<const strata::blocks::HcDecodeWriteArgs*>(call.args);
-        return strata::blocks::hc_decode_write(*a, err) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::hyper_connection::HcDecodeWriteArgs*>(call.args);
+        return strata::hyper_connection::hc_decode_write(*a, err) ? kOk : kRuntimeError;
     }
     case 3: {
-        const auto* a = static_cast<const strata::blocks::HcReadArgs*>(call.args);
-        return strata::blocks::hc_prefill_read(*a) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::hyper_connection::HcReadArgs*>(call.args);
+        return strata::hyper_connection::hc_prefill_read(*a) ? kOk : kRuntimeError;
     }
     default:
         return kNotSupported;

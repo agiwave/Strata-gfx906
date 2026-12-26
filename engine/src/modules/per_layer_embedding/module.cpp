@@ -1,6 +1,6 @@
 // Per-Layer Embedding（PLE）计算模块（对外唯一入口 strata_module_entry_per_layer_embedding）。
 #include "strata/module/module.hpp"
-#include "strata/blocks/ple/block.hpp"
+#include "block.hpp"
 
 #include <new>
 #include <string>
@@ -42,15 +42,15 @@ void destroy(Instance h) noexcept { delete reinterpret_cast<InstanceData*>(h); }
 std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
     if (!call.args) return kInvalidArgument;
     if (call.op == 1) {
-        const auto* a = static_cast<const strata::blocks::PleDecodeBridgeArgs*>(call.args);
+        const auto* a = static_cast<const strata::per_layer_embedding::PleDecodeBridgeArgs*>(call.args);
         if (!a->base || !a->pending_ffn) return kInvalidArgument;
         std::string err;
-        return strata::blocks::ple_decode_token(*a->base, *a->pending_ffn, err) ? kOk : kRuntimeError;
+        return strata::per_layer_embedding::ple_decode_token(*a->base, *a->pending_ffn, err) ? kOk : kRuntimeError;
     }
     if (call.op == 2) {
-        const auto* a = static_cast<const strata::blocks::PlePrefillBatchArgs*>(call.args);
+        const auto* a = static_cast<const strata::per_layer_embedding::PlePrefillBatchArgs*>(call.args);
         if (!a->gemm || !a->pw || !a->err) return kInvalidArgument;
-        return strata::blocks::ple_prefill_batch(*a->gemm, a->region, *a->pw, a->emb_base, a->r_base, a->hist,
+        return strata::per_layer_embedding::ple_prefill_batch(*a->gemm, a->region, *a->pw, a->emb_base, a->r_base, a->hist,
                                                  a->rows, a->step, a->low_part, a->n_embd, a->r_stride,
                                                  a->stream, *a->err, a->where)
                    ? kOk

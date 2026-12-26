@@ -66,7 +66,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: model graph validation failed";
         return false;
     }
-    if (!strata::blocks::validate_op_bindings(m.model_graph, &err)) {
+    if (!strata::compute::validate_op_bindings(m.model_graph, &err)) {
         err = "prefill: " + err;
         return false;
     }

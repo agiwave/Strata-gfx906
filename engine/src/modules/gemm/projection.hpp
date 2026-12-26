@@ -1,4 +1,4 @@
-// include/strata/blocks/projection.hpp - 预填充/块执行共享的宿主投影封装。
+// src/modules/gemm/projection.hpp
 //
 // 把 WeightRef 的 native/bf16 表示与 Gemm 调用收口到一处，避免每个计算块重复写权重类型检查与可选诊断。
 #pragma once
@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <string>
 
-namespace strata::blocks {
+namespace strata::gemm {
 
 /// 量化张量的三平面（codes/scales/offset）在已加载区域内的位置；offset 在无偏移平面时为 null。
 struct Planes {
@@ -37,4 +37,4 @@ bool bf16_proj(strata::prefill::Gemm& gm, const core::WeightRef* w, const uint16
                const std::string& name, std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr,
                int64_t ldx = 0, void* stream = nullptr, bool x_f16 = false);
 
-}  // namespace strata::blocks
+}  // namespace strata::gemm

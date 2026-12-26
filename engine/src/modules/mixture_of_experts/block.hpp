@@ -1,7 +1,7 @@
-// include/strata/blocks/moe/block.hpp - MoE 计算块的共享入口（router）。
+// src/modules/mixture_of_experts/block.hpp
 #pragma once
 
-#include "strata/blocks/block.hpp"
+#include "strata/compute/block_common.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
@@ -15,7 +15,7 @@ struct Doorbell;
 struct MoEBuffers;
 }  // namespace strata::core
 
-namespace strata::blocks {
+namespace strata::mixture_of_experts {
 
 /// 单 token 解码路径的 MoE 策略开关（由执行器解析，块内不读全局配置）。
 struct MoeDecodePolicy {
@@ -89,4 +89,4 @@ void moe_combine_batch(const MoeCombineArgs& args);
 /// 用 shared expert 初始化 MoE 累加器。
 void moe_shared_init_batch(const MoeSharedInitArgs& args);
 
-}  // namespace strata::blocks
+}  // namespace strata::mixture_of_experts

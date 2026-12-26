@@ -1,6 +1,6 @@
 // Gated DeltaNet 计算模块（私有实现；对外唯一入口 strata_module_entry_gated_deltanet）。
 #include "strata/module/module.hpp"
-#include "strata/blocks/gdn/block.hpp"
+#include "block.hpp"
 
 #include <new>
 #include <string>
@@ -57,12 +57,12 @@ std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
     std::string err;
     switch (call.op) {
     case 1: {
-        const auto* a = static_cast<const strata::blocks::GdnDecodeArgs*>(call.args);
-        return strata::blocks::gdn_decode_mixer(*a, err) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::gated_deltanet::GdnDecodeArgs*>(call.args);
+        return strata::gated_deltanet::gdn_decode_mixer(*a, err) ? kOk : kRuntimeError;
     }
     case 2: {
-        const auto* a = static_cast<const strata::blocks::GdnMixerArgs*>(call.args);
-        return strata::blocks::gdn_prefill_mixer(*a) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::gated_deltanet::GdnMixerArgs*>(call.args);
+        return strata::gated_deltanet::gdn_prefill_mixer(*a) ? kOk : kRuntimeError;
     }
     default:
         return kNotSupported;

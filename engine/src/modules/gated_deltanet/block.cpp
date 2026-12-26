@@ -1,7 +1,7 @@
-// src/blocks/gdn/block.cpp - 见 include/strata/blocks/gdn/block.hpp。
-#include "strata/blocks/gdn/block.hpp"
+// src/modules/gated_deltanet/block.cpp
+#include "block.hpp"
 
-#include "strata/blocks/projection.hpp"
+#include "../gemm/projection.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -16,7 +16,9 @@
 #include <cmath>
 #include <exception>
 
-namespace strata::blocks {
+namespace strata::gated_deltanet {
+using namespace strata::gemm;
+using strata::compute::BlockStage;
 namespace {
 
 constexpr float kEps = 1e-6f;
@@ -215,4 +217,4 @@ bool gdn_prefill_mixer(const GdnMixerArgs& args) {
     return true;
 }
 
-}  // namespace strata::blocks
+}  // namespace strata::gated_deltanet

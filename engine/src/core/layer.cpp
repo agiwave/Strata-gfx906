@@ -3,14 +3,14 @@
 #include "strata/quant/host_blocks.hpp"
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/compute/plan.hpp"
-#include "strata/blocks/projection.hpp"
-#include "strata/blocks/moe/block.hpp"
-#include "strata/blocks/hyper_connection/block.hpp"
-#include "strata/blocks/ple/block.hpp"
-#include "strata/blocks/gdn/block.hpp"
-#include "strata/blocks/qsa/block.hpp"
+#include "../modules/gemm/projection.hpp"
+#include "../modules/mixture_of_experts/block.hpp"
+#include "../modules/hyper_connection/block.hpp"
+#include "../modules/per_layer_embedding/block.hpp"
+#include "../modules/gated_deltanet/block.hpp"
+#include "../modules/sparse_attention/block.hpp"
 #include "strata/module/module.hpp"
-#include "strata/blocks/shared_expert/block.hpp"
+#include "../modules/shared_expert/block.hpp"
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
@@ -68,10 +68,10 @@
 #include <memory>
 #include <vector>
 namespace strata::core {
-using strata::blocks::Planes;
-using strata::blocks::plane_ptrs;
-using strata::blocks::sform_of;
-using strata::blocks::gemv_quantized;
+using strata::gemm::Planes;
+using strata::gemm::plane_ptrs;
+using strata::gemm::sform_of;
+using strata::gemm::gemv_quantized;
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
 constexpr int Q8K_ELEMS_PER_BLOCK = 256;
@@ -200,9 +200,9 @@ static void gdn_stage_timing_mark(void*, int64_t layer, int slot, bool begin, vo
 }
 bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const GdnBuffers& b,
                const float* mixed, float* out, void* stream, std::string& err) {
-    const strata::blocks::GdnDecodeArgs args{tables, g, layer, b, mixed, out, stream,
-        strata::blocks::GdnDecodePolicy{g_fused_gdn, native_bf16_projections},
-        strata::blocks::GdnDecodeTiming{nullptr, gdn_stage_timing_mark}};
+    const strata::gated_deltanet::GdnDecodeArgs args{tables, g, layer, b, mixed, out, stream,
+        strata::gated_deltanet::GdnDecodePolicy{g_fused_gdn, native_bf16_projections},
+        strata::gated_deltanet::GdnDecodeTiming{nullptr, gdn_stage_timing_mark}};
     const auto mod_status = strata::module::invoke("gated_deltanet", "decode_mixer", &args);
     if (mod_status != strata::module::kOk && err.empty()) err = "gated_deltanet decode_mixer failed";
     return mod_status == strata::module::kOk;
@@ -230,8 +230,8 @@ q8k_bytes(g.n_embd),
 uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2, (uint64_t) g.n_embd * 2, (uint64_t) g.n_expert * 4,        (uint64_t) k * 4, (uint64_t) k * 4, (uint64_t) g.n_embd * 4,        strata::kernels::shared_expert_scratch_bytes(g.n_ff),        (uint64_t) (g.n_embd / 32) * 34, q8k_bytes(g.n_embd),    };    uint8_t* p = (uint8_t*) base;    void* ptr[9];    uint64_t total = 0;    for (int i = 0; i < 9; ++i) {        ptr[i] = p;        const uint64_t al = hot_stride(parts[i]);        p += al;        total += al;    }    b.x_bf16 = (uint16_t*) ptr[0];    b.x_f16 = (uint16_t*) ptr[1];    b.logits = (float*) ptr[2];    b.ids = (int*) ptr[3];    b.weights = (float*) ptr[4];    b.shared = (float*) ptr[5];    b.sh_scratch = (float*) ptr[6];    b.x_q8_0 = (uint8_t*) ptr[7];    b.x_q8k = (uint8_t*) ptr[8];    return total;}
 bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                const float* x, void* stream, std::string& err, const Doorbell* db) {
-    strata::blocks::MoeRouteDecodeArgs args{tables, g, layer, k, b, x, stream, db,
-                                            strata::blocks::MoeDecodePolicy{native_bf16_projections, g_publish_kernel}};
+    strata::mixture_of_experts::MoeRouteDecodeArgs args{tables, g, layer, k, b, x, stream, db,
+                                            strata::mixture_of_experts::MoeDecodePolicy{native_bf16_projections, g_publish_kernel}};
     const auto mod_status = strata::module::invoke("mixture_of_experts", "route_decode", &args);
     if (mod_status != strata::module::kOk && err.empty()) err = "mixture_of_experts route_decode failed";
     return mod_status == strata::module::kOk;
@@ -267,14 +267,14 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
 }
 bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,
                 const float* x, void* stream, std::string& err) {
-    const strata::blocks::SharedExpertDecodeArgs args{tables, g, layer, b, x, stream};
+    const strata::shared_expert_module::SharedExpertDecodeArgs args{tables, g, layer, b, x, stream};
     const auto mod_status = strata::module::invoke("shared_expert", "decode", &args);
     if (mod_status != strata::module::kOk && err.empty()) err = "shared_expert decode failed";
     return mod_status == strata::module::kOk;
 }
 bool moe_combine_parts(const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b, const float* parts,
                        float* out, void* stream, std::string& err) {
-    const strata::blocks::MoeCombineDecodeArgs args{g, layer, k, b, parts, out, stream};
+    const strata::mixture_of_experts::MoeCombineDecodeArgs args{g, layer, k, b, parts, out, stream};
     const auto mod_status = strata::module::invoke("mixture_of_experts", "combine_decode", &args);
     if (mod_status != strata::module::kOk && err.empty()) err = "mixture_of_experts combine_decode failed";
     return mod_status == strata::module::kOk;
@@ -1629,8 +1629,8 @@ static void dump_slot(float* dump, const ModelGeometry& g, int64_t layer, const 
 bool qsa_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t pos, int32_t pos_base,
                const QsaState& st, const QsaBuffers& b, const float* x, float* out, void* stream,
                std::string& err, float* dump) {
-    const strata::blocks::QsaDecodeArgs args{tables, g, layer, pos, pos_base, st, b, x, out, stream, dump,
-        strata::blocks::QsaDecodePolicy{g_fast_select, g_fast_attn, native_bf16_projections,
+    const strata::sparse_attention::QsaDecodeArgs args{tables, g, layer, pos, pos_base, st, b, x, out, stream, dump,
+        strata::sparse_attention::QsaDecodePolicy{g_fast_select, g_fast_attn, native_bf16_projections,
                                         native_flash_attn_short, g_publish_kernel}};
     const auto mod_status = strata::module::invoke("sparse_attention", "decode_mixer", &args);
     if (mod_status != strata::module::kOk && err.empty()) err = "sparse_attention decode_mixer failed";
@@ -1817,8 +1817,8 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
     bool pending_ffn = fused && layer > 0 && !strata::kernels::cvec().covers(layer - 1);
     const bool ple_hook = slot.has_hook(strata::compute::LayerHook::Ple) && (half == 0 || half == 1);
     {
-        const strata::blocks::PleDecodeArgs pa{g, bb, ple, ple_hook, stream};
-        const strata::blocks::PleDecodeBridgeArgs bridge{&pa, &pending_ffn};
+        const strata::per_layer_embedding::PleDecodeArgs pa{g, bb, ple, ple_hook, stream};
+        const strata::per_layer_embedding::PleDecodeBridgeArgs bridge{&pa, &pending_ffn};
         if (strata::module::invoke("per_layer_embedding", "decode_token", &bridge) != strata::module::kOk) {
             if (err.empty()) err = "per_layer_embedding decode_token failed";
             return false;
@@ -1840,7 +1840,7 @@ float* R = bb.R;
     if (run0) {
 st_begin(layer, 0, stream);
     {
-        const strata::blocks::HcDecodeReadArgs ha{tables, g, layer, 0, bb, fused, pending_ffn, bb.block_out,
+        const strata::hyper_connection::HcDecodeReadArgs ha{tables, g, layer, 0, bb, fused, pending_ffn, bb.block_out,
                                                   bb.inject2, bb.inject, stream};
         if (strata::module::invoke("hyper_connection", "decode_read", &ha) != strata::module::kOk) {
             if (err.empty()) err = "hyper_connection decode_read failed";
@@ -1861,7 +1861,7 @@ st_begin(layer, 0, stream);
     if (run3) {
 st_begin(layer, 3, stream);
     {
-        const strata::blocks::HcDecodeReadArgs ha{tables, g, layer, 1, bb, fused, true, bb.block_out, bb.inject,
+        const strata::hyper_connection::HcDecodeReadArgs ha{tables, g, layer, 1, bb, fused, true, bb.block_out, bb.inject,
                                                   bb.inject2, stream};
         if (strata::module::invoke("hyper_connection", "decode_read", &ha) != strata::module::kOk) {
             if (err.empty()) err = "hyper_connection decode_read failed";
@@ -1924,7 +1924,7 @@ st_begin(layer, 5, stream);
     const bool steer = strata::kernels::cvec().covers(layer);   // --control-vector-scaled: after this write
     const bool gr_fused = g_fused_gr && strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
     {
-        const strata::blocks::HcDecodeWriteArgs wa{g, layer, bb, gr_fused, steer, stream};
+        const strata::hyper_connection::HcDecodeWriteArgs wa{g, layer, bb, gr_fused, steer, stream};
         if (strata::module::invoke("hyper_connection", "decode_write", &wa) != strata::module::kOk) {
             if (err.empty()) err = "hyper_connection decode_write failed";
             return false;

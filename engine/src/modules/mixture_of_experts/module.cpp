@@ -1,7 +1,7 @@
 // Mixture-of-Experts 计算模块（对外唯一入口 strata_module_entry_mixture_of_experts）。
 #include "strata/module/module.hpp"
-#include "strata/blocks/moe/block.hpp"
-#include "strata/blocks/moe/experts.hpp"
+#include "block.hpp"
+#include "experts.hpp"
 
 #include <new>
 #include <string>
@@ -62,31 +62,31 @@ std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
     std::string err;
     switch (call.op) {
     case 1: {
-        const auto* a = static_cast<const strata::blocks::MoeRouteDecodeArgs*>(call.args);
-        return strata::blocks::moe_route_decode(*a, err) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::mixture_of_experts::MoeRouteDecodeArgs*>(call.args);
+        return strata::mixture_of_experts::moe_route_decode(*a, err) ? kOk : kRuntimeError;
     }
     case 2: {
-        const auto* a = static_cast<const strata::blocks::MoeCombineDecodeArgs*>(call.args);
-        return strata::blocks::moe_combine_decode(*a, err) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::mixture_of_experts::MoeCombineDecodeArgs*>(call.args);
+        return strata::mixture_of_experts::moe_combine_decode(*a, err) ? kOk : kRuntimeError;
     }
     case 3: {
-        const auto* a = static_cast<const strata::blocks::MoeRouterArgs*>(call.args);
-        return strata::blocks::moe_router_prefill(*a) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::mixture_of_experts::MoeRouterArgs*>(call.args);
+        return strata::mixture_of_experts::moe_router_prefill(*a) ? kOk : kRuntimeError;
     }
     case 4: {
-        const auto* a = static_cast<const strata::blocks::MoeCombineArgs*>(call.args);
-        strata::blocks::moe_combine_batch(*a);
+        const auto* a = static_cast<const strata::mixture_of_experts::MoeCombineArgs*>(call.args);
+        strata::mixture_of_experts::moe_combine_batch(*a);
         return kOk;
     }
     case 5: {
-        const auto* a = static_cast<const strata::blocks::MoeSharedInitArgs*>(call.args);
-        strata::blocks::moe_shared_init_batch(*a);
+        const auto* a = static_cast<const strata::mixture_of_experts::MoeSharedInitArgs*>(call.args);
+        strata::mixture_of_experts::moe_shared_init_batch(*a);
         return kOk;
     }
     case 6: {
-        auto* a = const_cast<strata::blocks::MoeExpertsBatchArgs*>(
-            static_cast<const strata::blocks::MoeExpertsBatchArgs*>(call.args));
-        return strata::blocks::moe_experts_batch(*a) ? kOk : kRuntimeError;
+        auto* a = const_cast<strata::mixture_of_experts::MoeExpertsBatchArgs*>(
+            static_cast<const strata::mixture_of_experts::MoeExpertsBatchArgs*>(call.args));
+        return strata::mixture_of_experts::moe_experts_batch(*a) ? kOk : kRuntimeError;
     }
     default:
         return kNotSupported;

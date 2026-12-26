@@ -1,6 +1,6 @@
 // Shared Expert 计算模块（对外唯一入口 strata_module_entry_shared_expert）。
 #include "strata/module/module.hpp"
-#include "strata/blocks/shared_expert/block.hpp"
+#include "block.hpp"
 
 #include <new>
 #include <string>
@@ -49,16 +49,16 @@ std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
     switch (call.op) {
     case 1: {
         std::string err;
-        const auto* a = static_cast<const strata::blocks::SharedExpertDecodeArgs*>(call.args);
-        return strata::blocks::shared_expert_decode(*a, err) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::shared_expert_module::SharedExpertDecodeArgs*>(call.args);
+        return strata::shared_expert_module::shared_expert_decode(*a, err) ? kOk : kRuntimeError;
     }
     case 2: {
-        const auto* a = static_cast<const strata::blocks::SharedExpertGateArgs*>(call.args);
-        return strata::blocks::shared_expert_gate_prefill(*a) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::shared_expert_module::SharedExpertGateArgs*>(call.args);
+        return strata::shared_expert_module::shared_expert_gate_prefill(*a) ? kOk : kRuntimeError;
     }
     case 3: {
-        const auto* a = static_cast<const strata::blocks::SharedExpertArgs*>(call.args);
-        return strata::blocks::shared_expert_prefill(*a) ? kOk : kRuntimeError;
+        const auto* a = static_cast<const strata::shared_expert_module::SharedExpertArgs*>(call.args);
+        return strata::shared_expert_module::shared_expert_prefill(*a) ? kOk : kRuntimeError;
     }
     default:
         return kNotSupported;

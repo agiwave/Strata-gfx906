@@ -1,7 +1,7 @@
-// include/strata/blocks/qsa/block.hpp - QSA 计算块（分页注意力 mixer）。
+// src/modules/sparse_attention/block.hpp
 #pragma once
 
-#include "strata/blocks/block.hpp"
+#include "strata/compute/block_common.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/layout.hpp"
@@ -14,7 +14,8 @@
 #include <cstdint>
 #include <string>
 
-namespace strata::blocks {
+namespace strata::sparse_attention {
+using strata::compute::BlockTiming;
 
 /// STRATA_QSA_FUSE_NR / STRATA_QSA_FUSE_GATE 策略查询（在块实现内一次性读取，热路径不再读环境）。
 bool qsa_fuse_nr();
@@ -104,4 +105,4 @@ struct QsaDecodeArgs {
 };
 bool qsa_decode_mixer(const QsaDecodeArgs& args, std::string& err);
 
-}  // namespace strata::blocks
+}  // namespace strata::sparse_attention

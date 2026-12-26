@@ -1,6 +1,6 @@
-#include "strata/blocks/moe/experts.hpp"
+#include "experts.hpp"
 
-#include "strata/blocks/moe/block.hpp"
+#include "block.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/prefill/moe_fp8_mxf_tc.hpp"
 #include "strata/prefill/moe_fused.hpp"
@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <optional>
 
-namespace strata::blocks {
+namespace strata::mixture_of_experts {
 
 bool moe_experts_batch(MoeExpertsBatchArgs& a) {
     const int64_t T_tot = a.T;
@@ -106,4 +106,4 @@ bool moe_experts_batch(MoeExpertsBatchArgs& a) {
     return true;
 }
 
-}  // namespace strata::blocks
+}  // namespace strata::mixture_of_experts

@@ -1,7 +1,7 @@
-// src/blocks/op_binding.cpp - 见 include/strata/blocks/op_binding.hpp。
-#include "strata/blocks/op_binding.hpp"
+// src/compute/op_binding.cpp
+#include "strata/compute/op_binding.hpp"
 
-namespace strata::blocks {
+namespace strata::compute {
 
 namespace {
 
@@ -56,4 +56,4 @@ bool validate_op_bindings(const graph::CompiledGraph& graph, std::string* err) {
     return true;
 }
 
-}  // namespace strata::blocks
+}  // namespace strata::compute

@@ -708,7 +708,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
                         const int64_t SB = std::min<int64_t>(sl.n, (int64_t) (m.region_bytes / per_token));
                         {
-                            strata::blocks::PlePrefillBatchArgs pa{&m.gemm, m.region, &pw, emb_s, R_s,
+                            strata::per_layer_embedding::PlePrefillBatchArgs pa{&m.gemm, m.region, &pw, emb_s, R_s,
                                                                     ss_cur.ple_hist, sl.n, SB, bf16x2(m.f16_io),
                                                                     N, D, cs, &err, "prefill PLE (suffix batch)"};
                             if (strata::module::invoke("per_layer_embedding", "prefill_batch", &pa) !=
@@ -822,7 +822,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             }
             // Phase 1c: ONE batched routed-MoE pass across ALL T_tot tokens (reads all 256 experts ONCE!).
             const auto& f = lay.fmt[(size_t) l];
-            strata::blocks::MoeExpertsBatchArgs ea{l, T_tot, K, NE, N, pf_batch,
+            strata::mixture_of_experts::MoeExpertsBatchArgs ea{l, T_tot, K, NE, N, pf_batch,
                                                   f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off,
                                                   f.tail_off, (size_t) lay.blob_bytes(l),
                                                   m.mixed, m.Xq, m.H, m.Dm, m.GU, m.ids, m.slot_dev, m.src_dev,
@@ -1739,7 +1739,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     const int64_t SB = ple_batch_size(T, m.region_bytes, per_token, ple_cap);
                     if (SB <= 0) { err = "prefill PLE: scratch region too small for one token"; return false; }
                     {
-                        strata::blocks::PlePrefillBatchArgs pa{&m.gemm, m.region, &pw, m.ple_emb, m.R,
+                        strata::per_layer_embedding::PlePrefillBatchArgs pa{&m.gemm, m.region, &pw, m.ple_emb, m.R,
                                                                 ssp->ple_hist, T, SB, bf16x2(m.f16_io), N, D,
                                                                 cs, &err, "prefill PLE"};
                         if (strata::module::invoke("per_layer_embedding", "prefill_batch", &pa) !=

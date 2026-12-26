@@ -1,4 +1,4 @@
-// include/strata/blocks/ple/block.hpp - PLE 计算块（per-layer embedding 更新）。
+// src/modules/per_layer_embedding/block.hpp
 #pragma once
 
 #include "strata/core/geometry.hpp"
@@ -13,7 +13,7 @@ struct BlockBuffers;
 struct PleRun;
 }  // namespace strata::core
 
-namespace strata::blocks {
+namespace strata::per_layer_embedding {
 
 /// 单 token 解码 PLE 更新：可选先应用上一层挂起的 FFN 写回，再执行 PLE block 与历史推进。
 struct PleDecodeArgs {
@@ -55,4 +55,4 @@ struct PlePrefillBatchArgs {
     const char* where = nullptr;
 };
 
-}  // namespace strata::blocks
+}  // namespace strata::per_layer_embedding

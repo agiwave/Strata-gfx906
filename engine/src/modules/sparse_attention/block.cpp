@@ -1,7 +1,7 @@
-// src/blocks/qsa/block.cpp - 见 include/strata/blocks/qsa/block.hpp。
-#include "strata/blocks/qsa/block.hpp"
+// src/modules/sparse_attention/block.cpp
+#include "block.hpp"
 
-#include "strata/blocks/projection.hpp"
+#include "../gemm/projection.hpp"
 #include "strata/core/kv_host_dma.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -25,7 +25,9 @@
 #include <exception>
 #include <cstdlib>
 
-namespace strata::blocks {
+namespace strata::sparse_attention {
+using namespace strata::gemm;
+using strata::compute::BlockStage;
 namespace {
 
 constexpr float kEps = 1e-6f;
@@ -489,4 +491,4 @@ bool qsa_prefill_mixer(const QsaMixerArgs& args) {
     return true;
 }
 
-}  // namespace strata::blocks
+}  // namespace strata::sparse_attention

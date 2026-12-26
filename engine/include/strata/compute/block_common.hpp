@@ -1,4 +1,4 @@
-// include/strata/blocks/block.hpp - 计算块公共契约。
+// include/strata/compute/block_common.hpp
 //
 // 每种计算块在 blocks/<kind>/ 下平级实现，共享这里的最小描述：块种类直接复用 model::ModuleKind，
 // 执行器按 graph::OpNode 的读写槽与种类选择对应块，不再在 core/layer.cpp 或 prefill.cpp 里写层内分支。
@@ -6,7 +6,7 @@
 
 #include "strata/model/model.hpp"
 
-namespace strata::blocks {
+namespace strata::compute {
 
 using BlockKind = model::ModuleKind;
 
@@ -48,4 +48,4 @@ struct BlockTiming {
     explicit operator bool() const noexcept { return mark_fn != nullptr; }
 };
 
-}  // namespace strata::blocks
+}  // namespace strata::compute

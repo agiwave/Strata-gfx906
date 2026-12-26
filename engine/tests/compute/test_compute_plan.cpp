@@ -5,9 +5,9 @@
 // placement and multi-request batch ticks) so later kernel or executor work cannot silently change state
 // ordinals, block stage order, row accounting or per-request/per-device placement.
 #include "strata/compute/plan.hpp"
-#include "strata/blocks/block.hpp"
+#include "strata/compute/block_common.hpp"
 #include "strata/graph/graph.hpp"
-#include "strata/blocks/op_binding.hpp"
+#include "strata/compute/op_binding.hpp"
 #include "strata/memory/arena.hpp"
 #include "strata/memory/session_layout.hpp"
 #include "strata/memory/kv_store.hpp"
@@ -878,7 +878,7 @@ void test_graph_ir() {
 
 void test_blocks_layout() {
     namespace fs = std::filesystem;
-    using namespace strata::blocks;
+    using namespace strata::compute;
     const fs::path engine_dir = fs::path(STRATA_ENGINE_SOURCE_DIR);
     // BlockKind 是 graph/宿主内部标识（legacy 简称）；计算模块目录使用行业架构名。
     const std::vector<std::pair<BlockKind, const char*>> kinds = {
@@ -893,10 +893,10 @@ void test_blocks_layout() {
     };
     for (const auto& [kind, dir] : kinds) {
         CHECK(std::string(block_kind_name(kind)) == dir);
-        const fs::path header = engine_dir / "include" / "strata" / "blocks" / dir / "block.hpp";
         fs::path mod = dir;
         for (const auto& [legacy, module] : module_dirs)
             if (std::string(legacy) == dir) mod = module;
+        const fs::path header = engine_dir / "src" / "modules" / mod / "block.hpp";
         const fs::path source = engine_dir / "src" / "modules" / mod / "block.cpp";
         CHECK(fs::exists(header));
         CHECK(fs::exists(source));
@@ -1025,7 +1025,7 @@ void test_kv_store() {
 
 void test_op_bindings() {
     using namespace strata::graph;
-    using namespace strata::blocks;
+    using namespace strata::compute;
     for (int i = 0; i < static_cast<int>(OpKind::Count); ++i) {
         const OpKind op = static_cast<OpKind>(i);
         CHECK(has_op_binding(op));

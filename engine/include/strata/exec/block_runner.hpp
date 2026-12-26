@@ -5,7 +5,7 @@
 // 只描述轮次与策略，不再各自重复层索引、QSA 状态选择、GDN 状态指针定位与阶段掩码推导。
 #pragma once
 
-#include "strata/blocks/op_binding.hpp"
+#include "strata/compute/op_binding.hpp"
 #include "strata/compute/plan.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/session.hpp"
@@ -45,12 +45,12 @@ inline LayerStagePlan plan_layer_stages(const graph::CompiledGraph& graph, int64
     }
     for (const graph::OpNode& op : graph.ops) {
         if (op.name.rfind(prefix, 0) != 0) continue;
-        if (!blocks::has_op_binding(op.kind)) {
+        if (!compute::has_op_binding(op.kind)) {
             plan.valid = false;
             continue;
         }
-        const blocks::OpBinding& binding = blocks::op_binding(op.kind);
-        if (binding.placement == blocks::OpPlacement::External) plan.has_external = true;
+        const compute::OpBinding& binding = compute::op_binding(op.kind);
+        if (binding.placement == compute::OpPlacement::External) plan.has_external = true;
         switch (op.kind) {
         case OpKind::PleUpdate:
             plan.has_ple = true;
@@ -114,7 +114,7 @@ public:
         model_graph_ = graph::build_model_graph(topology_.spec(), core::layer_shared_early());
         std::string why;
         graph_ok_ = !model_graph_.empty() && graph::validate(model_graph_, &why) &&
-                    blocks::validate_op_bindings(model_graph_, &why);
+                    compute::validate_op_bindings(model_graph_, &why);
         plans_.reserve(static_cast<std::size_t>(topology_.layers() > 0 ? topology_.layers() : 0));
         for (int64_t l = 0; l < topology_.layers(); ++l) {
             LayerStagePlan plan = plan_layer_stages(model_graph_, l);

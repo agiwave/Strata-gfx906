@@ -1,7 +1,7 @@
-// src/blocks/hyper_connection/block.cpp - 见 include/strata/blocks/hyper_connection/block.hpp。
-#include "strata/blocks/hyper_connection/block.hpp"
+// src/modules/hyper_connection/block.cpp
+#include "block.hpp"
 
-#include "strata/blocks/projection.hpp"
+#include "../gemm/projection.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/weights.hpp"
@@ -16,7 +16,8 @@
 #include <algorithm>
 #include <exception>
 
-namespace strata::blocks {
+namespace strata::hyper_connection {
+using namespace strata::gemm;
 namespace {
 
 constexpr float kEps = 1e-6f;
@@ -211,4 +212,4 @@ bool hc_decode_write(const HcDecodeWriteArgs& args, std::string& err) {
     return true;
 }
 
-}  // namespace strata::blocks
+}  // namespace strata::hyper_connection

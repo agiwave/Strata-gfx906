@@ -1,7 +1,7 @@
-// src/blocks/moe/block.cpp - 见 include/strata/blocks/moe/block.hpp。
-#include "strata/blocks/moe/block.hpp"
+// src/modules/mixture_of_experts/block.cpp
+#include "block.hpp"
 
-#include "strata/blocks/projection.hpp"
+#include "../gemm/projection.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/weights.hpp"
@@ -16,7 +16,8 @@
 
 #include <exception>
 
-namespace strata::blocks {
+namespace strata::mixture_of_experts {
+using namespace strata::gemm;
 
 namespace {
 
@@ -133,4 +134,4 @@ void moe_shared_init_batch(const MoeSharedInitArgs& args) {
                                      (strata::rt::Stream) args.stream);
 }
 
-}  // namespace strata::blocks
+}  // namespace strata::mixture_of_experts

@@ -118,19 +118,19 @@ bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default 
 }  // namespace strata::kernels
 #include "strata/core/defaults_026.hpp"
 #include "strata/prefill/kernels.hpp"
-#include "strata/blocks/gdn/block.hpp"
-#include "strata/blocks/op_binding.hpp"
-#include "strata/blocks/hyper_connection/block.hpp"
-#include "strata/blocks/moe/block.hpp"
-#include "strata/blocks/moe/experts.hpp"
-using strata::blocks::MoeCombineArgs;
-using strata::blocks::moe_combine_batch;
-using strata::blocks::MoeSharedInitArgs;
-using strata::blocks::moe_shared_init_batch;
-#include "strata/blocks/ple/block.hpp"
-#include "strata/blocks/shared_expert/block.hpp"
-#include "strata/blocks/qsa/block.hpp"
-#include "strata/blocks/projection.hpp"
+#include "../modules/gated_deltanet/block.hpp"
+#include "strata/compute/op_binding.hpp"
+#include "../modules/hyper_connection/block.hpp"
+#include "../modules/mixture_of_experts/block.hpp"
+#include "../modules/mixture_of_experts/experts.hpp"
+using strata::mixture_of_experts::MoeCombineArgs;
+using strata::mixture_of_experts::moe_combine_batch;
+using strata::mixture_of_experts::MoeSharedInitArgs;
+using strata::mixture_of_experts::moe_shared_init_batch;
+#include "../modules/per_layer_embedding/block.hpp"
+#include "../modules/shared_expert/block.hpp"
+#include "../modules/sparse_attention/block.hpp"
+#include "../modules/gemm/projection.hpp"
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the optional approximate-prefill plan (research, off by default)
 #include <algorithm>
 #include <array>
@@ -232,23 +232,23 @@ inline bool gate_up(const Layer&, void*) { return false; }
 inline void down(const Layer&, void*) {}
 }  // namespace strata::prefill::ws
 
-using strata::blocks::bf16_proj;
-using strata::blocks::GdnMixerArgs;
-using strata::blocks::gdn_prefill_mixer;
-using strata::blocks::HcReadArgs;
-using strata::blocks::hc_prefill_read;
-using strata::blocks::MoeRouterArgs;
-using strata::blocks::moe_router_prefill;
-using strata::blocks::native_proj;
-using strata::blocks::SharedExpertArgs;
-using strata::blocks::shared_expert_prefill;
-using strata::blocks::SharedExpertGateArgs;
-using strata::blocks::shared_expert_gate_prefill;
-using strata::blocks::pools_of;
-using strata::blocks::QsaMixerArgs;
-using strata::blocks::qsa_prefill_mixer;
-using strata::blocks::qsa_fuse_gate;
-using strata::blocks::qsa_fuse_nr;
+using strata::gemm::bf16_proj;
+using strata::gated_deltanet::GdnMixerArgs;
+using strata::gated_deltanet::gdn_prefill_mixer;
+using strata::hyper_connection::HcReadArgs;
+using strata::hyper_connection::hc_prefill_read;
+using strata::mixture_of_experts::MoeRouterArgs;
+using strata::mixture_of_experts::moe_router_prefill;
+using strata::gemm::native_proj;
+using strata::shared_expert_module::SharedExpertArgs;
+using strata::shared_expert_module::shared_expert_prefill;
+using strata::shared_expert_module::SharedExpertGateArgs;
+using strata::shared_expert_module::shared_expert_gate_prefill;
+using strata::sparse_attention::pools_of;
+using strata::sparse_attention::QsaMixerArgs;
+using strata::sparse_attention::qsa_prefill_mixer;
+using strata::sparse_attention::qsa_fuse_gate;
+using strata::sparse_attention::qsa_fuse_nr;
 namespace prefill_detail {
 
 inline bool tilecert_qsa_on() {
@@ -2363,10 +2363,10 @@ struct GdnTimingCtx {
     PfTimer* pt;
     strata::rt::Stream cs;
 };
-inline void gdn_timing_mark(void* ctx, strata::blocks::BlockStage stage) {
+inline void gdn_timing_mark(void* ctx, strata::compute::BlockStage stage) {
     auto* c = (GdnTimingCtx*) ctx;
-    const int phase = stage == strata::blocks::BlockStage::Conv       ? kPfGdnConv
-                      : stage == strata::blocks::BlockStage::Recurrence ? kPfGdnRec
+    const int phase = stage == strata::compute::BlockStage::Conv       ? kPfGdnConv
+                      : stage == strata::compute::BlockStage::Recurrence ? kPfGdnRec
                                                                         : kPfGdnOut;
     c->pt->mark(phase, c->cs);
 }
@@ -2374,14 +2374,14 @@ struct QsaTimingCtx {
     PfTimer* pt;
     strata::rt::Stream cs;
 };
-inline void qsa_timing_mark(void* ctx, strata::blocks::BlockStage stage) {
+inline void qsa_timing_mark(void* ctx, strata::compute::BlockStage stage) {
     auto* c = (QsaTimingCtx*) ctx;
     int phase = kPfQsa;
     switch (stage) {
-    case strata::blocks::BlockStage::KvStage: phase = kPfKvStage; break;
-    case strata::blocks::BlockStage::QsaIdx: phase = kPfQsaIdx; break;
-    case strata::blocks::BlockStage::QsaSel: phase = kPfQsaSel; break;
-    case strata::blocks::BlockStage::QsaAttn: phase = kPfQsaAttn; break;
+    case strata::compute::BlockStage::KvStage: phase = kPfKvStage; break;
+    case strata::compute::BlockStage::QsaIdx: phase = kPfQsaIdx; break;
+    case strata::compute::BlockStage::QsaSel: phase = kPfQsaSel; break;
+    case strata::compute::BlockStage::QsaAttn: phase = kPfQsaAttn; break;
     default: phase = kPfQsa; break;
     }
     c->pt->mark(phase, c->cs);

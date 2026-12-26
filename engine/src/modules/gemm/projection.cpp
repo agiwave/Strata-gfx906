@@ -1,5 +1,5 @@
-// src/blocks/projection.cpp - 见 include/strata/blocks/projection.hpp。
-#include "strata/blocks/projection.hpp"
+// src/modules/gemm/projection.cpp
+#include "projection.hpp"
 
 #include "strata/core/per_device_scratch.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -11,7 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 
-namespace strata::blocks {
+namespace strata::gemm {
 
 bool sform_of(const core::WeightRef& r, strata::kernels::SForm& f, const std::string& name, std::string& err) {
     if (!r.quantized()) {
@@ -176,4 +176,4 @@ bool bf16_proj(strata::prefill::Gemm& gm, const core::WeightRef* w, const uint16
     return true;
 }
 
-}  // namespace strata::blocks
+}  // namespace strata::gemm
