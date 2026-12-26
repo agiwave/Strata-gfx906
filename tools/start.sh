@@ -3,10 +3,9 @@
 #
 # 默认（无参数）进入交互菜单：选择模型+配置 → 停旧服务 → 启动新服务 → 等就绪。
 # 也可非交互直接指定配置：
-#   ./tools/start.sh qwen4          # Qwen4 cuda-hip 双卡（默认）
-#   ./tools/start.sh qwen4-gfx906   # Qwen4 纯 gfx906
+#   ./tools/start.sh qwen4          # Qwen4 纯 gfx906（MI50+dflash2，默认）
 #   ./tools/start.sh qwen4-mtp      # Qwen4 纯 gfx906 MTP 回退
-#   ./tools/start.sh muse           # Muse-Glimmer-1.5-30B
+#   ./tools/start.sh qwen4-gfx906   # 兼容别名，等同 qwen4
 #   ./tools/start.sh --status       # 查看当前服务状态
 #   ./tools/start.sh --stop         # 停止服务（等同 tools/stop.sh）
 #
@@ -28,18 +27,14 @@ mkdir -p "$LOG_DIR"
 # 可选配置注册表：编号 → (标签, 配置文件, 说明)
 # ---------------------------------------------------------------------------
 CONFIGS=(
-  "strata-cuda-hip-qwen4.json"
   "strata-gfx906-qwen4.json"
   "strata-gfx906-qwen4-mtp.json"
-  "strata-muse-hip.json"
 )
 LABELS=(
-  "Qwen4-35B-A3B · cuda-hip 双卡（A3000+dflash2）[默认]"
-  "Qwen4-35B-A3B · 纯 gfx906（MI50+dflash2）"
+  "Qwen4-35B-A3B · 纯 gfx906（MI50+dflash2）[默认]"
   "Qwen4-35B-A3B · 纯 gfx906 MTP 回退（无 dflash2）"
-  "Muse-Glimmer-1.5-30B · MI50（hip）"
 )
-KEYS=(qwen4 qwen4-gfx906 qwen4-mtp muse)
+KEYS=(qwen4 qwen4-mtp)
 
 port_in_use() { (exec 3<>/dev/tcp/127.0.0.1/"$1") >/dev/null 2>&1; }
 
@@ -55,10 +50,8 @@ current_config() {
   local cmd
   cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)"
   case "$cmd" in
-    *strata-cuda-hip-qwen4*) echo 0 ;;
-    *strata-gfx906-qwen4-mtp*) echo 2 ;;
-    *strata-gfx906-qwen4*) echo 1 ;;
-    *strata-muse-hip*) echo 3 ;;
+    *strata-gfx906-qwen4-mtp*) echo 1 ;;
+    *strata-gfx906-qwen4*) echo 0 ;;
     *) return 1 ;;
   esac
 }
@@ -146,6 +139,8 @@ launch_service() {  # $1=配置文件名（仓库根下）
   [ -f "$cfg" ] || { echo "配置不存在: $cfg" >&2; return 1; }
 
   echo "启动配置: [$cfg_name]"
+  local env_args=()
+  [ -n "${STRATA_ENGINE_EXE:-}" ] && env_args+=(--setenv=STRATA_ENGINE_EXE="$STRATA_ENGINE_EXE")
   # 经 systemd-run 派发为独立单元（与本脚本解耦，脚本退出/被杀不影响服务）
   systemd-run --user --unit="$UNIT" --collect \
     --property=Restart=on-failure --property=RestartSec=5 \
@@ -153,6 +148,7 @@ launch_service() {  # $1=配置文件名（仓库根下）
     --setenv=XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
     --setenv=STRATA_NO_BROWSER=1 \
     --setenv=STRATA_CONFIG="$cfg" \
+    "${env_args[@]}" \
     "$ROOT/tools/start-chat.sh" >> "$LOG_DIR/restart.log" 2>&1
   local rc=$?
   if [ "$rc" != "0" ]; then
@@ -164,6 +160,11 @@ launch_service() {  # $1=配置文件名（仓库根下）
 pick_and_restart() {  # $1=配置编号（0-based）
   local idx="$1"
   local cfg_name="${CONFIGS[$idx]}"
+  local cfg="$ROOT/$cfg_name"
+  if [ ! -f "$cfg" ]; then
+    echo "配置不存在: $cfg" >&2
+    return 1
+  fi
   echo ""
   echo "=== 选择: [${KEYS[$idx]}] ${LABELS[$idx]} ==="
   stop_service
@@ -191,14 +192,17 @@ interactive_menu() {
   echo ""
   read -rp "选择 [1-${#CONFIGS[@]}/s/x/q]: " choice
   case "$choice" in
-    [1-4])
-      local idx=$((choice-1))
-      pick_and_restart "$idx"
-      ;;
     s|S) show_status; interactive_menu ;;
     x|X) stop_service; show_status ;;
     q|Q) exit 0 ;;
-    *) echo "无效选择"; interactive_menu ;;
+    *)
+      if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#CONFIGS[@]}" ]; then
+        local idx=$((choice-1))
+        pick_and_restart "$idx"
+      else
+        echo "无效选择"; interactive_menu
+      fi
+      ;;
   esac
 }
 
@@ -213,8 +217,10 @@ case "${1:-}" in
   *)
     # 非交互：按 key 或编号选择
     local_idx=""
+    key="$1"
+    [ "$key" = "qwen4-gfx906" ] && key="qwen4"
     for i in "${!KEYS[@]}"; do
-      if [ "${1}" = "${KEYS[$i]}" ] || [ "${1}" = "$((i+1))" ]; then
+      if [ "$key" = "${KEYS[$i]}" ] || [ "$key" = "$((i+1))" ]; then
         local_idx="$i"; break
       fi
     done
