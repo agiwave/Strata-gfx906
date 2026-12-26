@@ -113,7 +113,22 @@ struct RoundPlan {
 - 单请求辅助函数：`plan_prefill_chunks`、`plan_decode_round`、`plan_verify_round`、`plan_draft_round`；
   verify 行数 = `1 + drafts`，受 `max_window` 限制。
 
-### 2.4 多设备：`DeviceTopology`
+### 2.4 运行时分层（当前实现）
+
+- **模型/图/块**：`strata::model` 为单一模型描述源；`strata::graph` 提供整模型规范图与张量槽校验；
+  `blocks/<kind>/` 为平级计算块（含 `blocks/moe/experts` 的专家分组/流式批量入口）；`blocks/op_binding`
+  把每个 `OpKind` 静态绑定到计算块与 pre/external/post 位置。
+- **执行器**：`exec::BlockRunner` 构造时构建并校验模型图与绑定，按层扫描 `OpNode` 推导 `LayerStagePlan`
+  （pre/post 阶段掩码、PLE、外部专家），`pre/post/block` 由该图计划驱动并跳过空阶段；`core::block_layer_pre/post`
+  接受显式阶段掩码，兼容原有 `half/stage_prefix` 调用。
+- **内存所有权**：`memory::WeightStore`、`memory::KvStore`、`memory::Workspace`（owner）与 `WorkspaceView`（view）
+  表达独占/借用生命周期；`SessionState` 保存其切分 arena 的视图，`generate.cpp` 会话 arena 由 `Workspace` 持有。
+- **策略**：`RuntimeConfig::resolve` 从命名 preset（`PolicyPresetProfile`，覆盖 selector/prefill/schedule/
+  memory/spec）取默认规则表，再由环境变量逐项覆盖。
+- **文件组织**：`verify.cpp` 拆出窗口/批量/流水线 TU 与内部头；`prefill.cpp` 拆出初始化、layer-major/suffix-batch、
+  顶层运行入口；`generate.cpp` 的 helper/类型/全局声明与实现拆入内部头与 support TU。
+
+### 2.5 多设备：`DeviceTopology`
 
 - `single(layers, device)`：单设备全层。
 - `pipeline(layers, devices)`：按设备数均分为连续层分片（余数给前面的设备），`expand_over_devices` 为

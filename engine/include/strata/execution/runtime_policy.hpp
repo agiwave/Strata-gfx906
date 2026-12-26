@@ -60,18 +60,38 @@ inline PolicyPreset policy_preset_from(const char* defaults) noexcept {
         ? PolicyPreset::V026 : PolicyPreset::Default;
 }
 
+/// 一个命名 preset 的全部规则表默认值：selector/prefill/schedule/memory/spec 等不再各自散落默认值，
+/// RuntimeConfig::resolve 只在 preset 之上叠加环境变量覆盖。
 struct PolicyPresetProfile {
     PolicyPreset kind = PolicyPreset::Default;
-    bool sm70_perf = true;
+    operations::SelectorOp selector{};
+    operations::PrefillOp prefill{};
+    operations::PrefillSchedule schedule{};
+    memory::PlacementPolicy memory{};
+    SpecPolicy spec{};
+    bool dense_off = false;
+    bool paired_q8 = false;
 };
 
-inline constexpr PolicyPresetProfile policy_preset_profile(PolicyPreset preset) noexcept {
-    return PolicyPresetProfile{preset, preset != PolicyPreset::V026};
+inline PolicyPresetProfile policy_preset_profile(PolicyPreset preset) {
+    PolicyPresetProfile profile;
+    profile.kind = preset;
+    if (preset == PolicyPreset::V026) {
+        profile.selector.sm70_perf = false;
+    }
+    return profile;
 }
 
-inline RuntimePolicy runtime_policy_preset(PolicyPreset preset) noexcept {
+inline RuntimePolicy runtime_policy_preset(PolicyPreset preset) {
+    const PolicyPresetProfile profile = policy_preset_profile(preset);
     RuntimePolicy p{};
-    p.selector.sm70_perf = policy_preset_profile(preset).sm70_perf;
+    p.selector = profile.selector;
+    p.prefill = profile.prefill;
+    p.schedule = profile.schedule;
+    p.memory = profile.memory;
+    p.spec = profile.spec;
+    p.dense_off = profile.dense_off;
+    p.paired_q8 = profile.paired_q8;
     return p;
 }
 

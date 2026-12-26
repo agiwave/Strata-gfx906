@@ -33,6 +33,7 @@
 #pragma once
 #include "strata/memory/kv_format.hpp"
 
+#include "strata/compute/plan.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
 
@@ -713,10 +714,11 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
                      int32_t pos_base, const GdnBuffers& gb, const QsaState& qst, const QsaBuffers& qb,
                      const MoEBuffers& mb, int64_t k, const BlockBuffers& bb, void* stream, std::string& err,
                      const Doorbell* db = nullptr, const PleRun* ple = nullptr, int half = 0,
-                     int stage_prefix = 0);
+                     int stage_prefix = 0, strata::compute::StageMask stage_mask = 0);
 
 bool block_layer_post(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k,
                       const MoEBuffers& mb, const BlockBuffers& bb, const float* parts, void* stream,
-                      std::string& err);
+                      std::string& err,
+                      strata::compute::StageMask stage_mask = strata::compute::kPostStageMask);
 
 }  // namespace strata::core

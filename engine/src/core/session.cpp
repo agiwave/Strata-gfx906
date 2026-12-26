@@ -175,8 +175,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     const int64_t n_qsa_total = plan.n_qsa_total;
     const int64_t n_q_range = plan.q_range;
     const SessionWorkspaceLayout ws = plan_session_workspace(g, max_cells, k, shared_kv, plan);
+    s.arena = strata::memory::WorkspaceView{(uint8_t*) base, ws.plan.aligned_total()};
     auto at = [&](const strata::memory::WorkspaceSegment& seg) -> void* {
-        return (uint8_t*) base + seg.offset;
+        return s.arena.at<uint8_t>(seg.offset);
     };
     s.qsa_ord0 = plan.qsa_ord0;
     s.qsa_alloc = plan.qsa_alloc;
@@ -333,6 +334,7 @@ bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, Ses
     s.block = BlockBuffers{};
     s.ple_hist = nullptr;
     s.R = nullptr;
+    s.arena = strata::memory::WorkspaceView{};
     s.shared_kv.reset();
     s.borrowed_scratch = false;
 
@@ -401,6 +403,7 @@ void session_release(SessionState& s) {
         s.qsa_states.release();
         s.meta_only = false;
     }
+    s.arena = strata::memory::WorkspaceView{};
 }
 
 

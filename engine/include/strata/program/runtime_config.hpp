@@ -108,12 +108,15 @@ public:
         if(auto n=number("STRATA_TOPK_WIDE_V2"))p.selector.wide_threshold=*n==0?-1:*n>1?*n:4096;
         if(lookup("STRATA_TOPK_512"))p.selector.block512=flag("STRATA_TOPK_512");
         p.selector.sm70_perf=flag("STRATA_SM70_PERF",p.selector.sm70_perf) &&
-                             execution::policy_preset_profile(preset).sm70_perf;
+                             execution::policy_preset_profile(preset).selector.sm70_perf;
         p.selector.sm75_perf=flag("STRATA_SM75_PERF",p.selector.sm75_perf);
         p.selector.e12=kernels::e12_decode::parse_e12_mode_env(lookup("STRATA_E12_DECODE")) !=
                        kernels::e12_decode::kE12ModeOff;
-        p.schedule = {flag("STRATA_PF_ROUTED_WHOLE_STAGE"), flag("STRATA_PF_GDN_DOUBLE_STAGE"),
-                      flag("STRATA_PF_ROUTED_QUEUE"), flag("STRATA_PF_GDN_INLINE"), flag("STRATA_PF_INT8_STAGED")};
+        p.schedule.routed_whole_stage=flag("STRATA_PF_ROUTED_WHOLE_STAGE",p.schedule.routed_whole_stage);
+        p.schedule.gdn_inline_double_stage=flag("STRATA_PF_GDN_DOUBLE_STAGE",p.schedule.gdn_inline_double_stage);
+        p.schedule.routed_queue=flag("STRATA_PF_ROUTED_QUEUE",p.schedule.routed_queue);
+        p.schedule.gdn_inline=flag("STRATA_PF_GDN_INLINE",p.schedule.gdn_inline);
+        p.schedule.int8_staged=flag("STRATA_PF_INT8_STAGED",p.schedule.int8_staged);
         p.prefill.legacy_selector=lookup("STRATA_SELECT_OLD")!=nullptr;
         p.prefill.routed=prefill::routed_stream::enabled_from(lookup("STRATA_PREFILL_ROUTED_STREAM"));
         p.prefill.depth=number("STRATA_PREFILL_ROUTED_STREAM_DEPTH").value_or(p.prefill.depth);

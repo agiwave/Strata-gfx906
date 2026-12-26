@@ -13,6 +13,7 @@
 #include "strata/memory/kv_store.hpp"
 #include "strata/memory/workspace.hpp"
 #include "strata/model/tensor_role.hpp"
+#include "strata/exec/block_runner.hpp"
 #include "strata/program/runtime_config.hpp"
 
 #include <cstdint>
@@ -966,6 +967,27 @@ void test_workspace_plan() {
     WorkspacePlan defaults;
     CHECK(defaults.align() == 256);
     CHECK(defaults.aligned_total() == 0);
+
+    // Explicit view/owner types: WorkspaceView only refers to a carved arena, never releases it.
+    std::uint8_t storage[1024] = {};
+    strata::memory::WorkspaceView view{storage, sizeof storage};
+    CHECK(view.valid());
+    CHECK(view.at<float>(256) == reinterpret_cast<float*>(storage + 256));
+    CHECK(view.contains(1024, 0));
+    CHECK(view.contains(0, 1024));
+    CHECK(!view.contains(1024, 1));
+    CHECK(!view.contains(2048, 0));
+    strata::memory::ArenaCarver carver = view.carver();
+    CHECK(carver.take_bytes(16) == storage);
+    CHECK(carver.take<float>(1).data == reinterpret_cast<float*>(storage + 256));
+    CHECK(!carver.overflowed());
+    strata::memory::WorkspaceView empty;
+    CHECK(!empty.valid());
+    CHECK(!empty.contains(0, 1));
+    strata::memory::Workspace owner_default;
+    CHECK(owner_default.empty() && !owner_default.view().valid());
+    strata::memory::Workspace owner_moved(std::move(owner_default));
+    CHECK(owner_moved.empty() && owner_default.empty());
 }
 
 void test_kv_store() {
@@ -1043,6 +1065,16 @@ void test_runtime_policy_presets() {
     CHECK(policy_preset_from("0.2.6") == PolicyPreset::Default);
     CHECK(runtime_policy_preset(PolicyPreset::Default).selector.sm70_perf);
     CHECK(!runtime_policy_preset(PolicyPreset::V026).selector.sm70_perf);
+    const PolicyPresetProfile default_profile = policy_preset_profile(PolicyPreset::Default);
+    CHECK(default_profile.selector.cluster && default_profile.selector.early_exit);
+    CHECK(default_profile.prefill.depth == 16 && !default_profile.prefill.routed);
+    CHECK(!default_profile.schedule.any());
+    CHECK(!default_profile.dense_off && !default_profile.paired_q8);
+    CHECK(default_profile.spec.proposers.empty() && !default_profile.spec.counts);
+    const PolicyPresetProfile v026_profile = policy_preset_profile(PolicyPreset::V026);
+    CHECK(!v026_profile.selector.sm70_perf && v026_profile.selector.sm75_perf);
+    CHECK(runtime_policy_preset(PolicyPreset::Default).schedule.routed_queue ==
+          default_profile.schedule.routed_queue);
 
     const strata::memory::Placement facts{};
     const ProjectionQualification qual{32};
@@ -1136,8 +1168,84 @@ void test_runtime_policy_presets() {
         CHECK(spec->spec.counts);
     }
     CHECK(!resolve({"STRATA_DRAFT_PROPOSERS=invalid"}).has_value());
+
+    // Preset rule tables feed RuntimePolicy defaults; env flags overlay them individually.
+    const auto preset_schedule = resolve({"STRATA_PF_ROUTED_QUEUE=1"});
+    CHECK(preset_schedule.has_value());
+    if (preset_schedule) {
+        CHECK(preset_schedule->schedule.routed_queue);
+        CHECK(!preset_schedule->schedule.routed_whole_stage);
+        CHECK(!preset_schedule->schedule.gdn_inline);
+        // Untouched rule-table defaults still come from the preset.
+        CHECK(preset_schedule->selector.pack_prompt_keys);
+        CHECK(preset_schedule->prefill.depth == 16);
+    }
+    const PolicyPresetProfile custom = [] {
+        PolicyPresetProfile profile = policy_preset_profile(PolicyPreset::Default);
+        profile.schedule.gdn_inline = true;
+        profile.selector.stream = false;
+        return profile;
+    }();
+    CHECK(custom.schedule.gdn_inline && !custom.selector.stream);
+    const RuntimePolicy built_default = runtime_policy_preset(PolicyPreset::Default);
+    CHECK(built_default.memory.kv == strata::memory::KvFormat::Fp16);
+    CHECK(built_default.admission.block == 0);
 }
 
+
+void test_block_runner_graph_plan() {
+    using namespace strata::graph;
+    using namespace strata::exec;
+    using strata::compute::StageMask;
+    using strata::compute::LayerStage;
+    using strata::compute::stage_bit;
+
+    ModelSpec spec;
+    spec.layers = 1;
+    spec.default_layer.state = StateKind::PagedKv;
+    spec.default_layer.mixer = MixerKind::Qsa;
+    spec.default_layer.hooks = hook_bit(LayerHook::Ple);
+    spec.experts = 8;
+    spec.experts_used = 2;
+    spec.shared_expert = true;
+
+    const StageMask full_pre = stage_bit(LayerStage::GrAttnRead) | stage_bit(LayerStage::Mixer) |
+                               stage_bit(LayerStage::GrAttnWrite) | stage_bit(LayerStage::GrFfnRead) |
+                               stage_bit(LayerStage::Router);
+    const StageMask full_post = stage_bit(LayerStage::Combine) | stage_bit(LayerStage::GrFfnWrite);
+
+    const CompiledGraph early = build_model_graph(spec, true);
+    const LayerStagePlan early_plan = plan_layer_stages(early, 0);
+    CHECK(early_plan.valid);
+    CHECK(early_plan.has_ple);
+    CHECK(early_plan.has_external);
+    CHECK(early_plan.pre == full_pre);
+    CHECK(early_plan.post == full_post);
+
+    const CompiledGraph late = build_model_graph(spec, false);
+    const LayerStagePlan late_plan = plan_layer_stages(late, 0);
+    CHECK(late_plan.valid);
+    CHECK(late_plan.pre == full_pre);
+    CHECK(late_plan.post == full_post);
+
+    // A GDN layer without PLE and without MoE: the dense FFN maps onto the router/FFN stage and post has only the write.
+    ModelSpec dense;
+    dense.layers = 1;
+    dense.default_layer.state = StateKind::Recurrent;
+    dense.default_layer.mixer = MixerKind::Gdn;
+    const CompiledGraph dense_graph = build_model_graph(dense, true);
+    const LayerStagePlan dense_plan = plan_layer_stages(dense_graph, 0);
+    CHECK(dense_plan.valid);
+    CHECK(!dense_plan.has_ple);
+    CHECK(!dense_plan.has_external);
+    CHECK(dense_plan.pre == full_pre);
+    CHECK(dense_plan.post == stage_bit(LayerStage::GrFfnWrite));
+
+    CHECK(!plan_layer_stages(dense_graph, 5).valid);
+    CompiledGraph unknown;
+    unknown.ops.push_back(OpNode{OpKind::Count, "blk.0.bad", {}, {}});
+    CHECK(!plan_layer_stages(unknown, 0).valid);
+}
 
 }  // namespace
 
@@ -1159,6 +1267,7 @@ int main() {
     test_workspace_plan();
     test_kv_store();
     test_runtime_policy_presets();
+    test_block_runner_graph_plan();
     test_layer_boundaries();
     if (g_fails == 0) {
         std::printf("test_compute_plan: ALL %d CHECKS PASSED\n", g_checks);

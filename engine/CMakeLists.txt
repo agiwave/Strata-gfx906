@@ -92,8 +92,11 @@ set(STRATA_HOST_SOURCES
     src/core/session_elastic.cpp
     src/core/shared_kv_pool.cpp
     src/core/verify.cpp
+    src/core/verify_batch.cpp
+    src/core/verify_pipeline.cpp
     src/core/verify_report.cpp
     src/core/verify_taps.cpp
+    src/core/verify_window.cpp
     src/core/vmm.cpp
     src/core/weights.cpp
     src/compute/plan.cpp
@@ -106,6 +109,7 @@ set(STRATA_HOST_SOURCES
     src/blocks/qsa/block.cpp
     src/blocks/hyper_connection/block.cpp
     src/blocks/moe/block.cpp
+    src/blocks/moe/experts.cpp
     src/blocks/shared_expert/block.cpp
     src/platform/direct_file.cpp
     src/platform/io_priority.cpp
@@ -122,12 +126,16 @@ set(STRATA_HOST_SOURCES
     src/quant/act_ref.cpp
     src/quant/sk_codecs.cpp
     src/prefill/prefill.cpp
+    src/prefill/prefill_init.cpp
+    src/prefill/prefill_lm.cpp
+    src/prefill/prefill_run.cpp
     src/spec/controller.cpp
     src/spec/draft_policy.cpp
     src/spec/draft_source.cpp
     src/spec/pack_bpe_codec.cpp
     src/spec/suffix_drafter.cpp
     src/program/generate.cpp
+    src/program/generate_support.cpp
     src/prefill/mmq_absent.cpp
     src/prefill/dense_fp4_tc_absent.cpp
     src/prefill/moe_fp4_tc_absent.cpp
