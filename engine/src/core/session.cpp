@@ -3,7 +3,7 @@
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
 #include "strata/core/session.hpp"
-#include "strata/memory/arena.hpp"
+#include "strata/memory/workspace.hpp"
 #include "strata/memory/session_layout.hpp"
 #include "strata/compute/plan.hpp"
 #include "strata/exec/block_runner.hpp"
@@ -182,6 +182,46 @@ static uint64_t ple_hist_bytes() {
     return (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * sizeof(float);
 }
 
+struct SessionWorkspaceLayout {
+    SessionWorkspaceLayout() : plan(SESSION_STATE_ALIGN) {}
+    strata::memory::WorkspacePlan plan;
+    strata::memory::WorkspaceSegment gdn_buf;
+    strata::memory::WorkspaceSegment gdn_state;
+    strata::memory::WorkspaceSegment qsa_state;
+    strata::memory::WorkspaceSegment qsa_buf;
+    strata::memory::WorkspaceSegment moe;
+    strata::memory::WorkspaceSegment block;
+    strata::memory::WorkspaceSegment ple_hist;
+    uint64_t qsa_first = 0;
+    uint64_t qsa_rest = 0;
+};
+
+/// 会话 arena 的统一字节布局：`session_bytes` 与 `session_init` 共用同一份切分结果。
+static SessionWorkspaceLayout plan_session_workspace(const ModelGeometry& g, int64_t max_cells, int64_t k,
+                                                     const SharedKvSessionConfig* shared_kv,
+                                                     const strata::memory::SessionAllocPlan& plan) {
+    const bool ext_kv = shared_kv != nullptr && shared_kv->arena != nullptr;
+    const bool ext_idx = ext_kv && shared_kv->arena->idx_pooled_enabled;
+    const bool ext_rope = shared_kv != nullptr && shared_kv->share_rope_from != nullptr;
+    const bool omit_scr = shared_kv != nullptr && shared_kv->borrow_scratch;
+    SessionWorkspaceLayout ws;
+    ws.gdn_buf = ws.plan.add(omit_scr ? 0 : gdn_buffers_bytes(g));
+    const uint64_t gdn_bytes = (uint64_t) plan.gdn_alloc * gdn_state_floats(g) * 4;
+    ws.gdn_state = ws.plan.add(g_slot_gdn_elastic ? 0 : gdn_bytes);
+    // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
+    // Slim/shared batch slots borrow the stage's main session RoPE table and omit single-token scratch.
+    ws.qsa_first = qsa_state_bytes(g, max_cells, !ext_rope, 0, ext_kv, true, ext_idx);
+    ws.qsa_rest = qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv, ext_idx);
+    const uint64_t qsa_bytes =
+        plan.n_qsa_total > 0 ? ws.qsa_first + (uint64_t) (plan.qsa_alloc - 1) * ws.qsa_rest : 0;
+    ws.qsa_state = ws.plan.add(qsa_bytes);
+    ws.qsa_buf = ws.plan.add(omit_scr ? 0 : qsa_buffers_bytes(g, max_cells));
+    ws.moe = ws.plan.add(omit_scr ? 0 : moe_buffers_bytes(g, k));
+    ws.block = ws.plan.add(omit_scr ? 0 : block_buffers_bytes(g));
+    ws.ple_hist = ws.plan.add(ple_hist_bytes());
+    return ws;
+}
+
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
                        const SharedKvSessionConfig* shared_kv) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
@@ -190,28 +230,8 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const strata::memory::SessionAllocPlan plan = strata::memory::plan_session_alloc(
         g, layer_lo, layer_hi, strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I),
         strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I));
-    const int64_t q_n = plan.qsa_alloc;
-    const int64_t gdn_n = plan.gdn_alloc;
-    const int64_t n_qsa_total = plan.n_qsa_total;
-    const bool ext_kv = shared_kv != nullptr && shared_kv->arena != nullptr;
-    const bool ext_idx = ext_kv && shared_kv->arena->idx_pooled_enabled;
-    const bool ext_rope = shared_kv != nullptr && shared_kv->share_rope_from != nullptr;
-    const bool omit_scr = shared_kv != nullptr && shared_kv->borrow_scratch;
-    uint64_t n = 0;
-    if (!omit_scr) n += gdn_buffers_bytes(g);
-    if (!g_slot_gdn_elastic) n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
-    // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
-    // Slim/shared batch slots borrow the stage's main session RoPE table and omit single-token scratch.
-    if (n_qsa_total > 0)
-        n += qsa_state_bytes(g, max_cells, !ext_rope, 0, ext_kv, true, ext_idx) +
-             (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv, ext_idx);
-    if (!omit_scr) {
-        n += qsa_buffers_bytes(g, max_cells);
-        n += moe_buffers_bytes(g, k);
-        n += block_buffers_bytes(g);
-    }
-    n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
-    return align_up(n, SESSION_STATE_ALIGN) + 4096;
+    const SessionWorkspaceLayout ws = plan_session_workspace(g, max_cells, k, shared_kv, plan);
+    return ws.plan.aligned_total() + 4096;
 }
 
 uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
@@ -227,9 +247,6 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
                       int64_t layer_lo, int64_t layer_hi, const SharedKvSessionConfig* shared_kv) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
-    strata::memory::ArenaCarver carver(base);
-    auto take = [&](uint64_t bytes) { return carver.take_bytes(bytes, SESSION_STATE_ALIGN); };
-
     s.max_cells = max_cells;
     s.k = k;
     s.layer_lo = layer_lo;
@@ -241,6 +258,10 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     const int64_t extra_q = plan.extra_q;
     const int64_t n_qsa_total = plan.n_qsa_total;
     const int64_t n_q_range = plan.q_range;
+    const SessionWorkspaceLayout ws = plan_session_workspace(g, max_cells, k, shared_kv, plan);
+    auto at = [&](const strata::memory::WorkspaceSegment& seg) -> void* {
+        return (uint8_t*) base + seg.offset;
+    };
     s.qsa_ord0 = plan.qsa_ord0;
     s.qsa_alloc = plan.qsa_alloc;
     s.gdn_ord0 = plan.gdn_ord0;
@@ -257,7 +278,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     } else if (omit_scr) {
         s.gdn = GdnBuffers{};
     } else {
-        gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
+        gdn_buffers_init(g, at(ws.gdn_buf), s.gdn);
     }
     s.gdn_vmm_idx = -1;
     s.gdn_vmm_bytes = 0;
@@ -282,7 +303,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         }
         s.gdn_vmm_idx = slot_idx;
     } else {
-        s.gdn_state = (float*) take(gdn_bytes);
+        s.gdn_state = (float*) at(ws.gdn_state);
     }
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
@@ -291,12 +312,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const bool ext_idx = ext_kv && shared_kv->arena->idx_pooled_enabled;
-    const uint64_t first = qsa_state_bytes(g, max_cells, ext_rope == nullptr, 0, ext_kv, true, ext_idx);
-    const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv, ext_idx);
-    s.qsa_state_arena = take(n_qsa_total > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+    const uint64_t first = ws.qsa_first;
+    const uint64_t rest = ws.qsa_rest;
+    s.qsa_state_arena = at(ws.qsa_state);
     const int64_t qsa_arr_n = std::max<int64_t>(n_qsa_total + extra_q, s.qsa_ord0 + s.qsa_alloc);
     s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
-    s.qsa_buf_arena = omit_scr ? nullptr : take(qsa_buffers_bytes(g, max_cells));
+    s.qsa_buf_arena = omit_scr ? nullptr : at(ws.qsa_buf);
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
@@ -329,17 +350,17 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         s.R = nullptr;
     } else {
         qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
-        s.moe_arena = take(moe_buffers_bytes(g, k));
+        s.moe_arena = at(ws.moe);
         moe_buffers_init(g, k, s.moe_arena, s.moe);
-        s.block_arena = take(block_buffers_bytes(g));
+        s.block_arena = at(ws.block);
         block_buffers_init(g, s.block_arena, s.block);
         s.R = s.block.R;
     }
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
     // `session_zero`; it survives every token, which is the whole point of a conv history.
-    s.ple_hist = (float*) take(ple_hist_bytes());
+    s.ple_hist = (float*) at(ws.ple_hist);
     s.meta_only = false;
-    return carver.aligned_used();
+    return ws.plan.aligned_total();
 }
 
 bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, SessionState& s,

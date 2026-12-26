@@ -9,6 +9,7 @@
 #include "strata/graph/graph.hpp"
 #include "strata/memory/arena.hpp"
 #include "strata/memory/session_layout.hpp"
+#include "strata/memory/workspace.hpp"
 #include "strata/model/tensor_role.hpp"
 
 #include <cstdint>
@@ -939,6 +940,30 @@ void test_session_layout() {
     CHECK(empty.qsa_alloc == 1 && empty.gdn_alloc == 0);
 }
 
+void test_workspace_plan() {
+    using strata::memory::WorkspacePlan;
+    WorkspacePlan p(256);
+    const auto a = p.add(3);
+    CHECK(a.offset == 0 && a.bytes == 3);
+    const auto b = p.add(10);
+    CHECK(b.offset == 256 && b.bytes == 10);
+    const auto zero = p.add(0);
+    CHECK(zero.offset == 512 && zero.bytes == 0);
+    CHECK(p.used() == 512);
+    CHECK(p.aligned_total() == 512);
+    const auto d = p.add(1);
+    CHECK(d.offset == 512 && d.bytes == 1);
+    CHECK(p.aligned_total() == 768);
+    WorkspacePlan q(64);
+    CHECK(q.align() == 64);
+    CHECK(q.add(64).offset == 0);
+    CHECK(q.add(1).offset == 64);
+    CHECK(q.aligned_total() == 128);
+    WorkspacePlan defaults;
+    CHECK(defaults.align() == 256);
+    CHECK(defaults.aligned_total() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -955,6 +980,7 @@ int main() {
     test_blocks_layout();
     test_arena_carver();
     test_session_layout();
+    test_workspace_plan();
     test_layer_boundaries();
     if (g_fails == 0) {
         std::printf("test_compute_plan: ALL %d CHECKS PASSED\n", g_checks);
