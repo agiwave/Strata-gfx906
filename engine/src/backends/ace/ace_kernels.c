@@ -284,45 +284,19 @@ ACE_DEVICE_LIB(strata_ace_common,
     /* 与 Strata 原生 AMD 内核一致的 2 字节对齐 32 位读：AMD GCN 允许未对齐 dword
      * global load，单条 load_dword 取代 4 次字节拼装；其他后端保持逐字节安全读。 */
     unsigned int strata_ace_ld_u32(const unsigned char* p) {
-#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-        /* 显式 global 地址空间：避免 flat_load 计入 lgkmcnt 后阻塞 LDS 预取 */
-        typedef unsigned int strata_ace_u32a __attribute__((aligned(2)));
-        typedef const __attribute__((address_space(1))) strata_ace_u32a* strata_ace_gp32a;
-        return *reinterpret_cast<strata_ace_gp32a>((unsigned long long)(unsigned long)p);
-#elif defined(__CUDACC__)
+        /* ACE_DEVICE_LIB 的源码在宿主编译阶段即被字符串化，不能依赖 #if __HIPCC__；
+         * 用 memcpy 让后端编译器生成单条未对齐读（逐字节结果与手工拼装一致）。 */
         unsigned int v;
         __builtin_memcpy(&v, p, 4);
         return v;
-#else
-        return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
-               ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
-#endif
     }
     void strata_ace_st_u32(unsigned char* p, unsigned int v) {
-#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-        typedef unsigned int strata_ace_su32a __attribute__((aligned(2)));
-        typedef __attribute__((address_space(1))) strata_ace_su32a* strata_ace_gp32w;
-        *reinterpret_cast<strata_ace_gp32w>((unsigned long long)(unsigned long)p) = v;
-#else
-        p[0] = (unsigned char)(v & 0xffu);
-        p[1] = (unsigned char)((v >> 8) & 0xffu);
-        p[2] = (unsigned char)((v >> 16) & 0xffu);
-        p[3] = (unsigned char)((v >> 24) & 0xffu);
-#endif
+        __builtin_memcpy(p, &v, 4);
     }
     unsigned long long strata_ace_ld_u64(const unsigned char* p) {
-#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-        typedef unsigned long long strata_ace_u64a __attribute__((aligned(8)));
-        typedef const __attribute__((address_space(1))) strata_ace_u64a* strata_ace_gp64a;
-        return *reinterpret_cast<strata_ace_gp64a>((unsigned long long)(unsigned long)p);
-#elif defined(__CUDACC__)
         unsigned long long v;
         __builtin_memcpy(&v, p, 8);
         return v;
-#else
-        return (unsigned long long)strata_ace_ld_u32(p) |
-               ((unsigned long long)strata_ace_ld_u32(p + 4) << 32);
-#endif
     }
     unsigned int strata_ace_f32_bits(float x) {
         union { float f; unsigned int u; } v;
@@ -769,17 +743,9 @@ ACE_DEVICE_LIB(strata_ace_common,
         return k_dot4_i8(0x01010101, a, k_dot4_i8(0x01010101, b, 0));
     }
     unsigned short strata_ace_ld_u16(const unsigned char* p) {
-#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
-        typedef unsigned short strata_ace_u16a __attribute__((aligned(2)));
-        typedef const __attribute__((address_space(1))) strata_ace_u16a* strata_ace_gp16a;
-        return *reinterpret_cast<strata_ace_gp16a>((unsigned long long)(unsigned long)p);
-#elif defined(__CUDACC__)
         unsigned short v;
         __builtin_memcpy(&v, p, 2);
         return v;
-#else
-        return (unsigned short)((unsigned int)p[0] | ((unsigned int)p[1] << 8));
-#endif
     }
     int strata_ace_vsubss4(int a, int b) {
         unsigned int r = 0;
@@ -1005,31 +971,25 @@ ACE_DEVICE_LIB(strata_ace_ext,
     /* 一次把 uint32 的 8 个半字节解成低/高两组 4 个 int8（与原生 i8_table16 一致）。
      * HIP/CUDA 用 __byte_perm 实现为单条 v_perm_b32，避免逐半字节分支查表。 */
     void strata_ace_iq4xs_pair(unsigned int a, unsigned int* lo_out, unsigned int* hi_out) {
-#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
-        const unsigned int t0 = 0xBFAD9881u; /* -127, -104, -83, -65 */
-        const unsigned int t1 = 0xF6EADDCFu; /* -49, -35, -22, -10 */
-        const unsigned int t2 = 0x26190D01u; /* 1, 13, 25, 38 */
-        const unsigned int t3 = 0x71594535u; /* 53, 69, 89, 113 */
-        const unsigned int sel = 0x32103210u | ((a & 0x88888888u) >> 1);
-        const unsigned int l0 = __byte_perm(t0, t1, a);
-        const unsigned int h0 = __byte_perm(t2, t3, a);
-        const unsigned int l1 = __byte_perm(t0, t1, a >> 16);
-        const unsigned int h1 = __byte_perm(t2, t3, a >> 16);
-        const unsigned int tmp0 = __byte_perm(l0, h0, sel);
-        const unsigned int tmp1 = __byte_perm(l1, h1, sel >> 16);
-        *lo_out = __byte_perm(tmp0, tmp1, 0x6420u);
-        *hi_out = __byte_perm(tmp0, tmp1, 0x7531u);
-#else
+        /* 16 项 codebook 以 64-bit 立即数保存，按 nibble 动态移位取值；无分支、无查表。
+         * 低位字节表：idx 0..7，高位字节表：idx 8..15（有符号值取低 8 位）。 */
+        const unsigned long long lo0 = 0xF6EADDCFBFAD9881ull; /* bytes: -127,-104,-83,-65,-49,-35,-22,-10 */
+        const unsigned long long hi0 = 0x7159453526190D01ull; /* bytes: 1,13,25,38,53,69,89,113 */
         unsigned int lo = 0u;
         unsigned int hi = 0u;
         for (int k = 0; k < 4; ++k) {
-            const int byte = (int)((a >> (8 * k)) & 0xffu);
-            lo |= ((unsigned int)(strata_ace_iq4nl_val(byte & 15) & 0xff)) << (8 * k);
-            hi |= ((unsigned int)(strata_ace_iq4nl_val((byte >> 4) & 15) & 0xff)) << (8 * k);
+            const unsigned int byte = (a >> (8 * k)) & 0xffu;
+            const unsigned int n0 = byte & 15u;
+            const unsigned int n1 = (byte >> 4) & 15u;
+            const unsigned long long c_lo = (n0 & 8u) ? hi0 : lo0;
+            const unsigned long long c_hi = (n1 & 8u) ? hi0 : lo0;
+            const unsigned int v0 = (unsigned int)((c_lo >> ((n0 & 7u) * 8u)) & 0xffu);
+            const unsigned int v1 = (unsigned int)((c_hi >> ((n1 & 7u) * 8u)) & 0xffu);
+            lo |= v0 << (8 * k);
+            hi |= v1 << (8 * k);
         }
         *lo_out = lo;
         *hi_out = hi;
-#endif
     }
     int strata_ace_iq4xs_pack(unsigned int a, int odd) {
         unsigned int lo;
