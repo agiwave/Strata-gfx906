@@ -1,0 +1,634 @@
+// Host-only regression tests for the compute scheduling plan (include/strata/compute/plan.hpp).
+//
+// These tests do not need a device, a model pack or the ACE runtime: they pin the scheduling facts that the
+// executors share (model-independent layer topology, block stage masks, single-request round plans, multi-device
+// placement and multi-request batch ticks) so later kernel or executor work cannot silently change state
+// ordinals, block stage order, row accounting or per-request/per-device placement.
+#include "strata/compute/plan.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <set>
+#include <string>
+
+namespace {
+
+int g_checks = 0;
+int g_fails = 0;
+
+#define CHECK(cond)                                                                \
+    do {                                                                           \
+        ++g_checks;                                                                \
+        if (!(cond)) {                                                             \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); \
+            ++g_fails;                                                             \
+        }                                                                          \
+    } while (0)
+
+using namespace strata::compute;
+
+constexpr bool old_run_stage(LayerStage stage, int half, int stage_prefix) {
+    const bool mixer = stage == LayerStage::GrAttnRead || stage == LayerStage::Mixer ||
+                       stage == LayerStage::GrAttnWrite;
+    const int need = static_cast<int>(stage) + 1;
+    if (stage_prefix > 0) return stage_prefix >= need;
+    return mixer ? (half == 0 || half == 1) : (half == 0 || half == 2);
+}
+
+ModelSpec small_model(int64_t layers = 24) {
+    ModelSpec m;
+    m.layers = layers;
+    m.hidden = 1024;
+    m.vocab = 32000;
+    for (int64_t l = 0; l < layers; ++l) {
+        LayerSpec ls;
+        ls.state = (l % 3 == 2) ? StateKind::PagedKv : StateKind::Recurrent;
+        if (l == 1) ls.hooks |= hook_bit(LayerHook::Ple);
+        m.per_layer.push_back(ls);
+    }
+    return m;
+}
+
+void test_generic_topology() {
+    // Explicit per-layer schedule: a hybrid model with recurrent, paged-KV and stateless layers.
+    ModelSpec spec;
+    spec.layers = 12;
+    spec.hidden = 1024;
+    spec.vocab = 32000;
+    spec.experts = 64;
+    spec.experts_used = 4;
+    spec.per_layer.resize(12);
+    for (int64_t l = 0; l < 12; ++l) {
+        LayerSpec ls;
+        ls.state = StateKind::Recurrent;
+        if (l == 0 || l == 5) ls.state = StateKind::PagedKv;
+        if (l == 3) ls.state = StateKind::None;
+        if (l == 2) ls.hooks |= hook_bit(LayerHook::Ple);
+        if (l == 5) ls.hooks |= hook_bit(LayerHook::Ple);
+        spec.per_layer[static_cast<size_t>(l)] = ls;
+    }
+    const ModelTopology topo(spec);
+    CHECK(topo.layers() == 12);
+    CHECK(topo.layers(StateKind::PagedKv) == 2);
+    CHECK(topo.layers(StateKind::Recurrent) == 9);
+    CHECK(topo.layers(StateKind::None) == 1);
+    CHECK(topo.hidden() == 1024);
+    CHECK(topo.vocab() == 32000);
+    CHECK(topo.experts() == 64);
+    CHECK(topo.experts_used() == 4);
+    CHECK(topo.is_moe());
+
+    int64_t rec_seen = 0, kv_seen = 0, ple_seen = 0;
+    for (int64_t l = 0; l < 12; ++l) {
+        const LayerSlot slot = topo.layer(l);
+        const LayerSpec ls = spec.per_layer[static_cast<size_t>(l)];
+        CHECK(slot.layer == l);
+        CHECK(slot.state == ls.state);
+        CHECK(slot.hooks == ls.hooks);
+        CHECK(slot.is_paged_kv() == (ls.state == StateKind::PagedKv));
+        CHECK(slot.is_recurrent() == (ls.state == StateKind::Recurrent));
+        CHECK(slot.has_hook(LayerHook::Ple) == ls.has_hook(LayerHook::Ple));
+        if (slot.state == StateKind::PagedKv) {
+            CHECK(slot.state_ord == kv_seen);
+            CHECK(slot.state_ord == topo.count_before(l, StateKind::PagedKv));
+            ++kv_seen;
+        } else if (slot.state == StateKind::Recurrent) {
+            CHECK(slot.state_ord == rec_seen);
+            CHECK(slot.state_ord == topo.count_before(l, StateKind::Recurrent));
+            ++rec_seen;
+        } else {
+            CHECK(slot.state_ord == -1);
+            CHECK(topo.count_before(l, StateKind::None) == (l > 3 ? 1 : 0));
+        }
+        if (slot.has_hook(LayerHook::Ple)) ++ple_seen;
+    }
+    CHECK(rec_seen == 9 && kv_seen == 2 && ple_seen == 2);
+    CHECK(topo.count_before(-5, StateKind::Recurrent) == 0);
+    CHECK(topo.count_before(1000, StateKind::PagedKv) == 2);
+    CHECK(topo.count_before(1000, StateKind::Recurrent) == 9);
+    CHECK(topo.count_before(1000, StateKind::None) == 1);
+    const LayerSlot out = topo.layer(99);
+    CHECK(out.state == StateKind::None && out.state_ord == -1 && out.hooks == 0);
+
+    // per_layer shorter than layers falls back to default_layer; empty per_layer means all default.
+    ModelSpec dense;
+    dense.layers = 6;
+    dense.default_layer.state = StateKind::PagedKv;
+    dense.per_layer.resize(2);
+    dense.per_layer[0].state = StateKind::Recurrent;
+    dense.per_layer[1].state = StateKind::Recurrent;
+    const ModelTopology dense_topo(dense);
+    CHECK(dense_topo.layers(StateKind::Recurrent) == 2);
+    CHECK(dense_topo.layers(StateKind::PagedKv) == 4);
+    CHECK(dense_topo.layer(0).state_ord == 0);
+    CHECK(dense_topo.layer(1).state_ord == 1);
+    CHECK(dense_topo.layer(2).is_paged_kv() && dense_topo.layer(2).state_ord == 0);
+    CHECK(dense_topo.layer(5).is_paged_kv() && dense_topo.layer(5).state_ord == 3);
+    CHECK(!dense_topo.is_moe());
+
+    // An empty model is valid and has no slots.
+    ModelSpec empty;
+    const ModelTopology empty_topo(empty);
+    CHECK(empty_topo.layers() == 0);
+    CHECK(empty_topo.layers(StateKind::Recurrent) == 0);
+    CHECK(empty_topo.count_before(3, StateKind::PagedKv) == 0);
+    CHECK(empty_topo.layer(0).state == StateKind::None);
+}
+
+void test_geometry_adapter() {
+    strata::core::ModelGeometry g;
+    g.n_embd = 2048;
+    g.n_layers = 40;
+    g.qsa_interval = 4;
+    g.n_vocab = 248320;
+    g.n_expert = 256;
+    g.n_expert_used = 8;
+    const ModelSpec spec = model_spec_from_geometry(g);
+    const ModelTopology topo(spec);
+    CHECK(spec.layers == 40);
+    CHECK(spec.hidden == 2048);
+    CHECK(spec.vocab == 248320);
+    CHECK(spec.experts == 256 && spec.experts_used == 8);
+    CHECK(topo.layers(StateKind::PagedKv) == 10);
+    CHECK(topo.layers(StateKind::Recurrent) == 30);
+    int64_t kv_seen = 0, rec_seen = 0, ple_seen = 0;
+    for (int64_t l = 0; l < 40; ++l) {
+        const LayerSlot slot = topo.layer(l);
+        const bool want_kv = strata::core::is_qsa_layer(g, l);
+        CHECK(slot.is_paged_kv() == want_kv);
+        CHECK(slot.is_recurrent() == !want_kv);
+        if (want_kv) {
+            CHECK(slot.state_ord == kv_seen);
+            ++kv_seen;
+        } else {
+            CHECK(slot.state_ord == rec_seen);
+            ++rec_seen;
+        }
+        CHECK(slot.has_hook(LayerHook::Ple) == (l == 1));
+        if (slot.has_hook(LayerHook::Ple)) ++ple_seen;
+    }
+    CHECK(kv_seen == 10 && rec_seen == 30 && ple_seen == 1);
+
+    // Explicit PLE layers override the default adapter choice.
+    const ModelTopology no_ple(model_spec_from_geometry(g, {}));
+    for (int64_t l = 0; l < 40; ++l) CHECK(!no_ple.layer(l).has_hook(LayerHook::Ple));
+    const ModelTopology custom_ple(model_spec_from_geometry(g, {0, 39}));
+    CHECK(custom_ple.layer(0).has_hook(LayerHook::Ple));
+    CHECK(!custom_ple.layer(1).has_hook(LayerHook::Ple));
+    CHECK(custom_ple.layer(39).has_hook(LayerHook::Ple));
+
+    // Another shape (48 layers) and an all-attention schedule.
+    strata::core::ModelGeometry g48 = g;
+    g48.n_layers = 48;
+    const ModelTopology t48(model_spec_from_geometry(g48));
+    CHECK(t48.layers(StateKind::PagedKv) == 12);
+    CHECK(t48.layers(StateKind::Recurrent) == 36);
+
+    strata::core::ModelGeometry all_attn = g;
+    all_attn.n_layers = 8;
+    all_attn.qsa_interval = 1;
+    const ModelTopology t_attn(model_spec_from_geometry(all_attn));
+    CHECK(t_attn.layers(StateKind::PagedKv) == 8);
+    CHECK(t_attn.layers(StateKind::Recurrent) == 0);
+    for (int64_t l = 0; l < 8; ++l) CHECK(t_attn.layer(l).state_ord == l);
+}
+
+void test_stage_masks() {
+    for (int half = -2; half <= 3; ++half) {
+        for (int prefix = -2; prefix <= 7; ++prefix) {
+            const StageMask mask = pre_stage_mask(half, prefix);
+            for (const LayerStage s : {LayerStage::GrAttnRead, LayerStage::Mixer, LayerStage::GrAttnWrite,
+                                      LayerStage::GrFfnRead, LayerStage::Router}) {
+                const bool expected = prefix > 0 ? prefix >= static_cast<int>(s) + 1
+                                                 : old_run_stage(s, half, prefix);
+                CHECK(stage_enabled(mask, s) == expected);
+            }
+            CHECK(!stage_enabled(mask, LayerStage::Combine));
+            CHECK(!stage_enabled(mask, LayerStage::GrFfnWrite));
+        }
+    }
+    CHECK(pre_stage_mask(0, 0) == kPreStageMask);
+    CHECK(pre_stage_mask(1, 0) ==
+          (stage_bit(LayerStage::GrAttnRead) | stage_bit(LayerStage::Mixer) | stage_bit(LayerStage::GrAttnWrite)));
+    CHECK(pre_stage_mask(2, 0) == (stage_bit(LayerStage::GrFfnRead) | stage_bit(LayerStage::Router)));
+    CHECK(pre_stage_mask(0, 6) == kPreStageMask);
+    CHECK(post_stage_mask() == (stage_bit(LayerStage::Combine) | stage_bit(LayerStage::GrFfnWrite)));
+
+    std::set<std::string> names;
+    for (int i = 0; i <= static_cast<int>(LayerStage::GrFfnWrite); ++i) {
+        const char* name = stage_name(static_cast<LayerStage>(i));
+        CHECK(name != nullptr && name[0] != '\0');
+        names.insert(name);
+    }
+    CHECK(names.size() == 7);
+}
+
+void test_single_request_rounds() {
+    const ModelSpec model = small_model(40);
+
+    const auto chunks = plan_prefill_chunks(model, 10, 2500, 1024);
+    CHECK(chunks.size() == 3);
+    CHECK(chunks[0].kind == RoundKind::Prefill);
+    CHECK(chunks[0].pos0 == 10 && chunks[0].rows == 1024);
+    CHECK(chunks[1].pos0 == 1034 && chunks[1].rows == 1024);
+    CHECK(chunks[2].pos0 == 2058 && chunks[2].rows == 452);
+    int64_t covered = 0;
+    for (const auto& c : chunks) {
+        covered += c.rows;
+        CHECK(c.device == 0);
+        CHECK(c.layer_lo == 0 && c.layer_hi == 40);
+        CHECK(c.spans.size() == 1);
+        CHECK(c.spans[0].request == 0 && c.spans[0].slot == 0 && c.spans[0].row0 == 0);
+        CHECK(c.spans[0].pos0 == c.pos0 && c.spans[0].rows == c.rows);
+        CHECK(c.rows > 0 && c.rows <= 1024);
+    }
+    CHECK(covered == 2500);
+
+    const auto one = plan_prefill_chunks(model, 0, 128, 0);
+    CHECK(one.size() == 1 && one[0].pos0 == 0 && one[0].rows == 128);
+    CHECK(plan_prefill_chunks(model, 0, 0, 1024).empty());
+    CHECK(plan_prefill_chunks(model, 5, -3, 1024).empty());
+
+    const auto slice = plan_prefill_chunks(model, 7, 10, 4, 8, 20);
+    CHECK(slice.size() == 3);
+    CHECK(slice[0].layer_lo == 8 && slice[0].layer_hi == 20);
+    CHECK(slice[2].pos0 == 15 && slice[2].rows == 2);
+
+    const auto clamped = plan_prefill_chunks(model, 0, 4, 8, -3, 100);
+    CHECK(clamped.size() == 1 && clamped[0].layer_lo == 0 && clamped[0].layer_hi == 40);
+    const auto inverted = plan_prefill_chunks(model, 0, 4, 8, 30, 10);
+    CHECK(inverted.size() == 1 && inverted[0].layer_lo == 30 && inverted[0].layer_hi == 30);
+
+    const RoundPlan dec = plan_decode_round(model, 123);
+    CHECK(dec.kind == RoundKind::Decode && dec.pos0 == 123 && dec.rows == 1);
+    CHECK(dec.layer_lo == 0 && dec.layer_hi == 40 && dec.spans.size() == 1);
+    CHECK(dec.spans[0].pos0 == 123 && dec.spans[0].rows == 1);
+    const RoundPlan sub = plan_decode_round(model, 5, 8, 16);
+    CHECK(sub.layer_lo == 8 && sub.layer_hi == 16);
+
+    const RoundPlan v0 = plan_verify_round(model, 100, 0);
+    CHECK(v0.kind == RoundKind::Verify && v0.pos0 == 100 && v0.rows == 1);
+    const RoundPlan v5 = plan_verify_round(model, 100, 5);
+    CHECK(v5.rows == 6 && v5.spans.size() == 1 && v5.spans[0].rows == 6);
+    const RoundPlan capped = plan_verify_round(model, 100, 50, 8);
+    CHECK(capped.rows == 8);
+    const RoundPlan long_window = plan_verify_round(model, 100, 15, strata::kernels::kWindowMaxT);
+    CHECK(long_window.rows == strata::kernels::kWindowMaxT);
+    CHECK(plan_verify_round(model, 100, -3).rows == 1);
+    CHECK(plan_verify_round(model, 100, 5, 0).rows == 1);
+    const RoundPlan vslice = plan_verify_round(model, 7, 3, 8, 4, 12);
+    CHECK(vslice.layer_lo == 4 && vslice.layer_hi == 12 && vslice.rows == 4);
+
+    const RoundPlan draft = plan_draft_round(model, 77, 6);
+    CHECK(draft.kind == RoundKind::Draft && draft.pos0 == 77 && draft.rows == 6);
+    CHECK(draft.spans.size() == 1 && draft.spans[0].rows == 6);
+    const RoundPlan empty_draft = plan_draft_round(model, 77, -1);
+    CHECK(empty_draft.kind == RoundKind::Draft && empty_draft.rows == 0);
+}
+
+void test_device_topology() {
+    const DeviceTopology single = DeviceTopology::single(40);
+    CHECK(single.mode() == DeviceMode::Single && single.layers() == 40 && single.valid());
+    CHECK(single.shards().size() == 1);
+    CHECK(single.shards()[0].device == 0 && single.shards()[0].layer_lo == 0 && single.shards()[0].layer_hi == 40);
+    CHECK(single.devices() == std::vector<DeviceId>{0});
+    CHECK(single.devices_for_layer(0) == std::vector<DeviceId>{0});
+    CHECK(single.devices_for_layer(39) == std::vector<DeviceId>{0});
+    CHECK(single.devices_for_layer(40).empty());
+    CHECK(DeviceTopology::single(40, 3).shards()[0].device == 3);
+    CHECK(!DeviceTopology::single(0).valid());
+
+    const DeviceTopology p2 = DeviceTopology::pipeline(40, {0, 1});
+    CHECK(p2.mode() == DeviceMode::Pipeline && p2.valid());
+    CHECK(p2.shards().size() == 2);
+    CHECK(p2.shards()[0].device == 0 && p2.shards()[0].layer_lo == 0 && p2.shards()[0].layer_hi == 20);
+    CHECK(p2.shards()[1].device == 1 && p2.shards()[1].layer_lo == 20 && p2.shards()[1].layer_hi == 40);
+    CHECK(p2.devices() == (std::vector<DeviceId>{0, 1}));
+    CHECK(p2.devices_for_layer(19) == std::vector<DeviceId>{0});
+    CHECK(p2.devices_for_layer(20) == std::vector<DeviceId>{1});
+
+    const DeviceTopology p3 = DeviceTopology::pipeline(40, {2, 5, 7});
+    CHECK(p3.valid() && p3.shards().size() == 3);
+    CHECK(p3.shards()[0].device == 2 && p3.shards()[0].layer_lo == 0 && p3.shards()[0].layer_hi == 14);
+    CHECK(p3.shards()[1].device == 5 && p3.shards()[1].layer_lo == 14 && p3.shards()[1].layer_hi == 27);
+    CHECK(p3.shards()[2].device == 7 && p3.shards()[2].layer_lo == 27 && p3.shards()[2].layer_hi == 40);
+    CHECK(p3.devices_for_layer(13) == std::vector<DeviceId>{2});
+    CHECK(p3.devices_for_layer(14) == std::vector<DeviceId>{5});
+    CHECK(p3.devices_for_layer(27) == std::vector<DeviceId>{7});
+
+    // More devices than layers / duplicate devices: only usable unique devices are kept.
+    const DeviceTopology p2_of_3 = DeviceTopology::pipeline(2, {0, 1, 2});
+    CHECK(p2_of_3.valid() && p2_of_3.shards().size() == 2);
+    CHECK(p2_of_3.shards()[0].layer_hi == 1 && p2_of_3.shards()[1].layer_lo == 1);
+    const DeviceTopology dedup = DeviceTopology::pipeline(40, {0, 0, 1});
+    CHECK(dedup.valid() && dedup.shards().size() == 2);
+    CHECK(dedup.devices() == (std::vector<DeviceId>{0, 1}));
+    CHECK(!DeviceTopology::pipeline(0, {0}).valid());
+    CHECK(!DeviceTopology::pipeline(40, {}).valid());
+
+    const DeviceTopology ep = DeviceTopology::expert_parallel(40, {0, 1, 2, 3});
+    CHECK(ep.mode() == DeviceMode::ExpertParallel && ep.valid());
+    CHECK(ep.shards().size() == 4);
+    for (const DeviceShard& s : ep.shards()) CHECK(s.layer_lo == 0 && s.layer_hi == 40);
+    CHECK(ep.devices() == (std::vector<DeviceId>{0, 1, 2, 3}));
+    CHECK(ep.devices_for_layer(17) == (std::vector<DeviceId>{0, 1, 2, 3}));
+    CHECK(DeviceTopology::expert_parallel(40, {0, 0, 1}).shards().size() == 2);
+    CHECK(!DeviceTopology::expert_parallel(0, {0}).valid());
+    CHECK(!DeviceTopology::expert_parallel(40, {}).valid());
+    CHECK(!DeviceTopology().valid());
+
+    // expand_over_devices: pipeline shards carry layer ranges and a dependency chain.
+    RoundPlan base = plan_decode_round(small_model(40), 12);
+    const auto expanded_p = expand_over_devices(base, p2);
+    CHECK(expanded_p.size() == 2);
+    CHECK(expanded_p[0].device == 0 && expanded_p[0].layer_lo == 0 && expanded_p[0].layer_hi == 20);
+    CHECK(expanded_p[0].depends_on.empty());
+    CHECK(expanded_p[1].device == 1 && expanded_p[1].layer_lo == 20 && expanded_p[1].layer_hi == 40);
+    CHECK(expanded_p[1].depends_on == std::vector<DeviceId>{0});
+    for (const auto& r : expanded_p) {
+        CHECK(r.kind == RoundKind::Decode && r.pos0 == 12 && r.rows == 1);
+        CHECK(r.spans.size() == 1 && r.spans[0].pos0 == 12);
+    }
+
+    // A base range narrower than the model intersects each shard.
+    RoundPlan mid = plan_decode_round(small_model(40), 3, 10, 30);
+    const auto clipped = expand_over_devices(mid, p2);
+    CHECK(clipped.size() == 2);
+    CHECK(clipped[0].layer_lo == 10 && clipped[0].layer_hi == 20 && clipped[0].depends_on.empty());
+    CHECK(clipped[1].layer_lo == 20 && clipped[1].layer_hi == 30);
+    CHECK(clipped[1].depends_on == std::vector<DeviceId>{0});
+
+    const auto expanded_ep = expand_over_devices(base, ep);
+    CHECK(expanded_ep.size() == 4);
+    for (const auto& r : expanded_ep) {
+        CHECK(r.layer_lo == 0 && r.layer_hi == 40 && r.depends_on.empty());
+        CHECK(r.rows == 1 && r.spans.size() == 1);
+    }
+    CHECK(expand_over_devices(base, DeviceTopology()).empty());
+}
+
+void test_multi_request_scheduling() {
+    const DeviceTopology single = DeviceTopology::single(40);
+    SchedulePolicy policy;
+    policy.prefill_chunk = 64;
+    policy.prefill_rows = 200;
+    policy.decode_rows = 32;
+
+    std::vector<RequestCursor> cursors;
+    cursors.push_back(RequestCursor{/*request=*/1, /*slot=*/0, /*pos=*/0, /*prefill_left=*/100, /*draft=*/0, true});
+    cursors.push_back(RequestCursor{2, 1, 0, 50, 0, true});
+    cursors.push_back(RequestCursor{3, 2, 10, 0, 0, true});
+
+    const TickPlan t1 = plan_tick(cursors, policy, single);
+    CHECK(t1.rounds.size() == 2);
+    CHECK(t1.rounds[0].kind == RoundKind::Prefill && t1.rounds[0].device == 0);
+    CHECK(t1.rounds[0].rows == 114);
+    CHECK(t1.rounds[0].pos0 == 0);
+    CHECK(t1.rounds[0].spans.size() == 2);
+    CHECK(t1.rounds[0].spans[0].request == 1 && t1.rounds[0].spans[0].slot == 0);
+    CHECK(t1.rounds[0].spans[0].pos0 == 0 && t1.rounds[0].spans[0].rows == 64 && t1.rounds[0].spans[0].row0 == 0);
+    CHECK(t1.rounds[0].spans[1].request == 2 && t1.rounds[0].spans[1].slot == 1);
+    CHECK(t1.rounds[0].spans[1].pos0 == 0 && t1.rounds[0].spans[1].rows == 50 && t1.rounds[0].spans[1].row0 == 64);
+    CHECK(t1.rounds[1].kind == RoundKind::Decode && t1.rounds[1].rows == 1);
+    CHECK(t1.rounds[1].spans.size() == 1);
+    CHECK(t1.rounds[1].spans[0].request == 3 && t1.rounds[1].spans[0].slot == 2);
+    CHECK(t1.rounds[1].spans[0].pos0 == 10 && t1.rounds[1].spans[0].rows == 1);
+    CHECK(t1.rows(RoundKind::Prefill) == 114);
+    CHECK(t1.rows(RoundKind::Decode) == 1);
+    CHECK(t1.rows(RoundKind::Verify) == 0);
+    CHECK(!t1.empty());
+
+    // Advance cursors as an executor would after committing t1.
+    consume_prefill(cursors[0], 64);
+    consume_prefill(cursors[1], 50);
+    CHECK(cursors[0].prefill_left == 36 && cursors[0].pos == 64);
+    CHECK(cursors[1].prefill_left == 0 && cursors[1].pos == 50);
+
+    const TickPlan t2 = plan_tick(cursors, policy, single);
+    CHECK(t2.rounds.size() == 2);
+    CHECK(t2.rounds[0].kind == RoundKind::Prefill && t2.rounds[0].rows == 36);
+    CHECK(t2.rounds[0].spans.size() == 1 && t2.rounds[0].spans[0].request == 1);
+    CHECK(t2.rounds[0].spans[0].pos0 == 64 && t2.rounds[0].spans[0].rows == 36);
+    CHECK(t2.rounds[1].kind == RoundKind::Decode && t2.rounds[1].rows == 2);
+    CHECK(t2.rounds[1].spans.size() == 2);
+    CHECK(t2.rounds[1].spans[0].request == 2 && t2.rounds[1].spans[0].slot == 1);
+    CHECK(t2.rounds[1].spans[0].pos0 == 50 && t2.rounds[1].spans[0].row0 == 0);
+    CHECK(t2.rounds[1].spans[1].request == 3 && t2.rounds[1].spans[1].slot == 2);
+    CHECK(t2.rounds[1].spans[1].pos0 == 10 && t2.rounds[1].spans[1].row0 == 1);
+
+    consume_prefill(cursors[0], 36);
+    commit_generated(cursors[1], 1);
+    commit_generated(cursors[2], 1);
+    CHECK(cursors[0].prefill_left == 0 && cursors[0].pos == 100);
+    CHECK(cursors[1].pos == 51 && cursors[1].prefill_left == 0);
+    CHECK(cursors[2].pos == 11);
+
+    const TickPlan t3 = plan_tick(cursors, policy, single);
+    CHECK(t3.rounds.size() == 1 && t3.rounds[0].kind == RoundKind::Decode);
+    CHECK(t3.rounds[0].rows == 3 && t3.rounds[0].spans.size() == 3);
+    CHECK(t3.rounds[0].spans[0].request == 1 && t3.rounds[0].spans[0].slot == 0 &&
+          t3.rounds[0].spans[0].pos0 == 100 && t3.rounds[0].spans[0].row0 == 0);
+    CHECK(t3.rounds[0].spans[1].request == 2 && t3.rounds[0].spans[1].slot == 1 &&
+          t3.rounds[0].spans[1].pos0 == 51 && t3.rounds[0].spans[1].row0 == 1);
+    CHECK(t3.rounds[0].spans[2].request == 3 && t3.rounds[0].spans[2].slot == 2 &&
+          t3.rounds[0].spans[2].pos0 == 11 && t3.rounds[0].spans[2].row0 == 2);
+    CHECK(t3.rows(RoundKind::Prefill) == 0);
+    CHECK(t3.rows(RoundKind::Decode) == 3);
+
+    // Prefill row budget splits requests and preserves FIFO order.
+    std::vector<RequestCursor> ps = {
+        RequestCursor{10, 0, 0, 10, 0, true},
+        RequestCursor{11, 1, 0, 10, 0, true},
+        RequestCursor{12, 2, 0, 10, 0, true},
+    };
+    SchedulePolicy split;
+    split.prefill_chunk = 8;
+    split.prefill_rows = 15;
+    split.decode_rows = 4;
+    const TickPlan s1 = plan_tick(ps, split, single);
+    CHECK(s1.rounds.size() == 1 && s1.rounds[0].kind == RoundKind::Prefill && s1.rounds[0].rows == 15);
+    CHECK(s1.rounds[0].spans.size() == 2);
+    CHECK(s1.rounds[0].spans[0].request == 10 && s1.rounds[0].spans[0].rows == 8);
+    CHECK(s1.rounds[0].spans[1].request == 11 && s1.rounds[0].spans[1].rows == 7 &&
+          s1.rounds[0].spans[1].row0 == 8);
+    consume_prefill(ps[0], 8);
+    consume_prefill(ps[1], 7);
+    const TickPlan s2 = plan_tick(ps, split, single);
+    CHECK(s2.rounds.size() == 1 && s2.rounds[0].rows == 13);   // 2 + 3 + 8
+    CHECK(s2.rounds[0].spans.size() == 3);
+    CHECK(s2.rounds[0].spans[0].request == 10 && s2.rounds[0].spans[0].rows == 2);
+    CHECK(s2.rounds[0].spans[1].request == 11 && s2.rounds[0].spans[1].rows == 3 &&
+          s2.rounds[0].spans[1].row0 == 2);
+    CHECK(s2.rounds[0].spans[2].request == 12 && s2.rounds[0].spans[2].rows == 8 &&
+          s2.rounds[0].spans[2].row0 == 5);
+
+    // Inactive requests and zero budgets are ignored.
+    std::vector<RequestCursor> mixed = {
+        RequestCursor{20, 0, 0, 0, 0, false},
+        RequestCursor{21, 1, 4, 0, 0, true},
+    };
+    SchedulePolicy small;
+    small.decode_rows = 1;
+    const TickPlan m = plan_tick(mixed, small, single);
+    CHECK(m.rounds.size() == 1 && m.rounds[0].rows == 1 && m.rounds[0].spans.size() == 1);
+    CHECK(m.rounds[0].spans[0].request == 21 && m.rounds[0].spans[0].pos0 == 4);
+    SchedulePolicy zero = small;
+    zero.decode_rows = 0;
+    CHECK(plan_tick(mixed, zero, single).empty());
+    SchedulePolicy only_prefill = small;
+    only_prefill.decode_rows = 0;
+    only_prefill.prefill_rows = 4;
+    only_prefill.prefill_chunk = 8;
+    std::vector<RequestCursor> pc = {RequestCursor{30, 0, 0, 10, 0, true}};
+    const TickPlan pp = plan_tick(pc, only_prefill, single);
+    CHECK(pp.rounds.size() == 1 && pp.rounds[0].kind == RoundKind::Prefill && pp.rounds[0].rows == 4);
+}
+
+void test_verify_and_drafts() {
+    const DeviceTopology single = DeviceTopology::single(40);
+    SchedulePolicy policy;
+    policy.prefill_rows = 0;
+    policy.decode_rows = 32;
+    policy.verify = true;
+    policy.max_verify_window = 8;
+
+    std::vector<RequestCursor> cs = {
+        RequestCursor{1, 0, 5, 0, 3, true},
+        RequestCursor{2, 1, 7, 0, 0, true},
+    };
+    const TickPlan t = plan_tick(cs, policy, single);
+    CHECK(t.rounds.size() == 2);
+    // Decode rounds are emitted before verify rounds in the tick grouping.
+    const RoundPlan* dec = nullptr;
+    const RoundPlan* ver = nullptr;
+    for (const auto& r : t.rounds) {
+        if (r.kind == RoundKind::Decode) dec = &r;
+        if (r.kind == RoundKind::Verify) ver = &r;
+    }
+    CHECK(dec != nullptr && ver != nullptr);
+    CHECK(dec->rows == 1 && dec->spans.size() == 1);
+    CHECK(dec->spans[0].request == 2 && dec->spans[0].slot == 1 && dec->spans[0].pos0 == 7);
+    CHECK(ver->rows == 4 && ver->spans.size() == 1);
+    CHECK(ver->spans[0].request == 1 && ver->spans[0].slot == 0 && ver->spans[0].pos0 == 5);
+    CHECK(ver->pos0 == 5 && ver->spans[0].rows == 4);
+    CHECK(t.rows(RoundKind::Verify) == 4);
+
+    // verify disabled: drafts are ignored and the request decodes one row.
+    policy.verify = false;
+    const TickPlan t_off = plan_tick({cs[0]}, policy, single);
+    CHECK(t_off.rounds.size() == 1 && t_off.rounds[0].kind == RoundKind::Decode &&
+          t_off.rounds[0].rows == 1);
+
+    // max_verify_window caps 1 + drafts.
+    policy.verify = true;
+    policy.max_verify_window = 4;
+    std::vector<RequestCursor> c10 = {RequestCursor{3, 2, 9, 0, 10, true}};
+    const TickPlan t_cap = plan_tick(c10, policy, single);
+    CHECK(t_cap.rounds.size() == 1 && t_cap.rounds[0].kind == RoundKind::Verify &&
+          t_cap.rounds[0].rows == 4);
+
+    // The decode row budget caps verify windows; a budget of one falls back to plain decode.
+    policy.max_verify_window = 8;
+    policy.decode_rows = 3;
+    const TickPlan t_budget = plan_tick({cs[0]}, policy, single);
+    CHECK(t_budget.rounds.size() == 1 && t_budget.rounds[0].kind == RoundKind::Verify &&
+          t_budget.rounds[0].rows == 3);
+    policy.decode_rows = 1;
+    const TickPlan t_tiny = plan_tick({cs[0]}, policy, single);
+    CHECK(t_tiny.rounds.size() == 1 && t_tiny.rounds[0].kind == RoundKind::Decode &&
+          t_tiny.rounds[0].rows == 1);
+
+    // commit_generated advances the cursor and clears the drafts.
+    RequestCursor c = cs[0];
+    commit_generated(c, 3);
+    CHECK(c.pos == 8 && c.draft_tokens == 0 && c.prefill_left == 0);
+    commit_generated(c, 0);
+    CHECK(c.pos == 8 && c.draft_tokens == 0);
+}
+
+void test_multi_device_scheduling() {
+    SchedulePolicy policy;
+    policy.prefill_chunk = 8;
+    policy.prefill_rows = 16;
+    policy.decode_rows = 8;
+    policy.verify = true;
+    policy.max_verify_window = 4;
+
+    std::vector<RequestCursor> cs = {
+        RequestCursor{1, 0, 0, 10, 0, true},   // prefill
+        RequestCursor{2, 1, 5, 0, 2, true},    // verify window (3 rows)
+    };
+
+    const DeviceTopology p2 = DeviceTopology::pipeline(40, {0, 1});
+    const TickPlan t = plan_tick(cs, policy, p2);
+    CHECK(t.rounds.size() == 4);
+    // Prefill expands to device 0 then device 1; verify expands the same way.
+    CHECK(t.rounds[0].kind == RoundKind::Prefill && t.rounds[0].device == 0);
+    CHECK(t.rounds[0].layer_lo == 0 && t.rounds[0].layer_hi == 20 && t.rounds[0].depends_on.empty());
+    CHECK(t.rounds[1].kind == RoundKind::Prefill && t.rounds[1].device == 1);
+    CHECK(t.rounds[1].layer_lo == 20 && t.rounds[1].layer_hi == 40);
+    CHECK(t.rounds[1].depends_on == std::vector<DeviceId>{0});
+    CHECK(t.rounds[2].kind == RoundKind::Verify && t.rounds[2].device == 0);
+    CHECK(t.rounds[2].layer_lo == 0 && t.rounds[2].layer_hi == 20 && t.rounds[2].rows == 3);
+    CHECK(t.rounds[3].kind == RoundKind::Verify && t.rounds[3].device == 1);
+    CHECK(t.rounds[3].layer_lo == 20 && t.rounds[3].layer_hi == 40 && t.rounds[3].rows == 3);
+    CHECK(t.rounds[3].depends_on == std::vector<DeviceId>{0});
+    // Spans are shared across the pipeline shards of one logical round.
+    CHECK(t.rounds[0].rows == 8 && t.rounds[1].rows == 8);
+    CHECK(t.rounds[0].spans.size() == 1 && t.rounds[1].spans.size() == 1);
+    CHECK(t.rounds[0].spans[0].request == 1 && t.rounds[0].spans[0].slot == 0 &&
+          t.rounds[0].spans[0].pos0 == 0 && t.rounds[0].spans[0].rows == 8);
+    CHECK(t.rounds[1].spans[0].request == 1 && t.rounds[1].spans[0].rows == 8);
+    CHECK(t.rounds[2].spans[0].request == 2 && t.rounds[2].spans[0].pos0 == 5 &&
+          t.rounds[2].spans[0].rows == 3);
+    CHECK(t.rounds[3].spans[0].request == 2 && t.rounds[3].spans[0].rows == 3);
+    // TickPlan::rows is device-expanded work.
+    CHECK(t.rows(RoundKind::Prefill) == 16);
+    CHECK(t.rows(RoundKind::Verify) == 6);
+
+    // Three-device uneven pipeline over 24 layers: 8 layers per device.
+    const DeviceTopology p3 = DeviceTopology::pipeline(24, {0, 1, 2});
+    const TickPlan t3 = plan_tick({RequestCursor{5, 3, 20, 0, 0, true}}, policy, p3);
+    CHECK(t3.rounds.size() == 3);
+    for (size_t i = 0; i < 3; ++i) {
+        CHECK(t3.rounds[i].device == i);
+        CHECK(t3.rounds[i].layer_lo == static_cast<int64_t>(i) * 8);
+        CHECK(t3.rounds[i].layer_hi == static_cast<int64_t>(i + 1) * 8);
+        if (i == 0) CHECK(t3.rounds[i].depends_on.empty());
+        else CHECK(t3.rounds[i].depends_on == std::vector<DeviceId>{static_cast<DeviceId>(i - 1)});
+    }
+
+    // Expert parallel: every shard runs all layers and shares the same request rows.
+    const DeviceTopology ep = DeviceTopology::expert_parallel(40, {0, 1, 2, 3});
+    const TickPlan te = plan_tick({RequestCursor{7, 5, 30, 0, 0, true}}, policy, ep);
+    CHECK(te.rounds.size() == 4);
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(te.rounds[i].kind == RoundKind::Decode);
+        CHECK(te.rounds[i].device == i);
+        CHECK(te.rounds[i].layer_lo == 0 && te.rounds[i].layer_hi == 40);
+        CHECK(te.rounds[i].depends_on.empty());
+        CHECK(te.rounds[i].rows == 1 && te.rounds[i].spans.size() == 1);
+        CHECK(te.rounds[i].spans[0].request == 7 && te.rounds[i].spans[0].slot == 5);
+    }
+    // An invalid topology yields no rounds.
+    CHECK(plan_tick(cs, policy, DeviceTopology()).empty());
+}
+
+}  // namespace
+
+int main() {
+    test_generic_topology();
+    test_geometry_adapter();
+    test_stage_masks();
+    test_single_request_rounds();
+    test_device_topology();
+    test_multi_request_scheduling();
+    test_verify_and_drafts();
+    test_multi_device_scheduling();
+    if (g_fails == 0) {
+        std::printf("test_compute_plan: ALL %d CHECKS PASSED\n", g_checks);
+        return 0;
+    }
+    std::fprintf(stderr, "test_compute_plan: %d / %d CHECKS FAILED\n", g_fails, g_checks);
+    return 1;
+}

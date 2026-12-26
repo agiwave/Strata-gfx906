@@ -151,6 +151,7 @@
 #include "strata/prefill/kva.hpp"
 #include "strata/prefill/kva_floor.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/compute/plan.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/prefill/gp100_prompt_default.hpp"
@@ -11819,13 +11820,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: stage_timing_enable failed\n");
             return 1;
         }
-        strata::core::stage_timing_name(0, "gr_read (attn)");
-        strata::core::stage_timing_name(1, "attention block");
-        strata::core::stage_timing_name(2, "gr_write (attn)");
-        strata::core::stage_timing_name(3, "gr_read (ffn)");
-        strata::core::stage_timing_name(4, "moe_route");
-        strata::core::stage_timing_name(5, "moe_finish");
-        strata::core::stage_timing_name(6, "gr_write (ffn)");
+        for (int s = 0; s <= static_cast<int>(strata::compute::LayerStage::GrFfnWrite); ++s) {
+            strata::core::stage_timing_name(s, strata::compute::stage_name(static_cast<strata::compute::LayerStage>(s)));
+        }
         // The GDN block's internals.  It is 36 of the 48 layers, 0.96 ms each, and its entire weight traffic
         // is ~26 MB - so ~0.11 ms at the measured read rate.  ~13 tiny latency-bound launches live in it and
         // a single "attention block" number cannot say which one costs anything.

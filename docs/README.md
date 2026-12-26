@@ -7,6 +7,8 @@
 | [../README.md](../README.md) | 项目概览、构建、运行、验证 |
 | [INSTALL.md](INSTALL.md) | 从源码构建与启动 |
 | [QWEN4_35B.md](QWEN4_35B.md) | Qwen4 模型资产、配置与 ACE 单后端架构 |
+| [COMPUTE_FRAMEWORK.md](COMPUTE_FRAMEWORK.md) | 调度视角计算流程、通用/多路/多设备规划框架与回归测试 |
+| [KERNEL_OPTIMIZATION_ANALYSIS.md](KERNEL_OPTIMIZATION_ANALYSIS.md) | 逐类内核优化分析与优先级 |
 | [../AGENTS.md](../AGENTS.md) | 仓库开发约束 |
 | [../engine/tests/qwen4/README.md](../engine/tests/qwen4/README.md) | Qwen4 精度测试工具 |
 | [../engine/src/quant/UPSTREAM.md](../engine/src/quant/UPSTREAM.md) | 量化代码上游归属 |

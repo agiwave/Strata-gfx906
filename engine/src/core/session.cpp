@@ -3,7 +3,13 @@
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
 #include "strata/core/session.hpp"
+#include "strata/compute/plan.hpp"
 #include "strata/core/pin_budget.hpp"
+namespace {
+strata::compute::ModelTopology session_topology(const strata::core::ModelGeometry& g) {
+    return strata::compute::ModelTopology(strata::compute::model_spec_from_geometry(g));
+}
+}  // namespace
 #include "strata/core/vmm.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -178,13 +184,17 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
                        const SharedKvSessionConfig* shared_kv) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
-    // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
+    const strata::compute::ModelTopology topo = session_topology(g);
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
+    const int64_t q_lo = topo.count_before(layer_lo, strata::compute::StateKind::PagedKv);
+    const int64_t q_hi = topo.count_before(layer_hi, strata::compute::StateKind::PagedKv);
+    const int64_t gdn_lo = topo.count_before(layer_lo, strata::compute::StateKind::Recurrent);
+    const int64_t gdn_hi = topo.count_before(layer_hi, strata::compute::StateKind::Recurrent);
     const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
     const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
-    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0) + extra_g;
+    const int64_t n_qsa_total = topo.layers(strata::compute::StateKind::PagedKv);
+    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, n_qsa_total > 0 ? 1 : 0) + extra_q;
+    const int64_t gdn_n = std::max<int64_t>(gdn_hi - gdn_lo, 0) + extra_g;
     const bool ext_kv = shared_kv != nullptr && shared_kv->arena != nullptr;
     const bool ext_idx = ext_kv && shared_kv->arena->idx_pooled_enabled;
     const bool ext_rope = shared_kv != nullptr && shared_kv->share_rope_from != nullptr;
@@ -194,7 +204,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     if (!g_slot_gdn_elastic) n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     // Slim/shared batch slots borrow the stage's main session RoPE table and omit single-token scratch.
-    if (g.n_qsa_layers() > 0)
+    if (n_qsa_total > 0)
         n += qsa_state_bytes(g, max_cells, !ext_rope, 0, ext_kv, true, ext_idx) +
              (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv, ext_idx);
     if (!omit_scr) {
@@ -209,10 +219,13 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
+    const strata::compute::ModelTopology topo = session_topology(g);
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    const int64_t q_n_range = topo.count_before(layer_hi, strata::compute::StateKind::PagedKv) -
+                              topo.count_before(layer_lo, strata::compute::StateKind::PagedKv);
     const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
-    const int64_t q_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
+    const int64_t n_qsa_total = topo.layers(strata::compute::StateKind::PagedKv);
+    const int64_t q_alloc = std::max<int64_t>(q_n_range, n_qsa_total > 0 ? 1 : 0) + extra_q;
     return q_alloc > 0 ? (uint64_t) q_alloc * qsa_state_host_bytes(g, max_cells) : 0;
 }
 
@@ -232,14 +245,19 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
+    const strata::compute::ModelTopology topo = session_topology(g);
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    const int64_t q_n_range = topo.count_before(layer_hi, strata::compute::StateKind::PagedKv) -
+                              topo.count_before(layer_lo, strata::compute::StateKind::PagedKv);
+    const int64_t gdn_n_range = topo.count_before(layer_hi, strata::compute::StateKind::Recurrent) -
+                                topo.count_before(layer_lo, strata::compute::StateKind::Recurrent);
     const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
     const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
-    s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
-    s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
+    const int64_t n_qsa_total = topo.layers(strata::compute::StateKind::PagedKv);
+    s.qsa_ord0 = topo.count_before(layer_lo, strata::compute::StateKind::PagedKv);
+    s.qsa_alloc = std::max<int64_t>(q_n_range, n_qsa_total > 0 ? 1 : 0) + extra_q;
+    s.gdn_ord0 = topo.count_before(layer_lo, strata::compute::StateKind::Recurrent);
+    s.gdn_alloc = std::max<int64_t>(gdn_n_range, 0) + extra_g;
 
     const bool ext_kv = shared_kv != nullptr && shared_kv->arena != nullptr;
     const QsaState* ext_rope = shared_kv != nullptr ? shared_kv->share_rope_from : nullptr;
@@ -288,8 +306,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     const bool ext_idx = ext_kv && shared_kv->arena->idx_pooled_enabled;
     const uint64_t first = qsa_state_bytes(g, max_cells, ext_rope == nullptr, 0, ext_kv, true, ext_idx);
     const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, ext_kv, !ext_kv, ext_idx);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
-    const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
+    s.qsa_state_arena = take(n_qsa_total > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+    const int64_t qsa_arr_n = std::max<int64_t>(n_qsa_total + extra_q, s.qsa_ord0 + s.qsa_alloc);
     s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
     s.qsa_buf_arena = omit_scr ? nullptr : take(qsa_buffers_bytes(g, max_cells));
 
@@ -345,14 +363,19 @@ bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, Ses
         prototype.max_cells != max_cells || prototype.k != k) {
         return false;
     }
+    const strata::compute::ModelTopology topo = session_topology(g);
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    const int64_t q_n_range = topo.count_before(layer_hi, strata::compute::StateKind::PagedKv) -
+                              topo.count_before(layer_lo, strata::compute::StateKind::PagedKv);
+    const int64_t gdn_n_range = topo.count_before(layer_hi, strata::compute::StateKind::Recurrent) -
+                                topo.count_before(layer_lo, strata::compute::StateKind::Recurrent);
     const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
     const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
-    const int64_t q_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0) + extra_q;
-    const int64_t g_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0) + extra_g;
-    const int64_t q_ord0 = layer_lo / I;
-    const int64_t g_ord0 = layer_lo - layer_lo / I;
+    const int64_t n_qsa_total = topo.layers(strata::compute::StateKind::PagedKv);
+    const int64_t q_alloc = std::max<int64_t>(q_n_range, n_qsa_total > 0 ? 1 : 0) + extra_q;
+    const int64_t g_alloc = std::max<int64_t>(gdn_n_range, 0) + extra_g;
+    const int64_t q_ord0 = topo.count_before(layer_lo, strata::compute::StateKind::PagedKv);
+    const int64_t g_ord0 = topo.count_before(layer_lo, strata::compute::StateKind::Recurrent);
     if (prototype.qsa_ord0 != q_ord0 || prototype.qsa_alloc != q_alloc ||
         prototype.gdn_ord0 != g_ord0 || prototype.gdn_alloc != g_alloc) {
         return false;
@@ -389,7 +412,7 @@ bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, Ses
     s.borrowed_scratch = false;
 
     delete[] s.qsa_states;
-    const int64_t qsa_arr_n = std::max<int64_t>(g.n_qsa_layers() + extra_q, s.qsa_ord0 + s.qsa_alloc);
+    const int64_t qsa_arr_n = std::max<int64_t>(n_qsa_total + extra_q, s.qsa_ord0 + s.qsa_alloc);
     s.qsa_states = qsa_arr_n > 0 ? new QsaState[(size_t) qsa_arr_n]() : nullptr;
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         const QsaState& src = prototype.qsa_states[s.qsa_ord0 + j];
@@ -495,8 +518,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
 /// the direct and captured paths so the two cannot disagree about which slice a layer owns.
 void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     if (is_qsa_layer(g, layer)) return;
-    int64_t gdn_index = 0;
-    for (int64_t l = 0; l < layer; ++l) if (!is_qsa_layer(g, l)) ++gdn_index;
+    const int64_t gdn_index = session_topology(g).layer(layer).state_ord;
     s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
     s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
 }
@@ -538,11 +560,12 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
     }
     ScopedE12CaptureKey e12_scope(gr.e12_scratch_tag);
 
-    int64_t qsa_index = s.qsa_ord0;
+    const strata::compute::ModelTopology topo = session_topology(g);
     for (int64_t l = layer_lo; l < layer_hi; ++l) {
         gdn_point_at(g, l, s);
-        const bool qsa = is_qsa_layer(g, l);
-        QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[s.qsa_primary()];
+        const strata::compute::LayerSlot slot = topo.layer(l);
+        const bool qsa = slot.is_paged_kv();
+        QsaState& qst = qsa ? s.qsa_states[slot.state_ord] : s.qsa_states[s.qsa_primary()];
 
         // **TWO GRAPHS PER LAYER, SPLIT AT THE ROUTER.**  `pre` ends with the doorbell rung; the host then runs
         // the CPU pool on what it published; `post` combines those experts with THIS layer's weights.  Capturing
@@ -598,7 +621,6 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                     return false;
         }
         ++gr.n;
-        if (qsa) ++qsa_index;
     }
     gr.captured = true;
     gr.parts_dev = const_cast<float*>(parts);   // the address the graphs baked in; the loop copies here
@@ -1135,30 +1157,23 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
                    std::string& err) {
     strata::rt::Stream cs = (strata::rt::Stream) stream;
     s.flush_gdn_deferred(stream);
-    int64_t qsa_index = 0;
-    int64_t gdn_index = 0;
+    const strata::compute::ModelTopology topo = session_topology(g);
 
     for (int64_t l = 0; l < g.n_layers; ++l) {
-        // THE GDN LAYERS EACH GET THEIR OWN STATE, and `GdnBuffers` carries it - so the session points the
-        // shared scratch at the right slice before each call.  Sharing one state across 36 layers would make
-        // every layer start from the previous layer's recurrence, which produces a perfectly finite answer.
-        if (!is_qsa_layer(g, l)) {
-            s.gdn.state = s.gdn_state + (size_t) gdn_index * gdn_state_floats(g);
-            s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-            ++gdn_index;
-        }
+        // THE RECURRENT LAYERS EACH GET THEIR OWN STATE, and `GdnBuffers` carries it - so the session points the
+        // shared scratch at the right slice before each call.  Sharing one state across layers would make every
+        // layer start from the previous layer's recurrence, which produces a perfectly finite answer.
+        const strata::compute::LayerSlot slot = topo.layer(l);
+        if (!slot.is_paged_kv()) gdn_point_at(g, l, s);
 
         err.clear();
-        const bool ok = is_qsa_layer(g, l)
-            ? block_layer(tables, g, l, pos, pos_base, s.gdn, s.qsa_states[qsa_index], s.qsa_bufs, s.moe, s.k,
-                          s.block, parts, stream, err, nullptr, s.ple.ready() ? &s.ple : nullptr)
-            : block_layer(tables, g, l, pos, pos_base, s.gdn, s.qsa_states[0], s.qsa_bufs, s.moe, s.k,
-                          s.block, parts, stream, err, nullptr, s.ple.ready() ? &s.ple : nullptr);
+        QsaState& qst = slot.is_paged_kv() ? s.qsa_states[slot.state_ord] : s.qsa_states[s.qsa_primary()];
+        const bool ok = block_layer(tables, g, l, pos, pos_base, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, parts,
+                                    stream, err, nullptr, s.ple.ready() ? &s.ple : nullptr);
         if (!ok) {
             err = "layer " + std::to_string(l) + ": " + err;
             return false;
         }
-        if (is_qsa_layer(g, l)) ++qsa_index;
 
         if (sync_every_layer) {
             // THE DEBUG MODE, and its cost is the point: it is a real synchronisation after every layer, which
@@ -1216,12 +1231,12 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         return false;
     }
     ScopedE12CaptureKey e12_scope(tg.e12_scratch_tag);
-    int64_t qsa_index = 0;
+    const strata::compute::ModelTopology topo = session_topology(g);
     bool ok = true;
     for (int64_t l = 0; l < g.n_layers && ok; ++l) {
         gdn_point_at(g, l, s);
-        const bool qsa = is_qsa_layer(g, l);
-        QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[0];
+        const strata::compute::LayerSlot slot = topo.layer(l);
+        QsaState& qst = slot.is_paged_kv() ? s.qsa_states[slot.state_ord] : s.qsa_states[s.qsa_primary()];
         err.clear();
         ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
                              s.ple.ready() ? &s.ple : nullptr);
@@ -1242,7 +1257,6 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
             strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
         ok = block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err);
         if (!ok) { err = "session_capture_token: post layer " + std::to_string(l) + ": " + err; break; }
-        if (qsa) ++qsa_index;
     }
     strata::rt::Graph graph = nullptr;
     const strata::rt::Error ce = strata::rt::stream_end_capture(cs, &graph);

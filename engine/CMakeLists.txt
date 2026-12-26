@@ -91,6 +91,7 @@ set(STRATA_HOST_SOURCES
     src/core/verify.cpp
     src/core/vmm.cpp
     src/core/weights.cpp
+    src/compute/plan.cpp
     src/platform/direct_file.cpp
     src/platform/io_priority.cpp
     src/platform/memory.cpp
@@ -138,3 +139,15 @@ set_target_properties(strata PROPERTIES
     BUILD_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
     INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
 )
+
+option(STRATA_BUILD_TESTS "Build host-only engine tests" ON)
+if(STRATA_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_compute_plan
+        tests/compute/test_compute_plan.cpp
+        src/compute/plan.cpp
+    )
+    target_include_directories(test_compute_plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/strata_geometry)
+    target_compile_options(test_compute_plan PRIVATE -O2)
+    add_test(NAME compute_plan COMMAND test_compute_plan)
+endif()
