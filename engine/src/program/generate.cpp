@@ -107,6 +107,7 @@
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/memory/weight_store.hpp"
 #include "strata/core/pf_alias.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/quant/nvfp4_recipe.hpp"
@@ -1975,9 +1976,7 @@ struct GpuStage {
     int64_t lb = 0, le = 0;
     double pcie_frac = 0.0;
     double link_gbps = 0.0;   ///< this card's probed host->device bandwidth (PcieAuto's per-stage share)
-    void* arena = nullptr;                               ///< its dense weights (`wt`)
-    uint64_t arena_bytes = 0;
-    strata::core::WeightTable wt;
+    strata::memory::WeightStore weights;                 ///< its dense weights (arena + table)
     strata::core::NativeDense dense;
     strata::core::NativeHead head;
     strata::core::SessionState ss;
@@ -6027,8 +6026,8 @@ int main(int argc, char** argv) {
     const bool hc_q8 = hc_req8_env && !multi_gpu;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
-    void* arena = nullptr;
-    strata::core::WeightTable wt;
+    strata::memory::WeightStore weights;
+    strata::core::WeightTable& wt = weights.table();
     auto load_t0 = std::chrono::steady_clock::now();
     auto load_s = [&] {
         const auto t = std::chrono::steady_clock::now();
@@ -6041,6 +6040,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        void* arena = nullptr;
         if (const strata::rt::Error ce = strata::rt::malloc(&arena, pool_bytes); ce != strata::rt::Ok) {
             // #486: the arena is the first large allocation and its size does not depend on the context, so what is
             // missing is held by something else: say how much was free
@@ -6076,9 +6076,10 @@ int main(int argc, char** argv) {
             }
             return 1;
         }
+        weights.adopt(arena, pool_bytes);
         mem_mark("the CUDA context and the weight arena");
         load_t0 = std::chrono::steady_clock::now();
-        if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+        if (!weights.load(o.pack, skip.empty() ? nullptr : &skip, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -6905,8 +6906,12 @@ int main(int argc, char** argv) {
             skip_s = skip;
         }
         void* arena_s = nullptr;
-        if (strata::rt::malloc(&arena_s, pool_s) != strata::rt::Ok ||
-            !st.wt.load(o.pack, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s)) {
+        bool loaded = false;
+        if (strata::rt::malloc(&arena_s, pool_s) == strata::rt::Ok) {
+            st.weights.adopt(arena_s, pool_s);
+            loaded = st.weights.load(o.pack, skip_s.empty() ? nullptr : &skip_s, err);
+        }
+        if (!loaded) {
             strata::rt::last_error();
             size_t free_b = 0, total_b = 0;   // #486: what that card had free
             strata::rt::memory_info(&free_b, &total_b);
@@ -6924,9 +6929,7 @@ int main(int argc, char** argv) {
             }
             return false;
         }
-        st.arena = arena_s;
-        st.arena_bytes = pool_bytes;
-        if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key)) {
+        if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.weights.table(), err, o.native_ple_key)) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
                          err.c_str());
             return false;
@@ -7934,8 +7937,8 @@ int main(int argc, char** argv) {
     // ---- the trimmed stage weights (see above): each card reloads only its own layers' dense weights.  Nothing
     // holds a pointer into the old copies yet but the PLE's six layer-1 weights, which are wired again.
     if (trim) {
-        auto reload = [&](int dev, int64_t lo, int64_t hi, void*& base, uint64_t& base_bytes,
-                          strata::core::WeightTable& table, strata::core::NativeDense& dense) -> bool {
+        auto reload = [&](int dev, int64_t lo, int64_t hi, strata::memory::WeightStore& store,
+                          strata::core::NativeDense& dense) -> bool {
             const strata::core::OnDevice on(dev);
             std::set<std::string> sk = skip;
             for (int64_t l = 0; l < g.n_layers; ++l)
@@ -7946,18 +7949,17 @@ int main(int argc, char** argv) {
             // the process-wide range that `load` also reads may be stale from an earlier stage's
             // set_layer_range (an explicit split loads its later stages eagerly): reset it to ours
             strata::core::NativeDense::set_layer_range((int) lo, (int) hi);
-            table = strata::core::WeightTable{};
-            strata::rt::free(base);
-            base = nullptr;
-            if (strata::rt::malloc(&base, bytes) != strata::rt::Ok) {
+            store.reset();
+            void* next = nullptr;
+            if (strata::rt::malloc(&next, bytes) != strata::rt::Ok) {
                 strata::rt::last_error();
                 err = "the trimmed weight arena could not be allocated";
                 return false;
             }
-            base_bytes = bytes;
-            return table.load(o.pack, base, bytes, err, &sk) &&
+            store.adopt(next, bytes);
+            return store.load(o.pack, &sk, err) &&
                    (o.native_dense_gguf.empty() ||
-                    dense.load(o.native_dense_gguf, table, err, o.native_ple_key, lo, hi));
+                    dense.load(o.native_dense_gguf, store.table(), err, o.native_ple_key, lo, hi));
         };
         const int64_t before = trim_prefix[(size_t) g.n_layers];
         std::string kept;
@@ -7966,7 +7968,7 @@ int main(int argc, char** argv) {
         // here too would leave `native dense: already loaded`.
         {
             const int64_t lo = 0, hi = split_at.empty() ? g.n_layers : split_at[0];
-            const bool ok = reload(0, lo, hi, arena, pool_bytes, wt, native_dense) &&
+            const bool ok = reload(0, lo, hi, weights, native_dense) &&
                             (o.ple_gguf.empty() || wire_ple(wt));
             if (!ok) {
                 std::fprintf(stderr, "strata generate: layer split, CUDA0: its own layers' weights: %s\n",
@@ -8484,7 +8486,7 @@ int main(int argc, char** argv) {
         GpuStage& st = *stages[i];
         const strata::core::OnDevice on(st.dev);
         const bool last = i + 1 == stages.size();
-        const strata::core::WeightRef* wo_s = st.wt.find("output.weight");
+        const strata::core::WeightRef* wo_s = st.weights.table().find("output.weight");
         if (wo_s == nullptr ||
             (last && !o.native_head_gguf.empty() && !st.head.load(o.native_head_shards, g.n_embd, wo_s->ne1, err))) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d head: %s%s\n", st.dev,
@@ -11669,7 +11671,7 @@ int main(int argc, char** argv) {
             const strata::core::WeightTable* owner = &wt;   // the card that runs the layer holds its router
             int owner_dev = 0;
             for (const auto& st : stages)
-                if (l >= st->lb && l < st->le) { owner = &st->wt; owner_dev = st->dev; }
+                if (l >= st->lb && l < st->le) { owner = &st->weights.table(); owner_dev = st->dev; }
             const strata::core::OnDevice on_owner(owner_dev);
             const strata::core::WeightRef* w = owner->find("blk." + std::to_string(l) + ".ffn_gate_inp.weight");
             const size_t n_el = (size_t) (g.n_expert * g.n_embd);
@@ -14751,7 +14753,7 @@ int main(int argc, char** argv) {
                 st.sp.set_ring_room(room_here ? mtp_room_slots : 0);
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
                 if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
-                if (!st.sp.init(st.wt, g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
+                if (!st.sp.init(st.weights.table(), g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
                                 err, sb, sbb, o.prefill_head_alias)) {
                     err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
                     return err.find("do not fit") != std::string::npos ? 2 : 1;
@@ -15205,7 +15207,7 @@ int main(int argc, char** argv) {
                     if (batch_direct_slot) gs.ver.set_single_slot_graph_reuse(true);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
-                    ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
+                    ok_s = gs.ver.init(gs.weights.table(), g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                     split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
@@ -15257,7 +15259,7 @@ int main(int argc, char** argv) {
                 vs.blob = thits.blob;
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
-                if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
+                if (!gs.ver_b.init(gs.weights.table(), g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
                                  gs.dev, st + 1, err.c_str());
@@ -15318,7 +15320,7 @@ int main(int argc, char** argv) {
         }
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
-            (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
+            (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->weights.table() : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
@@ -15438,7 +15440,7 @@ int main(int argc, char** argv) {
             const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
             if (df2.device() != strata::core::primary_device() && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in the primary card's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
-            else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
+            else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->weights.table() : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
                      !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not, o.draft_tap_block))) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
@@ -15561,7 +15563,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-                if (!slot_mtp[(size_t) b]->bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
+                if (!slot_mtp[(size_t) b]->bind(last_st && !mtp_first ? last_st->weights.table() : wt, last_st ? &last_st->head : &native_head, r, err,
                                                 &mtp) ||
                     (piped_mtp && !slot_mtp[(size_t) b]->prepare_chain(err))) {   // STRATA_PIPED_MTP: the chain graphs
                     std::fprintf(stderr, "strata serve: batch MTP slot %d: %s%s\n", b, err.c_str(),
@@ -34589,7 +34591,7 @@ int main(int argc, char** argv) {
         for (auto& st : stages) strata::core::session_release(st->ss);
     }
     strata::rt::free(sbuf);
-    strata::rt::free(arena);
+    weights.reset();
     return 0;
 }
 
