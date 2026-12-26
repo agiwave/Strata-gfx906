@@ -68,6 +68,7 @@
 - `ShardSpec`：切分轴与分片范围。
 - `module::make_placement` / `module::make_shard`：纯宿主放置/分片规划辅助，供模型/框架在 `create` 前构造。
 - `ModuleSchema.parallelism`：模块声明支持的并行/切分能力。
+- 模型模块 `create` 校验 `DevicePlacement`/`ShardSpec` 合法范围（设备索引、分片 rank、分片轴与区间），非法参数返回 `kInvalidArgument` 且不创建实例；`test_modules` 覆盖失败回滚与多实例隔离。
 - 设备拓扑、流/事件/图捕获、peer 传输与集合通信由 `runtime`/`comm` 基础设施提供；权重/状态/workspace 按设备由 `memory` 分配。
 
 ## 验证

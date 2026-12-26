@@ -2,6 +2,7 @@
 // 模型私有实现（legacy 引擎主流程）通过私有桥接符号运行；上层程序只通过统一模块接口调用。
 #include "strata/module/module.hpp"
 
+#include <cstdio>
 #include <new>
 
 extern int strata_program_generate_main(int argc, char** argv);
@@ -13,8 +14,22 @@ using namespace strata::module;
 struct InstanceData {
     CreateArgs create{};
     DevicePlacement placement{};
+    ShardSpec shard{};
+    bool has_placement = false;
+    bool has_shard = false;
     int run_status = 0;
 };
+
+bool valid_placement(const DevicePlacement& p) noexcept {
+    if (p.device_count == 0 || p.device_index >= p.device_count) return false;
+    if (p.shard_count == 0 || p.shard_rank >= p.shard_count) return false;
+    return true;
+}
+
+bool valid_shard(const ShardSpec& s) noexcept {
+    if (s.axis == nullptr || s.axis[0] == '\0') return false;
+    return s.range_begin < s.range_end;
+}
 
 const PortDesc kTokensIn[] = {{"tokens", "token_ids", 0}, {"positions", "positions", 0}};
 const PortDesc kLogitsOut[] = {{"logits", "logits", 0}};
@@ -58,13 +73,30 @@ const ModuleSchema& describe() noexcept { return kSchema; }
 
 CreateResult create(const CreateArgs& args) noexcept {
     CreateResult r{};
+    if (args.placement != nullptr && !valid_placement(*args.placement)) {
+        r.status = kInvalidArgument;
+        std::snprintf(r.error, sizeof r.error, "qwen4: invalid device placement/shard rank");
+        return r;
+    }
+    if (args.shard != nullptr && !valid_shard(*args.shard)) {
+        r.status = kInvalidArgument;
+        std::snprintf(r.error, sizeof r.error, "qwen4: invalid shard spec");
+        return r;
+    }
     auto* inst = new (std::nothrow) InstanceData();
     if (!inst) {
         r.status = kRuntimeError;
         return r;
     }
     inst->create = args;
-    if (args.placement) inst->placement = *args.placement;
+    if (args.placement) {
+        inst->placement = *args.placement;
+        inst->has_placement = true;
+    }
+    if (args.shard) {
+        inst->shard = *args.shard;
+        inst->has_shard = true;
+    }
     r.instance = reinterpret_cast<Instance>(inst);
     return r;
 }

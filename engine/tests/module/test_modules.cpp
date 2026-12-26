@@ -108,6 +108,60 @@ int main() {
         }
     }
 
+    {
+        // 模型模块 create 对多设备 placement/shard 契约做宿主侧校验并失败回滚（不泄漏实例）。
+        const ModuleInterface* qwen = get("qwen4");
+        CHECK(qwen != nullptr, "qwen4 present for placement validation");
+        if (qwen) {
+            DevicePlacement bad_dev{};
+            bad_dev.device_count = 2;
+            bad_dev.device_index = 2;
+            bad_dev.shard_count = 1;
+            CreateArgs a;
+            a.placement = &bad_dev;
+            CreateResult r = qwen->create(a);
+            CHECK(r.status == kInvalidArgument && r.instance == nullptr,
+                  "qwen4 rejects out-of-range device index");
+
+            DevicePlacement bad_rank{};
+            bad_rank.device_count = 1;
+            bad_rank.shard_count = 2;
+            bad_rank.shard_rank = 2;
+            a.placement = &bad_rank;
+            r = qwen->create(a);
+            CHECK(r.status == kInvalidArgument && r.instance == nullptr,
+                  "qwen4 rejects out-of-range shard rank");
+
+            DevicePlacement good_dev{};
+            good_dev.device_count = 1;
+            good_dev.shard_count = 1;
+            ShardSpec bad_shard{"layer", 16, 16};
+            a.placement = &good_dev;
+            a.shard = &bad_shard;
+            r = qwen->create(a);
+            CHECK(r.status == kInvalidArgument && r.instance == nullptr,
+                  "qwen4 rejects empty/backwards shard range");
+
+            ShardSpec good_shard{"layer", 0, 16};
+            a.shard = &good_shard;
+            r = qwen->create(a);
+            CHECK(r.status == kOk && r.instance != nullptr, "qwen4 accepts valid placement/shard");
+            if (r.instance) qwen->destroy(r.instance);
+        }
+    }
+
+    for (const char* id : kExpectedModules) {
+        const ModuleInterface* m = get(id);
+        if (!m) continue;
+        CreateArgs a;
+        CreateResult r1 = m->create(a);
+        CreateResult r2 = m->create(a);
+        CHECK(r1.status == kOk && r2.status == kOk && r1.instance && r2.instance, "module creates instances");
+        CHECK(r1.instance != r2.instance, "module instances are isolated pointers");
+        if (r1.instance) m->destroy(r1.instance);
+        if (r2.instance) m->destroy(r2.instance);
+    }
+
     CHECK(invoke("gated_deltanet", "__missing__", nullptr) == kNotSupported, "invoke rejects unknown op");
     CHECK(invoke("runtime", "x", nullptr) == kNotFound, "invoke rejects non-module infrastructure");
     {
