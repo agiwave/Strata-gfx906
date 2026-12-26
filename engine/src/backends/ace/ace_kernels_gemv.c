@@ -310,7 +310,6 @@ ACE_KERNEL(ace_attn_part,
                        int ring_slots, int window, int kv_heads, int groups_per_kv,
                        float* part, int variant, const long long* tag,
                        const int* epoch_ptr, int causal, int block_rows, int q_heads) {
-        ACE_SHARED(float, Qs, 32 * 132);
         ACE_SHARED(float, Ks, 32 * 132);
         ACE_SHARED(float, Ps, 32 * 36);
         ACE_SHARED(float, Sc, 32 * 33);
@@ -335,17 +334,6 @@ ACE_KERNEL(ace_attn_part,
         if (k_begin >= nkeys) return;
         const float neg_inf = -__builtin_inff();
         const float scale = krsqrt(128.0f);
-        for (int i = tid; i < 1024; i += 128) {
-            const int a = i / 32;
-            const int d4 = i % 32;
-            const int row = row_base + (a >> 2);
-            const int g = a & 3;
-            const long long qo = ((long long)row * q_heads + qgroup * 4 + g) * 128 + d4 * 4;
-            Qs[a * 132 + d4 * 4] = q[qo] * scale;
-            Qs[a * 132 + d4 * 4 + 1] = q[qo + 1] * scale;
-            Qs[a * 132 + d4 * 4 + 2] = q[qo + 2] * scale;
-            Qs[a * 132 + d4 * 4 + 3] = q[qo + 3] * scale;
-        }
         if (tid < 32) { m_s[tid] = neg_inf; l_s[tid] = 0.0f; }
         float O[4][8];
         for (int i = 0; i < 4; ++i)
@@ -436,12 +424,14 @@ ACE_KERNEL(ace_attn_part,
                     for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
                 float qv[16];
                 float kv[16];
+                const long long qrow_base = (long long)(row_base + qg) * q_heads + qgroup * 4;
                 for (int d = 0; d < 128; d += 4) {
                     for (int i = 0; i < 4; ++i) {
-                        qv[i * 4] = Qs[(qg * 4 + i) * 132 + d];
-                        qv[i * 4 + 1] = Qs[(qg * 4 + i) * 132 + d + 1];
-                        qv[i * 4 + 2] = Qs[(qg * 4 + i) * 132 + d + 2];
-                        qv[i * 4 + 3] = Qs[(qg * 4 + i) * 132 + d + 3];
+                        const long long qo = (qrow_base + i) * 128 + d;
+                        qv[i * 4] = q[qo] * scale;
+                        qv[i * 4 + 1] = q[qo + 1] * scale;
+                        qv[i * 4 + 2] = q[qo + 2] * scale;
+                        qv[i * 4 + 3] = q[qo + 3] * scale;
                     }
                     for (int j = 0; j < 4; ++j) {
                         kv[j * 4] = Ks[(kg * 4 + j) * 132 + d];
