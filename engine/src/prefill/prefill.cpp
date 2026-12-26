@@ -140,6 +140,7 @@ bool ple_batch_enabled() {
 #include "strata/core/defaults_026.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/blocks/gdn/block.hpp"
+#include "strata/blocks/hyper_connection/block.hpp"
 #include "strata/blocks/ple/block.hpp"
 #include "strata/blocks/qsa/block.hpp"
 #include "strata/blocks/projection.hpp"
@@ -230,6 +231,8 @@ namespace strata::prefill {
 using strata::blocks::bf16_proj;
 using strata::blocks::GdnMixerArgs;
 using strata::blocks::gdn_prefill_mixer;
+using strata::blocks::HcReadArgs;
+using strata::blocks::hc_prefill_read;
 using strata::blocks::native_proj;
 using strata::blocks::pools_of;
 using strata::blocks::QsaMixerArgs;
@@ -9269,64 +9272,34 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
     auto run_hc_read = [&](int64_t l, int half, const core::LayerView& v, const float* R_s, int64_t T_s,
                            float* mixed_out, uint16_t* mixed_h_out, uint16_t* mixed_bf_out,
                            uint16_t* mixed_bf_lo_out, float* inj_out) -> bool {
-        const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
-        const std::string sn = std::string(pre) + "norm.weight", sd = std::string(pre) + "down.weight",
-                          su = std::string(pre) + "up.weight", si = std::string(pre) + "inject.weight";
-        const core::WeightRef *wn = need(v, sn.c_str(), err), *wd = need(v, sd.c_str(), err),
-                              *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
-        if (!wn || !wd || !wu || !wi) return false;
-        core::WeightRef wd_q8, wu_q8;
-        if (!wd->data && wd->hc_q8 && !wu->data && wu->hc_q8) {
-            wd_q8 = *wd; wu_q8 = *wu;
-            wd_q8.data = core::NativeDense::hc_bf16_view(*wd, cs, 0, 0);
-            wu_q8.data = core::NativeDense::hc_bf16_view(*wu, cs, 1, 0);
-            if (!wd_q8.data || !wu_q8.data) { err = "prefill (suffix batch): Q8_0 HC dequant failed"; return false; }
-            wd = &wd_q8; wu = &wu_q8;
-        }
-        const int64_t ldx = hc_pad() && T_s >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
-                            !m.xn16_lo ? D + XN_PAD : D;
-        const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;
-        if (gr_unfused()) {
-            gr_norm(R_s, (const float*) wn->data, EPS, m.xn, m.xn16, T_s, cs, m.xn16_lo, xf16);
-        } else {
-            gr_norm_rs(R_s, (const float*) wn->data, EPS, m.grs, m.xn16, T_s, cs, m.xn16_lo, ldx, xf16);
-        }
-        bool hcd = false, hdown = false;
-        if (wd->q8_scale == nullptr && ldx != D && !pf_hcdown()) {
-            hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
-                    m.gemm.bf16_hcd_exact(m.xn16, ldx, (const uint16_t*) wd->data, m.lo, T_s, LR, D);
-        } else if (wd->q8_scale == nullptr && ldx != D) {
-            if (wd->kind != core::WeightKind::Bf16InF32 || !wd->data || wd->ne0 != D || wd->ne1 != LR ||
-                wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC ||
-                !strata_pf_hcdown_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
-                                       HC, m.lo, inj_out, T_s, D, cs)) {
-                err = "prefill (suffix batch): STRATA_PF_HCDOWN failed";
-                return false;
-            }
-            hcd = true;
-        }
-        if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T_s, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0, cs, xf16))
-            return false;
-        gr_silu(m.lo, m.lo16, T_s, cs, m.lo16_lo);
-        bool upmixed = false;
-        if (wu->q8_scale == nullptr && hc_upmix() && T_s >= std::max(pf_switch_min_t(), hc_upmix_min_t()) &&
-            !gr_unfused() && !m.lo16_lo && !mixed_bf_lo_out &&
-            wu->kind == core::WeightKind::Bf16InF32 && wu->data && wu->ne0 == LR && wu->ne1 == D) {
-            upmixed = gr_upmix(m.lo16, (const uint16_t*) wu->data, R_s, m.grs, (const float*) wn->data,
-                               mixed_out, mixed_bf_out, mixed_h_out, T_s, cs);
-        }
-        if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T_s, su, err, 0, m.lo16_lo, 0, cs)) return false;
-        if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, inj_out, T_s, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, cs, xf16))
-            return false;
-        if (!upmixed) {
-            if (gr_unfused()) gr_mix(m.xn, m.gated, mixed_out, mixed_bf_out, T_s, cs, mixed_h_out, mixed_bf_lo_out);
-            else gr_mix_r(R_s, m.grs, (const float*) wn->data, m.gated, mixed_out, mixed_bf_out, T_s, cs, mixed_h_out, mixed_bf_lo_out);
-        }
-        if (wd_q8.data) {
-            core::NativeDense::hc_bf16_release(cs, 0, 0);
-            core::NativeDense::hc_bf16_release(cs, 1, 0);
-        }
-        return true;
+        (void) l;
+        HcReadArgs ha{m.gemm, v};
+        ha.half = half;
+        ha.R = R_s;
+        ha.T = T_s;
+        ha.mixed = mixed_out;
+        ha.mixed_h = mixed_h_out;
+        ha.mixed_bf = mixed_bf_out;
+        ha.mixed_bf_lo = mixed_bf_lo_out;
+        ha.inj = inj_out;
+        ha.xn = m.xn;
+        ha.xn16 = m.xn16;
+        ha.xn16_lo = m.xn16_lo;
+        ha.rs = m.grs;
+        ha.lo = m.lo;
+        ha.lo16 = m.lo16;
+        ha.lo16_lo = m.lo16_lo;
+        ha.gated = m.gated;
+        ha.xn_f16 = m.xn_f16;
+        ha.gr_unfused = gr_unfused();
+        ha.hc_pad = hc_pad();
+        ha.pf_hcdown = pf_hcdown();
+        ha.hc_upmix = hc_upmix();
+        ha.switch_min_t = pf_switch_min_t();
+        ha.hc_upmix_min_t = hc_upmix_min_t();
+        ha.stream = cs;
+        ha.err = &err;
+        return hc_prefill_read(ha);
     };
 
     for (const SuffixSuperBatch& sb : batches) {
