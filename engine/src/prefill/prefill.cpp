@@ -141,6 +141,7 @@ bool ple_batch_enabled() {
 #include "strata/core/defaults_026.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/blocks/gdn/block.hpp"
+#include "strata/blocks/op_binding.hpp"
 #include "strata/blocks/hyper_connection/block.hpp"
 #include "strata/blocks/moe/block.hpp"
 using strata::blocks::MoeCombineArgs;
@@ -2408,6 +2409,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.model_graph = graph::build_model_graph(m.model_desc.spec);
     if (m.model_graph.empty()) {
         err = "prefill: model graph validation failed";
+        return false;
+    }
+    if (!strata::blocks::validate_op_bindings(m.model_graph, &err)) {
+        err = "prefill: " + err;
         return false;
     }
     m.T = chunk; m.cs = (strata::rt::Stream) stream; m.stats = &stats_;

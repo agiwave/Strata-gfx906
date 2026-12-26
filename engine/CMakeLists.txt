@@ -97,6 +97,7 @@ set(STRATA_HOST_SOURCES
     src/model/model.cpp
     src/graph/graph.cpp
     src/blocks/projection.cpp
+    src/blocks/op_binding.cpp
     src/blocks/ple/block.cpp
     src/blocks/gdn/block.cpp
     src/blocks/qsa/block.cpp
@@ -159,6 +160,7 @@ if(STRATA_BUILD_TESTS)
         src/compute/plan.cpp
         src/model/model.cpp
         src/graph/graph.cpp
+        src/blocks/op_binding.cpp
     )
     target_include_directories(test_compute_plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/strata_geometry)
     target_compile_definitions(test_compute_plan PRIVATE STRATA_ENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

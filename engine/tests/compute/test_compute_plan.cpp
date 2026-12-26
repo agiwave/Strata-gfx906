@@ -7,6 +7,7 @@
 #include "strata/compute/plan.hpp"
 #include "strata/blocks/block.hpp"
 #include "strata/graph/graph.hpp"
+#include "strata/blocks/op_binding.hpp"
 #include "strata/memory/arena.hpp"
 #include "strata/memory/session_layout.hpp"
 #include "strata/memory/kv_store.hpp"
@@ -988,6 +989,49 @@ void test_kv_store() {
     CHECK(target.data() == nullptr && !target.owns());
 }
 
+
+void test_op_bindings() {
+    using namespace strata::graph;
+    using namespace strata::blocks;
+    for (int i = 0; i < static_cast<int>(OpKind::Count); ++i) {
+        const OpKind op = static_cast<OpKind>(i);
+        CHECK(has_op_binding(op));
+        const OpBinding& b = op_binding(op);
+        CHECK(b.block != BlockKind::Count);
+        CHECK(std::string(op_placement_name(b.placement)) != "unknown");
+    }
+    CHECK(!has_op_binding(OpKind::Count));
+    CHECK(op_binding(OpKind::Count).block == BlockKind::Count);
+    CHECK(op_binding(OpKind::GdnMixer).block == BlockKind::GdnMixer);
+    CHECK(op_binding(OpKind::QsaMixer).block == BlockKind::QsaMixer);
+    CHECK(op_binding(OpKind::GrRead).block == BlockKind::HyperConnection);
+    CHECK(op_binding(OpKind::GrWrite).placement == OpPlacement::Post);
+    CHECK(op_binding(OpKind::PleUpdate).block == BlockKind::PleUpdate);
+    CHECK(op_binding(OpKind::Router).block == BlockKind::MoeFfn);
+    CHECK(op_binding(OpKind::MoeFfn).placement == OpPlacement::External);
+    CHECK(op_binding(OpKind::MoeCombine).placement == OpPlacement::Post);
+    CHECK(op_binding(OpKind::SharedExpert).block == BlockKind::SharedExpert);
+
+    ModelSpec spec;
+    spec.layers = 2;
+    spec.default_layer.state = StateKind::PagedKv;
+    spec.default_layer.mixer = MixerKind::Qsa;
+    spec.experts = 8;
+    spec.experts_used = 2;
+    spec.shared_expert = true;
+    const ModelTopology topo(spec);
+    const CompiledGraph layer_graph = build_block_graph(topo.layer(0), spec);
+    CHECK(!layer_graph.empty());
+    std::string err;
+    CHECK(validate_op_bindings(layer_graph, &err));
+    CHECK(err.empty());
+    CompiledGraph bad;
+    bad.ops.push_back(OpNode{OpKind::Count, "unknown", {}, {}});
+    err.clear();
+    CHECK(!validate_op_bindings(bad, &err));
+    CHECK(!err.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -1001,6 +1045,7 @@ int main() {
     test_verify_and_drafts();
     test_multi_device_scheduling();
     test_graph_ir();
+    test_op_bindings();
     test_blocks_layout();
     test_arena_carver();
     test_session_layout();
