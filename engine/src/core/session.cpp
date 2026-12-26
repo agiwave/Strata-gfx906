@@ -4,6 +4,7 @@
 #include "strata/quant/host_blocks.hpp"
 #include "strata/core/session.hpp"
 #include "strata/memory/arena.hpp"
+#include "strata/memory/session_layout.hpp"
 #include "strata/compute/plan.hpp"
 #include "strata/exec/block_runner.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -185,17 +186,13 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
                        const SharedKvSessionConfig* shared_kv) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
-    const strata::compute::ModelTopology topo = session_topology(g);
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_lo = topo.count_before(layer_lo, strata::compute::StateKind::PagedKv);
-    const int64_t q_hi = topo.count_before(layer_hi, strata::compute::StateKind::PagedKv);
-    const int64_t gdn_lo = topo.count_before(layer_lo, strata::compute::StateKind::Recurrent);
-    const int64_t gdn_hi = topo.count_before(layer_hi, strata::compute::StateKind::Recurrent);
-    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
-    const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
-    const int64_t n_qsa_total = topo.layers(strata::compute::StateKind::PagedKv);
-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, n_qsa_total > 0 ? 1 : 0) + extra_q;
-    const int64_t gdn_n = std::max<int64_t>(gdn_hi - gdn_lo, 0) + extra_g;
+    const strata::memory::SessionAllocPlan plan = strata::memory::plan_session_alloc(
+        g, layer_lo, layer_hi, strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I),
+        strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I));
+    const int64_t q_n = plan.qsa_alloc;
+    const int64_t gdn_n = plan.gdn_alloc;
+    const int64_t n_qsa_total = plan.n_qsa_total;
     const bool ext_kv = shared_kv != nullptr && shared_kv->arena != nullptr;
     const bool ext_idx = ext_kv && shared_kv->arena->idx_pooled_enabled;
     const bool ext_rope = shared_kv != nullptr && shared_kv->share_rope_from != nullptr;
@@ -220,14 +217,10 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 uint64_t session_kv_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
-    const strata::compute::ModelTopology topo = session_topology(g);
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_n_range = topo.count_before(layer_hi, strata::compute::StateKind::PagedKv) -
-                              topo.count_before(layer_lo, strata::compute::StateKind::PagedKv);
-    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
-    const int64_t n_qsa_total = topo.layers(strata::compute::StateKind::PagedKv);
-    const int64_t q_alloc = std::max<int64_t>(q_n_range, n_qsa_total > 0 ? 1 : 0) + extra_q;
-    return q_alloc > 0 ? (uint64_t) q_alloc * qsa_state_host_bytes(g, max_cells) : 0;
+    const strata::memory::SessionAllocPlan plan = strata::memory::plan_session_alloc(
+        g, layer_lo, layer_hi, strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I), 0);
+    return plan.qsa_alloc > 0 ? (uint64_t) plan.qsa_alloc * qsa_state_host_bytes(g, max_cells) : 0;
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
@@ -241,19 +234,17 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
-    const strata::compute::ModelTopology topo = session_topology(g);
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_n_range = topo.count_before(layer_hi, strata::compute::StateKind::PagedKv) -
-                              topo.count_before(layer_lo, strata::compute::StateKind::PagedKv);
-    const int64_t gdn_n_range = topo.count_before(layer_hi, strata::compute::StateKind::Recurrent) -
-                                topo.count_before(layer_lo, strata::compute::StateKind::Recurrent);
-    const int64_t extra_q = strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I);
-    const int64_t extra_g = strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I);
-    const int64_t n_qsa_total = topo.layers(strata::compute::StateKind::PagedKv);
-    s.qsa_ord0 = topo.count_before(layer_lo, strata::compute::StateKind::PagedKv);
-    s.qsa_alloc = std::max<int64_t>(q_n_range, n_qsa_total > 0 ? 1 : 0) + extra_q;
-    s.gdn_ord0 = topo.count_before(layer_lo, strata::compute::StateKind::Recurrent);
-    s.gdn_alloc = std::max<int64_t>(gdn_n_range, 0) + extra_g;
+    const strata::memory::SessionAllocPlan plan = strata::memory::plan_session_alloc(
+        g, layer_lo, layer_hi, strata::kernels::loop_extra_qsa_slots(layer_lo, layer_hi, I),
+        strata::kernels::loop_extra_gdn_slots(layer_lo, layer_hi, I));
+    const int64_t extra_q = plan.extra_q;
+    const int64_t n_qsa_total = plan.n_qsa_total;
+    const int64_t n_q_range = plan.q_range;
+    s.qsa_ord0 = plan.qsa_ord0;
+    s.qsa_alloc = plan.qsa_alloc;
+    s.gdn_ord0 = plan.gdn_ord0;
+    s.gdn_alloc = plan.gdn_alloc;
 
     const bool ext_kv = shared_kv != nullptr && shared_kv->arena != nullptr;
     const QsaState* ext_rope = shared_kv != nullptr ? shared_kv->share_rope_from : nullptr;

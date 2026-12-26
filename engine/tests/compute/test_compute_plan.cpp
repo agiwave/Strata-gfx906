@@ -8,6 +8,7 @@
 #include "strata/blocks/block.hpp"
 #include "strata/graph/graph.hpp"
 #include "strata/memory/arena.hpp"
+#include "strata/memory/session_layout.hpp"
 #include "strata/model/tensor_role.hpp"
 
 #include <cstdint>
@@ -917,6 +918,27 @@ void test_arena_carver() {
     CHECK(small.overflowed());
 }
 
+void test_session_layout() {
+    strata::core::ModelGeometry g = strata::core::ModelGeometry{};
+    g.n_layers = 48;
+    g.n_embd = 2560;
+    g.n_vocab = 248320;
+    g.n_expert = 8;
+    g.n_expert_used = 2;
+    g.qsa_interval = 4;
+    const auto full = strata::memory::plan_session_alloc(g, 0, 48, 0, 0);
+    CHECK(full.n_qsa_total == 12);
+    CHECK(full.q_range == 12 && full.gdn_range == 36);
+    CHECK(full.qsa_alloc == 12 && full.gdn_alloc == 36);
+    CHECK(full.qsa_ord0 == 0 && full.gdn_ord0 == 0);
+    const auto sub = strata::memory::plan_session_alloc(g, 1, 5, 1, 2);
+    CHECK(sub.q_range == 1 && sub.gdn_range == 3);
+    CHECK(sub.qsa_alloc == 2 && sub.gdn_alloc == 5);
+    CHECK(sub.qsa_ord0 == 0 && sub.gdn_ord0 == 1);
+    const auto empty = strata::memory::plan_session_alloc(g, 48, 48, 0, 0);
+    CHECK(empty.qsa_alloc == 1 && empty.gdn_alloc == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -932,6 +954,7 @@ int main() {
     test_graph_ir();
     test_blocks_layout();
     test_arena_carver();
+    test_session_layout();
     test_layer_boundaries();
     if (g_fails == 0) {
         std::printf("test_compute_plan: ALL %d CHECKS PASSED\n", g_checks);
