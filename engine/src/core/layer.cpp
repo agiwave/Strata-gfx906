@@ -6,6 +6,7 @@
 #include "strata/blocks/projection.hpp"
 #include "strata/blocks/moe/block.hpp"
 #include "strata/blocks/hyper_connection/block.hpp"
+#include "strata/blocks/ple/block.hpp"
 #include "strata/blocks/shared_expert/block.hpp"
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
@@ -2110,41 +2111,10 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
                        strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
     // layer-1's FFN write has not been applied to R yet - unless a control vector follows it, which needs R
     bool pending_ffn = fused && layer > 0 && !strata::kernels::cvec().covers(layer - 1);
-    if (ple != nullptr && ple->ready() && slot.has_hook(strata::compute::LayerHook::Ple) && (half == 0 || half == 1)) {
-        if (pending_ffn) {
-            const strata::kernels::GrShapes gs0{g.n_embd, g.hc, g.hc_lr};
-            gr_write(bb.R, bb.block_out, bb.inject2, gs0, bb.R, stream);
-            pending_ffn = false;
-        }
-        const int64_t hcd = strata::kernels::NG_HC_DIM;
-        strata::kernels::PleOut po;
-        // Exports must not alias the block's internal workspace. The previous diagnostic views used a
-        // different layout inside that workspace: exporting gated values overwrote normalized values
-        // before the latter were copied to history. Allocate only the one export the recurrence needs.
-        po.normalized = (float*) ((uint8_t*) ple->scratch + strata::kernels::ple_block_scratch_bytes());
-        // `result` IS THE RESIDUAL, in place: the block computes `hidden[i] + gated[i] + conv[i]` elementwise,
-        // so reading and writing `R` at the same index is well-defined.
-        po.result = bb.R;
-        try {
-            strata::kernels::ple_block(ple->emb_dev, bb.R, ple->hist, ple->w, po, ple->scratch, stream);
-        } catch (const std::exception& error) {
-            err = std::string("block_layer_pre PLE: ") + error.what();
-            return false;
-        }
-
-        // ---- AND THE HISTORY ADVANCES, ONCE PER TOKEN, WHICH IS WHAT MAKES IT A CONV HISTORY.
-        //
-        // `ple_block` deliberately does NOT write back to the history - "the caller keeps ownership of its
-        // state and this stays a pure function of its inputs, which is what makes the chunked-versus-single-shot
-        // property testable" - so the shift is here.  The layout is ROW-FASTEST (`hist[row + NG_HIST*channel]`,
-        // from `ggml_reshape_3d(state, d_conv-1, conv_channels, n_seqs)`), so a row shift is a STRIDED copy of
-        // NG_HIST-1 elements per channel and an append is a strided copy of one - not a flat memmove, which
-        // would be the natural reading and would scramble the channels.
-        strata::kernels::ple_history_advance(ple->hist, po.normalized, stream);
-        if (strata::rt::peek_error() != strata::rt::Ok) {
-            err = "block_layer_pre: the PLE history shift failed";
-            return false;
-        }
+    const bool ple_hook = slot.has_hook(strata::compute::LayerHook::Ple) && (half == 0 || half == 1);
+    {
+        const strata::blocks::PleDecodeArgs pa{g, bb, ple, ple_hook, stream};
+        if (!strata::blocks::ple_decode_token(pa, pending_ffn, err)) return false;
     }
     const bool qsa = slot.is_qsa();
     const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};

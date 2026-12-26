@@ -1,13 +1,30 @@
 // include/strata/blocks/ple/block.hpp - PLE 计算块（per-layer embedding 更新）。
 #pragma once
 
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/prefill/gemm.hpp"
 
 #include <cstdint>
 #include <string>
 
+namespace strata::core {
+struct BlockBuffers;
+struct PleRun;
+}  // namespace strata::core
+
 namespace strata::blocks {
+
+/// 单 token 解码 PLE 更新：可选先应用上一层挂起的 FFN 写回，再执行 PLE block 与历史推进。
+struct PleDecodeArgs {
+    const core::ModelGeometry& geometry;
+    const core::BlockBuffers& buffers;
+    const strata::core::PleRun* ple = nullptr;
+    bool has_hook = false;   ///< 当前层是否带 PLE hook（由拓扑决定）
+    void* stream = nullptr;
+};
+/// 返回时 `pending_ffn` 若被本块应用则置为 false，供随后的 HC read 决定是否折叠写回。
+bool ple_decode_token(const PleDecodeArgs& args, bool& pending_ffn, std::string& err);
 
 /// Batched PLE update for one prompt slice: key/value GEMMs over sub-batches carved from `region`, followed by
 /// the per-token PLE post-ops (history advance, residual update).  `low_part` requests the BF16 low-part GEMM

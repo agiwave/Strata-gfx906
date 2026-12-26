@@ -1,14 +1,46 @@
 // src/blocks/ple/block.cpp - 见 include/strata/blocks/ple/block.hpp。
 #include "strata/blocks/ple/block.hpp"
 
+#include "strata/core/layer.hpp"
+#include "strata/kernels/gr.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/platform/runtime.hpp"
 #include "strata/prefill/kernels.hpp"
 
 #include <algorithm>
 #include <exception>
 
 namespace strata::blocks {
+
+bool ple_decode_token(const PleDecodeArgs& args, bool& pending_ffn, std::string& err) {
+    const strata::core::PleRun* ple = args.ple;
+    if (ple == nullptr || !ple->ready() || !args.has_hook) return true;
+    const core::ModelGeometry& g = args.geometry;
+    const core::BlockBuffers& bb = args.buffers;
+    void* stream = args.stream;
+    if (pending_ffn) {
+        const strata::kernels::GrShapes gs0{g.n_embd, g.hc, g.hc_lr};
+        strata::kernels::gr_write(bb.R, bb.block_out, bb.inject2, gs0, bb.R, stream);
+        pending_ffn = false;
+    }
+    strata::kernels::PleOut po;
+    // 只导出递推需要的 normalized 视图，避免与块内部 workspace 的旧诊断视图别名重叠。
+    po.normalized = (float*) ((uint8_t*) ple->scratch + strata::kernels::ple_block_scratch_bytes());
+    po.result = bb.R;
+    try {
+        strata::kernels::ple_block(ple->emb_dev, bb.R, ple->hist, ple->w, po, ple->scratch, stream);
+    } catch (const std::exception& error) {
+        err = std::string("block_layer_pre PLE: ") + error.what();
+        return false;
+    }
+    strata::kernels::ple_history_advance(ple->hist, po.normalized, stream);
+    if (strata::rt::peek_error() != strata::rt::Ok) {
+        err = "block_layer_pre: the PLE history shift failed";
+        return false;
+    }
+    return true;
+}
 
 bool ple_prefill_batch(strata::prefill::Gemm& gemm, uint8_t* region, const strata::kernels::PleWeights& pw,
                        const float* emb_base, float* r_base, float* hist, int64_t rows, int64_t step, bool low_part,
