@@ -2671,9 +2671,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/gu");
     if (g_exp_phase == 3) return;   // the bench: gate/up only
     const long long nh = (long long) cap_entries * L.n_ff;
-    // gfx906: the separate SwiGLU and q8_1 passes stay the default (the A/B baseline); the RDNA one-pass
-    // kernel (bitwise the same) with STRATA_HIP_SWIGLU_FUSED=1
-    static const bool sw_fused = env_on("STRATA_HIP_SWIGLU_FUSED");
+    // 默认用单内核完成 SwiGLU 与 q8_1 量化，去掉中间浮点 h 的写回/重读；
+    // STRATA_HIP_SWIGLU_FUSED=0 保留原来的两段内核用于 A/B 对比（位级一致）。
+    static const bool sw_fused = [] {
+        const char* v = std::getenv("STRATA_HIP_SWIGLU_FUSED");
+        return v == nullptr || env_on("STRATA_HIP_SWIGLU_FUSED");
+    }();
     const bool sw_v1 = v1 || !sw_fused;
     // APR: Hadamard-folded down weights take the rotated h, so h exists as floats first (the separate passes)
     if (sw_v1 || L.had_block > 0) {
