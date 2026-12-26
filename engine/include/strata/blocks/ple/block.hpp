@@ -33,4 +33,26 @@ bool ple_prefill_batch(strata::prefill::Gemm& gemm, uint8_t* region, const strat
                        const float* emb_base, float* r_base, float* hist, int64_t rows, int64_t step, bool low_part,
                        int64_t n_embd, int64_t r_stride, void* stream, std::string& err, const char* where);
 
+// 模块桥接参数（保持旧 C++ 调用签名兼容，供 per_layer_embedding 模块 compute 使用）。
+struct PleDecodeBridgeArgs {
+    const PleDecodeArgs* base = nullptr;
+    bool* pending_ffn = nullptr;
+};
+struct PlePrefillBatchArgs {
+    strata::prefill::Gemm* gemm = nullptr;
+    uint8_t* region = nullptr;
+    const strata::kernels::PleWeights* pw = nullptr;
+    const float* emb_base = nullptr;
+    float* r_base = nullptr;
+    float* hist = nullptr;
+    int64_t rows = 0;
+    int64_t step = 0;
+    bool low_part = false;
+    int64_t n_embd = 0;
+    int64_t r_stride = 0;
+    void* stream = nullptr;
+    std::string* err = nullptr;
+    const char* where = nullptr;
+};
+
 }  // namespace strata::blocks

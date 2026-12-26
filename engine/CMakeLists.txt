@@ -104,13 +104,6 @@ set(STRATA_HOST_SOURCES
     src/graph/graph.cpp
     src/blocks/projection.cpp
     src/blocks/op_binding.cpp
-    src/blocks/ple/block.cpp
-    src/blocks/gdn/block.cpp
-    src/blocks/qsa/block.cpp
-    src/blocks/hyper_connection/block.cpp
-    src/blocks/moe/block.cpp
-    src/blocks/moe/experts.cpp
-    src/blocks/shared_expert/block.cpp
     src/platform/direct_file.cpp
     src/platform/io_priority.cpp
     src/platform/memory.cpp

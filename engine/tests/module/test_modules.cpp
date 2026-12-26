@@ -108,6 +108,9 @@ int main() {
         }
     }
 
+    CHECK(invoke("gated_deltanet", "__missing__", nullptr) == kNotSupported, "invoke rejects unknown op");
+    CHECK(invoke("runtime", "x", nullptr) == kNotFound, "invoke rejects non-module infrastructure");
+
     // 3. 边界检查：公共头唯一、src/modules 全平级、单入口、基础设施不混入
     const fs::path root = STRATA_ENGINE_SOURCE_DIR;
     CHECK(fs::exists(root / "include/strata/module/module.hpp"), "unified module header exists");
@@ -143,11 +146,57 @@ int main() {
         }
         CHECK(has_module_cpp, "module has module.cpp");
         CHECK(entries == 1, "module defines exactly one unified entry");
+        // 模块目录内不得再嵌套模块目录（即不存在另一个含 module.cpp 的子目录）
+        for (const auto& e : fs::directory_iterator(ent.path())) {
+            if (e.is_directory()) {
+                CHECK(!fs::exists(e.path() / "module.cpp"), "no nested module directory");
+            }
+        }
     }
     CHECK(module_dirs == static_cast<int>(sizeof(kExpectedModules) / sizeof(kExpectedModules[0])),
           "all flat compute module directories present");
 
-    // 4. qwen4 架构与嵌套/并行能力
+    // 4. 引擎调用点必须经统一模块接口路由，不得在 core/prefill 中直接调用 blocks:: 块函数。
+    const char* const legacy_block_fns[] = {
+        "gdn_decode_mixer", "gdn_prefill_mixer", "qsa_decode_mixer", "qsa_prefill_mixer",
+        "moe_route_decode", "moe_combine_decode", "moe_router_prefill", "moe_combine_batch",
+        "moe_shared_init_batch", "moe_experts_batch", "shared_expert_decode",
+        "shared_expert_gate_prefill", "shared_expert_prefill", "ple_decode_token",
+        "ple_prefill_batch", "hc_decode_read", "hc_decode_write", "hc_prefill_read",
+    };
+    std::vector<fs::path> engine_sources;
+    for (const auto& f : fs::recursive_directory_iterator(root / "src/core")) {
+        if (f.is_regular_file() && f.path().extension() == ".cpp") engine_sources.push_back(f.path());
+    }
+    for (const auto& f : fs::recursive_directory_iterator(root / "src/prefill")) {
+        if (f.is_regular_file() && (f.path().extension() == ".cpp" || f.path().extension() == ".hpp"))
+            engine_sources.push_back(f.path());
+    }
+    for (const fs::path& f : engine_sources) {
+        const std::string text = read_file(f);
+        for (const char* fn : legacy_block_fns) {
+            const std::string call = std::string(fn) + "(";
+            std::size_t pos = 0;
+            while ((pos = text.find(call, pos)) != std::string::npos) {
+                // 允许函数声明/定义（所在行含 "bool " 或位于 prefill 内部声明）；只检查调用形式 blocks::fn(...) 或裸调用。
+                const std::size_t line_start = text.rfind('\n', pos);
+                const std::string line = text.substr(line_start == std::string::npos ? 0 : line_start + 1,
+                                                     pos - (line_start == std::string::npos ? 0 : line_start + 1));
+                if (line.find("bool ") == std::string::npos && line.find("&") == std::string::npos)
+                    CHECK(false, "engine source calls legacy block directly; route via module::invoke");
+                pos += call.size();
+            }
+        }
+    }
+
+    // 5. 块实现文件已迁入各平级模块目录，src/blocks 仅保留通用投影/graph绑定辅助
+    for (const char* legacy : {"gdn", "qsa", "hyper_connection", "moe", "shared_expert", "ple"}) {
+        CHECK(!fs::exists(root / "src/blocks" / legacy), "legacy block implementation directory removed");
+    }
+    CHECK(fs::exists(root / "src/modules/gated_deltanet/block.cpp"), "gated_deltanet owns block.cpp");
+    CHECK(fs::exists(root / "src/modules/mixture_of_experts/experts.cpp"), "mixture_of_experts owns experts.cpp");
+
+    // 6. qwen4 架构与嵌套/并行能力
     const ModuleInterface* qwen = get("qwen4");
     CHECK(qwen != nullptr, "qwen4 root module present");
     if (qwen) {

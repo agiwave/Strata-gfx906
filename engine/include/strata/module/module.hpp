@@ -193,6 +193,10 @@ struct ProgramArgs {
 const ModuleInterface* get(ModuleId id) noexcept;
 const ModuleInterface& require(ModuleId id);
 
+// 通过统一模块接口调用宿主桥接 op（过渡期用于把既有 C++ 宿主调用点统一路由到模块 compute）。
+// 模块实现按 op 契约解释 args；无状态/桥接块模块可使用空实例。
+std::uint32_t invoke(ModuleId id, const char* op, const void* args, void* stream = nullptr) noexcept;
+
 inline OpId op_id(const ModuleSchema& schema, const char* name) noexcept {
     for (std::uint16_t i = 0; i < schema.op_count; ++i) {
         const char* s = schema.ops[i].name;

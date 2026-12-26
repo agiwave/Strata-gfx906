@@ -880,15 +880,24 @@ void test_blocks_layout() {
     namespace fs = std::filesystem;
     using namespace strata::blocks;
     const fs::path engine_dir = fs::path(STRATA_ENGINE_SOURCE_DIR);
+    // BlockKind 是 graph/宿主内部标识（legacy 简称）；计算模块目录使用行业架构名。
     const std::vector<std::pair<BlockKind, const char*>> kinds = {
         {BlockKind::HyperConnection, "hyper_connection"}, {BlockKind::GdnMixer, "gdn"},
         {BlockKind::QsaMixer, "qsa"},                     {BlockKind::MoeFfn, "moe"},
         {BlockKind::SharedExpert, "shared_expert"},       {BlockKind::PleUpdate, "ple"},
     };
+    const std::vector<std::pair<const char*, const char*>> module_dirs = {
+        {"hyper_connection", "hyper_connection"}, {"gdn", "gated_deltanet"},
+        {"qsa", "sparse_attention"},             {"moe", "mixture_of_experts"},
+        {"shared_expert", "shared_expert"},      {"ple", "per_layer_embedding"},
+    };
     for (const auto& [kind, dir] : kinds) {
         CHECK(std::string(block_kind_name(kind)) == dir);
         const fs::path header = engine_dir / "include" / "strata" / "blocks" / dir / "block.hpp";
-        const fs::path source = engine_dir / "src" / "blocks" / dir / "block.cpp";
+        fs::path mod = dir;
+        for (const auto& [legacy, module] : module_dirs)
+            if (std::string(legacy) == dir) mod = module;
+        const fs::path source = engine_dir / "src" / "modules" / mod / "block.cpp";
         CHECK(fs::exists(header));
         CHECK(fs::exists(source));
         for (const fs::path& file : {header, source}) {

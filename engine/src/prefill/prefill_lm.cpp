@@ -1,4 +1,5 @@
 // src/prefill/prefill_lm.cpp - Prefill 的 layer-major / suffix-batch 路径（从 prefill.cpp 拆出）。
+#include "strata/module/module.hpp"
 #include "prefill_internal.hpp"
 
 namespace strata::prefill {
@@ -582,7 +583,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
         ha.hc_upmix_min_t = hc_upmix_min_t();
         ha.stream = cs;
         ha.err = &err;
-        return hc_prefill_read(ha);
+        return strata::module::invoke("hyper_connection", "prefill_read", &ha) == strata::module::kOk;
     };
 
     for (const SuffixSuperBatch& sb : batches) {
@@ -706,9 +707,14 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                         constexpr int64_t HD = strata::kernels::NG_HC_DIM;
                         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
                         const int64_t SB = std::min<int64_t>(sl.n, (int64_t) (m.region_bytes / per_token));
-                        if (!blocks::ple_prefill_batch(m.gemm, m.region, pw, emb_s, R_s, ss_cur.ple_hist, sl.n, SB,
-                                                       bf16x2(m.f16_io), N, D, (void*) cs, err,
-                                                       "prefill PLE (suffix batch)")) return false;
+                        {
+                            strata::blocks::PlePrefillBatchArgs pa{&m.gemm, m.region, &pw, emb_s, R_s,
+                                                                    ss_cur.ple_hist, sl.n, SB, bf16x2(m.f16_io),
+                                                                    N, D, cs, &err, "prefill PLE (suffix batch)"};
+                            if (strata::module::invoke("per_layer_embedding", "prefill_batch", &pa) !=
+                                strata::module::kOk)
+                                return false;
+                        }
                     } else {
                         for (int64_t t = 0; t < sl.n; ++t) {
                             strata::kernels::PleOut po;
@@ -745,7 +751,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     ga.proj_x_bf16 = false;
                     ga.stream = cs;
                     ga.err = &err;
-                    if (!gdn_prefill_mixer(ga)) return false;
+                    if (strata::module::invoke("gated_deltanet", "prefill_mixer", &ga) != strata::module::kOk) return false;
                     gr_write(R_s, m.bo, m.inj, HC, sl.n, cs);
                 }
                 ++gdn_index;
@@ -779,7 +785,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     qa.allow_o_bf16 = false;
                     qa.stream = cs;
                     qa.err = &err;
-                    if (!qsa_prefill_mixer(qa)) return false;
+                    if (strata::module::invoke("sparse_attention", "prefill_mixer", &qa) != strata::module::kOk) return false;
                     gr_write(R_s, m.bo, m.inj, HC, sl.n, cs);
                 }
                 ++qsa_index;
@@ -803,16 +809,16 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                 ra.mixed_bf = mbf_s; ra.mixed_bf_lo = mbf_lo_s; ra.logits = m.logits;
                 ra.ids = m.ids + sl.off * K; ra.weights = m.w + sl.off * K;
                 ra.T = sl.n; ra.n_expert = NE; ra.stream = cs; ra.err = &err;
-                if (!moe_router_prefill(ra)) return false;
+                if (strata::module::invoke("mixture_of_experts", "router_prefill", &ra) != strata::module::kOk) return false;
                 SharedExpertGateArgs sga{m.gemm, v};
                 sga.mixed_bf = mbf_s; sga.mixed_bf_lo = mbf_lo_s; sga.sg = m.sg + sl.off; sga.temp = m.logits;
                 sga.T = sl.n; sga.where = "prefill (suffix batch): shared gate"; sga.stream = cs; sga.err = &err;
-                if (!shared_expert_gate_prefill(sga)) return false;
+                if (strata::module::invoke("shared_expert", "gate_prefill", &sga) != strata::module::kOk) return false;
                 SharedExpertArgs sa{m.gemm, v};
                 sa.mixed_h = mh_s; sa.mixed_bf = mbf_s; sa.gate = m.sgate; sa.up = m.sup; sa.h16 = m.sh_h;
                 sa.shared = m.shared + sl.off * N; sa.T = sl.n;
                 sa.proj_x_bf16 = false; sa.allow_h16_bf16 = false; sa.stream = cs; sa.err = &err;
-                if (!shared_expert_prefill(sa)) return false;
+                if (strata::module::invoke("shared_expert", "prefill", &sa) != strata::module::kOk) return false;
             }
             // Phase 1c: ONE batched routed-MoE pass across ALL T_tot tokens (reads all 256 experts ONCE!).
             const auto& f = lay.fmt[(size_t) l];
@@ -825,7 +831,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                                                   m.src, m.cache, m.stage_dev, m.copied, m.used, m.used_of,
                                                   m.stage_live, m.ring, ring_cursor, cs, m.copy, copy_used,
                                                   stats_.experts_resident, stats_.experts_streamed, err};
-            if (!strata::blocks::moe_experts_batch(ea)) return false;
+            if (strata::module::invoke("mixture_of_experts", "experts_batch", &ea) != strata::module::kOk) return false;
             // Phase 1d: HC write per slice back into m.R.
             for (const SuffixSlice& sl : sb.slices) {
                 gr_write(m.R + sl.off * D, m.bo + sl.off * N, m.inj + sl.off * HC, HC, sl.n, cs);
@@ -1732,9 +1738,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (ple_cap > 0) ple_batch_cap_log_once(ple_cap);
                     const int64_t SB = ple_batch_size(T, m.region_bytes, per_token, ple_cap);
                     if (SB <= 0) { err = "prefill PLE: scratch region too small for one token"; return false; }
-                    if (!blocks::ple_prefill_batch(m.gemm, m.region, pw, m.ple_emb, m.R, ssp->ple_hist, T, SB,
-                                                   bf16x2(m.f16_io), N, D, (void*) cs, err, "prefill PLE"))
-                        return false;
+                    {
+                        strata::blocks::PlePrefillBatchArgs pa{&m.gemm, m.region, &pw, m.ple_emb, m.R,
+                                                                ssp->ple_hist, T, SB, bf16x2(m.f16_io), N, D,
+                                                                cs, &err, "prefill PLE"};
+                        if (strata::module::invoke("per_layer_embedding", "prefill_batch", &pa) !=
+                            strata::module::kOk)
+                            return false;
+                    }
                     stats_.ms_ple += ms_since(tp);
                 } else if (l == 1 && ple_on) {
                     pt.mark(kPfPle, cs);
@@ -1826,7 +1837,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ga.timing.ctx = &timing;
                         ga.timing.mark_fn = &gdn_timing_mark;
                         ga.err = &err;
-                        if (!gdn_prefill_mixer(ga)) return false;
+                        if (strata::module::invoke("gated_deltanet", "prefill_mixer", &ga) != strata::module::kOk) return false;
                         ++gdn_index;
                     } else if (half == 0) {
                         // ======================= QSA (run_impl's, without its debug dumps) =======================
@@ -1857,7 +1868,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         qa.timing.ctx = &timing;
                         qa.timing.mark_fn = &qsa_timing_mark;
                         qa.err = &err;
-                        if (!qsa_prefill_mixer(qa)) return false;
+                        if (strata::module::invoke("sparse_attention", "prefill_mixer", &qa) != strata::module::kOk) return false;
                         ++qsa_index;
                     } else {
                         // ======================= the FFN half: router + shared expert now, the experts later =========
@@ -1866,19 +1877,19 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ra.mixed_bf = m.mixed_bf; ra.mixed_bf_lo = m.mixed_bf_lo; ra.logits = m.logits;
                         ra.ids = lb.ids + t0 * K; ra.weights = lb.w + t0 * K;
                         ra.T = T; ra.n_expert = m.g->n_expert; ra.stream = cs; ra.err = &err;
-                        if (!moe_router_prefill(ra)) return false;
+                        if (strata::module::invoke("mixture_of_experts", "router_prefill", &ra) != strata::module::kOk) return false;
                         SharedExpertArgs sa{m.gemm, v};
                         sa.mixed_h = m.mixed_h; sa.mixed_bf = m.mixed_bf; sa.gate = m.sgate; sa.up = m.sup;
                         sa.h16 = m.sh_h; sa.shared = m.shared; sa.T = T;
                         sa.proj_x_bf16 = true; sa.allow_h16_bf16 = true; sa.stream = cs; sa.err = &err;
-                        if (!shared_expert_prefill(sa)) return false;
+                        if (strata::module::invoke("shared_expert", "prefill", &sa) != strata::module::kOk) return false;
                         SharedExpertGateArgs sga{m.gemm, v};
                         sga.mixed_bf = m.mixed_bf; sga.mixed_bf_lo = m.mixed_bf_lo; sga.sg = m.sg; sga.temp = m.logits;
                         sga.T = T; sga.where = "prefill: shared gate"; sga.stream = cs; sga.err = &err;
-                        if (!shared_expert_gate_prefill(sga)) return false;
+                        if (strata::module::invoke("shared_expert", "gate_prefill", &sga) != strata::module::kOk) return false;
                         MoeSharedInitArgs sia;
                         sia.shared = m.shared; sia.shared_gate = m.sg; sia.acc = acc; sia.T = T; sia.stream = cs;
-                        moe_shared_init_batch(sia);
+                        (void) strata::module::invoke("mixture_of_experts", "shared_init_batch", &sia);
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
                     // ---- the attention half's write, fused with the FFN half's norm (run_impl's F-2)

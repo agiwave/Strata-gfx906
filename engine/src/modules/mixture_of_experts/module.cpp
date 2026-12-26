@@ -1,6 +1,7 @@
 // Mixture-of-Experts 计算模块（对外唯一入口 strata_module_entry_mixture_of_experts）。
 #include "strata/module/module.hpp"
 #include "strata/blocks/moe/block.hpp"
+#include "strata/blocks/moe/experts.hpp"
 
 #include <new>
 #include <string>
@@ -23,6 +24,7 @@ const OpDesc kOps[] = {
     {3, "router_prefill", kIn, 1, nullptr, 0, nullptr, 0, kOpMultiStage | kOpDeviceLocal},
     {4, "combine_batch", kIn, 1, kOut, 1, nullptr, 0, kOpDeviceLocal},
     {5, "shared_init_batch", kIn, 1, kOut, 1, nullptr, 0, kOpDeviceLocal},
+    {6, "experts_batch", kIn, 1, kOut, 1, nullptr, 0, kOpMultiStage | kOpCollective | kOpDeviceLocal},
 };
 const char* const kVariants[] = {"gemm", "quantization", "shared_expert"};
 const ChildSlotDesc kChildren[] = {
@@ -34,7 +36,7 @@ const PolicyFieldDesc kPolicies[] = {
     {"mixture_of_experts.decode.publish_kernel", "STRATA_MOE_PUBLISH", 0, "true"},
 };
 const ModuleSchema kSchema{"mixture_of_experts", Category::Block, 1,
-                           kOps, 5, kChildren, 2, kStates, 1, kPolicies, 1,
+                           kOps, 6, kChildren, 2, kStates, 1, kPolicies, 1,
                            kParallelTensor | kParallelExpert | kParallelData};
 
 const ModuleSchema& describe() noexcept { return kSchema; }
@@ -80,6 +82,11 @@ std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
         const auto* a = static_cast<const strata::blocks::MoeSharedInitArgs*>(call.args);
         strata::blocks::moe_shared_init_batch(*a);
         return kOk;
+    }
+    case 6: {
+        auto* a = const_cast<strata::blocks::MoeExpertsBatchArgs*>(
+            static_cast<const strata::blocks::MoeExpertsBatchArgs*>(call.args));
+        return strata::blocks::moe_experts_batch(*a) ? kOk : kRuntimeError;
     }
     default:
         return kNotSupported;
