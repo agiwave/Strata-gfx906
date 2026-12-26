@@ -4248,6 +4248,81 @@ struct KvaTap {
         return true;
     }
 };
+
+// Shared GDN mixer composition for the batched prompt paths.  Decode keeps its per-token kernels in
+// core::gdn_layer; the batched paths share this exact kernel order so the two prefill walkers cannot drift.
+struct GdnMixerArgs {
+    Gemm& gemm;
+    const core::ModelGeometry& g;
+    const core::LayerView& v;
+    const uint16_t* mixed_h = nullptr;
+    const uint16_t* mixed_bf = nullptr;
+    const uint16_t* mixed_bf_lo = nullptr;
+    float* qkv = nullptr;
+    float* z = nullptr;
+    float* ab = nullptr;
+    float* gate = nullptr;
+    float* beta = nullptr;
+    float* hbuf = nullptr;
+    float* y = nullptr;
+    uint16_t* y_h = nullptr;
+    float* bo = nullptr;
+    float* state = nullptr;
+    float* conv = nullptr;
+    int64_t n = 0;
+    int64_t ld_y = 0;
+    bool allow_fused = false;
+    bool proj_x_bf16 = false;
+    void* stream = nullptr;
+    PfTimer* pt = nullptr;
+    std::string* err = nullptr;
+};
+
+bool gdn_prefill_mixer(const GdnMixerArgs& args) {
+    const core::LayerView& v = args.v;
+    const core::ModelGeometry& g = args.g;
+    const strata::rt::Stream cs = (strata::rt::Stream) args.stream;
+    const core::WeightRef* wqkv = need(v, "attn_qkv.weight", *args.err);
+    const core::WeightRef* wg = need(v, "attn_gate.weight", *args.err);
+    const core::WeightRef* wo = need(v, "ssm_out.weight", *args.err);
+    const core::WeightRef* wa = need(v, "ssm_alpha.weight", *args.err);
+    const core::WeightRef* wb = need(v, "ssm_beta.weight", *args.err);
+    const core::WeightRef* wc = need(v, "ssm_conv1d.weight", *args.err);
+    const core::WeightRef* wnm = need(v, "ssm_norm.weight", *args.err);
+    const core::WeightRef* wdt = need(v, "ssm_dt.bias", *args.err);
+    const core::WeightRef* wsa = need(v, "ssm_a", *args.err);
+    if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
+    const uint16_t* x_bf16 = args.proj_x_bf16 ? args.mixed_bf : nullptr;
+    if (!native_proj(args.gemm, wqkv, args.mixed_h, args.qkv, args.n, v.name("attn_qkv.weight"), *args.err, 0, 0,
+                     x_bf16)) return false;
+    if (!native_proj(args.gemm, wg, args.mixed_h, args.z, args.n, v.name("attn_gate.weight"), *args.err, 0, 0,
+                     x_bf16)) return false;
+    if (!bf16_proj(args.gemm, wa, args.mixed_bf, args.ab, args.n, v.name("ssm_alpha.weight"), *args.err, 2 * HV,
+                   args.mixed_bf_lo)) return false;
+    if (!bf16_proj(args.gemm, wb, args.mixed_bf, args.ab + HV, args.n, v.name("ssm_beta.weight"), *args.err,
+                   2 * HV, args.mixed_bf_lo)) return false;
+    if (args.pt) args.pt->mark(kPfGdnConv, cs);
+    gdn_gates(args.ab, (const float*) wdt->data, (const float*) wsa->data, args.gate, args.beta, args.n, cs);
+    bool fused_gdn = false;
+    bool gdn_y_bf16 = false;
+    if (args.allow_fused) {
+        fused_gdn = gdn_conv_recurrence_fused(
+            args.conv, args.qkv, (const float*) wc->data, args.hbuf, args.state, args.gate, args.beta, args.z,
+            (const float*) wnm->data, EPS, EPS, args.y, args.y_h, args.n, cs, 0, &gdn_y_bf16);
+    }
+    if (!fused_gdn) {
+        gdn_conv(args.conv, args.qkv, (const float*) wc->data, args.hbuf, args.n, EPS, cs);
+    }
+    if (args.pt) args.pt->mark(kPfGdnRec, cs);
+    if (!fused_gdn) {
+        gdn_recurrence(args.state, args.hbuf, args.gate, args.beta, args.z, (const float*) wnm->data, EPS, args.y,
+                       args.y_h, args.n, cs, args.ld_y);
+    }
+    if (args.pt) args.pt->mark(kPfGdnOut, cs);
+    if (!native_proj(args.gemm, wo, args.y_h, args.bo, args.n, v.name("ssm_out.weight"), *args.err, 0, args.ld_y,
+                     gdn_y_bf16 ? args.y_h : nullptr)) return false;
+    return true;
+}
 }  // namespace
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
@@ -9543,12 +9618,6 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
 
             // ---- Half 0: Attention (GDN or QSA) per segment at exact M=S_i against seg's SessionState (0-ULP).
             if (!m.topology.is_qsa(l)) {
-                const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
-                                      *wo = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
-                                      *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
-                                      *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
-                                      *wsa = need(v, "ssm_a", err);
-                if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
                 for (const SuffixSlice& sl : sb.slices) {
                     core::SessionState& ss_cur = *ss_of(sl.seg_idx);
                     float* R_s = m.R + sl.off * D;
@@ -9556,18 +9625,19 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     ss_cur.flush_gdn_deferred_layer(gdn_index, cs);
                     float* state = ss_cur.gdn_state + (size_t) (gdn_index - ss_cur.gdn_ord0) * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
-                    if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, sl.n, v.name("attn_qkv.weight"), err)) return false;
-                    if (!native_proj(m.gemm, wg, m.mixed_h, m.z, sl.n, v.name("attn_gate.weight"), err)) return false;
-                    if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, sl.n, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-                    if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, sl.n, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-                    gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, sl.n, cs);
-                    const int64_t ld_y = pf_pad() && sl.n >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
-                    bool fused_gdn = false;
-                    if (!fused_gdn) {
-                        gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, sl.n, EPS, cs);
-                        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, sl.n, cs, ld_y);
-                    }
-                    if (!native_proj(m.gemm, wo, m.y_h, m.bo, sl.n, v.name("ssm_out.weight"), err, 0, ld_y)) return false;
+                    GdnMixerArgs ga{m.gemm, g, v};
+                    ga.mixed_h = m.mixed_h;
+                    ga.mixed_bf = m.mixed_bf;
+                    ga.mixed_bf_lo = m.mixed_bf_lo;
+                    ga.qkv = m.qkv; ga.z = m.z; ga.ab = m.ab; ga.gate = m.gate; ga.beta = m.beta;
+                    ga.hbuf = m.hbuf; ga.y = m.y; ga.y_h = m.y_h; ga.bo = m.bo;
+                    ga.state = state; ga.conv = conv; ga.n = sl.n;
+                    ga.ld_y = pf_pad() && sl.n >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    ga.allow_fused = false;
+                    ga.proj_x_bf16 = false;
+                    ga.stream = cs;
+                    ga.err = &err;
+                    if (!gdn_prefill_mixer(ga)) return false;
                     gr_write(R_s, m.bo, m.inj, HC, sl.n, cs);
                 }
                 ++gdn_index;
@@ -10814,32 +10884,24 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                     if (half == 0 && !m.topology.is_qsa(l)) {
                         // ======================= GDN (run_impl's) =======================
-                        const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
-                                              *wo = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
-                                              *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
-                                              *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
-                                              *wsa = need(v, "ssm_a", err);
-                        if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
                         pt.mark(kPfGdn, cs);
                         ssp->flush_gdn_deferred_layer(gdn_index, cs);
                         float* state = ssp->gdn_state + (size_t) (gdn_index - ssp->gdn_ord0) * gdn_floats;
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
-                        if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-                        if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV, m.mixed_bf_lo)) return false;
-                        pt.mark(kPfGdnConv, cs);
-                        gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, cs);
-                        bool fused_gdn = false;
-                        bool gdn_y_bf16 = false;
-                        fused_gdn = gdn_conv_recurrence_fused(conv, m.qkv, (const float*) wc->data, m.hbuf, state, m.gate, m.beta, m.z,
-                                                              (const float*) wnm->data, EPS, EPS, m.y, m.y_h, T, cs, 0, &gdn_y_bf16);
-                        if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
-                        pt.mark(kPfGdnRec, cs);
-                        if (!fused_gdn)
-                            gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
-                        pt.mark(kPfGdnOut, cs);
-                        if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, 0, gdn_y_bf16 ? m.y_h : nullptr)) return false;
+                        GdnMixerArgs ga{m.gemm, g, v};
+                        ga.mixed_h = m.mixed_h;
+                        ga.mixed_bf = m.mixed_bf;
+                        ga.mixed_bf_lo = m.mixed_bf_lo;
+                        ga.qkv = m.qkv; ga.z = m.z; ga.ab = m.ab; ga.gate = m.gate; ga.beta = m.beta;
+                        ga.hbuf = m.hbuf; ga.y = m.y; ga.y_h = m.y_h; ga.bo = m.bo;
+                        ga.state = state; ga.conv = conv; ga.n = T;
+                        ga.ld_y = 0;
+                        ga.allow_fused = true;
+                        ga.proj_x_bf16 = true;
+                        ga.stream = cs;
+                        ga.pt = &pt;
+                        ga.err = &err;
+                        if (!gdn_prefill_mixer(ga)) return false;
                         ++gdn_index;
                     } else if (half == 0) {
                         // ======================= QSA (run_impl's, without its debug dumps) =======================
