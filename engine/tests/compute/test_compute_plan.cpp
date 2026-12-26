@@ -5,6 +5,7 @@
 // placement and multi-request batch ticks) so later kernel or executor work cannot silently change state
 // ordinals, block stage order, row accounting or per-request/per-device placement.
 #include "strata/compute/plan.hpp"
+#include "strata/graph/graph.hpp"
 #include "strata/model/tensor_role.hpp"
 
 #include <cstdint>
@@ -751,12 +752,119 @@ void test_layer_boundaries() {
     CHECK(model_headers >= 2);
     CHECK(!ec);
 
+    const fs::path graph_dir = root / "graph";
+    size_t graph_headers = 0;
+    for (const auto& entry : fs::directory_iterator(graph_dir, ec)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".hpp") continue;
+        ++graph_headers;
+        check_file(entry.path(),
+                   {"strata/ace/", "strata/backends/", "strata/kernels/", "strata/platform/", "strata/core/",
+                    "strata/prefill/", "strata/operations/", "strata/execution/"},
+                   {"getenv(", "std::getenv"});
+    }
+    CHECK(graph_headers >= 1);
+    CHECK(!ec);
+
     check_file(model_dir / "tensor_role.hpp", {"strata/"}, {"getenv("});
     check_file(root / "compute" / "plan.hpp",
                {"strata/ace/", "strata/backends/", "strata/core/layer.hpp", "strata/core/session.hpp",
                 "strata/prefill/", "strata/execution/"},
                {"getenv("});
 #endif
+}
+
+void test_graph_ir() {
+    using namespace strata::graph;
+    ModelSpec plain;
+    plain.layers = 1;
+    plain.default_layer.state = StateKind::Recurrent;
+    plain.default_layer.mixer = MixerKind::Gdn;
+    const ModelTopology plain_topo(plain);
+    const CompiledGraph gdn_graph = build_block_graph(plain_topo.layer(0), plain);
+    CHECK(!gdn_graph.empty());
+    CHECK(validate(gdn_graph));
+    std::vector<OpKind> kinds;
+    for (const auto& op : gdn_graph.ops) kinds.push_back(op.kind);
+    const std::vector<OpKind> expect_plain = {OpKind::GrRead, OpKind::GdnMixer, OpKind::GrWrite,
+                                              OpKind::GrRead, OpKind::Ffn, OpKind::GrWrite};
+    CHECK(kinds == expect_plain);
+
+    ModelSpec hybrid;
+    hybrid.layers = 1;
+    hybrid.default_layer.state = StateKind::PagedKv;
+    hybrid.default_layer.mixer = MixerKind::Qsa;
+    hybrid.default_layer.hooks = hook_bit(LayerHook::Ple);
+    hybrid.experts = 8;
+    hybrid.experts_used = 2;
+    hybrid.shared_expert = true;
+    const ModelTopology hybrid_topo(hybrid);
+    const CompiledGraph qsa_graph = build_block_graph(hybrid_topo.layer(0), hybrid, true);
+    CHECK(!qsa_graph.empty());
+    CHECK(validate(qsa_graph));
+    kinds.clear();
+    for (const auto& op : qsa_graph.ops) kinds.push_back(op.kind);
+    const std::vector<OpKind> expect_hybrid = {
+        OpKind::PleUpdate, OpKind::GrRead,  OpKind::QsaMixer,  OpKind::GrWrite,   OpKind::GrRead,
+        OpKind::Router,    OpKind::SharedExpert, OpKind::MoeFfn, OpKind::MoeCombine, OpKind::GrWrite};
+    CHECK(kinds == expect_hybrid);
+    // Shared expert feeds the routed experts when early, and the combine otherwise.
+    const CompiledGraph late = build_block_graph(hybrid_topo.layer(0), hybrid, false);
+    CHECK(validate(late));
+    for (const auto& op : qsa_graph.ops) {
+        if (op.kind == OpKind::MoeFfn) CHECK(op.reads.size() == 4);
+        if (op.kind == OpKind::MoeCombine) CHECK(op.reads.size() == 1);
+    }
+    for (const auto& op : late.ops) {
+        if (op.kind == OpKind::MoeFfn) CHECK(op.reads.size() == 3);
+        if (op.kind == OpKind::MoeCombine) CHECK(op.reads.size() == 2);
+    }
+
+    // Invalid graphs are rejected: undefined read and duplicate writer.
+    GraphBuilder bad;
+    const TensorSlot x = bad.input("x");
+    const TensorSlot y = bad.value("y");
+    const TensorSlot z = bad.value("z");
+    bad.add_op(OpKind::GrRead, "reads_undefined", {y}, {z});
+    std::string err;
+    CHECK(bad.build(&err).empty());
+    CHECK(!err.empty());
+    GraphBuilder dup;
+    const TensorSlot a = dup.input("a");
+    const TensorSlot b = dup.value("b");
+    dup.add_op(OpKind::GrRead, "w1", {a}, {b});
+    dup.add_op(OpKind::GrRead, "w2", {a}, {b});
+    err.clear();
+    CHECK(dup.build(&err).empty());
+    CHECK(!err.empty());
+
+    // Whole-model graph from the real geometry: 12 QSA + 36 GDN layers, PLE on layer 1, routed MoE + shared.
+    strata::core::ModelGeometry g = strata::core::ModelGeometry{};
+    g.n_layers = 48;
+    g.n_embd = 2560;
+    g.n_vocab = 248320;
+    g.n_expert = 8;
+    g.n_expert_used = 2;
+    g.n_ff_shexp = 640;
+    g.qsa_interval = 4;
+    const ModelDesc desc = model_desc_from_geometry(g, {1});
+    const CompiledGraph model = build_model_graph(desc.spec);
+    CHECK(!model.empty());
+    CHECK(validate(model));
+    size_t gdn = 0, qsa = 0, ple = 0, router = 0, shared = 0, moe = 0, combine = 0, reads = 0, writes = 0;
+    for (const auto& op : model.ops) {
+        gdn += op.kind == OpKind::GdnMixer;
+        qsa += op.kind == OpKind::QsaMixer;
+        ple += op.kind == OpKind::PleUpdate;
+        router += op.kind == OpKind::Router;
+        shared += op.kind == OpKind::SharedExpert;
+        moe += op.kind == OpKind::MoeFfn;
+        combine += op.kind == OpKind::MoeCombine;
+        reads += op.kind == OpKind::GrRead;
+        writes += op.kind == OpKind::GrWrite;
+    }
+    CHECK(gdn == 36 && qsa == 12 && ple == 1);
+    CHECK(router == 48 && shared == 48 && moe == 48 && combine == 48);
+    CHECK(reads == 96 && writes == 96);
 }
 
 }  // namespace
@@ -771,6 +879,7 @@ int main() {
     test_multi_request_scheduling();
     test_verify_and_drafts();
     test_multi_device_scheduling();
+    test_graph_ir();
     test_layer_boundaries();
     if (g_fails == 0) {
         std::printf("test_compute_plan: ALL %d CHECKS PASSED\n", g_checks);
