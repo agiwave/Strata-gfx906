@@ -5,6 +5,7 @@
 // placement and multi-request batch ticks) so later kernel or executor work cannot silently change state
 // ordinals, block stage order, row accounting or per-request/per-device placement.
 #include "strata/compute/plan.hpp"
+#include "strata/blocks/block.hpp"
 #include "strata/graph/graph.hpp"
 #include "strata/model/tensor_role.hpp"
 
@@ -867,6 +868,35 @@ void test_graph_ir() {
     CHECK(reads == 96 && writes == 96);
 }
 
+void test_blocks_layout() {
+    namespace fs = std::filesystem;
+    using namespace strata::blocks;
+    const fs::path engine_dir = fs::path(STRATA_ENGINE_SOURCE_DIR);
+    const std::vector<std::pair<BlockKind, const char*>> kinds = {
+        {BlockKind::HyperConnection, "hyper_connection"}, {BlockKind::GdnMixer, "gdn"},
+        {BlockKind::QsaMixer, "qsa"},                     {BlockKind::MoeFfn, "moe"},
+        {BlockKind::SharedExpert, "shared_expert"},       {BlockKind::PleUpdate, "ple"},
+    };
+    for (const auto& [kind, dir] : kinds) {
+        CHECK(std::string(block_kind_name(kind)) == dir);
+        const fs::path header = engine_dir / "include" / "strata" / "blocks" / dir / "block.hpp";
+        const fs::path source = engine_dir / "src" / "blocks" / dir / "block.cpp";
+        CHECK(fs::exists(header));
+        CHECK(fs::exists(source));
+        for (const fs::path& file : {header, source}) {
+            std::ifstream in(file);
+            CHECK(in.good());
+            std::string line;
+            while (std::getline(in, line)) {
+                CHECK(line.find("strata/ace/") == std::string::npos);
+                CHECK(line.find("strata/backends/") == std::string::npos);
+            }
+        }
+    }
+    CHECK(is_mixer(BlockKind::GdnMixer) && is_mixer(BlockKind::QsaMixer));
+    CHECK(!is_mixer(BlockKind::MoeFfn));
+}
+
 }  // namespace
 
 int main() {
@@ -880,6 +910,7 @@ int main() {
     test_verify_and_drafts();
     test_multi_device_scheduling();
     test_graph_ir();
+    test_blocks_layout();
     test_layer_boundaries();
     if (g_fails == 0) {
         std::printf("test_compute_plan: ALL %d CHECKS PASSED\n", g_checks);
