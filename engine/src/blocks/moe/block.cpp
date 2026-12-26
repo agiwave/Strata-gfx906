@@ -22,4 +22,14 @@ bool moe_router_prefill(const MoeRouterArgs& args) {
     return true;
 }
 
+void moe_combine_batch(const MoeCombineArgs& args) {
+    strata::prefill::moe_combine(args.parts, args.slot, args.weights, args.shared, args.shared_gate, args.out, args.T,
+                                 (strata::rt::Stream) args.stream, nullptr);
+}
+
+void moe_shared_init_batch(const MoeSharedInitArgs& args) {
+    strata::prefill::moe_shared_init(args.shared, args.shared_gate, args.acc, args.T,
+                                     (strata::rt::Stream) args.stream);
+}
+
 }  // namespace strata::blocks

@@ -142,6 +142,10 @@ bool ple_batch_enabled() {
 #include "strata/blocks/gdn/block.hpp"
 #include "strata/blocks/hyper_connection/block.hpp"
 #include "strata/blocks/moe/block.hpp"
+using strata::blocks::MoeCombineArgs;
+using strata::blocks::moe_combine_batch;
+using strata::blocks::MoeSharedInitArgs;
+using strata::blocks::moe_shared_init_batch;
 #include "strata/blocks/ple/block.hpp"
 #include "strata/blocks/shared_expert/block.hpp"
 #include "strata/blocks/qsa/block.hpp"
@@ -9608,7 +9612,10 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                 }
             }
             // Exact k=0..K-1 routing-slot combine order (0-ULP bit-identical to run_impl!).
-            moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T_tot, cs, nullptr);
+            MoeCombineArgs ca;
+            ca.parts = m.Dm; ca.slot = m.slot_dev; ca.weights = m.w; ca.shared = m.shared;
+            ca.shared_gate = m.sg; ca.out = m.bo; ca.T = T_tot; ca.stream = cs;
+            moe_combine_batch(ca);
             // Phase 1d: HC write per slice back into m.R.
             for (const SuffixSlice& sl : sb.slices) {
                 gr_write(m.R + sl.off * D, m.bo + sl.off * N, m.inj + sl.off * HC, HC, sl.n, cs);
@@ -10659,7 +10666,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         sga.mixed_bf = m.mixed_bf; sga.mixed_bf_lo = m.mixed_bf_lo; sga.sg = m.sg; sga.temp = m.logits;
                         sga.T = T; sga.where = "prefill: shared gate"; sga.stream = cs; sga.err = &err;
                         if (!shared_expert_gate_prefill(sga)) return false;
-                        moe_shared_init(m.shared, m.sg, acc, T, cs);
+                        MoeSharedInitArgs sia;
+                        sia.shared = m.shared; sia.shared_gate = m.sg; sia.acc = acc; sia.T = T; sia.stream = cs;
+                        moe_shared_init_batch(sia);
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
                     // ---- the attention half's write, fused with the FFN half's norm (run_impl's F-2)
