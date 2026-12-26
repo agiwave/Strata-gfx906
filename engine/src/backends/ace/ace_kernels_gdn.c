@@ -510,6 +510,7 @@ ACE_KERNEL(ace_gdn_rec_quad_pp,
         {
             const float* sb = state + (size_t) head * 128;
             const unsigned int voff = (unsigned int) ((g * 32) * 32 * 128 + col);
+            _Pragma("unroll")
             for (int r = 0; r < 32; ++r) s[r] = sb[(size_t) r * 32 * 128 + voff];
         }
         float pf[2][4];                                /* QPF=2 个 float4 */
@@ -602,6 +603,7 @@ ACE_KERNEL(ace_gdn_rec_quad_pp,
                 {
                     const float* k4 = &sqk[((b * 4 + tt) * 2 + 1) * 4 * 36 + g * 36];
                     const float* q4 = &sqk[((b * 4 + tt) * 2 + 0) * 4 * 36 + g * 36];
+                    _Pragma("unroll")
                     for (int j = 0; j < 8; ++j) {
                         kk[4 * j] = k4[j * 4]; kk[4 * j + 1] = k4[j * 4 + 1];
                         kk[4 * j + 2] = k4[j * 4 + 2]; kk[4 * j + 3] = k4[j * 4 + 3];
@@ -611,6 +613,7 @@ ACE_KERNEL(ace_gdn_rec_quad_pp,
                 }
                 const float g_exp = strata_ace_exp_fast(sgb[(b * 2 + 0) * 4 + tt]);
                 float kv = 0.0f;
+                _Pragma("unroll")
                 for (int r = 0; r < 32; ++r) kv = k_fma(s[r], kk[r], kv);
                 const float p0 = strata_ace_shfl_lane32(kv, src0);
                 const float p1 = strata_ace_shfl_lane32(kv, src0 + 8);
@@ -621,6 +624,7 @@ ACE_KERNEL(ace_gdn_rec_quad_pp,
                 const float cbt = sgb[(b * 2 + 1) * 4 + tt];
                 const float delta = (cvt - g_exp * kv_col) * cbt;
                 float o = 0.0f;
+                _Pragma("unroll")
                 for (int r = 0; r < 32; ++r) {
                     s[r] = k_fma(g_exp, s[r], kk[r] * delta);
                     o = k_fma(s[r], qq[r], o);
@@ -634,7 +638,13 @@ ACE_KERNEL(ace_gdn_rec_quad_pp,
         }
         {
             float* sb = state + (size_t) head * 128;
-            const unsigned int voff = (unsigned int) ((g * 32) * 32 * 128 + col);
+            unsigned int voff = (unsigned int) ((g * 32) * 32 * 128 + col);
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+            asm volatile("" : "+v"(voff));
+#elif defined(__CUDACC__)
+            asm volatile("" : "+r"(voff));
+#endif
+            _Pragma("unroll")
             for (int r = 0; r < 32; ++r) sb[(size_t) r * 32 * 128 + voff] = s[r];
         }
     }
