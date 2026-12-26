@@ -101,6 +101,8 @@ set(STRATA_HOST_SOURCES
     src/blocks/gdn/block.cpp
     src/blocks/qsa/block.cpp
     src/blocks/hyper_connection/block.cpp
+    src/blocks/moe/block.cpp
+    src/blocks/shared_expert/block.cpp
     src/platform/direct_file.cpp
     src/platform/io_priority.cpp
     src/platform/memory.cpp

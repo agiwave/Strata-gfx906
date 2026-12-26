@@ -141,7 +141,9 @@ bool ple_batch_enabled() {
 #include "strata/prefill/kernels.hpp"
 #include "strata/blocks/gdn/block.hpp"
 #include "strata/blocks/hyper_connection/block.hpp"
+#include "strata/blocks/moe/block.hpp"
 #include "strata/blocks/ple/block.hpp"
+#include "strata/blocks/shared_expert/block.hpp"
 #include "strata/blocks/qsa/block.hpp"
 #include "strata/blocks/projection.hpp"
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the optional approximate-prefill plan (research, off by default)
@@ -233,7 +235,13 @@ using strata::blocks::GdnMixerArgs;
 using strata::blocks::gdn_prefill_mixer;
 using strata::blocks::HcReadArgs;
 using strata::blocks::hc_prefill_read;
+using strata::blocks::MoeRouterArgs;
+using strata::blocks::moe_router_prefill;
 using strata::blocks::native_proj;
+using strata::blocks::SharedExpertArgs;
+using strata::blocks::shared_expert_prefill;
+using strata::blocks::SharedExpertGateArgs;
+using strata::blocks::shared_expert_gate_prefill;
 using strata::blocks::pools_of;
 using strata::blocks::QsaMixerArgs;
 using strata::blocks::qsa_prefill_mixer;
@@ -9512,36 +9520,24 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     return false;
             }
             // Phase 1b: Router + Shared Expert per slice at exact M=S_i (0-ULP cuBLAS parity).
-            const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
-                                  *wgi = need(v, "ffn_gate_inp_shexp.weight", err),
-                                  *wsg = need(v, "ffn_gate_shexp.weight", err),
-                                  *wsu = need(v, "ffn_up_shexp.weight", err),
-                                  *wsd = need(v, "ffn_down_shexp.weight", err);
-            if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
-            if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill (suffix batch): shared gate is not BF16"; return false; }
             for (const SuffixSlice& sl : sb.slices) {
                 const uint16_t* mbf_s = m.mixed_bf + sl.off * N;
                 const uint16_t* mbf_lo_s = m.mixed_bf_lo ? (m.mixed_bf_lo + sl.off * N) : nullptr;
                 const uint16_t* mh_s = m.mixed_h + sl.off * N;
-                if (!bf16_proj(m.gemm, wr, mbf_s, m.logits, sl.n, v.name("ffn_gate_inp.weight"), err, 0, mbf_lo_s)) return false;
-                route(m.logits, m.ids + sl.off * K, m.w + sl.off * K, sl.n, NE, cs);
-                bool sg_done = false;
-                if (!sg_done) {
-                    float* sg_dst = m.sg + sl.off;
-                    const bool sg_misaligned = (reinterpret_cast<uintptr_t>(sg_dst) & 7u) != 0;
-                    float* sg_gemm = sg_misaligned ? m.logits : sg_dst;
-                    m.gemm.bf16(mbf_s, (const uint16_t*) wgi->data, sg_gemm, sl.n, 1, N);
-                    if (mbf_lo_s) m.gemm.bf16(mbf_lo_s, (const uint16_t*) wgi->data, sg_gemm, sl.n, 1, N, 0, 1.0f);
-                    if (sg_misaligned && strata::rt::memcpy_async(sg_dst, sg_gemm, (size_t) sl.n * sizeof(float),
-                                                         strata::rt::CopyDeviceToDevice, cs) != strata::rt::Ok) {
-                        err = "prefill (suffix batch): shared gate copy failed";
-                        return false;
-                    }
-                }
-                if (!native_proj(m.gemm, wsg, mh_s, m.sgate, sl.n, v.name("ffn_gate_shexp.weight"), err)) return false;
-                if (!native_proj(m.gemm, wsu, mh_s, m.sup, sl.n, v.name("ffn_up_shexp.weight"), err)) return false;
-                swiglu_pair(m.sgate, m.sup, m.sh_h, sl.n, cs);
-                if (!native_proj(m.gemm, wsd, m.sh_h, m.shared + sl.off * N, sl.n, v.name("ffn_down_shexp.weight"), err)) return false;
+                MoeRouterArgs ra{m.gemm, v};
+                ra.mixed_bf = mbf_s; ra.mixed_bf_lo = mbf_lo_s; ra.logits = m.logits;
+                ra.ids = m.ids + sl.off * K; ra.weights = m.w + sl.off * K;
+                ra.T = sl.n; ra.n_expert = NE; ra.stream = cs; ra.err = &err;
+                if (!moe_router_prefill(ra)) return false;
+                SharedExpertGateArgs sga{m.gemm, v};
+                sga.mixed_bf = mbf_s; sga.mixed_bf_lo = mbf_lo_s; sga.sg = m.sg + sl.off; sga.temp = m.logits;
+                sga.T = sl.n; sga.where = "prefill (suffix batch): shared gate"; sga.stream = cs; sga.err = &err;
+                if (!shared_expert_gate_prefill(sga)) return false;
+                SharedExpertArgs sa{m.gemm, v};
+                sa.mixed_h = mh_s; sa.mixed_bf = mbf_s; sa.gate = m.sgate; sa.up = m.sup; sa.h16 = m.sh_h;
+                sa.shared = m.shared + sl.off * N; sa.T = sl.n;
+                sa.proj_x_bf16 = false; sa.allow_h16_bf16 = false; sa.stream = cs; sa.err = &err;
+                if (!shared_expert_prefill(sa)) return false;
             }
             // Phase 1c: ONE batched routed-MoE pass across ALL T_tot tokens (reads all 256 experts ONCE!).
             const auto& f = lay.fmt[(size_t) l];
@@ -10648,23 +10644,21 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ++qsa_index;
                     } else {
                         // ======================= the FFN half: router + shared expert now, the experts later =========
-                        const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
-                                              *wgi = need(v, "ffn_gate_inp_shexp.weight", err),
-                                              *wsg = need(v, "ffn_gate_shexp.weight", err),
-                                              *wsu = need(v, "ffn_up_shexp.weight", err),
-                                              *wsd = need(v, "ffn_down_shexp.weight", err);
-                        if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
                         pt.mark(kPfRouter, cs);
-                        if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err, 0, m.mixed_bf_lo)) return false;
-                        route(m.logits, lb.ids + t0 * K, lb.w + t0 * K, T, m.g->n_expert, cs);
-                        if (!native_proj(m.gemm, wsg, m.mixed_h, m.sgate, T, v.name("ffn_gate_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        if (!native_proj(m.gemm, wsu, m.mixed_h, m.sup, T, v.name("ffn_up_shexp.weight"), err, 0, 0, m.mixed_bf)) return false;
-                        bool sh_bf16 = false;
-                        swiglu_pair(m.sgate, m.sup, m.sh_h, T, cs, &sh_bf16);
-                        if (!native_proj(m.gemm, wsd, m.sh_h, m.shared, T, v.name("ffn_down_shexp.weight"), err, 0, 0, sh_bf16 ? m.sh_h : nullptr)) return false;
-                        if (wgi->kind != core::WeightKind::Bf16InF32) { err = "prefill: shared gate is not BF16"; return false; }
-                        m.gemm.bf16(m.mixed_bf, (const uint16_t*) wgi->data, m.sg, T, 1, N);
-                        if (m.mixed_bf_lo) m.gemm.bf16(m.mixed_bf_lo, (const uint16_t*) wgi->data, m.sg, T, 1, N, 0, 1.0f);
+                        MoeRouterArgs ra{m.gemm, v};
+                        ra.mixed_bf = m.mixed_bf; ra.mixed_bf_lo = m.mixed_bf_lo; ra.logits = m.logits;
+                        ra.ids = lb.ids + t0 * K; ra.weights = lb.w + t0 * K;
+                        ra.T = T; ra.n_expert = m.g->n_expert; ra.stream = cs; ra.err = &err;
+                        if (!moe_router_prefill(ra)) return false;
+                        SharedExpertArgs sa{m.gemm, v};
+                        sa.mixed_h = m.mixed_h; sa.mixed_bf = m.mixed_bf; sa.gate = m.sgate; sa.up = m.sup;
+                        sa.h16 = m.sh_h; sa.shared = m.shared; sa.T = T;
+                        sa.proj_x_bf16 = true; sa.allow_h16_bf16 = true; sa.stream = cs; sa.err = &err;
+                        if (!shared_expert_prefill(sa)) return false;
+                        SharedExpertGateArgs sga{m.gemm, v};
+                        sga.mixed_bf = m.mixed_bf; sga.mixed_bf_lo = m.mixed_bf_lo; sga.sg = m.sg; sga.temp = m.logits;
+                        sga.T = T; sga.where = "prefill: shared gate"; sga.stream = cs; sga.err = &err;
+                        if (!shared_expert_gate_prefill(sga)) return false;
                         moe_shared_init(m.shared, m.sg, acc, T, cs);
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
