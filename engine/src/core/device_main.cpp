@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
                 arena.alloc(bytes * 2);
                 std::fprintf(stderr, "selftest: over-allocation did NOT throw\n");
                 return 1;
-            } catch (const strata::core::CudaError&) {
+            } catch (const strata::core::DeviceError&) {
                 std::printf("selftest: over-allocation refused as required\n");
             }
             std::printf("strata-device selftest OK\n");

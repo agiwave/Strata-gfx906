@@ -2537,7 +2537,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                                 q81_epoch_ = x_epoch_;
                                 q81_stream_ = stream_;
                                 q81_ok = true;
-                            } else if (qst == strata::kernels::DenseI8PrefillStatus::CudaError) {
+                            } else if (qst == strata::kernels::DenseI8PrefillStatus::DeviceError) {
                                 std::fprintf(stderr, "prefill gemm: dense_i8_tc_prefill_quantize_x CUDA launch error\n");
                                 std::exit(1);
                             }
@@ -2547,7 +2547,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                         const auto st = strata::kernels::dense_i8_tc_prefill_from_q8(
                             q81_buf_, ggml_type, W_blocks, Y, T, N, K, ldy > 0 ? ldy : N, beta, stream_);
                         if (st == strata::kernels::DenseI8PrefillStatus::Submitted) return;
-                        if (st == strata::kernels::DenseI8PrefillStatus::CudaError) {
+                        if (st == strata::kernels::DenseI8PrefillStatus::DeviceError) {
                             std::fprintf(stderr, "prefill gemm: dense_i8_tc_prefill_from_q8 CUDA launch error\n");
                             std::exit(1);
                         }
@@ -2561,7 +2561,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
                         scratch_, scratch_bytes, stream_);
                     if (side_scratch_) (void) cudaEventRecord((cudaEvent_t) side_free_[0], (cudaStream_t) stream_);
                     if (st == strata::kernels::DenseI8PrefillStatus::Submitted) return;
-                    if (st == strata::kernels::DenseI8PrefillStatus::CudaError) {
+                    if (st == strata::kernels::DenseI8PrefillStatus::DeviceError) {
                         std::fprintf(stderr, "prefill gemm: dense_i8_tc_prefill_ex CUDA launch error\n");
                         std::exit(1);
                     }

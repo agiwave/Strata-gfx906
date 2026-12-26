@@ -93,7 +93,7 @@ size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K);
 enum class DenseI8PrefillStatus : int {
     Unsupported = 0,
     Submitted = 1,
-    CudaError = 2,
+    DeviceError = 2,
 };
 
 /// Quantize contiguous FP16 activations `X_f16[T, K]` into `block_q8_1` buffer `xq_out` (`xq_bytes` >= `dense_i8_tc_prefill_scratch_bytes(T, K)`).
@@ -106,7 +106,7 @@ DenseI8PrefillStatus dense_i8_tc_prefill_from_q8(const void* xq, int ggml_type, 
                                                  int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                                                  void* stream);
 
-/// Prompt prefill INT8 TC GEMM with explicit status separation (Unsupported vs Submitted vs CudaError).
+/// Prompt prefill INT8 TC GEMM with explicit status separation (Unsupported vs Submitted vs DeviceError).
 DenseI8PrefillStatus dense_i8_tc_prefill_ex(const uint16_t* X_f16, int ggml_type, const void* W_blocks, float* Y,
                                             int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
                                             void* scratch, size_t scratch_bytes, void* stream);
