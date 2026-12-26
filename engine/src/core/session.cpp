@@ -8,6 +8,7 @@
 #include "strata/compute/plan.hpp"
 #include "strata/exec/block_runner.hpp"
 #include "strata/core/pin_budget.hpp"
+#include "session_internal.hpp"
 namespace {
 strata::compute::ModelTopology session_topology(const strata::core::ModelGeometry& g) {
     return strata::compute::ModelTopology(strata::compute::model_spec_from_geometry(g));
@@ -53,19 +54,6 @@ uint64_t gdn_state_floats(const ModelGeometry& g) {
     return (uint64_t) strata::model::state_schema_from_geometry(g).recurrent_layer_floats();
 }
 
-// STRATA_SLOT_GDN_ELASTIC: per-slot 2 MiB VMM range backing SessionState::gdn_state (0 MiB idle, mapped on demand).
-bool g_slot_gdn_elastic = false;
-struct GdnElasticPool {
-    strata::core::VmmRange range;
-    uint64_t bytes = 0;
-};
-std::vector<std::unique_ptr<GdnElasticPool>> g_gdn_pools;
-
-GdnElasticPool* gdn_pool_get(int32_t idx) {
-    if (idx < 0 || (size_t) idx >= g_gdn_pools.size()) return nullptr;
-    return g_gdn_pools[(size_t) idx].get();
-}
-
 struct ScopedE12CaptureKey {
     void* prev = nullptr;
     explicit ScopedE12CaptureKey(void* key) : prev(strata::kernels::qsa_e12_decode_set_capture_key(key)) {}
@@ -104,78 +92,6 @@ bool prepare_e12_graph_scratch(const SessionState& s, int& out_dev, void*& out_t
 }
 }  // namespace
 
-void session_set_slot_gdn_elastic(bool enabled) { g_slot_gdn_elastic = enabled; }
-bool session_slot_gdn_elastic() { return g_slot_gdn_elastic; }
-
-bool session_gdn_elastic_is_mapped(const SessionState& s) {
-    if (s.gdn_vmm_idx < 0) return true;
-    const GdnElasticPool* p = gdn_pool_get(s.gdn_vmm_idx);
-    if (!p || p->range.chunks() == 0) return true;
-    return p->range.mapped_count() == p->range.chunks();
-}
-
-int64_t session_gdn_elastic_need(const SessionState& s) {
-    if (s.gdn_vmm_idx < 0) return 0;
-    const GdnElasticPool* p = gdn_pool_get(s.gdn_vmm_idx);
-    if (!p) return 0;
-    const int64_t tot = p->range.chunks();
-    const int64_t cur = p->range.mapped_count();
-    return tot > cur ? (tot - cur) : 0;
-}
-
-bool session_gdn_elastic_ensure(SessionState& s, const std::function<VmmChunk()>& take, bool sync) {
-    if (s.gdn_vmm_idx < 0) return true;
-    GdnElasticPool* p = gdn_pool_get(s.gdn_vmm_idx);
-    if (!p || p->range.chunks() == 0) return true;
-    if (p->range.mapped_count() == p->range.chunks()) return true;
-    auto take_fn = [&]() -> VmmChunk { return take ? take() : 0; };
-    if (!p->range.map_range(0, p->range.chunks(), take_fn)) return false;
-    if (strata::rt::memset_async(s.gdn_state, 0, (size_t) p->bytes, nullptr) != strata::rt::Ok) return false;
-    if (sync && strata::rt::device_sync() != strata::rt::Ok) return false;
-    return true;
-}
-
-int64_t session_gdn_elastic_shrink(SessionState& s, const std::function<void(VmmChunk)>& give) {
-    if (s.gdn_vmm_idx < 0) return 0;
-    GdnElasticPool* p = gdn_pool_get(s.gdn_vmm_idx);
-    if (!p) return 0;
-    int64_t freed = 0;
-    for (int64_t c = p->range.chunks() - 1; c >= 0; --c) {
-        const VmmChunk h = p->range.unmap(c);
-        if (h != 0) {
-            if (give) give(h);
-            else vmm_chunk_free(h);
-            ++freed;
-        }
-    }
-    return freed;
-}
-
-void session_gdn_elastic_release(SessionState& s) {
-    if (s.gdn_vmm_idx < 0) return;
-    const int32_t idx = s.gdn_vmm_idx;
-    s.gdn_vmm_idx = -1;
-    s.gdn_vmm_bytes = 0;
-    if ((size_t) idx < g_gdn_pools.size() && g_gdn_pools[(size_t) idx]) {
-        g_gdn_pools[(size_t) idx]->range.release();
-        g_gdn_pools[(size_t) idx].reset();
-    }
-    s.gdn_state = nullptr;
-}
-
-uint64_t session_gdn_elastic_mapped_bytes(const SessionState& s) {
-    if (s.gdn_vmm_idx < 0) return 0;
-    const GdnElasticPool* p = gdn_pool_get(s.gdn_vmm_idx);
-    return p ? p->range.mapped_bytes() : 0;
-}
-
-uint64_t session_slot_gdn_elastic_mapped_bytes() {
-    uint64_t total = 0;
-    for (const auto& p : g_gdn_pools)
-        if (p) total += p->range.mapped_bytes();
-    return total;
-}
-
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
 /// session arena.  The table and the weights are model-level and the caller owns them.
 static uint64_t ple_hist_bytes() {
@@ -207,7 +123,7 @@ static SessionWorkspaceLayout plan_session_workspace(const ModelGeometry& g, int
     SessionWorkspaceLayout ws;
     ws.gdn_buf = ws.plan.add(omit_scr ? 0 : gdn_buffers_bytes(g));
     const uint64_t gdn_bytes = (uint64_t) plan.gdn_alloc * gdn_state_floats(g) * 4;
-    ws.gdn_state = ws.plan.add(g_slot_gdn_elastic ? 0 : gdn_bytes);
+    ws.gdn_state = ws.plan.add(detail::gdn_elastic_registry().slot_enabled ? 0 : gdn_bytes);
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     // Slim/shared batch slots borrow the stage's main session RoPE table and omit single-token scratch.
     ws.qsa_first = qsa_state_bytes(g, max_cells, !ext_rope, 0, ext_kv, true, ext_idx);
@@ -283,8 +199,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.gdn_vmm_idx = -1;
     s.gdn_vmm_bytes = 0;
     const uint64_t gdn_bytes = (uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4;
-    if (g_slot_gdn_elastic && gdn_bytes > 0) {
-        auto pool = std::make_unique<GdnElasticPool>();
+    if (detail::gdn_elastic_registry().slot_enabled && gdn_bytes > 0) {
+        auto pool = std::make_unique<detail::GdnElasticPool>();
         pool->bytes = gdn_bytes;
         if (!pool->range.reserve(gdn_bytes)) {
             std::fprintf(stderr, "strata: STRATA_SLOT_GDN_ELASTIC: could not reserve %llu MiB of virtual addresses\n",
@@ -294,12 +210,13 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
         s.gdn_state = (float*) pool->range.base();
         s.gdn_vmm_bytes = gdn_bytes;
         int32_t slot_idx = -1;
-        for (size_t i = 0; i < g_gdn_pools.size(); ++i) {
-            if (!g_gdn_pools[i]) { slot_idx = (int32_t) i; g_gdn_pools[i] = std::move(pool); break; }
+        auto& pools = detail::gdn_elastic_registry().pools;
+        for (size_t i = 0; i < pools.size(); ++i) {
+            if (!pools[i]) { slot_idx = (int32_t) i; pools[i] = std::move(pool); break; }
         }
         if (slot_idx < 0) {
-            slot_idx = (int32_t) g_gdn_pools.size();
-            g_gdn_pools.push_back(std::move(pool));
+            slot_idx = (int32_t) pools.size();
+            pools.push_back(std::move(pool));
         }
         s.gdn_vmm_idx = slot_idx;
     } else {

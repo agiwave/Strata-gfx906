@@ -89,6 +89,7 @@ set(STRATA_HOST_SOURCES
     src/core/remote_expert_opt.cpp
     src/core/remote_experts.cpp
     src/core/session.cpp
+    src/core/session_elastic.cpp
     src/core/shared_kv_pool.cpp
     src/core/verify.cpp
     src/core/vmm.cpp
