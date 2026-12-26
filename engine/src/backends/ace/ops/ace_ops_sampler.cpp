@@ -155,9 +155,9 @@ constexpr unsigned kFullMask = 0xFFFFFFFFu;
 // 4,096 logits that merges their lists, and a row is 61 such blocks over the whole GPU; one warp per row then
 // merges the 61 lists and runs the tail.  Exact, because the first k of a union are within the first k of each part
 // and a merge of ordered lists is ordered - the selection order being a strict total order (above).
-constexpr int kSplitPerLane = 32;                               // logits per lane, in registers
-constexpr int kSplitWarpSpan = 32 * kSplitPerLane;              // 1,024 logits per warp
-constexpr int kSplitWarps = 4;
+constexpr int kSplitPerLane = 8;                                // logits per lane, in registers
+constexpr int kSplitWarpSpan = 32 * kSplitPerLane;              // 256 logits per warp
+constexpr int kSplitWarps = 16;
 constexpr int kSplitBlockSpan = kSplitWarps * kSplitWarpSpan;   // 4,096 logits per block
 constexpr int kSplitMaxBlocks = 64;                             // lists the merge holds: n_vocab <= 262,144
 constexpr int kSplitMaxRows = 64;                               // rows per split launch (the scratch's bound)
@@ -375,7 +375,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
         if (scratch != nullptr) {
              ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_part_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, (unsigned) n_tokens))), ::strata::rt::to_dim3((kSplitWarps * 32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, k,
                                                                  n_blocks, scratch);
-             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_merge_kernel_v0), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), scratch, n_blocks, n_vocab, p, k, out);
+             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_merge_kernel_v0), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), scratch, n_blocks, n_vocab, p, k, out);
         } else {
              ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_one_block_kernel_v0), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((1024)), (size_t)(shmem), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, out);
         }

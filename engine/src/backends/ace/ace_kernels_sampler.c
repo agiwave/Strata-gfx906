@@ -29,6 +29,7 @@ ACE_KERNEL(ace_sampler_split_part,
         const int warp = (int) (LID_X >> 5);
         const int lane = (int) (LID_X & 31);
         const int blo = (int) BID_X * 4096;
+        const int nwarps = (int) (BSIZE_X >> 5);
         const float* l = a.logits + (size_t) t * (size_t) a.n_vocab;
 
         const int* hrow = 0;
@@ -55,9 +56,10 @@ ACE_KERNEL(ace_sampler_split_part,
 
         const float NEG = __int_as_float((int) 0xff800000u);
         const float POS = __int_as_float((int) 0x7f800000u);
-        const int lo = blo + warp * 1024;
-        float s[32];
-        for (int j = 0; j < 32; ++j) {
+        /* 16 warps/block × 256 logits/warp = 4096；每 lane 8 个值，占满 CU 提高占用率。 */
+        const int lo = blo + warp * 256;
+        float s[8];
+        for (int j = 0; j < 8; ++j) {
             const int v = lo + 32 * j + lane;
             float x = NEG;
             if (v < a.n_vocab) {
@@ -67,7 +69,7 @@ ACE_KERNEL(ace_sampler_split_part,
             s[j] = x;
         }
         if (use_bits) {
-            for (int j = 0; j < 32; ++j) {
+            for (int j = 0; j < 8; ++j) {
                 const int v = lo + 32 * j + lane;
                 const int b = v - blo;
                 if (v < a.n_vocab && (bits[b >> 5] & (1u << (b & 31)))) {
@@ -83,25 +85,54 @@ ACE_KERNEL(ace_sampler_split_part,
             }
         }
 
-        ACE_SHARED(int, wl_ids, 256);
-        ACE_SHARED(float, wl_vals, 256);
-        float prev_v = POS;
-        int prev_i = -1;
+        ACE_SHARED(int, wl_ids, 1024);
+        ACE_SHARED(float, wl_vals, 1024);
+        /* 每 lane 8 个值先做 8 元素 bitonic 排序（值降序、下标升序），再在 warp 内
+         * 做 32 路归并：每轮只需 5 步 shuffle + 获胜 lane 寄存器移位。 */
+        float v0 = s[0];
+        float v1 = s[1];
+        float v2 = s[2];
+        float v3 = s[3];
+        float v4 = s[4];
+        float v5 = s[5];
+        float v6 = s[6];
+        float v7 = s[7];
+        int id0 = lo + 0 * 32 + lane;
+        int id1 = lo + 1 * 32 + lane;
+        int id2 = lo + 2 * 32 + lane;
+        int id3 = lo + 3 * 32 + lane;
+        int id4 = lo + 4 * 32 + lane;
+        int id5 = lo + 5 * 32 + lane;
+        int id6 = lo + 6 * 32 + lane;
+        int id7 = lo + 7 * 32 + lane;
+        if ((v1 > v0 || (v1 == v0 && id1 < id0))) { float tv=v0; v0=v1; v1=tv; int ti=id0; id0=id1; id1=ti; }
+        if ((v2 > v3 || (v2 == v3 && id2 < id3))) { float tv=v2; v2=v3; v3=tv; int ti=id2; id2=id3; id3=ti; }
+        if ((v5 > v4 || (v5 == v4 && id5 < id4))) { float tv=v4; v4=v5; v5=tv; int ti=id4; id4=id5; id5=ti; }
+        if ((v6 > v7 || (v6 == v7 && id6 < id7))) { float tv=v6; v6=v7; v7=tv; int ti=id6; id6=id7; id7=ti; }
+        if ((v2 > v0 || (v2 == v0 && id2 < id0))) { float tv=v0; v0=v2; v2=tv; int ti=id0; id0=id2; id2=ti; }
+        if ((v3 > v1 || (v3 == v1 && id3 < id1))) { float tv=v1; v1=v3; v3=tv; int ti=id1; id1=id3; id3=ti; }
+        if ((v4 > v6 || (v4 == v6 && id4 < id6))) { float tv=v4; v4=v6; v6=tv; int ti=id4; id4=id6; id6=ti; }
+        if ((v5 > v7 || (v5 == v7 && id5 < id7))) { float tv=v5; v5=v7; v7=tv; int ti=id5; id5=id7; id7=ti; }
+        if ((v1 > v0 || (v1 == v0 && id1 < id0))) { float tv=v0; v0=v1; v1=tv; int ti=id0; id0=id1; id1=ti; }
+        if ((v3 > v2 || (v3 == v2 && id3 < id2))) { float tv=v2; v2=v3; v3=tv; int ti=id2; id2=id3; id3=ti; }
+        if ((v4 > v5 || (v4 == v5 && id4 < id5))) { float tv=v4; v4=v5; v5=tv; int ti=id4; id4=id5; id5=ti; }
+        if ((v6 > v7 || (v6 == v7 && id6 < id7))) { float tv=v6; v6=v7; v7=tv; int ti=id6; id6=id7; id7=ti; }
+        if ((v4 > v0 || (v4 == v0 && id4 < id0))) { float tv=v0; v0=v4; v4=tv; int ti=id0; id0=id4; id4=ti; }
+        if ((v5 > v1 || (v5 == v1 && id5 < id1))) { float tv=v1; v1=v5; v5=tv; int ti=id1; id1=id5; id5=ti; }
+        if ((v6 > v2 || (v6 == v2 && id6 < id2))) { float tv=v2; v2=v6; v6=tv; int ti=id2; id2=id6; id6=ti; }
+        if ((v7 > v3 || (v7 == v3 && id7 < id3))) { float tv=v3; v3=v7; v7=tv; int ti=id3; id3=id7; id7=ti; }
+        if ((v2 > v0 || (v2 == v0 && id2 < id0))) { float tv=v0; v0=v2; v2=tv; int ti=id0; id0=id2; id2=ti; }
+        if ((v3 > v1 || (v3 == v1 && id3 < id1))) { float tv=v1; v1=v3; v3=tv; int ti=id1; id1=id3; id3=ti; }
+        if ((v6 > v4 || (v6 == v4 && id6 < id4))) { float tv=v4; v4=v6; v6=tv; int ti=id4; id4=id6; id6=ti; }
+        if ((v7 > v5 || (v7 == v5 && id7 < id5))) { float tv=v5; v5=v7; v7=tv; int ti=id5; id5=id7; id7=ti; }
+        if ((v1 > v0 || (v1 == v0 && id1 < id0))) { float tv=v0; v0=v1; v1=tv; int ti=id0; id0=id1; id1=ti; }
+        if ((v3 > v2 || (v3 == v2 && id3 < id2))) { float tv=v2; v2=v3; v3=tv; int ti=id2; id2=id3; id3=ti; }
+        if ((v5 > v4 || (v5 == v4 && id5 < id4))) { float tv=v4; v4=v5; v5=tv; int ti=id4; id4=id5; id5=ti; }
+        if ((v7 > v6 || (v7 == v6 && id7 < id6))) { float tv=v6; v6=v7; v7=tv; int ti=id6; id6=id7; id7=ti; }
         int i = 0;
         for (; i < a.k; ++i) {
-            float b0 = NEG;
-            float b1 = NEG;
-            int i0 = a.n_vocab;
-            int i1 = a.n_vocab;
-            for (int j = 0; j < 32; j += 2) {
-                const int v0 = lo + 32 * j + lane;
-                const int v1 = v0 + 32;
-                const float x0 = s[j];
-                const float x1 = s[j + 1];
-                if ((x0 < prev_v || (x0 == prev_v && v0 > prev_i)) && x0 > b0) { b0 = x0; i0 = v0; }
-                if ((x1 < prev_v || (x1 == prev_v && v1 > prev_i)) && x1 > b1) { b1 = x1; i1 = v1; }
-            }
-            if (b1 > b0 || (b1 == b0 && i1 < i0)) { b0 = b1; i0 = i1; }
+            float b0 = v0;
+            int i0 = id0;
             for (int off = 16; off > 0; off >>= 1) {
                 const float ov = k_shuffle_xor_w(b0, off, 32);
                 const int oi = k_shuffle_xor_w(i0, off, 32);
@@ -112,8 +143,12 @@ ACE_KERNEL(ace_sampler_split_part,
                 wl_ids[warp * 64 + i] = i0;
                 wl_vals[warp * 64 + i] = b0;
             }
-            prev_v = b0;
-            prev_i = i0;
+            if (id0 == i0) {
+                v0 = v1; v1 = v2; v2 = v3; v3 = v4;
+                v4 = v5; v5 = v6; v6 = v7; v7 = NEG;
+                id0 = id1; id1 = id2; id2 = id3; id3 = id4;
+                id4 = id5; id5 = id6; id6 = id7; id7 = a.n_vocab;
+            }
         }
         for (int r = i + lane; r < a.k; r += 32) {
             wl_ids[warp * 64 + r] = a.n_vocab;
@@ -121,14 +156,11 @@ ACE_KERNEL(ace_sampler_split_part,
         }
         BARRIER();
 
-        /* 所有 32-lane 子组都执行同样的合并循环（不产生子组内分支），仅线程 0 写回全局 cand。 */
+        if (LID_X >= 32) return;
         float hv0 = NEG;
-        float hv1 = NEG;
         int hi0 = a.n_vocab;
-        int hi1 = a.n_vocab;
         int pos0 = 0;
-        int pos1 = 0;
-        if (lane < 4) {
+        if (lane < nwarps) {
             hi0 = wl_ids[lane * 64];
             hv0 = wl_vals[lane * 64];
         }
@@ -138,7 +170,6 @@ ACE_KERNEL(ace_sampler_split_part,
         for (int r = 0; r < a.k; ++r) {
             float bv = hv0;
             int bi = hi0;
-            if (hv1 > bv || (hv1 == bv && hi1 < bi)) { bv = hv1; bi = hi1; }
             for (int off = 16; off > 0; off >>= 1) {
                 const float ov = k_shuffle_xor_w(bv, off, 32);
                 const int oi = k_shuffle_xor_w(bi, off, 32);
@@ -148,26 +179,14 @@ ACE_KERNEL(ace_sampler_split_part,
                 cid[2 * (base + (size_t) r)] = bi;
                 cv[2 * (base + (size_t) r)] = bv;
             }
-            if (bi < a.n_vocab) {
-                if (hi0 == bi) {
-                    ++pos0;
-                    if (pos0 < a.k) {
-                        hi0 = wl_ids[lane * 64 + pos0];
-                        hv0 = wl_vals[lane * 64 + pos0];
-                    } else {
-                        hi0 = a.n_vocab;
-                        hv0 = NEG;
-                    }
-                }
-                if (hi1 == bi) {
-                    ++pos1;
-                    if (pos1 < a.k) {
-                        hi1 = wl_ids[(lane + 32) * 64 + pos1];
-                        hv1 = wl_vals[(lane + 32) * 64 + pos1];
-                    } else {
-                        hi1 = a.n_vocab;
-                        hv1 = NEG;
-                    }
+            if (bi < a.n_vocab && hi0 == bi) {
+                ++pos0;
+                if (pos0 < a.k) {
+                    hi0 = wl_ids[lane * 64 + pos0];
+                    hv0 = wl_vals[lane * 64 + pos0];
+                } else {
+                    hi0 = a.n_vocab;
+                    hv0 = NEG;
                 }
             }
         }
@@ -195,116 +214,168 @@ ACE_KERNEL(ace_sampler_split_merge,
 
     void ace_sampler_split_merge(strata_ace_sampler_split_merge_args_t a) {
         const int t = BID_X;
-        const int lane = (int) (LID_X & 31);
+        const int tid = LID_X;
+        const int lane = tid & 31;
         const float NEG = __int_as_float((int) 0xff800000u);
+        ACE_SHARED(int, s_id, 4096);
+        ACE_SHARED(float, s_val, 4096);
         ACE_SHARED(int, sel_ids, 64);
         ACE_SHARED(float, sel_logit, 64);
+        ACE_SHARED(double, s_ex, 64);
+        ACE_SHARED(float, s_bcast, 8);
+        ACE_SHARED(double, s_d, 2);
+        ACE_SHARED(int, s_keep, 1);
 
         const int* cid = a.cand;
         const float* cv = (const float*) (cid + 1);
         const size_t base = (size_t) t * (size_t) a.n_blocks * (size_t) a.k;
-        float hv0 = NEG;
-        float hv1 = NEG;
-        int hi0 = a.n_vocab;
-        int hi1 = a.n_vocab;
-        int pos0 = 0;
-        int pos1 = 0;
-        if (lane < a.n_blocks) {
-            const size_t idx = base + (size_t) lane * (size_t) a.k;
-            hi0 = cid[2 * idx];
-            hv0 = cv[2 * idx];
+        const int total = a.n_blocks * a.k;
+        for (int q = tid; q < total; q += (int) BSIZE_X) {
+            s_id[q] = cid[2 * (base + (size_t) q)];
+            s_val[q] = cv[2 * (base + (size_t) q)];
         }
-        if (lane + 32 < a.n_blocks) {
-            const size_t idx = base + (size_t) (lane + 32) * (size_t) a.k;
-            hi1 = cid[2 * idx];
-            hv1 = cv[2 * idx];
-        }
-        for (int r = 0; r < a.k; ++r) {
-            float bv = hv0;
-            int bi = hi0;
-            if (hv1 > bv || (hv1 == bv && hi1 < bi)) { bv = hv1; bi = hi1; }
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = k_shuffle_xor_w(bv, off, 32);
-                const int oi = k_shuffle_xor_w(bi, off, 32);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-            }
-            if (lane == 0) {
-                sel_ids[r] = (bi < a.n_vocab) ? bi : 0;
-                sel_logit[r] = bv;
-            }
-            if (bi < a.n_vocab) {
-                if (hi0 == bi) {
-                    ++pos0;
-                    if (pos0 < a.k && lane < a.n_blocks) {
-                        const size_t idx = base + (size_t) lane * (size_t) a.k + (size_t) pos0;
-                        hi0 = cid[2 * idx];
-                        hv0 = cv[2 * idx];
-                    } else {
-                        hi0 = a.n_vocab;
-                        hv0 = NEG;
-                    }
-                }
-                if (hi1 == bi) {
-                    ++pos1;
-                    if (pos1 < a.k && lane + 32 < a.n_blocks) {
-                        const size_t idx = base + (size_t) (lane + 32) * (size_t) a.k + (size_t) pos1;
-                        hi1 = cid[2 * idx];
-                        hv1 = cv[2 * idx];
-                    } else {
-                        hi1 = a.n_vocab;
-                        hv1 = NEG;
-                    }
-                }
-            }
-        }
+        BARRIER();
 
-        if (lane == 0) {
-            const int k = a.k;
-            const float inv_t = a.temperature > 0.0f ? 1.0f / a.temperature : 0.0f;
-            int n_keep = k;
-            float mx = sel_logit[0];
-            for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+        if (tid < 32) {
+            const int nb = a.n_blocks;
+            const int kk = a.k;
+            float hv0 = NEG;
+            float hv1 = NEG;
+            int hi0 = a.n_vocab;
+            int hi1 = a.n_vocab;
+            int pos0 = 0;
+            int pos1 = 0;
+            if (lane < nb) {
+                hi0 = s_id[lane * kk];
+                hv0 = s_val[lane * kk];
+            }
+            if (lane + 32 < nb) {
+                hi1 = s_id[(lane + 32) * kk];
+                hv1 = s_val[(lane + 32) * kk];
+            }
+            for (int r = 0; r < kk; ++r) {
+                float bv = hv0;
+                int bi = hi0;
+                if (hv1 > bv || (hv1 == bv && hi1 < bi)) { bv = hv1; bi = hi1; }
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = k_shuffle_xor_w(bv, off, 32);
+                    const int oi = (int) k_shuffle_xor_w(bi, off, 32);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) {
+                    sel_ids[r] = (bi < a.n_vocab) ? bi : 0;
+                    sel_logit[r] = bv;
+                }
+                if (bi < a.n_vocab) {
+                    if (hi0 == bi) {
+                        ++pos0;
+                        if (pos0 < kk && lane < nb) {
+                            hi0 = s_id[lane * kk + pos0];
+                            hv0 = s_val[lane * kk + pos0];
+                        } else {
+                            hi0 = a.n_vocab;
+                            hv0 = NEG;
+                        }
+                    }
+                    if (hi1 == bi) {
+                        ++pos1;
+                        if (pos1 < kk && lane + 32 < nb) {
+                            hi1 = s_id[(lane + 32) * kk + pos1];
+                            hv1 = s_val[(lane + 32) * kk + pos1];
+                        } else {
+                            hi1 = a.n_vocab;
+                            hv1 = NEG;
+                        }
+                    }
+                }
+            }
+        }
+        BARRIER();
+
+        const int k = a.k;
+        const float inv_t = a.temperature > 0.0f ? 1.0f / a.temperature : 0.0f;
+        if (tid == 0) {
+            s_keep[0] = k;
             if (a.top_p < 1.0f) {
+                float mx = sel_logit[0];
+                for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+                s_bcast[0] = mx;
+            }
+        }
+        BARRIER();
+        if (a.top_p < 1.0f) {
+            if (tid < k) s_ex[tid] = exp((double) sel_logit[tid] - (double) s_bcast[0]);
+            BARRIER();
+            if (tid == 0) {
                 double sum = 0.0;
-                for (int i = 0; i < k; ++i) sum += exp((double) sel_logit[i] - (double) mx);
+                for (int i = 0; i < k; ++i) sum += s_ex[i];
                 double cum = 0.0;
                 int cut = k;
                 for (int i = 0; i < k; ++i) {
-                    cum += exp((double) sel_logit[i] - (double) mx) / sum;
+                    cum += s_ex[i] / sum;
                     if (cum >= (double) a.top_p) { cut = i + 1; break; }
                 }
                 if (cut < a.min_keep) cut = a.min_keep < k ? a.min_keep : k;
-                n_keep = cut;
+                s_keep[0] = cut;
             }
-            if (a.min_p > 0.0f) {
+            BARRIER();
+        }
+        if (a.min_p > 0.0f) {
+            if (tid == 0) {
+                int nk = s_keep[0];
                 const float thresh = sel_logit[0] + klog(a.min_p);
-                for (int i = 0; i < n_keep; ++i) {
-                    if (sel_logit[i] < thresh) { n_keep = i; break; }
+                for (int i = 0; i < nk; ++i) {
+                    if (sel_logit[i] < thresh) { nk = i; break; }
                 }
+                s_keep[0] = nk;
             }
+            BARRIER();
+        }
+        if (tid == 0) {
+            const int nk = s_keep[0];
             float smx = sel_logit[0] * inv_t;
-            for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+            for (int i = 1; i < nk; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+            s_bcast[1] = smx;
+        }
+        BARRIER();
+        const int n_keep = s_keep[0];
+        if (tid < n_keep) s_ex[tid] = exp((double) (sel_logit[tid] * inv_t) - (double) s_bcast[1]);
+        BARRIER();
+        if (tid == 0) {
             double sum = 0.0;
-            for (int i = 0; i < n_keep; ++i) sum += exp((double) (sel_logit[i] * inv_t) - (double) smx);
-            int pi = n_keep > 0 ? n_keep - 1 : 0;
-            int pick = sel_ids[pi];
-            if (a.gumbel) {
+            for (int i = 0; i < n_keep; ++i) sum += s_ex[i];
+            s_d[0] = sum;
+        }
+        BARRIER();
+        if (a.gumbel) {
+            if (tid < n_keep) {
+                s_ex[tid] = s_ex[tid] / s_d[0] /
+                            strata_ace_sampler_gumbel_exp(a.seed, a.counter + (unsigned long long) t,
+                                                          (unsigned int) sel_ids[tid]);
+            }
+            BARRIER();
+            if (tid == 0) {
                 double best = -1.0;
+                int pick = sel_ids[n_keep > 0 ? n_keep - 1 : 0];
                 for (int i = 0; i < n_keep; ++i) {
-                    const double r = exp((double) (sel_logit[i] * inv_t) - (double) smx) / sum /
-                                     strata_ace_sampler_gumbel_exp(a.seed, a.counter + (unsigned long long) t,
-                                                                   (unsigned int) sel_ids[i]);
-                    if (r > best) { best = r; pick = sel_ids[i]; pi = i; }
+                    const double r = s_ex[i];
+                    if (r > best) { best = r; pick = sel_ids[i]; }
                 }
-            } else {
+                a.out[t] = pick;
+            }
+        } else {
+            if (tid < n_keep) s_ex[tid] = s_ex[tid] / s_d[0];
+            BARRIER();
+            if (tid == 0) {
                 const float u = strata_ace_sampler_philox_uniform(a.seed, a.counter + (unsigned long long) t);
                 double cum = 0.0;
+                int pick = sel_ids[n_keep > 0 ? n_keep - 1 : 0];
                 for (int i = 0; i < n_keep; ++i) {
-                    cum += exp((double) (sel_logit[i] * inv_t) - (double) smx) / sum;
+                    cum += s_ex[i];
                     if ((double) u < cum) { pick = sel_ids[i]; break; }
                 }
+                a.out[t] = pick;
             }
-            a.out[t] = pick;
         }
     }
 )
