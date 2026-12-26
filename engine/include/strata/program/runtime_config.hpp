@@ -49,7 +49,8 @@ public:
     std::optional<execution::RuntimePolicy> resolve(int width,const memory::Placement& facts,
               execution::ProjectionQualification qualification,int64_t block,int64_t fixed_chunk=0,
               std::optional<operations::PreparedPrefill> prepared={}) const {
-        execution::RuntimePolicy p;
+        const execution::PolicyPreset preset=execution::policy_preset_from(lookup("STRATA_DEFAULTS"));
+        execution::RuntimePolicy p=execution::runtime_policy_preset(preset);
         bool malformed=false;
         auto flag=[&](const char* name,bool d=false){
             const char* v=lookup(name);
@@ -83,15 +84,15 @@ public:
         p.memory.reference_slots=number("STRATA_EXPERT_REFERENCE_SLOTS", true).value_or(0);
         p.memory.verify_uploads=lookup("STRATA_QUEUE_START") && lookup("STRATA_BGEN_LOGITS");
         p.memory.partial_loan=flag("STRATA_PREFILL_TAIL_LOAN",facts.can_lend());
-        p.selector.rows=flag("STRATA_QSA_ROWS");
-        p.selector.cluster=flag("STRATA_QSA_CLUSTER",true);
+        p.selector.rows=flag("STRATA_QSA_ROWS",p.selector.rows);
+        p.selector.cluster=flag("STRATA_QSA_CLUSTER",p.selector.cluster);
         p.selector.old=lookup("STRATA_TOPK_OLD")!=nullptr;
         p.selector.capacity_guard=lookup("STRATA_TOPK_CAPACITY_GUARD")!=nullptr;
         p.selector.any_card=flag("STRATA_TOPK_ACTIVE_ANY");
         p.selector.min_blocks=number("STRATA_TOPK_REG_MIN_BLOCKS").value_or(-1);
         p.selector.thread=number("STRATA_SCORES_THREAD").value_or(-1);
         p.selector.log_thread=lookup("STRATA_SCORES_THREAD_TRACE")!=nullptr;
-        p.selector.early_exit=flag("STRATA_QSA_EARLY_EXIT",true);
+        p.selector.early_exit=flag("STRATA_QSA_EARLY_EXIT",p.selector.early_exit);
         p.selector.sample=number("STRATA_TOPK_SAMPLE").value_or(-1);
         p.selector.split=number("STRATA_TOPK_SPLIT").value_or(-1);
         auto truthy=[&](const char* k){
@@ -102,20 +103,20 @@ public:
         p.selector.lsa=scan && *scan ? truthy("STRATA_QSA_LSA_SCAN"):
             (truthy("STRATA_Q4_ARCH") || truthy("STRATA_Q4_ARCH_EXACT"));
         p.selector.halve=number("STRATA_SCORES_HALVE").value_or(-1);
-        p.selector.multi=flag("STRATA_SCORES_MULTI",true);
-        p.selector.stream=flag("STRATA_TOPK_STREAM",true);
+        p.selector.multi=flag("STRATA_SCORES_MULTI",p.selector.multi);
+        p.selector.stream=flag("STRATA_TOPK_STREAM",p.selector.stream);
         if(auto n=number("STRATA_TOPK_WIDE_V2"))p.selector.wide_threshold=*n==0?-1:*n>1?*n:4096;
         if(lookup("STRATA_TOPK_512"))p.selector.block512=flag("STRATA_TOPK_512");
-        const char* defaults=lookup("STRATA_DEFAULTS");
-        p.selector.sm70_perf=flag("STRATA_SM70_PERF",true) && (!defaults || std::strcmp(defaults,"026"));
-        p.selector.sm75_perf=flag("STRATA_SM75_PERF",true);
+        p.selector.sm70_perf=flag("STRATA_SM70_PERF",p.selector.sm70_perf) &&
+                             execution::policy_preset_profile(preset).sm70_perf;
+        p.selector.sm75_perf=flag("STRATA_SM75_PERF",p.selector.sm75_perf);
         p.selector.e12=kernels::e12_decode::parse_e12_mode_env(lookup("STRATA_E12_DECODE")) !=
                        kernels::e12_decode::kE12ModeOff;
         p.schedule = {flag("STRATA_PF_ROUTED_WHOLE_STAGE"), flag("STRATA_PF_GDN_DOUBLE_STAGE"),
                       flag("STRATA_PF_ROUTED_QUEUE"), flag("STRATA_PF_GDN_INLINE"), flag("STRATA_PF_INT8_STAGED")};
         p.prefill.legacy_selector=lookup("STRATA_SELECT_OLD")!=nullptr;
         p.prefill.routed=prefill::routed_stream::enabled_from(lookup("STRATA_PREFILL_ROUTED_STREAM"));
-        p.prefill.depth=number("STRATA_PREFILL_ROUTED_STREAM_DEPTH").value_or(16);
+        p.prefill.depth=number("STRATA_PREFILL_ROUTED_STREAM_DEPTH").value_or(p.prefill.depth);
         p.admission.block=block;
         p.admission.allow_clone=p.admission.aligned(fixed_chunk) && !lookup("STRATA_ADMISSION_NO_CLONE");
         auto& s=p.spec;

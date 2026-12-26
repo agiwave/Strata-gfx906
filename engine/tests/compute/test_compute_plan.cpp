@@ -13,11 +13,13 @@
 #include "strata/memory/kv_store.hpp"
 #include "strata/memory/workspace.hpp"
 #include "strata/model/tensor_role.hpp"
+#include "strata/program/runtime_config.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <set>
 #include <string>
 #include <vector>
@@ -1032,6 +1034,111 @@ void test_op_bindings() {
     CHECK(!err.empty());
 }
 
+void test_runtime_policy_presets() {
+    using namespace strata::execution;
+    CHECK(std::string(policy_preset_name(PolicyPreset::Default)) == "default");
+    CHECK(std::string(policy_preset_name(PolicyPreset::V026)) == "026");
+    CHECK(policy_preset_from(nullptr) == PolicyPreset::Default);
+    CHECK(policy_preset_from("026") == PolicyPreset::V026);
+    CHECK(policy_preset_from("0.2.6") == PolicyPreset::Default);
+    CHECK(runtime_policy_preset(PolicyPreset::Default).selector.sm70_perf);
+    CHECK(!runtime_policy_preset(PolicyPreset::V026).selector.sm70_perf);
+
+    const strata::memory::Placement facts{};
+    const ProjectionQualification qual{32};
+    auto resolve = [&](std::initializer_list<const char*> env) {
+        std::vector<std::string> owned;
+        for (const char* e : env) owned.emplace_back(e);
+        std::vector<char*> settings;
+        for (auto& value : owned) settings.push_back(value.data());
+        settings.push_back(nullptr);
+        strata::program::RuntimeConfig cfg(settings.data());
+        return cfg.resolve(32, facts, qual, 256);
+    };
+
+    const auto base = resolve({});
+    CHECK(base.has_value());
+    if (base) {
+        CHECK(base->selector.cluster);
+        CHECK(base->selector.early_exit);
+        CHECK(base->selector.multi);
+        CHECK(base->selector.stream);
+        CHECK(base->selector.sm70_perf);
+        CHECK(base->selector.sm75_perf);
+        CHECK(base->selector.pack_prompt_keys);
+        CHECK(!base->selector.rows);
+        CHECK(!base->selector.e12);
+        CHECK(base->prefill.depth == 16);
+        CHECK(!base->prefill.routed);
+        CHECK(!base->prefill.legacy_selector);
+        CHECK(!base->schedule.any());
+        CHECK(!base->dense_off);
+        CHECK(!base->paired_q8);
+        CHECK(!base->memory.queue_start);
+        CHECK(base->admission.block == 256);
+        CHECK(!base->admission.allow_clone);
+        CHECK(base->spec.proposers.empty());
+        CHECK(base->spec.confidence == 0.0f);
+        CHECK(!base->spec.counts);
+    }
+
+    const auto v026 = resolve({"STRATA_DEFAULTS=026"});
+    CHECK(v026.has_value());
+    if (v026) {
+        CHECK(!v026->selector.sm70_perf);
+        CHECK(v026->selector.sm75_perf);
+        CHECK(v026->selector.cluster);
+    }
+    const auto v026_override = resolve({"STRATA_DEFAULTS=026", "STRATA_SM70_PERF=1"});
+    CHECK(v026_override.has_value() && !v026_override->selector.sm70_perf);
+    const auto malformed = resolve({"STRATA_DEFAULTS=026", "STRATA_SM70_PERF=yes"});
+    CHECK(!malformed.has_value());
+
+    const auto flags_off = resolve({"STRATA_QSA_CLUSTER=0", "STRATA_QSA_EARLY_EXIT=0",
+                                    "STRATA_SCORES_MULTI=0", "STRATA_TOPK_STREAM=0",
+                                    "STRATA_SM70_PERF=0", "STRATA_SM75_PERF=0"});
+    CHECK(flags_off.has_value());
+    if (flags_off) {
+        CHECK(!flags_off->selector.cluster);
+        CHECK(!flags_off->selector.early_exit);
+        CHECK(!flags_off->selector.multi);
+        CHECK(!flags_off->selector.stream);
+        CHECK(!flags_off->selector.sm70_perf);
+        CHECK(!flags_off->selector.sm75_perf);
+    }
+
+    const auto paired = resolve({"STRATA_PAIRED_Q8_W32=1", "STRATA_DENSE_I8_TC=0"});
+    CHECK(paired.has_value());
+    if (paired) {
+        CHECK(paired->dense_off);
+        CHECK(paired->paired_q8);
+    }
+    const auto paired_without_dense = resolve({"STRATA_PAIRED_Q8_W32=1"});
+    CHECK(paired_without_dense.has_value() && !paired_without_dense->paired_q8);
+    const auto paired_emulated = resolve({"STRATA_PAIRED_Q8_W32=1", "STRATA_DENSE_I8_TC=0", "STRATA_EMULATE_CC=1"});
+    CHECK(paired_emulated.has_value() && !paired_emulated->paired_q8);
+
+    const auto routed = resolve({"STRATA_PREFILL_ROUTED_STREAM=1", "STRATA_PREFILL_ROUTED_STREAM_DEPTH=24"});
+    CHECK(routed.has_value());
+    if (routed) {
+        CHECK(routed->prefill.routed);
+        CHECK(routed->prefill.depth == 24);
+    }
+    const auto routed_default = resolve({"STRATA_PREFILL_ROUTED_STREAM=1"});
+    CHECK(routed_default.has_value() && routed_default->prefill.depth == 16);
+    CHECK(!resolve({"STRATA_PREFILL_ROUTED_STREAM=1", "STRATA_PREFILL_ROUTED_STREAM_DEPTH=0"}).has_value());
+
+    const auto spec = resolve({"STRATA_DRAFT_PROPOSERS=record", "STRATA_MTP_CONF_TAU=0.5", "STRATA_DRAFT_COUNTS=1"});
+    CHECK(spec.has_value());
+    if (spec) {
+        CHECK(spec->spec.proposers == "record");
+        CHECK(spec->spec.confidence == 0.5f);
+        CHECK(spec->spec.counts);
+    }
+    CHECK(!resolve({"STRATA_DRAFT_PROPOSERS=invalid"}).has_value());
+}
+
+
 }  // namespace
 
 int main() {
@@ -1051,6 +1158,7 @@ int main() {
     test_session_layout();
     test_workspace_plan();
     test_kv_store();
+    test_runtime_policy_presets();
     test_layer_boundaries();
     if (g_fails == 0) {
         std::printf("test_compute_plan: ALL %d CHECKS PASSED\n", g_checks);

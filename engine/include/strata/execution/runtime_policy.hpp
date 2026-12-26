@@ -11,6 +11,7 @@
 #include <atomic>
 #include <string>
 #include <cmath>
+#include <cstring>
 namespace strata::execution {
 struct SpecPolicy {
     std::optional<int> lookup_skip, shadow_skip;
@@ -46,6 +47,34 @@ struct RuntimePolicy {
         return prefill.depth>0 && prefill.depth<=256 && selector.min_blocks>=-1;
     }
 };
+// Named runtime policy presets.  A preset only supplies the baseline fields;
+// environment values still overlay them in RuntimeConfig::resolve.
+enum class PolicyPreset { Default, V026 };
+
+inline constexpr const char* policy_preset_name(PolicyPreset preset) noexcept {
+    return preset == PolicyPreset::V026 ? "026" : "default";
+}
+
+inline PolicyPreset policy_preset_from(const char* defaults) noexcept {
+    return defaults != nullptr && std::strcmp(defaults, "026") == 0
+        ? PolicyPreset::V026 : PolicyPreset::Default;
+}
+
+struct PolicyPresetProfile {
+    PolicyPreset kind = PolicyPreset::Default;
+    bool sm70_perf = true;
+};
+
+inline constexpr PolicyPresetProfile policy_preset_profile(PolicyPreset preset) noexcept {
+    return PolicyPresetProfile{preset, preset != PolicyPreset::V026};
+}
+
+inline RuntimePolicy runtime_policy_preset(PolicyPreset preset) noexcept {
+    RuntimePolicy p{};
+    p.selector.sm70_perf = policy_preset_profile(preset).sm70_perf;
+    return p;
+}
+
 // Transitional access for legacy draft readers only. The process binding lives
 // from startup until worker join. Tests may shadow it on one thread, including
 // nested scopes. Direct launches use the immutable configuration of their owner.
