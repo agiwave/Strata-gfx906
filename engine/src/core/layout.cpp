@@ -1,5 +1,6 @@
 // src/core/layout.cpp - the shape checks.  See the header for why this exists.
 #include "strata/core/layout.hpp"
+#include "strata/model/model.hpp"
 
 #include <cstdio>
 
@@ -44,7 +45,7 @@ bool fail(std::string& err, const LayerView& v, const char* suffix, const char* 
 
 bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std::string& err) {
     const LayerView v(t, layer);
-    const bool qsa = is_qsa_layer(g, layer);
+    const bool qsa = strata::model::layer_slot_from_geometry(g, layer).is_qsa();
 
     // ---- the 2-D tensor set, per layer family
     const Want2 want2[] = {
@@ -150,7 +151,7 @@ bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& er
     int64_t n_qsa = 0, n_gdn = 0;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (!check_one(table, g, l, err)) return false;
-        if (is_qsa_layer(g, l)) {
+        if (strata::model::layer_slot_from_geometry(g, l).is_qsa()) {
             ++n_qsa;
         } else {
             ++n_gdn;

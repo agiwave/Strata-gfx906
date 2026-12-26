@@ -2296,7 +2296,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
             }
         };
         try {
-            if (!is_qsa_layer(g, l)) {
+            if (!strata::model::layer_slot_from_geometry(g, l).is_qsa()) {
                 // ======================= GDN =======================
                 const WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
                                 *wout = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
@@ -4606,7 +4606,7 @@ bool Verifier::capture_commit(std::string& err) {
         ss.flush_gdn_deferred(cs_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        for (int64_t l = 0; l < lb_; ++l) (strata::model::layer_slot_from_geometry(g, l).is_qsa() ? qsa_index : gdn_index) += 1;
         // engine-latency (STRATA_COMMIT_BATCH, default on; =0 keeps the per-layer loop): every GDN layer's conv history and
         // state in two launches instead of two per layer (~70 graph nodes fewer; the same arithmetic per layer, bitwise).
         // The commit runs between a window and the draft round, which on HIP waits for it.
@@ -4618,7 +4618,7 @@ bool Verifier::capture_commit(std::string& err) {
             int64_t n_gdn = 0;
             bool norms_ok = true;   // the per-layer loop checks each layer's ssm_norm.weight: keep that check
             for (int64_t l = lb_; l < le_ && norms_ok; ++l)
-                if (!is_qsa_layer(g, l)) {
+                if (!strata::model::layer_slot_from_geometry(g, l).is_qsa()) {
                     ++n_gdn;
                     norms_ok = need(LayerView(*wt_, l), "ssm_norm.weight", err) != nullptr;
                 }
@@ -4640,7 +4640,7 @@ bool Verifier::capture_commit(std::string& err) {
             int64_t mc = -1;
             bool fits = true;
             for (int64_t l = lb_, qi = qsa_index; l < le_ && fits; ++l) {
-                if (!is_qsa_layer(g, l)) continue;
+                if (!strata::model::layer_slot_from_geometry(g, l).is_qsa()) continue;
                 const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; fits = false; break; }
                 const QsaState& st = ss.qsa_states[qi];
@@ -4669,11 +4669,11 @@ bool Verifier::capture_commit(std::string& err) {
             const LoopStep& stp = commit_plan[sidx];
             const int64_t l = stp.layer;
             const LayerView v(*wt_, l);
-            if (is_qsa_layer(g, l) && qsa_batched) {
+            if (strata::model::layer_slot_from_geometry(g, l).is_qsa() && qsa_batched) {
                 ++qsa_index;
-            } else if (!is_qsa_layer(g, l) && gdn_batched) {
+            } else if (!strata::model::layer_slot_from_geometry(g, l).is_qsa() && gdn_batched) {
                 ++gdn_index;
-            } else if (!is_qsa_layer(g, l)) {
+            } else if (!strata::model::layer_slot_from_geometry(g, l).is_qsa()) {
                 const int64_t gi = stp.gdn_slot;
                 if (MT > kVerifyMaxT) {   // gdn_step_norm_multi takes kVerifyMaxT tokens; gdn_commit_layers takes more
                     err = "verify commit: windows past " + std::to_string(kVerifyMaxT) + " tokens (--lookup-max-t) need "
@@ -4844,7 +4844,7 @@ void Verifier::accumulate_profile_inner(const unsigned long long* stamps) {
     };
     // only this stage's layers [lb_, le_) are ever stamped (a layer split); the head only on the last stage
     for (int64_t l = lb_; l < le_; ++l) {
-        const int kind = is_qsa_layer(g, l) ? 1 : 0;
+        const int kind = strata::model::layer_slot_from_geometry(g, l).is_qsa() ? 1 : 0;
         unsigned long long prev = at(l, 0);
         for (int i = 1; i <= 24; ++i) {
             const unsigned long long x = at(l, i);
@@ -5835,7 +5835,7 @@ bool Verifier::capture_commit_tree(std::string& err) {
         copy_i32_from_mapped(d_tree_commit_, m_tree_commit_, 64, cs_);
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
         int64_t n_gdn = 0, n_qsa = 0;
-        for (int64_t l = lb_; l < le_; ++l) (is_qsa_layer(g, l) ? n_qsa : n_gdn) += 1;
+        for (int64_t l = lb_; l < le_; ++l) (strata::model::layer_slot_from_geometry(g, l).is_qsa() ? n_qsa : n_gdn) += 1;
 
         if (n_gdn > 0) {
             gdn_tree_commit_layers(
@@ -5850,7 +5850,7 @@ bool Verifier::capture_commit_tree(std::string& err) {
             int nq = 0;
             int64_t mc = -1;
             for (int64_t l = lb_, qi = 0; l < le_; ++l) {
-                if (!is_qsa_layer(g, l)) continue;
+                if (!strata::model::layer_slot_from_geometry(g, l).is_qsa()) continue;
                 const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
                 if (!wikn || nq >= QsaTreeKvLayers::kMax || nq >= QsaIndexerLayers::kMax) { ok = false; break; }
                 const QsaState& st = ss.qsa_states[qi];
@@ -6340,12 +6340,12 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, stra
             if (t == 0 || rows[t] != rows[t - 1])
                 copy_i32_from_mapped(commitb_ + (size_t) rows[t] * CB, m_commitb_ + (size_t) rows[t] * CB, CB, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        for (int64_t l = 0; l < lb_; ++l) (strata::model::layer_slot_from_geometry(g, l).is_qsa() ? qsa_index : gdn_index) += 1;
         const uint64_t gdn_conv_off = (uint64_t) strata::model::state_schema_from_geometry(g).recurrent_floats;
         bool fused = false;
         for (int64_t l = lb_; l < le_ && ok; ++l) {
             const LayerView v(*wt_, l);
-            if (!is_qsa_layer(g, l)) {
+            if (!strata::model::layer_slot_from_geometry(g, l).is_qsa()) {
                 if (fused) continue;
                 const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                 if (!wnm) { ok = false; break; }
@@ -6589,7 +6589,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
     const bool ple = ss_->ple.ready() && ple_stage();
     auto layer_index = [&](int64_t& qsa_index, int64_t& gdn_index) {
         qsa_index = gdn_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        for (int64_t l = 0; l < lb_; ++l) (strata::model::layer_slot_from_geometry(g, l).is_qsa() ? qsa_index : gdn_index) += 1;
     };
     auto finish = [&](strata::rt::GraphExec& ex, bool ok, const char* what) {
         strata::rt::Graph graph = nullptr;
@@ -6616,7 +6616,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
             ok = ok && strata::rt::memcpy_async(dst, src, (size_t) n * sizeof(float), strata::rt::CopyDeviceToDevice, cs_) == strata::rt::Ok;
         };
         for (int64_t l = lb_; l < le_; ++l) {
-            if (!is_qsa_layer(g, l)) {
+            if (!strata::model::layer_slot_from_geometry(g, l).is_qsa()) {
                 copy(dc_qkv_ + (size_t) (gdn_index * R + hbase) * C, qkv_L_ + (size_t) gdn_index * MT * C, S * C);
                 copy(dc_h_ + (size_t) (gdn_index * R + hbase) * C, h_L_ + (size_t) gdn_index * MT * C, S * C);
                 copy(dc_gate_ + (size_t) (gdn_index * R + hbase) * HV, gate_L_ + (size_t) gdn_index * MT * HV, S * HV);
@@ -6648,7 +6648,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
             layer_index(qsa_index, gdn_index);
             for (int64_t l = lb_; l < le_ && ok; ++l) {
                 const LayerView v(*wt_, l);
-                if (!is_qsa_layer(g, l)) {
+                if (!strata::model::layer_slot_from_geometry(g, l).is_qsa()) {
                     const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                     if (!wnm) { ok = false; break; }
                     for (int t = 0; t < S;) {
@@ -7575,7 +7575,7 @@ bool Verifier::batch_repack_rows(const int* rows, int S, int hbase, const int* s
         };
         int64_t qi = 0, gi = 0;
         for (int64_t l = 0; l < le_; ++l) {
-            if (is_qsa_layer(g, l)) {
+            if (strata::model::layer_slot_from_geometry(g, l).is_qsa()) {
                 if (l >= lb_) compact(dc_idx_, qi, g.idx_key_dim);
                 ++qi;
             } else {
