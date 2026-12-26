@@ -315,6 +315,47 @@ int main() {
         }
         CHECK(moved_count >= 60, "qwen4 owns migrated rule headers under private rules/");
     }
+    {
+        int kernel_headers = 0;
+        int kernel_ops = 0;
+        for (const auto& mod_dir : fs::directory_iterator(root / "src/modules")) {
+            if (!mod_dir.is_directory()) continue;
+            const fs::path kh = mod_dir.path() / "kernels/strata/kernels";
+            if (fs::exists(kh)) {
+                for (const auto& entry : fs::directory_iterator(kh)) {
+                    if (!entry.is_regular_file() || entry.path().extension() != ".hpp") continue;
+                    ++kernel_headers;
+                    CHECK(!fs::exists(root / "include/strata/kernels" / entry.path().filename()),
+                          "module kernel header removed from public include/strata/kernels");
+                }
+            }
+            const fs::path ko = mod_dir.path() / "kernels/ops";
+            if (fs::exists(ko)) {
+                for (const auto& entry : fs::directory_iterator(ko)) {
+                    if (!entry.is_regular_file() || entry.path().extension() != ".cpp") continue;
+                    ++kernel_ops;
+                    CHECK(!fs::exists(root / "src/backends/ace/ops" / entry.path().filename()),
+                          "module ACE op wrapper removed from global backend ops");
+                }
+            }
+        }
+        CHECK(kernel_headers >= 67, "modules own migrated kernel headers under private kernels/");
+        CHECK(kernel_ops >= 59, "modules own migrated ACE op wrappers under private kernels/ops/");
+    }
+    {
+        const std::pair<const char*, const char*> kernel_sources[] = {
+            {"gated_deltanet", "ace_kernels_gdn.c"},
+            {"gemm", "ace_kernels_gemm.c"},
+            {"mixture_of_experts", "ace_kernels_router.c"},
+            {"sampler", "ace_kernels_sampler.c"},
+        };
+        for (const auto& kv : kernel_sources) {
+            CHECK(fs::exists(root / "src/modules" / kv.first / "kernels" / kv.second),
+                  "module owns its pure ACE_KERNEL source file");
+            CHECK(!fs::exists(root / "src/backends/ace" / kv.second),
+                  "module ACE_KERNEL source removed from global backend kernels");
+        }
+    }
 
     // 6. qwen4 架构与嵌套/并行能力
     const ModuleInterface* qwen = get("qwen4");

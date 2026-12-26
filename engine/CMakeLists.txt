@@ -46,17 +46,22 @@ include_directories(
     ${STRATA_ACE_INCLUDE_DIR}
 )
 
+# 各计算模块私有内核头根目录（保持 strata/kernels/... 虚拟路径，供模块/ACE 启动封装内部使用）。
+file(GLOB STRATA_MODULE_KERNEL_ROOTS LIST_DIRECTORIES true CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/modules/*/kernels")
+include_directories(${STRATA_MODULE_KERNEL_ROOTS})
+
 set(STRATA_ACE_KERNEL_SOURCES
     src/backends/ace/ace_kernels.c
     src/backends/ace/ace_kernels_attn.c
-    src/backends/ace/ace_kernels_gdn.c
+    src/modules/gated_deltanet/kernels/ace_kernels_gdn.c
     src/backends/ace/ace_kernels_gemv.c
     src/backends/ace/ace_kernels_gr.c
     src/backends/ace/ace_kernels_moe.c
     src/backends/ace/ace_kernels_quant.c
-    src/backends/ace/ace_kernels_gemm.c
-    src/backends/ace/ace_kernels_router.c
-    src/backends/ace/ace_kernels_sampler.c
+    src/modules/gemm/kernels/ace_kernels_gemm.c
+    src/modules/mixture_of_experts/kernels/ace_kernels_router.c
+    src/modules/sampler/kernels/ace_kernels_sampler.c
     src/backends/ace/ace_kernels_tq.c
 )
 

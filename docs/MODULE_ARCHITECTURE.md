@@ -45,6 +45,12 @@
 - `include/strata/core/shared_kv_pool.hpp` 仍作为共享宿主池接口头保留；其实现已归入 qwen4 模块 `shared_kv_pool.cpp`。
 - `artifact`/`platform`/`memory`/`runtime`/`policy` 等基础设施头继续留在 `include/strata/` 下，由框架通过 `HostServices` 提供给计算模块。
 
+### 模块私有内核与 ACE 启动封装
+
+- 67 个模块专属内核头已迁入各模块 `src/modules/<id>/kernels/strata/kernels/`（QSA/KV、GDN、MoE/共享专家、GR、PLE、GEMM/量化、采样、DFlash2/验证等），59 个对应 ACE 启动封装 `.cpp` 迁入 `src/modules/<id>/kernels/ops/`；采样、GDN、GEMM、Router 四个纯 `ACE_KERNEL` C 源迁入对应模块 `kernels/`。
+- CMake 在内部构建时把各模块 `kernels/` 根目录加入 include path，保持 `strata/kernels/...` 虚拟路径兼容，不向公共 `include/strata/kernels` 暴露模块专属头。
+- 剩余 `include/strata/kernels` 只保留跨模块共享基础头（位运算、平台/架构、RoPE、flash-attn 公共接口等）；`src/backends/ace` 中仍有混合了多个模块核函数的 ACE C 编译单元，后续按模块拆分。
+
 ### 内核模块 op 参数
 
 无状态内核模块的 `compute` 通过 `ComputeCall::args` 接收统一 POD `KernelOpArgs`（定义在 `module.hpp`），使用
