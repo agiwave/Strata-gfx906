@@ -116,12 +116,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_HAVE_Q4S_BUILD)   # the Qwen4 .strata (Q4S) experts' kernels: the q4_lite shape only (cmake/strata_geometry.cmake)
     target_sources(strata_kernels PRIVATE src/kernels/cuda/q4s_expert.cu)
   endif()
-  if(STRATA_ENABLE_HIP)
-    target_sources(strata_kernels PRIVATE
-      src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
-      src/kernels/hip/hip_unsloth_wmma.cu
-      src/kernels/hip/hip_unsloth_dp4a.cu)
-  endif()
   if(STRATA_ISA_FLOOR STREQUAL "avx")
     if(MSVC)
       set_source_files_properties(src/kernels/ngram.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
