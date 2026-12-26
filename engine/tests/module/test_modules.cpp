@@ -174,8 +174,10 @@ int main() {
     }
     CHECK(fs::exists(root / "src/modules/qwen4/layer.cpp"), "qwen4 owns layer orchestration");
     CHECK(fs::exists(root / "src/modules/qwen4/prefill/prefill_lm.cpp"), "qwen4 owns prefill implementation");
+    CHECK(fs::exists(root / "src/modules/qwen4/generate.cpp"), "qwen4 owns generate driver");
     CHECK(!fs::exists(root / "src/prefill"), "legacy top-level prefill directory removed");
     CHECK(!fs::exists(root / "src/core/layer.cpp"), "legacy core layer implementation moved");
+    CHECK(!fs::exists(root / "src/program/generate.cpp"), "legacy program generate moved into qwen4 module");
     for (const fs::path& f : engine_sources) {
         const std::string text = read_file(f);
         for (const char* fn : legacy_block_fns) {

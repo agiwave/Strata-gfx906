@@ -3,13 +3,13 @@
 #include "strata/platform/runtime.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
-#include "../modules/qwen4/prefill/terminal.hpp"
+#include "prefill/terminal.hpp"
 #include "strata/artifact/pack_file.hpp"
 #include "strata/model/model.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
-#include "../comm/split_dflash2.hpp"
+#include "../../comm/split_dflash2.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a

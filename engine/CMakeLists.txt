@@ -110,8 +110,6 @@ set(STRATA_HOST_SOURCES
     src/spec/draft_source.cpp
     src/spec/pack_bpe_codec.cpp
     src/spec/suffix_drafter.cpp
-    src/program/generate.cpp
-    src/program/generate_support.cpp
     src/host/nvfp4_decode_sm120_absent.cpp
     src/artifact/strata_reader.cpp
     src/q4lite/q4_file.cpp
