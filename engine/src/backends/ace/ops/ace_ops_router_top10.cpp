@@ -156,7 +156,10 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         std::exit(1);
     }
     if (n_expert <= 64 * RW_PER && !std::getenv("STRATA_ROUTER_BLOCK")) {
-         ::strata::rt::launch_kernel(::strata_ace_desc_lookup("ace_router_top10_wave", ""), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((64)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_tokens, n_expert, k,
+        int rthreads = ((n_expert + 63) / 64) * 64;
+        if (rthreads > 512) rthreads = 512;
+        if (rthreads < 64) rthreads = 64;
+         ::strata::rt::launch_kernel(::strata_ace_desc_lookup("ace_router_top10_wave", ""), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3(((unsigned) rthreads)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_tokens, n_expert, k,
                                                                                        ids, weights);
         const strata::rt::Error e = strata::rt::last_error();
         if (e != strata::rt::Ok) {
