@@ -20,10 +20,10 @@
 #pragma once
 
 #include "strata/platform/runtime.hpp"
-#include "strata/core/layer.hpp"
+#include "layer.hpp"
 #include "mtp_head_rule.hpp"
-#include "strata/core/pinned_ring.hpp"
-#include "strata/core/session.hpp"
+#include "rules/pinned_ring.hpp"
+#include "session.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"

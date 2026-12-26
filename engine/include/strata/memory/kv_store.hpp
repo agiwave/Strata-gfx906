@@ -6,7 +6,7 @@
 //   * 索引与只读指针转换保持既有调用形式，便于按值访问但禁止隐式拷贝。
 #pragma once
 
-#include "strata/core/layer.hpp"
+#include "strata/core/block_types.hpp"
 
 #include <cstddef>
 #include <cstdint>

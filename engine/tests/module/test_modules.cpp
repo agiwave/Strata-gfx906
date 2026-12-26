@@ -272,6 +272,49 @@ int main() {
               "model-private header removed from public include/strata/core");
         CHECK(fs::exists(root / "src/modules/qwen4" / h), "qwen4 owns moved model-private header");
     }
+    for (const char* h : {"copy_events.hpp", "dense_fp4_tc.hpp", "dense_mmq_notice.hpp", "equal_cut_rule.hpp",
+                          "fewrows.hpp", "fit_out_rule.hpp", "fp16_rows_rule.hpp", "gp100_prompt_default.hpp",
+                          "i8_group.hpp", "kva_floor.hpp", "kva.hpp", "lm_walk_rule.hpp", "loan_rules.hpp",
+                          "moe_ws.hpp", "own_only_line.hpp", "own_only_switches.hpp", "plain_floor_rule.hpp",
+                          "ple_batch_cap.hpp", "pp_pool_tracker.hpp", "prefill.hpp", "residency.hpp",
+                          "routed_stream.hpp", "share_own_rule.hpp", "share_rules.hpp", "staged_fo_rule.hpp",
+                          "staged_group_rule.hpp", "stream_floor_rule.hpp", "suffix_batch.hpp",
+                          "switch_point_rule.hpp", "timer_marks.hpp", "warm_policy.hpp"}) {
+        CHECK(!fs::exists(root / "include/strata/prefill" / h),
+              "qwen4-private prefill header removed from public include/strata/prefill");
+        CHECK(fs::exists(root / "src/modules/qwen4/prefill" / h), "qwen4/prefill owns moved header");
+    }
+    CHECK(!fs::exists(root / "include/strata/program/runtime_config.hpp"),
+          "qwen4 runtime config header removed from public include/strata/program");
+    CHECK(fs::exists(root / "src/modules/qwen4/runtime_config.hpp"), "qwen4 owns runtime_config.hpp");
+    CHECK(!fs::exists(root / "include/strata/core/layer.hpp"), "qwen4 layer header removed from public include");
+    CHECK(fs::exists(root / "src/modules/qwen4/layer.hpp"), "qwen4 owns layer.hpp");
+    CHECK(!fs::exists(root / "include/strata/exec/block_runner.hpp"), "qwen4 block_runner removed from public include");
+    CHECK(fs::exists(root / "src/modules/qwen4/block_runner.hpp"), "qwen4 owns block_runner.hpp");
+    CHECK(fs::exists(root / "include/strata/core/block_types.hpp"), "shared host block_types header present");
+    for (const char* h : {"session.hpp", "conversation_snapshot.hpp"}) {
+        CHECK(!fs::exists(root / "include/strata/core" / h),
+              "qwen4 session/conversation header removed from public include");
+        CHECK(fs::exists(root / "src/modules/qwen4" / h), "qwen4 owns moved session/conversation header");
+    }
+    for (const char* h : {"conversation_checked.hpp", "conversation_copy.hpp", "conversation_trace.hpp"}) {
+        CHECK(fs::exists(root / "src/modules/qwen4" / h), "qwen4 owns conversation implementation header");
+    }
+    CHECK(fs::exists(root / "src/modules/qwen4/shared_kv_pool.cpp"), "qwen4 owns shared_kv_pool implementation");
+    CHECK(fs::exists(root / "src/modules/qwen4/conversation_state.cpp"), "qwen4 owns conversation_state implementation");
+    {
+        const fs::path rules = root / "src/modules/qwen4/rules";
+        int moved_count = 0;
+        if (fs::exists(rules)) {
+            for (const auto& entry : fs::directory_iterator(rules)) {
+                if (!entry.is_regular_file() || entry.path().extension() != ".hpp") continue;
+                ++moved_count;
+                CHECK(!fs::exists(root / "include/strata/core" / entry.path().filename()),
+                      "qwen4 rule header removed from public include/strata/core");
+            }
+        }
+        CHECK(moved_count >= 60, "qwen4 owns migrated rule headers under private rules/");
+    }
 
     // 6. qwen4 架构与嵌套/并行能力
     const ModuleInterface* qwen = get("qwen4");

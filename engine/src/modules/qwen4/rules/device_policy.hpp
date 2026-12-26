@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include "strata/core/device_backend.hpp"
+#include "device_backend.hpp"
 
 namespace strata::core {
 

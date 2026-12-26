@@ -1,8 +1,9 @@
 // src/core/session_elastic.cpp - STRATA_SLOT_GDN_ELASTIC 的 VMM 弹性 GDN 状态生命周期。
-#include "strata/core/session.hpp"
+#include "session.hpp"
 #include "strata/core/vmm.hpp"
 #include "strata/platform/runtime.hpp"
 #include "session_internal.hpp"
+#include "layer.hpp"
 
 #include <functional>
 

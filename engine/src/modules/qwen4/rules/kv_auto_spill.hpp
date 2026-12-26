@@ -22,7 +22,7 @@
 //     is large (e.g. C16/C32 or >= 256K), preventing startup host-RAM spikes.
 #pragma once
 
-#include "strata/program/kve3_auto.hpp"
+#include "kve3_auto.hpp"
 
 #include <algorithm>
 #include <cstdint>

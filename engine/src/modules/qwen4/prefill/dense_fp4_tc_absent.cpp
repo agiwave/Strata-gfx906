@@ -2,7 +2,7 @@
 //
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
-#include "strata/prefill/dense_fp4_tc.hpp"
+#include "dense_fp4_tc.hpp"
 
 namespace strata::prefill::dense_fp4_tc {
 

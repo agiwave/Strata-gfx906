@@ -1,7 +1,7 @@
 #include "strata/platform/runtime.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
-#include "strata/core/conversation_snapshot.hpp"
+#include "conversation_snapshot.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "conversation_checked.hpp"

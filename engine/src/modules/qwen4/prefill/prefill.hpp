@@ -15,8 +15,8 @@
 
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
-#include "strata/core/layer.hpp"
-#include "strata/core/session.hpp"
+#include "../layer.hpp"
+#include "../session.hpp"
 #include "strata/core/weights.hpp"
 
 #include <cstdint>

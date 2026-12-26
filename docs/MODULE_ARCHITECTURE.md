@@ -38,6 +38,13 @@
 | `sampler` | Compute | `sample` 真实执行；`verify_sample` 在投机内核缺失时安全返回错误 |
 | `speculative_decoding` | Compute | `verify` 安全桥接；`draft` 暂返回 `kNotSupported`（ACE 耦合草稿内核待移植） |
 
+### qwen4 模型私有头与共享宿主类型
+
+- qwen4 的层编排、会话状态、验证、DFlash2/MTP、prefill 规则、运行时配置与调度/调优规则头已收敛到 `src/modules/qwen4/`（含 `prefill/`、`rules/`、`layer.hpp`、`session.hpp`、`block_runner.hpp`、`runtime_config.hpp`、`conversation_snapshot.hpp` 等），不再从 `include/strata/` 暴露模型内部头。
+- 计算块模块、`memory`/`session` 宿主基础设施与 qwen4 共用的纯数据结构（`GdnBuffers`/`MoEBuffers`/`QsaState`/`QsaBuffers`/`BlockBuffers`/`PleRun` 与 `qsa_kv_format`/`qsa_attn_pools`/`qsa_kv_resolve`）统一放在框架头 `include/strata/core/block_types.hpp` + `src/core/block_types.cpp`。
+- `include/strata/core/shared_kv_pool.hpp` 仍作为共享宿主池接口头保留；其实现已归入 qwen4 模块 `shared_kv_pool.cpp`。
+- `artifact`/`platform`/`memory`/`runtime`/`policy` 等基础设施头继续留在 `include/strata/` 下，由框架通过 `HostServices` 提供给计算模块。
+
 ### 内核模块 op 参数
 
 无状态内核模块的 `compute` 通过 `ComputeCall::args` 接收统一 POD `KernelOpArgs`（定义在 `module.hpp`），使用

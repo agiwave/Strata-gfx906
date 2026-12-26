@@ -2,8 +2,8 @@
 
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/conversation_file.hpp"
-#include "strata/core/layer.hpp"
-#include "strata/core/session.hpp"
+#include "strata/core/block_types.hpp"
+#include "session.hpp"
 
 #include <string>
 

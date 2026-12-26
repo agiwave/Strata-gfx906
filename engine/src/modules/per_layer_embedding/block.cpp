@@ -1,7 +1,7 @@
 // src/modules/per_layer_embedding/block.cpp
 #include "block.hpp"
 
-#include "strata/core/layer.hpp"
+#include "strata/core/block_types.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/ngram.hpp"

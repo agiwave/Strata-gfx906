@@ -16,11 +16,11 @@
 #pragma once
 #include "strata/platform/runtime.hpp"
 #include <cstdlib>
-#include "strata/core/tap_pages.hpp"
+#include "rules/tap_pages.hpp"
 
-#include "strata/core/session.hpp"
+#include "session.hpp"
 #include "strata/kernels/dflash2.hpp"
-#include "strata/core/green_ctx.hpp"
+#include "rules/green_ctx.hpp"
 
 #include <chrono>
 #include <cstdint>

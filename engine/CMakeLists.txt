@@ -66,10 +66,9 @@ file(GLOB STRATA_ACE_OP_SOURCES CONFIGURE_DEPENDS
 
 set(STRATA_HOST_SOURCES
     src/core/arch_defaults.cpp
+    src/core/block_types.cpp
     src/core/conversation_file.cpp
     src/core/conversation_memory.cpp
-    src/core/conversation_snapshot.cpp
-    src/core/conversation_state.cpp
     src/core/cpu_moe_pool.cpp
     src/core/device.cpp
     src/core/expert_cache.cpp
@@ -84,7 +83,6 @@ set(STRATA_HOST_SOURCES
     src/core/pinned.cpp
     src/core/remote_expert_opt.cpp
     src/core/remote_experts.cpp
-    src/core/shared_kv_pool.cpp
     src/core/vmm.cpp
     src/core/weights.cpp
     src/compute/plan.cpp

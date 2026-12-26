@@ -13,12 +13,12 @@
 #include "../shared_expert/block.hpp"
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
-#include "strata/core/layer.hpp"
+#include "layer.hpp"
 #include "strata/core/host_ranges.hpp"
-#include "strata/core/kv_lazy.hpp"
-#include "strata/core/slot_kv_vmm.hpp"
+#include "rules/kv_lazy.hpp"
+#include "rules/slot_kv_vmm.hpp"
 #include "strata/core/pin_budget.hpp"
-#include "strata/core/rope_table_skip.hpp"
+#include "rules/rope_table_skip.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -1477,24 +1477,6 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
             strata::rt::memset_async(st.idx_pooled_q8_meta, 0, (size_t) st.idx_pooled_rows * sizeof(uint32_t), cs);
         }
     }
-}
-
-strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
-    strata::kernels::QsaAttnPools pools;
-    pools.storage=st.storage;
-    pools.page_table = st.page_table;
-    if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
-    else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
-    else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
-    else { pools.k_pool = st.k_pool; pools.v_pool = st.v_pool; }
-    return pools;
-}
-
-void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
-                    int64_t cap, void* stream) {
-    if (st.kv_mode != 1) return;
-    strata::kernels::kv_stream_resolve(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st), ids, steps, n_q, cap,
-                                       qsa_shapes(g), stream);
 }
 
 uint64_t qsa_buffers_bytes(const ModelGeometry& g, int64_t max_cells) {

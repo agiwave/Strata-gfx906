@@ -4,7 +4,7 @@
 #include "strata/quant/host_blocks.hpp"
 #include "dflash2.hpp"
 #include "strata/kernels/window_limits.hpp"
-#include "strata/core/dflash2_attention_mode.hpp"
+#include "rules/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/core/r9700_q4_draft.hpp"

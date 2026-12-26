@@ -23,18 +23,18 @@
 #include "strata/platform/runtime.hpp"
 #include "strata/execution/runtime_policy.hpp"
 
-#include "strata/core/green_ctx.hpp"
+#include "rules/green_ctx.hpp"
 #include <array>
 #include <cstdio>
 
-#include "strata/core/device_hits_plan.hpp"
+#include "rules/device_hits_plan.hpp"
 #include "strata/core/expert_source.hpp"
-#include "strata/core/flag_order.hpp"
-#include "strata/core/layer.hpp"
-#include "strata/core/layer_ar_plan.hpp"
-#include "strata/core/session.hpp"
+#include "rules/flag_order.hpp"
+#include "layer.hpp"
+#include "rules/layer_ar_plan.hpp"
+#include "session.hpp"
 #include "verify_bitplane_state.hpp"
-#include "strata/program/batch_direct_slot.hpp"
+#include "rules/batch_direct_slot.hpp"
 #include "strata/kernels/loop_adapter.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"

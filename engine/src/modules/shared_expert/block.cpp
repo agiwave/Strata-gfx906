@@ -2,7 +2,7 @@
 #include "block.hpp"
 
 #include "../gemm/projection.hpp"
-#include "strata/core/layer.hpp"
+#include "strata/core/block_types.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/quantize_act.hpp"

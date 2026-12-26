@@ -16,7 +16,10 @@
 
 #include "strata/platform/runtime.hpp"
 #include "strata/core/hit_hook.hpp"
-#include "strata/core/layer.hpp"
+#include "strata/core/layout.hpp"
+#include "strata/core/weights.hpp"
+#include "strata/core/vmm.hpp"
+#include "strata/core/block_types.hpp"
 #include "strata/memory/kv_store.hpp"
 #include "strata/memory/workspace.hpp"
 #include "strata/host/pool.hpp"

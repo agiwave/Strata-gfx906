@@ -5,9 +5,9 @@
 #include "strata/core/shared_kv_pool.hpp"
 
 #include "strata/core/device.hpp"
-#include "strata/core/layer.hpp"
-#include "strata/core/session.hpp"
-#include "strata/core/swarm_mtp.hpp"
+#include "strata/core/block_types.hpp"
+#include "session.hpp"
+#include "rules/swarm_mtp.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"

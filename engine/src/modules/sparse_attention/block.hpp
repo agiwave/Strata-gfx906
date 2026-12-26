@@ -3,7 +3,7 @@
 
 #include "strata/compute/block_common.hpp"
 #include "strata/core/geometry.hpp"
-#include "strata/core/layer.hpp"
+#include "strata/core/block_types.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"

@@ -2,13 +2,14 @@
 #include "strata/platform/runtime.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
-#include "strata/core/session.hpp"
+#include "session.hpp"
 #include "strata/memory/workspace.hpp"
 #include "strata/memory/session_layout.hpp"
 #include "strata/compute/plan.hpp"
-#include "strata/exec/block_runner.hpp"
+#include "block_runner.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "session_internal.hpp"
+#include "layer.hpp"
 namespace {
 strata::compute::ModelTopology session_topology(const strata::core::ModelGeometry& g) {
     return strata::compute::ModelTopology(strata::compute::model_spec_from_geometry(g));

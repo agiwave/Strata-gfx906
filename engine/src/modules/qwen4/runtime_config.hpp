@@ -1,7 +1,7 @@
 #pragma once
 #include "strata/execution/runtime_policy.hpp"
-#include "strata/spec/window_rule.hpp"
-#include "strata/prefill/routed_stream.hpp"
+#include "rules/window_rule.hpp"
+#include "prefill/routed_stream.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
 #include <atomic>
 #include <map>

@@ -1,7 +1,7 @@
 #pragma once
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/spec/span_proposers.hpp"
-#include "strata/spec/resume.hpp"
+#include "resume.hpp"
 #include <cstdio>
 #include <cstdlib>
 namespace strata::spec {

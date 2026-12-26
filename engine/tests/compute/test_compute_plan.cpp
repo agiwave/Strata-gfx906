@@ -13,8 +13,8 @@
 #include "strata/memory/kv_store.hpp"
 #include "strata/memory/workspace.hpp"
 #include "strata/model/tensor_role.hpp"
-#include "strata/exec/block_runner.hpp"
-#include "strata/program/runtime_config.hpp"
+#include "../../src/modules/qwen4/block_runner.hpp"
+#include "../../src/modules/qwen4/runtime_config.hpp"
 
 #include <cstdint>
 #include <cstdio>
