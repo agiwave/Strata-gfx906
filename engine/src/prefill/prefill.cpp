@@ -4278,6 +4278,47 @@ struct GdnMixerArgs {
     std::string* err = nullptr;
 };
 
+// Shared batched PLE composition for the prompt paths: key/value projections as GEMMs over sub-batches carved
+// from the idle scratch region, then the per-token PLE post-ops in one batched kernel.
+bool ple_prefill_batch(Gemm& gemm, uint8_t* region, const strata::kernels::PleWeights& pw,
+                       const float* emb_base, float* r_base, float* hist,
+                       int64_t rows, int64_t step, bool f16_io, int64_t n_embd, int64_t r_stride,
+                       strata::rt::Stream cs, std::string& err, const char* where) {
+    constexpr int64_t HD = strata::kernels::NG_HC_DIM;
+    for (int64_t s0 = 0; s0 < rows; s0 += step) {
+        const int64_t nb = std::min(step, rows - s0);
+        uint8_t* q = region;
+        auto carve_f = [&](size_t n) { float* p = (float*) q; q += (n * 4 + 255) & ~(size_t) 255; return p; };
+        float* key = carve_f((size_t) nb * HD);
+        float* qn = carve_f((size_t) nb * HD);
+        float* gated = carve_f((size_t) nb * HD);
+        float* val = carve_f((size_t) nb * n_embd);
+        float* gate = carve_f((size_t) nb * 4);
+        uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * n_embd / 2);
+        uint16_t* e16_lo = bf16x2(f16_io) ? (uint16_t*) carve_f((size_t) nb * n_embd / 2) : nullptr;
+        const float* emb = emb_base + s0 * n_embd;
+        if (pw.key_bf16 != nullptr) {
+            to_bf16(emb, e16, nb * n_embd, cs, e16_lo);
+            gemm.bf16(e16, pw.key_bf16, key, nb, HD, n_embd);
+            if (e16_lo) gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, n_embd, 0, 1.0f);
+        } else {
+            to_f16(emb, e16, nb * n_embd, cs);
+            gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, n_embd);
+            to_bf16(emb, e16, nb * n_embd, cs, e16_lo);
+        }
+        gemm.bf16(e16, pw.value_bf16, val, nb, n_embd, n_embd);
+        if (e16_lo) gemm.bf16(e16_lo, pw.value_bf16, val, nb, n_embd, n_embd, 0, 1.0f);
+        try {
+            strata::kernels::native_ple_postops_batch(key, r_base + s0 * r_stride, val, hist, pw, qn, gated,
+                                                      gate, (int) nb, cs);
+        } catch (const std::exception& e) {
+            err = std::string(where) + ": " + e.what();
+            return false;
+        }
+    }
+    return true;
+}
+
 bool gdn_prefill_mixer(const GdnMixerArgs& args) {
     const core::LayerView& v = args.v;
     const core::ModelGeometry& g = args.g;
@@ -9571,34 +9612,8 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                         constexpr int64_t HD = strata::kernels::NG_HC_DIM;
                         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
                         const int64_t SB = std::min<int64_t>(sl.n, (int64_t) (m.region_bytes / per_token));
-                        for (int64_t s0 = 0; s0 < sl.n; s0 += SB) {
-                            const int64_t nb = std::min(SB, sl.n - s0);
-                            uint8_t* q = m.region;
-                            auto carve_f = [&](size_t nn) { float* p = (float*) q; q += (nn * 4 + 255) & ~(size_t) 255; return p; };
-                            float* key = carve_f((size_t) nb * HD);
-                            float* qn = carve_f((size_t) nb * HD);
-                            float* gated = carve_f((size_t) nb * HD);
-                            float* val = carve_f((size_t) nb * N);
-                            float* gate = carve_f((size_t) nb * 4);
-                            uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
-                            uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f((size_t) nb * N / 2) : nullptr;
-                            const float* emb = emb_s + s0 * N;
-                            if (pw.key_bf16 != nullptr) {
-                                to_bf16(emb, e16, nb * N, cs, e16_lo);
-                                m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
-                                if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
-                            } else {
-                                to_f16(emb, e16, nb * N, cs);
-                                m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
-                                to_bf16(emb, e16, nb * N, cs, e16_lo);
-                            }
-                            m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
-                            if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
-                            try {
-                                strata::kernels::native_ple_postops_batch(key, R_s + s0 * D, val, ss_cur.ple_hist, pw,
-                                                                          qn, gated, gate, (int) nb, cs);
-                            } catch (const std::exception& e) { err = std::string("prefill PLE (suffix batch): ") + e.what(); return false; }
-                        }
+                        if (!ple_prefill_batch(m.gemm, m.region, pw, emb_s, R_s, ss_cur.ple_hist, sl.n, SB, m.f16_io,
+                                               N, D, cs, err, "prefill PLE (suffix batch)")) return false;
                     } else {
                         for (int64_t t = 0; t < sl.n; ++t) {
                             strata::kernels::PleOut po;
@@ -10781,34 +10796,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (ple_cap > 0) ple_batch_cap_log_once(ple_cap);
                     const int64_t SB = ple_batch_size(T, m.region_bytes, per_token, ple_cap);
                     if (SB <= 0) { err = "prefill PLE: scratch region too small for one token"; return false; }
-                    for (int64_t s0 = 0; s0 < T; s0 += SB) {
-                        const int64_t nb = std::min(SB, T - s0);
-                        uint8_t* q = m.region;
-                        auto carve_f = [&](size_t nn) { float* p = (float*) q; q += (nn * 4 + 255) & ~(size_t) 255; return p; };
-                        float* key = carve_f((size_t) nb * HD);
-                        float* qn = carve_f((size_t) nb * HD);
-                        float* gated = carve_f((size_t) nb * HD);
-                        float* val = carve_f((size_t) nb * N);
-                        float* gate = carve_f((size_t) nb * 4);
-                        uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
-                        uint16_t* e16_lo = bf16x2(m.f16_io) ? (uint16_t*) carve_f((size_t) nb * N / 2) : nullptr;
-                        const float* emb = m.ple_emb + s0 * N;
-                        if (pw.key_bf16 != nullptr) {
-                            to_bf16(emb, e16, nb * N, cs, e16_lo);
-                            m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
-                            if (e16_lo) m.gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, N, 0, 1.0f);
-                        } else {
-                            to_f16(emb, e16, nb * N, cs);
-                            m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
-                            to_bf16(emb, e16, nb * N, cs, e16_lo);
-                        }
-                        m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
-                        if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
-                        try {
-                            strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ssp->ple_hist, pw, qn, gated,
-                                                                      gate, (int) nb, cs);
-                        } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
-                    }
+                    if (!ple_prefill_batch(m.gemm, m.region, pw, m.ple_emb, m.R, ssp->ple_hist, T, SB, m.f16_io, N, D,
+                                           cs, err, "prefill PLE")) return false;
                     stats_.ms_ple += ms_since(tp);
                 } else if (l == 1 && ple_on) {
                     pt.mark(kPfPle, cs);
