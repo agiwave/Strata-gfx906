@@ -3,6 +3,9 @@
 #include "strata/quant/host_blocks.hpp"
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/compute/plan.hpp"
+#include "strata/blocks/projection.hpp"
+#include "strata/blocks/moe/block.hpp"
+#include "strata/blocks/shared_expert/block.hpp"
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "strata/core/layer.hpp"
@@ -60,6 +63,9 @@
 #include <memory>
 #include <vector>
 namespace strata::core {
+using strata::blocks::Planes;
+using strata::blocks::plane_ptrs;
+using strata::blocks::sform_of;
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
 constexpr int Q8K_ELEMS_PER_BLOCK = 256;
@@ -68,46 +74,6 @@ const std::string EMBEDDING_NAME = "token_embd.weight";
 // qwen4exp.attention.layer_norm_rms_epsilon, used for BOTH norms here
 /// A Q8_K buffer needs `n` a multiple of 256 and `n/256` blocks of 292 bytes.
 uint64_t q8k_bytes(int64_t n) { return (uint64_t) (n / Q8K_ELEMS_PER_BLOCK) * Q8K_BYTES_PER_BLOCK; }
-/// `s_gemv_q8k` takes the canonical-form attributes; a `WeightRef` carries them, and a tensor that is NOT
-/// quantized has none.  Returns false and names the tensor rather than building a form out of zeroes - which
-/// would decode every code as `0 + bias` and produce a perfectly finite wrong answer.
-bool sform_of(const WeightRef& r, strata::kernels::SForm& f, const std::string& name, std::string& err) {    if (!r.quantized()) {        err = name + " is not a quantized tensor, so it has no S-form";        return false;    }    f.code_bits = r.code_bits;    f.code_bias = r.code_bias;    f.group_elems = r.group_elems;    f.codebook = r.codebook_iq4nl ? strata::kernels::Codebook::Iq4Nl : strata::kernels::Codebook::Affine;    f.has_offset = r.has_offset;    f.act_kind = r.act_kind;
-// carried, not derived - see the note on `SForm::act_kind`
-return true;}
-/// The three canonical planes of a quantized tensor, located INSIDE the loaded region.
-//
-//
-// **THIS FUNCTION USED TO RE-DERIVE THE LAYOUT, AND THAT IS HOW A WIDTH BUG SURVIVED A ROUND.**  It computed
-/// `n_groups = n_in / group_elems` and then `scales_bytes = n_out * n_groups * sizeof(float)` - 4 bytes per
-/// scale for every tensor.  90 of the 303 quantized tensors hold fp16 scales in the pack (all 58 Q2_0 expert
-/// tensors, plus Q4_0, Q5_0, Q8_0 and IQ4_NL), so for those the computed plane was TWICE the real one and the
-/// three planes did not add up to the tensor.  The first diagnosis was "the manifest's `group_elems` must be
-/// wrong, the real group is 64"; it is not, and an audit of all 303 tensors against `scales_fp16` found zero
-/// inconsistencies.  **The unexamined input was the scale WIDTH, not the group COUNT.**
-//
-//
-// The loader now widens fp16 scales to f32 on the way into the arena and records the resulting plane sizes in
-/// the `WeightRef`, so this function has nothing left to derive - it reads what was loaded.  The redundancy is
-/// deliberate: the sizes come from ONE place (the index, checked against the manifest by `pack_index.py` and
-/// against the span by the loader), and this function only checks that they describe the tensor it was given.
-//
-//
-// **THE PLANE KEY IS `offsets`, NOT `mins`, AND THAT COST 136 MiB.**  `tools/pack_index.py` and
-/// `tools/pack_budget.py` both looked for `mins` and both therefore omitted the offset plane of 54 Q4_K/Q5_K
-/// tensors - so the arena was sized without it AND the bytes were never copied.  Two tools agreeing is only
-/// evidence when they do not share the assumption that is wrong.  This function refuses rather than guessing,
-/// which is what caught it.
-struct Planes {    const uint8_t* codes = nullptr;    const float* scales = nullptr;    const float* offset = nullptr;
-///< null when the form has none
-};
-bool plane_ptrs(const WeightRef& r, const std::string& name, Planes& out, std::string& err) {
-// S2, S4 AND S8 ALL SPLIT THE SAME WAY.  The plane LOCATION does not depend on the code width - the three
-// sizes come from the index and are checked against the tensor below - so the guard is here to catch a
-// tensor that is not quantized at all, not to pick a decoder.  WHICH KERNEL reads the planes is the
-// caller's choice and the two differ: an S2 tensor's activation contract is Q8_0 (`s2_gemv_q8`) while a
-// K-quant's is Q8_K (`s_gemv_q8k`).  This used to accept only 4 and 8, which refused `attn_q` - a Q2_0
-// tensor and the reason the QSA layer could not be composed at all.
-if (r.code_bits != 2 && r.code_bits != 4 && r.code_bits != 8) {        err = name + ": code_bits " + std::to_string(r.code_bits) + " is not an S2/S4/S8 form";        return false;    }    const uint64_t end = r.codes_bytes + r.scales_bytes + r.offset_bytes;    if (r.codes_bytes == 0 || r.scales_bytes == 0 || end != r.bytes) {        char buf[320];        std::snprintf(buf, sizeof buf,                      "%s: the planes add up to %llu B but the tensor is %llu B (codes %llu, scales %llu, "                      "offsets %llu) - what the loader recorded is not the layout that was loaded",                      name.c_str(), (unsigned long long) end, (unsigned long long) r.bytes,                      (unsigned long long) r.codes_bytes, (unsigned long long) r.scales_bytes,                      (unsigned long long) r.offset_bytes);        err = buf;        return false;    }    if (r.has_offset != (r.offset_bytes != 0)) {        err = name + ": has_offset is " + std::to_string(r.has_offset ? 1 : 0) + " but the offset plane is " +              std::to_string(r.offset_bytes) + " B";        return false;    }    const uint8_t* base = (const uint8_t*) r.data;    out.codes = base;    out.scales = (const float*) (base + r.codes_bytes);    out.offset = r.offset_bytes ? (const float*) (base + r.codes_bytes + r.scales_bytes) : nullptr;    return true;}
 constexpr int TPR = 32;
 bool native_bf16_projections = false;
 bool native_flash_attn_short = false;
@@ -392,46 +358,12 @@ q8k_bytes(g.n_embd),
 // x_q8k
 };    uint64_t total = 0;    for (uint64_t v : parts) total += hot_stride(v);    return total;}
 uint64_t moe_buffers_init(const ModelGeometry& g, int64_t k, void* base, MoEBuffers& b) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2, (uint64_t) g.n_embd * 2, (uint64_t) g.n_expert * 4,        (uint64_t) k * 4, (uint64_t) k * 4, (uint64_t) g.n_embd * 4,        strata::kernels::shared_expert_scratch_bytes(g.n_ff),        (uint64_t) (g.n_embd / 32) * 34, q8k_bytes(g.n_embd),    };    uint8_t* p = (uint8_t*) base;    void* ptr[9];    uint64_t total = 0;    for (int i = 0; i < 9; ++i) {        ptr[i] = p;        const uint64_t al = hot_stride(parts[i]);        p += al;        total += al;    }    b.x_bf16 = (uint16_t*) ptr[0];    b.x_f16 = (uint16_t*) ptr[1];    b.logits = (float*) ptr[2];    b.ids = (int*) ptr[3];    b.weights = (float*) ptr[4];    b.shared = (float*) ptr[5];    b.sh_scratch = (float*) ptr[6];    b.x_q8_0 = (uint8_t*) ptr[7];    b.x_q8k = (uint8_t*) ptr[8];    return total;}
-bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,               const float* x, void* stream, std::string& err, const Doorbell* db) {    using namespace strata::kernels;    const LayerView v(tables, layer);    const WeightRef* w_router = v.get("ffn_gate_inp.weight");    if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }    if (k < 1 || k > 64) { err = "moe_route: k must be 1..64"; return false; }
-// ---- the router's activation.  The router's weight is BF16 and that is the one `ref/moe.py` singles out.
-if (!native_bf16_projections) f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
-// ---- logits = ffn_gate_inp @ bf16(x).  The weight is BF16, so this is `bf16_gemv` and not `s_gemv` -
-//      and using the fp16 activation here instead is the 8.100e-03 error that flips a selection.
-//
-//      **THE ROW-SPLIT VARIANT, BECAUSE THE PLAIN ONE'S PARALLELISM IS THE OUTPUT WIDTH.**  `bf16_gemv` is
-//      one thread per output row: for the router that is 512 threads over 48 SMs, each walking 2,560
-//      elements sequentially, and it measured **0.2711 ms for a 2.6 MB weight** - about 65x its
-//      memory-bound floor and the largest single item left inside the MoE after the top-10 was fixed.
-//      `bf16_gemv_split` exists for precisely this case; its own header says so.  Measured here:
-//      LEDGER L41 -> L42.
-project_bf16(x, b.x_bf16, (const uint16_t*) w_router->data, b.logits, g.n_embd, g.n_expert, true, stream);
-// ---- routing: softmax over ALL experts, stable descending argsort with ties by index, gather, renormalise
-// the native fused router is canonical-512x10 only; anything else takes the generic top-k kernel
-if (native_router_enabled() && g.n_expert == 512 && k == 10) {
-    try { native_router_top10(b.logits, b.ids, b.weights, stream); }
-    catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
+bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
+               const float* x, void* stream, std::string& err, const Doorbell* db) {
+    strata::blocks::MoeRouteDecodeArgs args{tables, g, layer, k, b, x, stream, db,
+                                            strata::blocks::MoeDecodePolicy{native_bf16_projections, g_publish_kernel}};
+    return strata::blocks::moe_route_decode(args, err);
 }
-else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, k)) {
-    try { native_router_topk_logits(b.logits, b.ids, b.weights, 1, stream); }
-    catch (const std::exception& error) { err = v.name("router") + ": " + error.what(); return false; }
-}
-else router_top10(b.logits, 1, (int) g.n_expert, (int) k, b.ids, b.weights, stream);
-// ---- THE DOORBELL, AND IT IS THE WHOLE POINT OF THE PROTOCOL.  The routed experts' INPUT (`x`) and the
-//      miss list (`ids`, `weights`) are published to the host HERE, before anything that depends on them,
-//      so a CPU pool can start on them while the GPU keeps working.  Both the copy and the ring are
-//      captured into `G[l]` like anything else - a kernel writing mapped pinned memory, which round 209
-//      measured the host seeing 0.050 ms into a 39.8 ms graph.
-if (db != nullptr && g_publish_kernel) {
-    strata::kernels::doorbell_publish(x, b.ids, b.weights, g.n_embd, k, db->d_x_f, db->d_ids, db->d_weights, db->d_seq,
-                                      stream);
-} else if (db != nullptr) {        if (strata::rt::memcpy_async(db->d_x_f, x, (size_t) g.n_embd * 4, strata::rt::CopyDeviceToDevice,                            (strata::rt::Stream) stream) != strata::rt::Ok ||            strata::rt::memcpy_async(db->d_ids, b.ids, (size_t) k * 4, strata::rt::CopyDeviceToDevice,                            (strata::rt::Stream) stream) != strata::rt::Ok ||            strata::rt::memcpy_async(db->d_weights, b.weights, (size_t) k * 4, strata::rt::CopyDeviceToDevice,                            (strata::rt::Stream) stream) != strata::rt::Ok) {            err = "moe_route: the doorbell handoff copy failed";            return false;        }
-// THE RING IS LAST, so a host that sees it knows every byte above is in place.  Ordering within a
-// stream is what makes that true; it is not a timing assumption.
-// THE RING LIVES IN A .cu: this file is compiled by the HOST compiler, where `__global__` and `<<<>>>` do
-// not exist.  The sequence value is read from the HOST copy and incremented, which is what makes the
-// write idempotent across replays of the same graph - a captured literal would ring the same number
-// forever and the host would never see a change.
-strata::kernels::doorbell_ring(db->d_seq, stream);    }    return true;}
 // The verify window's routing: n tokens' logits in one BF16 projection and their top-k in one launch, each token
 // bitwise what `moe_route` gives it (the projection is the same kernel per column, the top-k kernel is per token).
 // Anything else (a native router, the canonical BF16 GEMVs, a doorbell) takes the per-token `moe_route`.
@@ -461,64 +393,16 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
     router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream);
     return true;
 }
-bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,                const float* x, void* stream, std::string& err) {    using namespace strata::kernels;    const LayerView v(tables, layer);    const WeightRef* w_ginp = v.get("ffn_gate_inp_shexp.weight");    const WeightRef* w_sgate = v.get("ffn_gate_shexp.weight");    const WeightRef* w_sup = v.get("ffn_up_shexp.weight");    const WeightRef* w_sdown = v.get("ffn_down_shexp.weight");    const char* missing = !w_ginp ? "ffn_gate_inp_shexp.weight" : !w_sgate ? "ffn_gate_shexp.weight"                          : !w_sup ? "ffn_up_shexp.weight" : !w_sdown ? "ffn_down_shexp.weight" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
-// ---- the shared expert.  Its three weights are quantized, so they need their planes.
-SForm f_gate, f_up, f_down;    if (!sform_of(*w_sgate, f_gate, v.name("ffn_gate_shexp.weight"), err)) return false;    if (!sform_of(*w_sup, f_up, v.name("ffn_up_shexp.weight"), err)) return false;    if (!sform_of(*w_sdown, f_down, v.name("ffn_down_shexp.weight"), err)) return false;    Planes p_gate, p_up, p_down;    if (!plane_ptrs(*w_sgate, v.name("ffn_gate_shexp.weight"), p_gate, err)) return false;    if (!plane_ptrs(*w_sup, v.name("ffn_up_shexp.weight"), p_up, err)) return false;    if (!plane_ptrs(*w_sdown, v.name("ffn_down_shexp.weight"), p_down, err)) return false;
-// `ffn_gate_inp_shexp` is a 1-D BF16 vector, so THE ARENA HOLDS 2 BYTES PER ELEMENT, not 4 - the loader
-// re-rounded it to the engine form like any other BF16 tensor.  Reading it as f32 is 5120 bytes past the
-// end of a 5120-byte tensor inside a 4.5 GiB arena, where nothing faults.  Refuse here rather than trust
-// the layout check to have run: this function is reachable without it.
-if (w_ginp->kind != WeightKind::Bf16InF32) {        err = v.name("ffn_gate_inp_shexp.weight") + " is engine form " +              std::to_string((int) w_ginp->kind) + " (" + std::to_string(w_ginp->bytes) +              " B); the scalar gate reads it as bf16, so it must be form 1 (" +              std::to_string((uint64_t) g.n_embd * 2) + " B)";        return false;    }
-// THE SHARED EXPERT'S WEIGHTS ARE NOT ONE FAMILY: `ffn_gate_shexp` is Q2_0 on 21 layers and a K-quant on
-// the rest, `ffn_up_shexp` Q2_0 on 13, and `ffn_down_shexp` is LEGACY in every layer (IQ4_NL/Q4_0/Q5_0/
-// Q8_0/Q2_0, `n_in` 640 so Q8_K is impossible).  So BOTH quantized images of the activation are produced
-// and each projection takes the one its own form asks for.
-// ONE pass over `x` produces the bf16 image and both quantized images (was three kernels): which quantized
-// one is wanted is a property of the TENSOR and the pack mixes them by layer, so both are produced.
-    if (!w_sgate->native_data || !w_sup->native_data) {
-    {
-        f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
-        quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
-        quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
-    }
-    } else {
-        f32_to_bf16_bulk(x, b.x_bf16, g.n_embd, stream);
-    }
-    NativeSharedWeights native;
-    native.gate_type = w_sgate->native_type; native.gate_data = w_sgate->native_data;
-    native.up_type = w_sup->native_type; native.up_data = w_sup->native_data;
-    native.down_type = w_sdown->native_type; native.down_data = w_sdown->native_data;
-    // The NativeDense owner publishes one shared workspace for this ordered session stream.
-    native.q8_1 = w_sgate->native_q8_1 ? w_sgate->native_q8_1 :
-                  w_sup->native_q8_1 ? w_sup->native_q8_1 : w_sdown->native_q8_1;
-    try {
-        shared_expert(b.x_q8_0, b.x_q8k, b.x_bf16, f_gate, p_gate.codes, p_gate.scales, p_gate.offset,
-                      f_up, p_up.codes, p_up.scales, p_up.offset, f_down, p_down.codes, p_down.scales,
-                      p_down.offset, (const uint16_t*) w_ginp->data, b.sh_scratch, b.shared,
-                      g.n_embd, g.n_ff, /*tpr=*/32, stream, x, &native);
-    } catch (const std::exception& error) {
-        err = v.name("shared_expert") + ": " + error.what();
-        return false;
-    }
-    return true;
+bool moe_shared(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const MoEBuffers& b,
+                const float* x, void* stream, std::string& err) {
+    const strata::blocks::SharedExpertDecodeArgs args{tables, g, layer, b, x, stream};
+    return strata::blocks::shared_expert_decode(args, err);
 }
 bool moe_combine_parts(const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b, const float* parts,
                        float* out, void* stream, std::string& err) {
-    using namespace strata::kernels;
-    if (k < 1 || k > 64) { err = "moe_finish: k must be 1..64"; return false; }
-    // ---- the combination: sum of w[i] * parts[i], plus the shared output ADDED PLAIN.
-//
-// **`parts` IS COMBINED WITH `b.weights`, WHICH `moe_route` WROTE FOR *THIS* LAYER.**  That is the whole
-// reason this is a separate function: a caller that passes the previous layer's expert vectors gets
-// `sum_j w_l[j] * expert_{ids_{l-1},j}(x_{l-1})`, which is finite, fluent and not the model.
-try {
-    if (native_moe_combine_enabled()) native_moe_combine(parts, b.weights, b.shared, out, g.n_embd, k, stream);
-    else moe_combine(parts, b.weights, b.shared, out, g.n_embd, k, stream);
-} catch (const std::exception& error) {
-    err = "blk." + std::to_string(layer) + ".moe_combine" + ": " + error.what();
-    return false;
+    const strata::blocks::MoeCombineDecodeArgs args{g, layer, k, b, parts, out, stream};
+    return strata::blocks::moe_combine_decode(args, err);
 }
-return true;}
 bool moe_finish(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                 const float* x, const float* parts, float* out, void* stream, std::string& err) {
     if (k < 1 || k > 64) { err = "moe_finish: k must be 1..64"; return false; }

@@ -2,13 +2,52 @@
 #pragma once
 
 #include "strata/blocks/block.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/core/layout.hpp"
+#include "strata/core/weights.hpp"
 #include "strata/prefill/gemm.hpp"
 
 #include <cstdint>
 #include <string>
 
+namespace strata::core {
+struct Doorbell;
+struct MoEBuffers;
+}  // namespace strata::core
+
 namespace strata::blocks {
+
+/// 单 token 解码路径的 MoE 策略开关（由执行器解析，块内不读全局配置）。
+struct MoeDecodePolicy {
+    bool native_bf16_projections = false;   ///< 路由投影使用原生 BF16 GEMV
+    bool publish_kernel = true;             ///< 用门铃内核发布路由输入/结果
+};
+
+/// 单 token 解码路由：router 投影 + top-k + 可选门铃发布。
+struct MoeRouteDecodeArgs {
+    const core::WeightTable& tables;
+    const core::ModelGeometry& geometry;
+    int64_t layer = 0;
+    int64_t k = 0;
+    const core::MoEBuffers& buffers;
+    const float* x = nullptr;
+    void* stream = nullptr;
+    const core::Doorbell* db = nullptr;
+    MoeDecodePolicy policy{};
+};
+bool moe_route_decode(const MoeRouteDecodeArgs& args, std::string& err);
+
+/// 单 token 解码 combine：按路由权重汇总 routed parts 并加上 shared 输出。
+struct MoeCombineDecodeArgs {
+    const core::ModelGeometry& geometry;
+    int64_t layer = 0;
+    int64_t k = 0;
+    const core::MoEBuffers& buffers;
+    const float* parts = nullptr;
+    float* out = nullptr;
+    void* stream = nullptr;
+};
+bool moe_combine_decode(const MoeCombineDecodeArgs& args, std::string& err);
 
 /// Batched router: logits from BF16 activation, top-k routing ids/weights.
 struct MoeRouterArgs {

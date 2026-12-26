@@ -10,6 +10,50 @@
 #include <cstdlib>
 
 namespace strata::blocks {
+
+bool sform_of(const core::WeightRef& r, strata::kernels::SForm& f, const std::string& name, std::string& err) {
+    if (!r.quantized()) {
+        err = name + " is not a quantized tensor, so it has no S-form";
+        return false;
+    }
+    f.code_bits = r.code_bits;
+    f.code_bias = r.code_bias;
+    f.group_elems = r.group_elems;
+    f.codebook = r.codebook_iq4nl ? strata::kernels::Codebook::Iq4Nl : strata::kernels::Codebook::Affine;
+    f.has_offset = r.has_offset;
+    f.act_kind = r.act_kind;
+    return true;
+}
+
+bool plane_ptrs(const core::WeightRef& r, const std::string& name, Planes& out, std::string& err) {
+    if (r.code_bits != 2 && r.code_bits != 4 && r.code_bits != 8) {
+        err = name + ": code_bits " + std::to_string(r.code_bits) + " is not an S2/S4/S8 form";
+        return false;
+    }
+    const uint64_t end = r.codes_bytes + r.scales_bytes + r.offset_bytes;
+    if (r.codes_bytes == 0 || r.scales_bytes == 0 || end != r.bytes) {
+        char buf[320];
+        std::snprintf(buf, sizeof buf,
+                      "%s: the planes add up to %llu B but the tensor is %llu B (codes %llu, scales %llu, "
+                      "offsets %llu) - what the loader recorded is not the layout that was loaded",
+                      name.c_str(), (unsigned long long) end, (unsigned long long) r.bytes,
+                      (unsigned long long) r.codes_bytes, (unsigned long long) r.scales_bytes,
+                      (unsigned long long) r.offset_bytes);
+        err = buf;
+        return false;
+    }
+    if (r.has_offset != (r.offset_bytes != 0)) {
+        err = name + ": has_offset is " + std::to_string(r.has_offset ? 1 : 0) + " but the offset plane is " +
+              std::to_string(r.offset_bytes) + " B";
+        return false;
+    }
+    const uint8_t* base = (const uint8_t*) r.data;
+    out.codes = base;
+    out.scales = (const float*) (base + r.codes_bytes);
+    out.offset = r.offset_bytes ? (const float*) (base + r.codes_bytes + r.scales_bytes) : nullptr;
+    return true;
+}
+
 namespace {
 
 // STRATA_COLD_TRACE=1 (diagnostic): the wall time of the first 80 dense projections of the process, each

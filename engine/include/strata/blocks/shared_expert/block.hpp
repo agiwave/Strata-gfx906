@@ -2,13 +2,30 @@
 #pragma once
 
 #include "strata/blocks/block.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/core/layout.hpp"
+#include "strata/core/weights.hpp"
 #include "strata/prefill/gemm.hpp"
 
 #include <cstdint>
 #include <string>
 
+namespace strata::core {
+struct MoEBuffers;
+}  // namespace strata::core
+
 namespace strata::blocks {
+
+/// 单 token 解码 shared expert：产出写入 buffers.shared（与 prefill 组合共享同一组权重语义）。
+struct SharedExpertDecodeArgs {
+    const core::WeightTable& tables;
+    const core::ModelGeometry& geometry;
+    int64_t layer = 0;
+    const core::MoEBuffers& buffers;
+    const float* x = nullptr;
+    void* stream = nullptr;
+};
+bool shared_expert_decode(const SharedExpertDecodeArgs& args, std::string& err);
 
 struct SharedExpertGateArgs {
     strata::prefill::Gemm& gemm;
