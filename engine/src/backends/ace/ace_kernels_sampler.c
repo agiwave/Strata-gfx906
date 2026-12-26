@@ -67,6 +67,7 @@ ACE_KERNEL(ace_sampler_split_part,
                 x = l[v];
                 if (a.logit_bias) x += a.logit_bias[v];
             }
+            if (!(x == x)) x = NEG;
             s[j] = x;
         }
         if (use_bits) {
@@ -536,3 +537,28 @@ ACE_KERNEL(ace_sampler_one_block,
 )
 
 ace_kernel_t strata_ace_get_sampler_one_block(void) { return _ace_get_ace_sampler_one_block(); }
+
+ACE_KERNEL(ace_sampler_greedy_merge,
+    void ace_sampler_greedy_merge(const int* cand, int n_blocks, int n_vocab, int* out) {
+        const int t = BID_X;
+        const int tid = LID_X;
+        const int wave = k_wave_size() > 0 ? k_wave_size() : 1;
+        const float NEG = strata_ace_u32_as_f32(0xff800000u);
+        const int* row = cand + (size_t) t * (size_t) n_blocks * 2;
+        float bv = NEG;
+        int best = n_vocab;
+        for (int i = tid; i < n_blocks; i += BSIZE_X) {
+            const int id = row[2 * i];
+            const float v = strata_ace_u32_as_f32((unsigned int) row[2 * i + 1]);
+            if (v > NEG && (v > bv || (v == bv && id < best))) { bv = v; best = id; }
+        }
+        for (int off = wave >> 1; off >= 1; off >>= 1) {
+            const float ov = k_shuffle_xor(bv, off);
+            const int oi = (int) k_shuffle_xor(best, off);
+            if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+        }
+        if (tid == 0) out[t] = (best < n_vocab && bv > NEG) ? best : 0;
+    }
+)
+
+ace_kernel_t strata_ace_get_sampler_greedy_merge(void) { return _ace_get_ace_sampler_greedy_merge(); }

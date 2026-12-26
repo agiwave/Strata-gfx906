@@ -204,6 +204,7 @@ ace_kernel_t strata_ace_get_sampler_greedy(void);
 ace_kernel_t strata_ace_get_sampler_split_part(void);
 ace_kernel_t strata_ace_get_sampler_split_merge(void);
 ace_kernel_t strata_ace_get_sampler_one_block(void);
+ace_kernel_t strata_ace_get_sampler_greedy_merge(void);
 ace_kernel_t strata_ace_get_i8_tiles(void);
 ace_kernel_t strata_ace_get_i8_quantize(void);
 ace_kernel_t strata_ace_get_select_walk(void);
@@ -3546,6 +3547,7 @@ int df2_rms_quant_filter(const void*, const size_t grid[3], const size_t block[3
     static const int sampler_split_part_args[1] = {(int)sizeof(AceSamplerSplitPartArgs)};
     static const int sampler_split_merge_args[1] = {(int)sizeof(AceSamplerSplitMergeArgs)};
     static const int sampler_one_block_args[1] = {(int)sizeof(AceSamplerOneBlockArgs)};
+    static const int sampler_greedy_merge_args[4] = {0, (int)sizeof(int), (int)sizeof(int), 0};
     static const int i8_tiles_args[4] = {0, 0, (int)sizeof(int), 0};
     static const int i8_quantize_args[3] = {0, 0, (int)sizeof(long long)};
     static const int select_walk_args[5] = {0, 0, (int)sizeof(int), 0, 0};
@@ -3859,6 +3861,7 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_sampler_split_part, ACE_DTYPE_FLOAT32, sampler_split_part_args, 1, adapt_sampler_split_part, nullptr, true },
     { strata_ace_get_sampler_split_merge, ACE_DTYPE_FLOAT32, sampler_split_merge_args, 1, adapt_sampler_split_merge, nullptr, true },
     { strata_ace_get_sampler_one_block, ACE_DTYPE_FLOAT32, sampler_one_block_args, 1, adapt_sampler_one_block, nullptr, true },
+    { strata_ace_get_sampler_greedy_merge, ACE_DTYPE_FLOAT32, sampler_greedy_merge_args, 4, nullptr, nullptr, false },
 };
 static const int kDescCount = (int)(sizeof(kDescs) / sizeof(kDescs[0]));
 
@@ -4070,6 +4073,7 @@ static const DescKey kKeys[] = {
     { "sampler_greedy_kernel", "", 199 },
     { "sampler_split_part_kernel", "", 263 },
     { "sampler_split_merge_kernel", "", 264 },
+    { "sampler_greedy_merge_kernel", "", 266 },
     { "sampler_one_block_kernel", "", 265 },
     { "i8_tiles_kernel", "", 200 },
     { "i8_quantize_kernel", "", 201 },

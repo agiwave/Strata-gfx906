@@ -385,9 +385,23 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             const char* v = std::getenv("STRATA_ARGMAX_MULTI");
             return !v || std::atoi(v) != 0;
         }();
-        // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
+        // Split vocabulary scan: one block per 4,096-logit span (the same penalty path as the sampled split's
+        // stage 1 with k = 1) and one wave per row to merge the block winners.  Falls back to the one-block
+        // argmax when the split cannot run.
         const int gthreads = 1024;
-        if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
+        const int gblocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+        const SamplerDevShape sd = sampler_dev_shape();
+        const bool part_hw_ok = sd.wave >= 32 && sd.max_threads >= kSplitPartThreads &&
+                                (kSplitPartThreads % sd.wave) == 0 &&
+                                (sd.max_shared == 0 || sd.max_shared >= kSplitPartShmem);
+        int2* gscratch = nullptr;
+        if (part_hw_ok && sd.wave <= sd.max_threads && gblocks <= kSplitMaxBlocks &&
+            n_tokens <= kSplitMaxRows && !stream_capturing(stream))
+            gscratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * gblocks * kSelMax);
+        if (gscratch != nullptr) {
+            ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_part_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) gblocks, (unsigned) n_tokens))), ::strata::rt::to_dim3(((unsigned) kSplitPartThreads)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, 1, gblocks, gscratch);
+            ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_greedy_merge_kernel_v0), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3(((unsigned) sd.wave)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), gscratch, gblocks, n_vocab, out);
+        } else if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
              ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_greedy_kernel_v0), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((gthreads)), (size_t)(shmem), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
     } else if (sampled_path() == SampledPath::Old) {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
