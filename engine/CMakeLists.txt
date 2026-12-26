@@ -50,6 +50,8 @@ include_directories(
 file(GLOB STRATA_MODULE_KERNEL_ROOTS LIST_DIRECTORIES true CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/modules/*/kernels")
 include_directories(${STRATA_MODULE_KERNEL_ROOTS})
+# 跨模块共享的 ACE 内核基础头（位运算/架构/RoPE/公共启动封装），仅后端内部使用。
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/kernels)
 
 set(STRATA_ACE_KERNEL_SOURCES
     src/backends/ace/ace_kernels.c
@@ -66,7 +68,7 @@ set(STRATA_ACE_KERNEL_SOURCES
 )
 
 file(GLOB STRATA_ACE_OP_SOURCES CONFIGURE_DEPENDS
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/ops/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/kernels/ops/*.cpp
 )
 
 set(STRATA_HOST_SOURCES

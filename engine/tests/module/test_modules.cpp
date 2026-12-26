@@ -342,6 +342,12 @@ int main() {
         CHECK(kernel_headers >= 67, "modules own migrated kernel headers under private kernels/");
         CHECK(kernel_ops >= 59, "modules own migrated ACE op wrappers under private kernels/ops/");
     }
+    CHECK(!fs::exists(root / "include/strata/kernels"),
+          "no public strata/kernels header directory remains");
+    CHECK(!fs::exists(root / "src/backends/ace/ops"),
+          "no global backend ops directory remains");
+    CHECK(fs::exists(root / "src/backends/ace/kernels/strata/kernels/gfx_arch.hpp"),
+          "shared ACE kernel support headers live in backend kernels directory");
     {
         const std::pair<const char*, const char*> kernel_sources[] = {
             {"gated_deltanet", "ace_kernels_gdn.c"},
