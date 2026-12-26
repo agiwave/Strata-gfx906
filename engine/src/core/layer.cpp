@@ -7,6 +7,7 @@
 #include "strata/blocks/moe/block.hpp"
 #include "strata/blocks/hyper_connection/block.hpp"
 #include "strata/blocks/ple/block.hpp"
+#include "strata/blocks/gdn/block.hpp"
 #include "strata/blocks/shared_expert/block.hpp"
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
@@ -68,6 +69,7 @@ namespace strata::core {
 using strata::blocks::Planes;
 using strata::blocks::plane_ptrs;
 using strata::blocks::sform_of;
+using strata::blocks::gemv_quantized;
 namespace { bool g_shared_early = true; bool g_fused_gr = false; bool g_fast_attn = true; bool g_publish_kernel = true; bool g_fused_gdn = true; bool g_fast_select = true; }
 namespace {constexpr int Q8K_BYTES_PER_BLOCK = 292;
 constexpr int Q8K_ELEMS_PER_BLOCK = 256;
@@ -126,39 +128,7 @@ void project_bf16(const float* x, const uint16_t* x_bf16, const uint16_t* weight
 //
 // `x80` and `xq8k` are the two quantized images of the SAME activation; a caller produces both once and this
 /// picks.  Producing only the one it thinks it needs is how the assumption gets baked in again.
-bool gemv_quantized(const WeightRef& w, const Planes& p, const strata::kernels::SForm& f, const uint8_t* x80, const uint8_t* xq8k,                    float* y, int64_t n_in, int64_t n_out, const std::string& name, void* stream,                    std::string& err, const float* x_f32 = nullptr, bool x_q8_1_ready = false) {
-    using namespace strata::kernels;
-    if (w.native_data) {
-        if (!x_f32 || !w.native_q8_1 || !stream || n_in != w.ne0 || n_out != w.ne1) {
-            err = name + ": native projection requires matching FP32 input and session scratch";
-            return false;
-        }
-        try {
-            // Plan v0.3 P3: a caller whose previous native projection quantized the SAME x into the shared
-            // scratch, with no native projection in between, passes x_q8_1_ready and the quantize is skipped.
-            if (!x_q8_1_ready) native_quantize_q8_1(x_f32, w.native_q8_1, (int) n_in, 1, stream);
-            native_mmvq(w.native_type, w.native_data, w.native_q8_1, y,
-                        (int) n_in, (int) n_out, 1, stream);
-        } catch (const std::exception& error) {
-            err = name + ": " + error.what();
-            return false;
-        }
-        return true;
-    }
-    if ((w.code_bits == 2 || !w.wants_q8k()) ? !x80 : !xq8k) {
-        err = name + ": missing canonical quantized activation";
-        return false;
-    }
-    if (w.code_bits == 2) {
-// S2 carries no offset plane and no SForm: its attributes are fixed (2 bits, group 64, bias -1), which
-// is why `s2_gemv_q8` takes neither.
-if (w.has_offset || p.offset != nullptr) {            err = name + ": an S2 form must have no offset plane";            return false;        }        if (w.group_elems != 64 || w.code_bias != -1) {            err = name + ": an S2 form must be group 64 with bias -1, this one is group " +                  std::to_string(w.group_elems) + " with bias " + std::to_string(w.code_bias);            return false;        }        s2_gemv_q8(x80, p.codes, p.scales, y, n_in, n_out, TPR, stream);        return true;    }
-// **A LEGACY 4/8-BIT FORM WANTS Q8_0, NOT Q8_K, AND `code_bits` CANNOT TELL YOU WHICH.**  This used to be
-// `code_bits == 2 ? Q8_0 : Q8_K`, which is CORRECT ONLY BY LUCK: every legacy tensor in this pack apart
-// from `ffn_down_shexp` is Q2_0, whose attributes happen to be S2's.  Q5_0 and Q5_K are both 8-bit with
-// bias -16 and differ only in `has_offset`; IQ4_NL and IQ4_XS differ in NOTHING the S-form carries.  The
-// kind therefore comes from the manifest's `source_type`, through the index (LEDGER L54/L55).
-if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);        return true;    }    s_gemv_q8k_split(xq8k, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);    return true;}}
+}
 // namespace
 void layer_set_native_bf16(bool enabled) { native_bf16_projections = enabled; }
 void layer_set_native_flash_attn_short(bool enabled) { native_flash_attn_short = enabled; }
@@ -222,123 +192,17 @@ void gdn_buffers_zero_state(const GdnBuffers& b, const ModelGeometry& g, void* s
 // the sub-stage marks live inside them.
 static void st_begin(int64_t layer, int slot, void* stream);
 static void st_end(int64_t layer, int slot, void* stream);
-bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const GdnBuffers& b,               const float* mixed, float* out, void* stream, std::string& err) {    const LayerView v(tables, layer);    const int64_t C = g.ssm_conv_channels;
-// ---- resolve.  Every one of these was shape-checked by `check_layer` at load time, so a miss here is a
-//      NAME problem and not a geometry one, and the message says which name.
-const WeightRef* w_qkv = v.get("attn_qkv.weight");    const WeightRef* w_gate = v.get("attn_gate.weight");    const WeightRef* w_out = v.get("ssm_out.weight");    const WeightRef* w_alpha = v.get("ssm_alpha.weight");    const WeightRef* w_beta = v.get("ssm_beta.weight");    const WeightRef* w_conv = v.get("ssm_conv1d.weight");    const WeightRef* w_norm = v.get("ssm_norm.weight");    const WeightRef* w_dt = v.get("ssm_dt.bias");    const WeightRef* w_a = v.get("ssm_a");    const char* missing = !w_qkv ? "attn_qkv.weight" : !w_gate ? "attn_gate.weight"                          : !w_out ? "ssm_out.weight" : !w_alpha ? "ssm_alpha.weight"                          : !w_beta ? "ssm_beta.weight" : !w_conv ? "ssm_conv1d.weight"                          : !w_norm ? "ssm_norm.weight" : !w_dt ? "ssm_dt.bias"                          : !w_a ? "ssm_a" : nullptr;    if (missing) { err = v.name(missing) + " is missing"; return false; }
-// The conv kernel and the two norms are F32 source types, and the loader copied them verbatim - so their
-// device bytes ARE f32 and can be handed straight to the kernels that want `const float*`.
-const float* conv_kernel = (const float*) w_conv->data;    const float* ssm_norm = (const float*) w_norm->data;    const float* dt = (const float*) w_dt->data;    const float* ssm_a = (const float*) w_a->data;    strata::kernels::SForm f_qkv, f_gate, f_out;    if (!sform_of(*w_qkv, f_qkv, v.name("attn_qkv.weight"), err)) return false;    if (!sform_of(*w_gate, f_gate, v.name("attn_gate.weight"), err)) return false;    if (!sform_of(*w_out, f_out, v.name("ssm_out.weight"), err)) return false;    Planes p_qkv, p_gate, p_out;    if (!plane_ptrs(*w_qkv, v.name("attn_qkv.weight"), p_qkv, err)) return false;    if (!plane_ptrs(*w_gate, v.name("attn_gate.weight"), p_gate, err)) return false;    if (!plane_ptrs(*w_out, v.name("ssm_out.weight"), p_out, err)) return false;    using namespace strata::kernels;    strata::rt::Stream st = (strata::rt::Stream) stream;
-// ---- 1. the activation, in EVERY format a weight on this layer might ask for.  BOTH quantized images are
-//         produced, because which one is wanted is a property of the TENSOR and the pack mixes them by
-//         layer - producing only the "right" one is how the per-role assumption gets baked back in.
-st_begin(layer, 8, stream);
-    // Plan v0.3 P3: the canonical activation images only when a canonical projection reads them.
-    if (!w_qkv->native_data || !w_gate->native_data) {
-    {
-        quantize_q8_K(mixed, b.x_q8k, g.n_embd, stream);
-        quantize_q8_0(mixed, b.x_q8_0, g.n_embd, stream);
-    }
-    }
-    st_end(layer, 8, stream);
-// ---- 2. qkv = wqkv @ x, with the activation THIS layer's `attn_qkv` asks for
-st_begin(layer, 9, stream);    if (!gemv_quantized(*w_qkv, p_qkv, f_qkv, b.x_q8_0, b.x_q8k, b.qkv, g.n_embd, C,                        v.name("attn_qkv.weight"), stream, err, mixed)) return false;    st_end(layer, 9, stream);
-// ---- 3. conv, then SiLU on the WHOLE conv output - before the q|k|v split, which is what
-//         `ref/gdn.py` L262 says and what makes the split a reshape rather than a copy.
-st_begin(layer, 10, stream);
-// Plan v0.3 P3: under the native contract, conv + SiLU + both L2 norms are one kernel, and alpha/beta with their
-// epilogues another (`fused_gdn.hpp`).
-const bool fused_pre = g_fused_gdn && native_gdn_enabled() && native_bf16_projections && g.ssm_d_conv == 4 &&
-                       g.ssm_state_size == 128;
-if (fused_pre) {
-    fused_gdn_conv_l2(b.conv_state, b.qkv, conv_kernel, b.h, (int) C, (int) (2 * g.ssm_k_heads), RMS_EPS, stream);
-} else
-try {
-    if (native_gdn_enabled()) native_gdn_conv_silu(b.conv_state, b.qkv, conv_kernel, b.conv_out, b.h, C, g.ssm_d_conv, stream);
-    else {
-        gdn_conv_step(b.conv_state, b.qkv, conv_kernel, b.conv_out, C, g.ssm_d_conv, stream);
-        strata::rt::memcpy_async(b.h, b.conv_out, (size_t) C * 4, strata::rt::CopyDeviceToDevice, st);
-        silu_inplace(b.h, C, stream);
-    }
-} catch (const std::exception& error) { err = v.name("gdn_conv_silu") + ": " + error.what(); return false; }
-st_end(layer, 10, stream);
-// ---- 4. q,k = l2_norm; v is NOT normalised.  The three views are contiguous runs of the same buffer:
-//         q at [0, 2048), k at [2048, 4096), v at [4096, 10240), each 128-wide heads.    const
-st_begin(layer, 11, stream);    int64_t qk = g.ssm_state_size * g.ssm_k_heads;
-if (!fused_pre) try {
-    if (native_gdn_enabled()) {
-        native_gdn_l2_norm(b.h, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
-        native_gdn_l2_norm(b.h + qk, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
-    } else {
-        gdn_l2_norm(b.h, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
-        gdn_l2_norm(b.h + qk, g.ssm_k_heads, g.ssm_state_size, RMS_EPS, stream);
-    }
-} catch (const std::exception& error) { err = v.name("gdn_l2_norm") + ": " + error.what(); return false; }
-// The recurrence needs another 1/sqrt(S) beyond Q/K normalization. The legacy
-// recurrence consumes prescaled Q; pinned CUDA applies it after the readout dot.
-// Keep the scale at that backend-specific boundary to preserve rounding order.
-if (!native_gdn_enabled()) scale_inplace(b.h, qk, 1.0f / std::sqrt((float) g.ssm_state_size), stream);
-st_end(layer, 11, stream);
-// ---- 5. beta and the gate. The weights are BF16. Native single-token CUDA MMVF
-//         consumes F32 activations; the legacy path rounds them to BF16 first.
-//
-//         THE ROW-SPLIT FORM, and here the case is stronger than the router's: `ssm_v_heads` is **48**, so
-//         the plain one-thread-per-row form puts 48 threads on a 48-SM GPU and each walks 2,560 elements
-//         alone.  Measured 0.1072 ms each, against 0.0277 for the split - and there are two of them, in all
-//         36 GDN layers.
-st_begin(layer, 12, stream);
-    if (fused_pre) {
-        fused_gdn_ab(mixed, (const uint16_t*) w_alpha->data, (const uint16_t*) w_beta->data, dt, ssm_a, b.gate, b.beta,
-                     (int) g.n_embd, (int) g.ssm_v_heads, stream);
-    } else {
-    if (!native_bf16_projections) f32_to_bf16_bulk(mixed, b.x_bf16, g.n_embd, stream);
-    {
-    project_bf16(mixed, b.x_bf16, (const uint16_t*) w_alpha->data, b.alpha, g.n_embd, g.ssm_v_heads, true, stream);
-    project_bf16(mixed, b.x_bf16, (const uint16_t*) w_beta->data, b.beta, g.n_embd, g.ssm_v_heads, true, stream);
-    }
-    }
-    if (!fused_pre) try {
-        if (native_gdn_enabled()) {
-            native_gdn_beta_gate(b.beta, g.ssm_v_heads, stream);
-            native_gdn_gate(b.alpha, dt, ssm_a, b.gate, g.ssm_v_heads, stream);
-        } else {
-            gdn_beta_gate(b.beta, g.ssm_v_heads, stream);
-            gdn_gate(b.alpha, dt, ssm_a, b.gate, 1, g.ssm_v_heads, stream);
-        }
-    } catch (const std::exception& error) { err = v.name("gdn_gate") + ": " + error.what(); return false; }
-    st_end(layer, 12, stream); st_begin(layer, 13, stream);
-    GdnShapes gs{g.ssm_state_size, g.ssm_k_heads, g.ssm_v_heads};
-    // Plan v0.3 P3: with the native contract the step and the output norm are one kernel (after the z GEMV).
-    const bool fused_gdn = g_fused_gdn && native_gdn_enabled() && g.ssm_state_size == 128;
-    if (!fused_gdn) try {
-        if (native_gdn_enabled()) native_gdn_step(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.o, gs, stream);
-        else gdn_step(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.o, gs, stream);
-    } catch (const std::exception& error) {
-        err = v.name("gdn_step") + ": " + error.what();
-        return false;
-    }
-    st_end(layer, 13, stream); st_begin(layer, 14, stream);
-// ---- 6. the recurrence.  q and k are the (16, 128) views; v is the (48, 128) view.  The stage marks for
-// it live at the end of the alpha/beta/gate line above, because the gate and the step are one sequence.
-// ---- 7. z, then y = rms_norm(o) * ssm_norm * sigmoid(z).  SIGMOID, not SiLU.
-// qkv's native quantize of `mixed` is still in the shared q8_1 scratch: nothing native ran in between.
-if (!gemv_quantized(*w_gate, p_gate, f_gate, b.x_q8_0, b.x_q8k, b.z, g.n_embd, g.ssm_value_dim, v.name("attn_gate.weight"), stream, err, mixed,
-                    w_qkv->native_data != nullptr && w_gate->native_data != nullptr)) return false;
-try {
-    if (fused_gdn) fused_gdn_step_norm(b.state, b.h, b.h + qk, b.h + 2 * qk, b.gate, b.beta, b.z, ssm_norm, RMS_EPS, b.y,
-                                       (int) g.ssm_k_heads, (int) g.ssm_v_heads, stream);
-    else if (native_gdn_enabled()) native_gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
-    else gdn_out_norm(b.o, b.z, ssm_norm, b.y, g.ssm_v_heads, g.ssm_state_size, RMS_EPS, stream);
-} catch (const std::exception& error) { err = v.name("gdn_out_norm") + ": " + error.what(); return false; }
-st_end(layer, 14, stream);
-// ---- 8. out = ssm_out @ y, whose activation is whatever THIS layer's `ssm_out` asks for
-st_begin(layer, 15, stream);
-    if (!w_out->native_data) {
-    {
-        quantize_q8_K(b.y, b.y_q8k, g.ssm_value_dim, stream);
-        quantize_q8_0(b.y, b.y_q8_0, g.ssm_value_dim, stream);
-    }
-    }    if (!gemv_quantized(*w_out, p_out, f_out, b.y_q8_0, b.y_q8k, out, g.ssm_value_dim, g.n_embd,                        v.name("ssm_out.weight"), stream, err, b.y)) return false;    st_end(layer, 15, stream);    return true;}
+static void gdn_stage_timing_mark(void*, int64_t layer, int slot, bool begin, void* stream) {
+    if (begin) st_begin(layer, slot, stream);
+    else st_end(layer, slot, stream);
+}
+bool gdn_layer(const WeightTable& tables, const ModelGeometry& g, int64_t layer, const GdnBuffers& b,
+               const float* mixed, float* out, void* stream, std::string& err) {
+    const strata::blocks::GdnDecodeArgs args{tables, g, layer, b, mixed, out, stream,
+        strata::blocks::GdnDecodePolicy{g_fused_gdn, native_bf16_projections},
+        strata::blocks::GdnDecodeTiming{nullptr, gdn_stage_timing_mark}};
+    return strata::blocks::gdn_decode_mixer(args, err);
+}
 // ================================ the MoE block ================================
 uint64_t moe_buffers_bytes(const ModelGeometry& g, int64_t k) {    const uint64_t parts[] = {        (uint64_t) g.n_embd * 2,
 // x_bf16

@@ -3,6 +3,8 @@
 
 #include "strata/core/per_device_scratch.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/platform/runtime.hpp"
 
 #include <chrono>
@@ -53,6 +55,40 @@ bool plane_ptrs(const core::WeightRef& r, const std::string& name, Planes& out, 
     out.offset = r.offset_bytes ? (const float*) (base + r.codes_bytes + r.scales_bytes) : nullptr;
     return true;
 }
+
+bool gemv_quantized(const core::WeightRef& w, const Planes& p, const strata::kernels::SForm& f, const uint8_t* x80, const uint8_t* xq8k,                    float* y, int64_t n_in, int64_t n_out, const std::string& name, void* stream,                    std::string& err, const float* x_f32, bool x_q8_1_ready) {
+    using namespace strata::kernels;
+    if (w.native_data) {
+        if (!x_f32 || !w.native_q8_1 || !stream || n_in != w.ne0 || n_out != w.ne1) {
+            err = name + ": native projection requires matching FP32 input and session scratch";
+            return false;
+        }
+        try {
+            // Plan v0.3 P3: a caller whose previous native projection quantized the SAME x into the shared
+            // scratch, with no native projection in between, passes x_q8_1_ready and the quantize is skipped.
+            if (!x_q8_1_ready) native_quantize_q8_1(x_f32, w.native_q8_1, (int) n_in, 1, stream);
+            native_mmvq(w.native_type, w.native_data, w.native_q8_1, y,
+                        (int) n_in, (int) n_out, 1, stream);
+        } catch (const std::exception& error) {
+            err = name + ": " + error.what();
+            return false;
+        }
+        return true;
+    }
+    if ((w.code_bits == 2 || !w.wants_q8k()) ? !x80 : !xq8k) {
+        err = name + ": missing canonical quantized activation";
+        return false;
+    }
+    if (w.code_bits == 2) {
+// S2 carries no offset plane and no SForm: its attributes are fixed (2 bits, group 64, bias -1), which
+// is why `s2_gemv_q8` takes neither.
+if (w.has_offset || p.offset != nullptr) {            err = name + ": an S2 form must have no offset plane";            return false;        }        if (w.group_elems != 64 || w.code_bias != -1) {            err = name + ": an S2 form must be group 64 with bias -1, this one is group " +                  std::to_string(w.group_elems) + " with bias " + std::to_string(w.code_bias);            return false;        }        s2_gemv_q8(x80, p.codes, p.scales, y, n_in, n_out, 32, stream);        return true;    }
+// **A LEGACY 4/8-BIT FORM WANTS Q8_0, NOT Q8_K, AND `code_bits` CANNOT TELL YOU WHICH.**  This used to be
+// `code_bits == 2 ? Q8_0 : Q8_K`, which is CORRECT ONLY BY LUCK: every legacy tensor in this pack apart
+// from `ffn_down_shexp` is Q2_0, whose attributes happen to be S2's.  Q5_0 and Q5_K are both 8-bit with
+// bias -16 and differ only in `has_offset`; IQ4_NL and IQ4_XS differ in NOTHING the S-form carries.  The
+// kind therefore comes from the manifest's `source_type`, through the index (LEDGER L54/L55).
+if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);        return true;    }    s_gemv_q8k_split(xq8k, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);    return true;}
 
 namespace {
 
