@@ -34,11 +34,17 @@ using model::LayerHook;
 using model::LayerSlot;
 using model::LayerSpec;
 using model::MixerKind;
+using model::ModelDesc;
 using model::ModelSpec;
 using model::ModelTopology;
+using model::ModuleKind;
 using model::StateKind;
+using model::StateSchema;
 using model::hook_bit;
+using model::layer_slot_from_geometry;
+using model::model_desc_from_geometry;
 using model::model_spec_from_geometry;
+using model::module_bit;
 
 /// The canonical stage order of one block.  The numeric values are the timing slots used by
 /// core::stage_mark_begin/end and block_layer_pre/post.

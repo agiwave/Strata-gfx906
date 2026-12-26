@@ -152,6 +152,7 @@ if(STRATA_BUILD_TESTS)
         src/model/model.cpp
     )
     target_include_directories(test_compute_plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/strata_geometry)
+    target_compile_definitions(test_compute_plan PRIVATE STRATA_ENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_options(test_compute_plan PRIVATE -O2)
     add_test(NAME compute_plan COMMAND test_compute_plan)
 endif()

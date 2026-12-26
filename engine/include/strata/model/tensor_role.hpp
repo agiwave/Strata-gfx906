@@ -19,7 +19,7 @@ enum class TensorRole : std::uint8_t {
     QsaProjection,   ///< blk.N.attn_{q,k,v,output}.weight
 };
 
-inline TensorRole classify_tensor_role(std::string_view name) noexcept {
+constexpr TensorRole classify_tensor_role(std::string_view name) noexcept {
     if (name.size() <= 4 || name.substr(0, 4) != "blk.") return TensorRole::Unknown;
     const auto dot = name.find('.', 4);
     if (dot == std::string_view::npos || dot == 4) return TensorRole::Unknown;

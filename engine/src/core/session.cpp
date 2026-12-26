@@ -47,8 +47,7 @@ uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 /// `GdnBuffers::state`/`conv_state` point INTO that carve, so a session with 36 GDN layers has to give each one
 /// its own - they cannot share, because the recurrence is the whole point.
 uint64_t gdn_state_floats(const ModelGeometry& g) {
-    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-           (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    return (uint64_t) strata::model::state_schema_from_geometry(g).recurrent_layer_floats();
 }
 
 // STRATA_SLOT_GDN_ELASTIC: per-slot 2 MiB VMM range backing SessionState::gdn_state (0 MiB idle, mapped on demand).

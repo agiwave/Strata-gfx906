@@ -2220,8 +2220,7 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
     //
     // So the driver calls `ple_stage_token` once per token, BEFORE the graphs, and what is captured here is only
     // the device half: `ple_block` reading `emb_dev`, and the history shift.
-    const strata::compute::LayerSlot slot =
-        strata::compute::ModelTopology(strata::compute::model_spec_from_geometry(g)).layer(layer);
+    const strata::compute::LayerSlot slot = strata::model::layer_slot_from_geometry(g, layer);
     const bool fused = g_fused_gr && stage_prefix == 0 && half == 0 &&
                        strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
     // layer-1's FFN write has not been applied to R yet - unless a control vector follows it, which needs R

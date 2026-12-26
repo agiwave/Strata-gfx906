@@ -41,6 +41,25 @@ constexpr std::uint32_t hook_bit(LayerHook hook) noexcept {
     return static_cast<std::uint32_t>(hook);
 }
 
+/// Semantic modules a block can be composed of.  A block is the ordered composition of these modules; keeping
+/// them as an explicit enum lets executors and graph builders enumerate a layer's work without string matching
+/// tensor names or re-deriving feature flags.
+enum class ModuleKind : std::uint8_t {
+    HyperConnection = 0,   ///< gated residual read/write around each half
+    GdnMixer,              ///< GDN linear-attention mixer
+    QsaMixer,              ///< QSA paged-attention mixer
+    MoeFfn,                ///< routed MoE FFN
+    SharedExpert,          ///< shared expert branch inside the FFN half
+    PleUpdate,             ///< per-layer embedding residual update
+    Count,
+};
+
+using ModuleMask = std::uint16_t;
+
+constexpr ModuleMask module_bit(ModuleKind kind) noexcept {
+    return static_cast<ModuleMask>(1u << static_cast<unsigned>(kind));
+}
+
 struct LayerSpec {
     StateKind state = StateKind::Recurrent;
     MixerKind mixer = MixerKind::Gdn;
@@ -61,16 +80,43 @@ struct ModelSpec {
     int64_t vocab = 0;
     int64_t experts = 0;         ///< 0 = dense; >0 = routed MoE with this many experts
     int64_t experts_used = 0;    ///< top-k for MoE models, 0 = dense
+    int64_t hc = 0;              ///< hyper-connection stream count, 0 = plain residual
+    int64_t hc_lr = 0;           ///< hyper-connection low rank
+    bool shared_expert = false;  ///< MoE blocks carry a shared-expert branch
 
     bool is_moe() const noexcept { return experts > 0 && experts_used > 0; }
+    bool has_hyper_connections() const noexcept { return hc > 0; }
     LayerSpec layer_spec(int64_t index) const noexcept;
     MixerKind mixer_kind(int64_t index) const noexcept { return layer_spec(index).mixer; }
+};
+
+/// Persistent-state schema, in scalar elements.  This is the single definition of what a layer's state costs;
+/// memory planners, session carving and tests all consume it instead of re-deriving arithmetic from geometry.
+/// QSA KV/indexer pools are cell-indexed and option-dependent, so they stay owned by the KV store rather than
+/// being flattened into a fixed per-layer scalar count.
+struct StateSchema {
+    int64_t recurrent_floats = 0;      ///< GDN recurrence state (S * v_heads * S)
+    int64_t conv_floats = 0;           ///< GDN conv history (conv_channels * (d_conv - 1))
+
+    int64_t recurrent_layer_floats() const noexcept { return recurrent_floats + conv_floats; }
 };
 
 /// Adapter: builds a ModelSpec from the engine's current ModelGeometry.  Full-attention layers follow the
 /// geometry's `qsa_interval` pattern (`layer % qsa_interval == qsa_interval - 1`); the rest are recurrent.
 /// `ple_layers` marks layers carrying the PLE residual hook (pass empty for models without PLE).
 ModelSpec model_spec_from_geometry(const strata::core::ModelGeometry& g,
+                                   const std::vector<int64_t>& ple_layers = {1});
+
+/// Adapter: persistent-state schema from ModelGeometry.
+StateSchema state_schema_from_geometry(const strata::core::ModelGeometry& g);
+
+/// Complete immutable model description: schedule semantics, module features and state schema.
+struct ModelDesc {
+    ModelSpec spec;
+    StateSchema state;
+};
+
+ModelDesc model_desc_from_geometry(const strata::core::ModelGeometry& g,
                                    const std::vector<int64_t>& ple_layers = {1});
 
 /// One layer's scheduling slot.  `state_ord` is the GLOBAL ordinal among layers of the same StateKind (counted
@@ -81,13 +127,19 @@ struct LayerSlot {
     MixerKind mixer = MixerKind::Gdn;
     int64_t state_ord = -1;
     std::uint32_t hooks = 0;
+    ModuleMask modules = 0;   ///< OR of module_bit(ModuleKind), model features included
 
     bool has_hook(LayerHook hook) const noexcept { return (hooks & hook_bit(hook)) != 0; }
+    bool has_module(ModuleKind kind) const noexcept { return (modules & module_bit(kind)) != 0; }
     bool is_recurrent() const noexcept { return state == StateKind::Recurrent; }
     bool is_paged_kv() const noexcept { return state == StateKind::PagedKv; }
     bool is_qsa() const noexcept { return mixer == MixerKind::Qsa; }
     bool is_gdn() const noexcept { return mixer == MixerKind::Gdn; }
 };
+
+/// Allocation-free slot lookup for the geometry adapter's default PLE hook (layer 1).  Equivalent to
+/// ModelTopology(model_spec_from_geometry(g)).layer(layer) but safe on per-call hot paths.
+LayerSlot layer_slot_from_geometry(const strata::core::ModelGeometry& g, int64_t layer) noexcept;
 
 /// Static layer topology derived once from a ModelSpec.
 class ModelTopology {
@@ -109,7 +161,10 @@ public:
     int64_t experts_used() const noexcept { return spec_.experts_used; }
     int64_t hidden() const noexcept { return spec_.hidden; }
     int64_t vocab() const noexcept { return spec_.vocab; }
+    int64_t hc() const noexcept { return spec_.hc; }
+    int64_t hc_lr() const noexcept { return spec_.hc_lr; }
     bool is_moe() const noexcept { return spec_.is_moe(); }
+    bool has_hyper_connections() const noexcept { return spec_.has_hyper_connections(); }
     const ModelSpec& spec() const noexcept { return spec_; }
 
 private:

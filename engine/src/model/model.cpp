@@ -4,6 +4,19 @@
 #include "strata/core/geometry.hpp"
 
 namespace strata::model {
+namespace {
+
+ModuleMask modules_for(const ModelSpec& spec, const LayerSpec& layer) {
+    ModuleMask mask = 0;
+    if (spec.has_hyper_connections()) mask |= module_bit(ModuleKind::HyperConnection);
+    mask |= module_bit(layer.is_qsa() ? ModuleKind::QsaMixer : ModuleKind::GdnMixer);
+    if (spec.is_moe()) mask |= module_bit(ModuleKind::MoeFfn);
+    if (spec.shared_expert) mask |= module_bit(ModuleKind::SharedExpert);
+    if (layer.has_hook(LayerHook::Ple)) mask |= module_bit(ModuleKind::PleUpdate);
+    return mask;
+}
+
+}  // namespace
 
 LayerSpec ModelSpec::layer_spec(int64_t index) const noexcept {
     if (!per_layer.empty() && index >= 0 && static_cast<std::size_t>(index) < per_layer.size())
@@ -18,6 +31,9 @@ ModelSpec model_spec_from_geometry(const strata::core::ModelGeometry& g, const s
     spec.vocab = g.n_vocab;
     spec.experts = g.n_expert;
     spec.experts_used = g.n_expert_used;
+    spec.hc = g.hc;
+    spec.hc_lr = g.hc_lr;
+    spec.shared_expert = spec.is_moe() && g.n_ff_shexp > 0;
     const int64_t interval = g.qsa_interval > 0 ? g.qsa_interval : 1;
     spec.per_layer.resize(static_cast<std::size_t>(spec.layers));
     for (int64_t l = 0; l < spec.layers; ++l) {
@@ -33,6 +49,44 @@ ModelSpec model_spec_from_geometry(const strata::core::ModelGeometry& g, const s
     }
     if (spec.layers == 0) spec.per_layer.clear();
     return spec;
+}
+
+StateSchema state_schema_from_geometry(const strata::core::ModelGeometry& g) {
+    StateSchema state;
+    state.recurrent_floats = g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    state.conv_floats = g.ssm_conv_channels * (g.ssm_d_conv > 0 ? g.ssm_d_conv - 1 : 0);
+    return state;
+}
+
+ModelDesc model_desc_from_geometry(const strata::core::ModelGeometry& g, const std::vector<int64_t>& ple_layers) {
+    ModelDesc desc;
+    desc.spec = model_spec_from_geometry(g, ple_layers);
+    desc.state = state_schema_from_geometry(g);
+    return desc;
+}
+
+LayerSlot layer_slot_from_geometry(const strata::core::ModelGeometry& g, int64_t layer) noexcept {
+    LayerSlot slot;
+    slot.layer = layer;
+    if (layer < 0 || layer >= g.n_layers) {
+        slot.state = StateKind::None;
+        return slot;
+    }
+    const int64_t interval = g.qsa_interval > 0 ? g.qsa_interval : 1;
+    const bool qsa = (layer % interval == interval - 1);
+    slot.mixer = qsa ? MixerKind::Qsa : MixerKind::Gdn;
+    slot.state = qsa ? StateKind::PagedKv : StateKind::Recurrent;
+    slot.state_ord = qsa ? layer / interval : layer - layer / interval;
+    if (layer == 1) slot.hooks |= hook_bit(LayerHook::Ple);
+    ModuleMask mask = 0;
+    if (g.hc > 0) mask |= module_bit(ModuleKind::HyperConnection);
+    mask |= module_bit(qsa ? ModuleKind::QsaMixer : ModuleKind::GdnMixer);
+    const bool moe = g.n_expert > 0 && g.n_expert_used > 0;
+    if (moe) mask |= module_bit(ModuleKind::MoeFfn);
+    if (moe && g.n_ff_shexp > 0) mask |= module_bit(ModuleKind::SharedExpert);
+    if (slot.has_hook(LayerHook::Ple)) mask |= module_bit(ModuleKind::PleUpdate);
+    slot.modules = mask;
+    return slot;
 }
 
 ModelTopology::ModelTopology(const ModelSpec& spec) : spec_(spec) {
@@ -98,6 +152,7 @@ LayerSlot ModelTopology::layer(int64_t index) const noexcept {
     slot.state = ls.state;
     slot.mixer = ls.mixer;
     slot.hooks = ls.hooks;
+    slot.modules = modules_for(spec_, ls);
     if (ls.state != StateKind::None) slot.state_ord = count_before(index, ls.state);
     return slot;
 }

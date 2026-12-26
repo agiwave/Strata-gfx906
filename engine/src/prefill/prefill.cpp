@@ -1439,7 +1439,7 @@ struct Prefill::Impl {
     int upload_depth=0;
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
-    model::ModelSpec model_spec{};
+    model::ModelDesc model_desc{};
     model::ModelTopology topology{};
     core::SessionState* ss = nullptr;
     core::ExpertSource* src = nullptr;
@@ -2389,8 +2389,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     int64_t tr_last = pf_alloc_trace() ? pf_free_mib() : 0;
     pf_mark("init: start (chunk, then the sign tables)", tr_last);
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
-    m.model_spec = model::model_spec_from_geometry(g);
-    m.topology = model::ModelTopology(m.model_spec);
+    m.model_desc = model::model_desc_from_geometry(g);
+    m.topology = model::ModelTopology(m.model_desc.spec);
     m.T = chunk; m.cs = (strata::rt::Stream) stream; m.stats = &stats_;
     m.routed_upload=prefill_policy_.routed;
     m.selector_op=selector_op_;

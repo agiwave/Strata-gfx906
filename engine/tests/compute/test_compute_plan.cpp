@@ -9,8 +9,11 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -58,6 +61,8 @@ void test_model_semantics() {
     g.n_vocab = 1000;
     g.n_expert = 0;
     g.n_expert_used = 0;
+    g.hc = 0;
+    g.hc_lr = 0;
     g.qsa_interval = 4;
     const ModelSpec spec = model_spec_from_geometry(g, {1});
     const ModelTopology topo(spec);
@@ -84,6 +89,48 @@ void test_model_semantics() {
     CHECK(classify_tensor_role("blk.3.attn_output.weight") == TensorRole::QsaProjection);
     CHECK(classify_tensor_role("blk.3.unknown.weight") == TensorRole::Unknown);
     CHECK(classify_tensor_role("other.3.attn_qkv.weight") == TensorRole::Unknown);
+
+    // Module composition follows the layer mixers plus model features (hyper-connections, MoE, shared expert, PLE).
+    strata::core::ModelGeometry moe = g;
+    moe.n_expert = 8;
+    moe.n_expert_used = 2;
+    moe.n_ff_shexp = 640;
+    moe.hc = 4;
+    moe.hc_lr = 320;
+    const ModelDesc desc = model_desc_from_geometry(moe, {1});
+    const ModelTopology moe_topo(desc.spec);
+    CHECK(desc.spec.is_moe() && desc.spec.has_hyper_connections());
+    CHECK(desc.spec.shared_expert);
+    CHECK(desc.state.recurrent_floats == moe.ssm_state_size * moe.ssm_v_heads * moe.ssm_state_size);
+    CHECK(desc.state.conv_floats == moe.ssm_conv_channels * (moe.ssm_d_conv - 1));
+    const LayerSlot gdn_slot = moe_topo.layer(0);
+    CHECK(gdn_slot.has_module(ModuleKind::HyperConnection));
+    CHECK(gdn_slot.has_module(ModuleKind::GdnMixer));
+    CHECK(!gdn_slot.has_module(ModuleKind::QsaMixer));
+    CHECK(gdn_slot.has_module(ModuleKind::MoeFfn));
+    CHECK(gdn_slot.has_module(ModuleKind::SharedExpert));
+    CHECK(!gdn_slot.has_module(ModuleKind::PleUpdate));
+    const LayerSlot qsa_slot = moe_topo.layer(3);
+    CHECK(qsa_slot.has_module(ModuleKind::QsaMixer));
+    CHECK(!qsa_slot.has_module(ModuleKind::GdnMixer));
+    CHECK(moe_topo.layer(1).has_module(ModuleKind::PleUpdate));
+    // Nested modules are a superset of the plain model (no hc/moe/shared).
+    const ModelTopology plain_topo(model_spec_from_geometry(g));
+    CHECK(!plain_topo.layer(0).has_module(ModuleKind::MoeFfn));
+    CHECK(!plain_topo.layer(0).has_module(ModuleKind::SharedExpert));
+    CHECK(!plain_topo.layer(0).has_module(ModuleKind::HyperConnection));
+
+    // The allocation-free slot helper must match the full topology for every geometry shape.
+    for (int64_t l = -2; l < 12; ++l) {
+        const LayerSlot fast = layer_slot_from_geometry(moe, l);
+        const LayerSlot slow = moe_topo.layer(l);
+        CHECK(fast.layer == slow.layer);
+        CHECK(fast.state == slow.state);
+        CHECK(fast.mixer == slow.mixer);
+        CHECK(fast.state_ord == slow.state_ord);
+        CHECK(fast.hooks == slow.hooks);
+        CHECK(fast.modules == slow.modules);
+    }
 }
 
 void test_generic_topology() {
@@ -651,6 +698,67 @@ void test_multi_device_scheduling() {
     CHECK(plan_tick(cs, policy, DeviceTopology()).empty());
 }
 
+// Phase 0 dependency guard: the static model layer must stay free of runtime/backend/kernel/core headers and
+// environment reads; compute planning may depend on model/geometry but never on executors or backends.
+void test_layer_boundaries() {
+#ifndef STRATA_ENGINE_SOURCE_DIR
+    return;
+#else
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(STRATA_ENGINE_SOURCE_DIR) / "include" / "strata";
+    auto read_lines = [](const fs::path& file, std::vector<std::string>& lines) {
+        std::ifstream in(file);
+        std::string line;
+        while (std::getline(in, line)) lines.push_back(line);
+    };
+    auto check_file = [&](const fs::path& file, const std::vector<std::string>& forbidden,
+                          const std::vector<std::string>& forbidden_substrings) {
+        std::vector<std::string> lines;
+        read_lines(file, lines);
+        bool ok = true;
+        for (const std::string& line : lines) {
+            if (line.find("#include") != std::string::npos) {
+                for (const std::string& prefix : forbidden) {
+                    if (line.find(prefix) != std::string::npos) {
+                        std::fprintf(stderr, "boundary violation: %s includes %s\n", file.string().c_str(),
+                                     prefix.c_str());
+                        ok = false;
+                    }
+                }
+            }
+            for (const std::string& needle : forbidden_substrings) {
+                if (line.find(needle) != std::string::npos) {
+                    std::fprintf(stderr, "boundary violation: %s contains %s\n", file.string().c_str(),
+                                 needle.c_str());
+                    ok = false;
+                }
+            }
+        }
+        CHECK(ok);
+    };
+
+    const fs::path model_dir = root / "model";
+    std::error_code ec;
+    size_t model_headers = 0;
+    for (const auto& entry : fs::directory_iterator(model_dir, ec)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".hpp") continue;
+        ++model_headers;
+        check_file(entry.path(),
+                   {"strata/ace/", "strata/backends/", "strata/kernels/", "strata/platform/", "strata/core/",
+                    "strata/prefill/", "strata/operations/", "strata/execution/"},
+                   {"getenv(", "std::getenv"});
+    }
+    CHECK(model_headers >= 2);
+    CHECK(!ec);
+
+    check_file(model_dir / "tensor_role.hpp", {"strata/"}, {"getenv("});
+    check_file(root / "compute" / "plan.hpp",
+               {"strata/ace/", "strata/backends/", "strata/core/layer.hpp", "strata/core/session.hpp",
+                "strata/prefill/", "strata/execution/"},
+               {"getenv("});
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -663,6 +771,7 @@ int main() {
     test_multi_request_scheduling();
     test_verify_and_drafts();
     test_multi_device_scheduling();
+    test_layer_boundaries();
     if (g_fails == 0) {
         std::printf("test_compute_plan: ALL %d CHECKS PASSED\n", g_checks);
         return 0;
