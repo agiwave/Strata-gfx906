@@ -167,7 +167,7 @@ add_library(strata_objs OBJECT
     ${STRATA_ACE_KERNEL_SOURCES}
     ${STRATA_ZSTD_SOURCES}
 )
-target_compile_options(strata_objs PRIVATE -O2 -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations)
+target_compile_options(strata_objs PRIVATE -O2 -fvisibility=hidden -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations)
 add_executable(strata
     src/program/main.cpp
     $<TARGET_OBJECTS:strata_objs>

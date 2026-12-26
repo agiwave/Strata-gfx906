@@ -51,6 +51,11 @@
 - CMake 在内部构建时把各模块 `kernels/` 根目录加入 include path，保持 `strata/kernels/...` 虚拟路径兼容，不向公共 `include/strata/kernels` 暴露模块专属头。
 - 公共 `include/strata/kernels` 目录已完全移除；剩余 16 个跨模块共享基础头（位运算、架构、RoPE、公共启动封装等）与 4 个通用启动封装 `.cpp` 位于 `src/backends/ace/kernels/` 后端内部目录，不对模块公共接口暴露。`src/backends/ace` 中仍有混合了多个模块核函数的 ACE C 编译单元，后续按模块拆分。
 
+### 热路径与符号可见性
+
+- `module::invoke` 使用线程本地直接映射缓存把 `(module id, op name)` 解析结果缓存为模块接口与 op 编号，避免每 token/每层的模块索引与 schema 字符串扫描；缓存按键内容校验，支持同一缓冲换内容后的正确失效。
+- `strata_objs` 以 `-fvisibility=hidden` 编译，默认不导出模块内部符号，仅统一模块入口与框架必要接口参与链接。
+
 ### 内核模块 op 参数
 
 无状态内核模块的 `compute` 通过 `ComputeCall::args` 接收统一 POD `KernelOpArgs`（定义在 `module.hpp`），使用

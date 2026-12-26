@@ -110,6 +110,16 @@ int main() {
 
     CHECK(invoke("gated_deltanet", "__missing__", nullptr) == kNotSupported, "invoke rejects unknown op");
     CHECK(invoke("runtime", "x", nullptr) == kNotFound, "invoke rejects non-module infrastructure");
+    {
+        // invoke 缓存必须按内容失效：同一地址缓冲换内容后仍返回新模块的解析结果。
+        char idbuf[32];
+        std::snprintf(idbuf, sizeof idbuf, "%s", "gated_deltanet");
+        CHECK(invoke(idbuf, "__missing__", nullptr) == kNotSupported, "invoke cache miss records module");
+        std::snprintf(idbuf, sizeof idbuf, "%s", "sparse_attention");
+        CHECK(invoke(idbuf, "__missing__", nullptr) == kNotSupported, "invoke cache keyed by content");
+        std::snprintf(idbuf, sizeof idbuf, "%s", "runtime");
+        CHECK(invoke(idbuf, "x", nullptr) == kNotFound, "invoke cache keyed by module id");
+    }
 
     // 2b. 内核模块 compute op 分派与参数校验；placement/shard 纯宿主规划辅助
     {
