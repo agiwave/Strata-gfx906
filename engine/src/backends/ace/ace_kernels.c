@@ -676,14 +676,40 @@ ACE_DEVICE_LIB(strata_ace_ext,
             default: return 113;
         }
     }
-    int strata_ace_iq4xs_pack(unsigned int a, int odd) {
-        unsigned int r = 0u;
+    /* 一次把 uint32 的 8 个半字节解成低/高两组 4 个 int8（与原生 i8_table16 一致）。
+     * HIP/CUDA 用 __byte_perm 实现为单条 v_perm_b32，避免逐半字节分支查表。 */
+    void strata_ace_iq4xs_pair(unsigned int a, unsigned int* lo_out, unsigned int* hi_out) {
+#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
+        const unsigned int t0 = 0xBFAD9881u; /* -127, -104, -83, -65 */
+        const unsigned int t1 = 0xF6EADDCFu; /* -49, -35, -22, -10 */
+        const unsigned int t2 = 0x26190D01u; /* 1, 13, 25, 38 */
+        const unsigned int t3 = 0x71594535u; /* 53, 69, 89, 113 */
+        const unsigned int sel = 0x32103210u | ((a & 0x88888888u) >> 1);
+        const unsigned int l0 = __byte_perm(t0, t1, a);
+        const unsigned int h0 = __byte_perm(t2, t3, a);
+        const unsigned int l1 = __byte_perm(t0, t1, a >> 16);
+        const unsigned int h1 = __byte_perm(t2, t3, a >> 16);
+        const unsigned int tmp0 = __byte_perm(l0, h0, sel);
+        const unsigned int tmp1 = __byte_perm(l1, h1, sel >> 16);
+        *lo_out = __byte_perm(tmp0, tmp1, 0x6420u);
+        *hi_out = __byte_perm(tmp0, tmp1, 0x7531u);
+#else
+        unsigned int lo = 0u;
+        unsigned int hi = 0u;
         for (int k = 0; k < 4; ++k) {
             const int byte = (int)((a >> (8 * k)) & 0xffu);
-            const int idx = odd ? ((byte >> 4) & 15) : (byte & 15);
-            r |= ((unsigned int)(strata_ace_iq4nl_val(idx) & 0xff)) << (8 * k);
+            lo |= ((unsigned int)(strata_ace_iq4nl_val(byte & 15) & 0xff)) << (8 * k);
+            hi |= ((unsigned int)(strata_ace_iq4nl_val((byte >> 4) & 15) & 0xff)) << (8 * k);
         }
-        return (int)r;
+        *lo_out = lo;
+        *hi_out = hi;
+#endif
+    }
+    int strata_ace_iq4xs_pack(unsigned int a, int odd) {
+        unsigned int lo;
+        unsigned int hi;
+        strata_ace_iq4xs_pair(a, &lo, &hi);
+        return (int)(odd ? hi : lo);
     }
     float strata_ace_dot_iq4xs(const unsigned char* row, const unsigned char* xq,
                                int kbx, int iqs) {
@@ -693,12 +719,13 @@ ACE_DEVICE_LIB(strata_ace_ext,
         int sumi = 0;
         for (int j = 0; j < 4; ++j) {
             const unsigned int a = strata_ace_ld_u32(q + 4 * j);
-            const int vx = strata_ace_iq4xs_pack(a, 0);
-            const int vy = strata_ace_iq4xs_pack(a, 1);
+            unsigned int vx;
+            unsigned int vy;
+            strata_ace_iq4xs_pair(a, &vx, &vy);
             const int u0 = (int)strata_ace_ld_u32(q8blk + 4 + 4 * j);
             const int u1 = (int)strata_ace_ld_u32(q8blk + 4 + 4 * (j + 4));
-            sumi = strata_ace_dp4a(vx, u0, sumi);
-            sumi = strata_ace_dp4a(vy, u1, sumi);
+            sumi = strata_ace_dp4a((int)vx, u0, sumi);
+            sumi = strata_ace_dp4a((int)vy, u1, sumi);
         }
         const int scales_h = (int)strata_ace_ld_u16(b + 2);
         const int ls = (((int)b[4 + iqs / 8] >> (iqs & 4)) & 15) | (((scales_h >> (iqs / 2)) & 3) << 4);

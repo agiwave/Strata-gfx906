@@ -519,14 +519,14 @@ ACE_KERNEL(ace_i8_quantize,
 #define STRATA_ACE_I8_DEFINE(NAME, FT_C, GU_C, TM_C, NR_C) \
 ACE_KERNEL(NAME, \
     typedef struct { \
-        const unsigned long long* grp_ptr; \
-        const int* grp_start; \
+        const unsigned long long* __restrict__ grp_ptr; \
+        const int* __restrict__ grp_start; \
         const int* n_groups; \
         const int* tile_off; \
-        const int* ent_idx; \
-        const unsigned char* A; \
+        const int* __restrict__ ent_idx; \
+        const unsigned char* __restrict__ A; \
         unsigned char* hq; \
-        float* out; \
+        float* __restrict__ out; \
         long long n_embd; \
         long long n_ff; \
         unsigned long long gu_row; \
@@ -540,11 +540,11 @@ ACE_KERNEL(NAME, \
     } strata_ace_i8_t; \
     void NAME(strata_ace_i8_t a) { \
         ACE_SHARED(unsigned int, s_w, 2 * 64 * 36); \
-        ACE_SHARED(unsigned int, s_a, 2 * 64 * 36); \
+        ACE_SHARED(unsigned int, s_a, 2 * (16 * TM_C) * 36); \
         ACE_SHARED(unsigned int, s_r, 2 * 64 * 20); \
-        ACE_SHARED(float, s_ad, 2 * 64 * 4); \
-        ACE_SHARED(float, s_as, 2 * 64 * 4); \
-        ACE_SHARED(int, s_src, 64); \
+        ACE_SHARED(float, s_ad, 2 * (16 * TM_C) * 4); \
+        ACE_SHARED(float, s_as, 2 * (16 * TM_C) * 4); \
+        ACE_SHARED(int, s_src, 16 * TM_C); \
         const int FT = FT_C; \
         const int GU = GU_C; \
         const int TM = TM_C; \
@@ -714,8 +714,11 @@ ACE_KERNEL(NAME, \
                 w[4] = (r[4] & 0xffffu) | (ls << 16); \
                 _Pragma("unroll") \
                 for (int k = 0; k < 4; ++k) { \
-                    q[k] = (unsigned int)strata_ace_iq4xs_pack(w[k], 0); \
-                    q[4 + k] = (unsigned int)strata_ace_iq4xs_pack(w[k], 1); \
+                    unsigned int lo; \
+                    unsigned int hi; \
+                    strata_ace_iq4xs_pair(w[k], &lo, &hi); \
+                    q[k] = lo; \
+                    q[4 + k] = hi; \
                 } \
                 m0 = (int)(w[4] >> 16) - 32; \
                 m1 = m0; \
@@ -789,8 +792,9 @@ ACE_KERNEL(NAME, \
                         k_vload4u_a(W, row * 9 + blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
                     } \
                     _Pragma("unroll") \
-                    for (int j = 0; j < 8; ++j) { \
-                        if (j < NJ && 8 * j < nv) { \
+                    for (int j = 0; j < NJ; ++j) { \
+                        if (8 * j >= nv) break; \
+                        { \
                             const int arow = ey + 8 * j; \
                             const float ax = Db[arow * 4 + blk]; \
                             unsigned int a0[4]; \
@@ -839,8 +843,9 @@ ACE_KERNEL(NAME, \
                         k_vload4u_a(W, row * 9 + blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
                     } \
                     _Pragma("unroll") \
-                    for (int j = 0; j < 4; ++j) { \
-                        if (j < TM && 16 * j < nv) { \
+                    for (int j = 0; j < TM; ++j) { \
+                        if (16 * j >= nv) break; \
+                        { \
                             const int arow = ty + 16 * j; \
                             const float ax = Db[arow * 4 + blk]; \
                             unsigned int a0[4]; \
@@ -886,8 +891,9 @@ ACE_KERNEL(NAME, \
             if (GU != 0) { \
                 float* ex = (float*)s_w; \
                 _Pragma("unroll") \
-                for (int j = 0; j < 8; ++j) { \
-                    if (j < NJ && 8 * j < nv && half == 1) { \
+                for (int j = 0; j < NJ; ++j) { \
+                    if (8 * j >= nv) continue; \
+                    if (half == 1) { \
                         const int idx = ((j * 8 + ey) * 16 + tx) * 2; \
                         ex[idx] = acc[j][0]; \
                         ex[idx + 1] = acc[j][1]; \
@@ -897,8 +903,9 @@ ACE_KERNEL(NAME, \
                 if (half == 0) { \
                     const int nb = (int)(a.n_ff / 32); \
                     _Pragma("unroll") \
-                    for (int j = 0; j < 8; ++j) { \
-                        if (j < NJ && 8 * j < nv) { \
+                    for (int j = 0; j < NJ; ++j) { \
+                        if (8 * j >= nv) break; \
+                        { \
                             const int e = e_lo + ey + 8 * j; \
                             const int idx = ((j * 8 + ey) * 16 + tx) * 2; \
                             const float u0 = ex[idx]; \
@@ -931,8 +938,8 @@ ACE_KERNEL(NAME, \
                 } \
             } else { \
                 _Pragma("unroll") \
-                for (int j = 0; j < 8; ++j) { \
-                    if (j < NJ) { \
+                for (int j = 0; j < NJ; ++j) { \
+                    { \
                         const int e = e_lo + ey + 8 * j; \
                         if (e < e_hi) { \
                             float* o = a.out + (size_t)a.ent_idx[e] * (size_t)a.n_embd + \
@@ -947,8 +954,9 @@ ACE_KERNEL(NAME, \
             if (GU != 0) { \
                 const int nb = (int)(a.n_ff / 32); \
                 _Pragma("unroll") \
-                for (int j = 0; j < 4; ++j) { \
-                    if (j < TM && 16 * j < nv) { \
+                for (int j = 0; j < TM; ++j) { \
+                    if (16 * j >= nv) continue; \
+                    { \
                         const int e = e_lo + ty + 16 * j; \
                         const float g0 = acc[j][0]; \
                         const float g1 = acc[j][1]; \
@@ -977,8 +985,8 @@ ACE_KERNEL(NAME, \
                 } \
             } else { \
                 _Pragma("unroll") \
-                for (int j = 0; j < 4; ++j) { \
-                    if (j < TM) { \
+                for (int j = 0; j < TM; ++j) { \
+                    { \
                         const int e = e_lo + ty + 16 * j; \
                         if (e < e_hi) { \
                             float* o = a.out + (size_t)a.ent_idx[e] * (size_t)a.n_embd + \
@@ -1033,14 +1041,14 @@ STRATA_ACE_I8_GET_GU(23)
 #define STRATA_ACE_I8B_DEFINE(NAME, FT_C, GU_C) \
 ACE_KERNEL(NAME, \
     typedef struct { \
-        const unsigned long long* grp_ptr; \
-        const int* grp_start; \
+        const unsigned long long* __restrict__ grp_ptr; \
+        const int* __restrict__ grp_start; \
         const int* n_groups; \
         const int* tile_off; \
-        const int* ent_idx; \
-        const unsigned char* A; \
+        const int* __restrict__ ent_idx; \
+        const unsigned char* __restrict__ A; \
         unsigned char* hq; \
-        float* out; \
+        float* __restrict__ out; \
         long long n_embd; \
         long long n_ff; \
         unsigned long long gu_row; \
@@ -1220,8 +1228,11 @@ ACE_KERNEL(NAME, \
                 w[4] = (r[4] & 0xffffu) | (ls << 16); \
                 _Pragma("unroll") \
                 for (int k = 0; k < 4; ++k) { \
-                    q[k] = (unsigned int)strata_ace_iq4xs_pack(w[k], 0); \
-                    q[4 + k] = (unsigned int)strata_ace_iq4xs_pack(w[k], 1); \
+                    unsigned int lo; \
+                    unsigned int hi; \
+                    strata_ace_iq4xs_pair(w[k], &lo, &hi); \
+                    q[k] = lo; \
+                    q[4 + k] = hi; \
                 } \
                 m0 = (int)(w[4] >> 16) - 32; \
                 m1 = m0; \
