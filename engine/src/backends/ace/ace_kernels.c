@@ -437,18 +437,10 @@ ACE_DEVICE_LIB(strata_ace_common,
         int rpb;
     } strata_ace_dn_lds_t;
     int strata_ace_dp4a(int a, int b, int acc) {
-        int r = acc;
-        for (int i = 0; i < 4; ++i) {
-            int va = (a >> (8 * i)) & 0xff;
-            int vb = (b >> (8 * i)) & 0xff;
-            if (va >= 128) va -= 256;
-            if (vb >= 128) vb -= 256;
-            r += va * vb;
-        }
-        return r;
+        return k_dot4_i8(a, b, acc);
     }
     int strata_ace_bytesum2(int a, int b) {
-        return strata_ace_dp4a(0x01010101, a, strata_ace_dp4a(0x01010101, b, 0));
+        return k_dot4_i8(0x01010101, a, k_dot4_i8(0x01010101, b, 0));
     }
     unsigned short strata_ace_ld_u16(const unsigned char* p) {
 #if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
@@ -641,7 +633,8 @@ ACE_DEVICE_LIB(strata_ace_ext,
             sc[i] = (int)(signed char)scales[4 * i];
             const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
             const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-            vi[i] = strata_ace_vsubss4(vil | vih, 0x20202020);
+            /* Q6_K 字节恒在 0..63，等价于 -32 的饱和减法，按原生 gfx906 的无借位写法 */
+            vi[i] = (int)(((unsigned int)(vil | vih) + 0x60606060u) ^ 0x80808080u);
         }
         const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
         float sumf = 0.0f;
