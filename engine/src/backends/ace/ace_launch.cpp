@@ -268,6 +268,7 @@ ace_kernel_t strata_ace_get_i8_t23_gu1_tm3_nr1(void);
 ace_kernel_t strata_ace_get_i8_t23_gu1_tm4_nr0(void);
 ace_kernel_t strata_ace_get_i8_t23_gu1_tm4_nr1(void);
 ace_kernel_t strata_ace_get_ace_prefill_gemm(void);
+ace_kernel_t strata_ace_get_ace_prefill_gemm_f16(void);
 ace_kernel_t strata_ace_get_ace_router_top10_wave(void);
 }
 
@@ -3879,6 +3880,7 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_sampler_one_block, ACE_DTYPE_FLOAT32, sampler_one_block_args, 1, adapt_sampler_one_block, nullptr, true },
     { strata_ace_get_sampler_greedy_merge, ACE_DTYPE_FLOAT32, sampler_greedy_merge_args, 4, nullptr, nullptr, false },
     { strata_ace_get_ple_postops_fused, ACE_DTYPE_FLOAT32, ple_postops_fused_args, 18, nullptr, ple_postops_fused_filter, false },
+    { strata_ace_get_ace_prefill_gemm_f16, ACE_DTYPE_FLOAT32, prefill_gemm_args, 10, nullptr, nullptr, false },
 };
 static const int kDescCount = (int)(sizeof(kDescs) / sizeof(kDescs[0]));
 
@@ -4156,6 +4158,7 @@ static const DescKey kKeys[] = {
     { "i8_kernel", "23,1,4,1,0", 260 },
     { "ace_prefill_gemm", "", 261 },
     { "ace_router_top10_wave", "", 262 },
+    { "ace_prefill_gemm_f16", "", 268 },
 };
 static const int kKeyCount = (int)(sizeof(kKeys) / sizeof(kKeys[0]));
 

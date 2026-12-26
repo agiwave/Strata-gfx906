@@ -92,14 +92,15 @@ void launch_prefill_gemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t
     if (T <= 0 || N <= 0 || K <= 0) return;
     if (ldx <= 0) ldx = K;
     if (ldy <= 0) ldy = N;
-    const void* desc = ::strata::ace::detail::lookup_cached("ace_prefill_gemm", "");
+    const bool f16_kernel = ((flags & 3) == 3) && ((K & 15) == 0);
+    const void* desc = ::strata::ace::detail::lookup_cached(f16_kernel ? "ace_prefill_gemm_f16" : "ace_prefill_gemm", "");
     if (!desc) {
         ::strata::rt::set_error(ACE_ERROR_NOT_SUPPORTED);
-        std::fprintf(stderr, "prefill gemm: ACE 内核 ace_prefill_gemm 未注册\n");
+        std::fprintf(stderr, "prefill gemm: ACE 内核 %s 未注册\n", f16_kernel ? "ace_prefill_gemm_f16" : "ace_prefill_gemm");
         return;
     }
-    const unsigned gx = (unsigned) ((N + 31) / 32);
-    const unsigned gy = (unsigned) ((T + 31) / 32);
+    const unsigned gx = (unsigned) ((N + 63) / 64);
+    const unsigned gy = (unsigned) ((T + 63) / 64);
     ::strata::rt::launch_kernel(desc, ::strata::rt::Dim3(gx, gy, 1), ::strata::rt::Dim3(16, 16, 1), 0,
                                 (::strata::rt::Stream) stream, X, W, Y, ldx, ldy, T, N, K, beta, flags);
 }
