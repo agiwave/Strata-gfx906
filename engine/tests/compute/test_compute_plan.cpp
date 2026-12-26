@@ -5,6 +5,7 @@
 // placement and multi-request batch ticks) so later kernel or executor work cannot silently change state
 // ordinals, block stage order, row accounting or per-request/per-device placement.
 #include "strata/compute/plan.hpp"
+#include "strata/model/tensor_role.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -47,6 +48,42 @@ ModelSpec small_model(int64_t layers = 24) {
         m.per_layer.push_back(ls);
     }
     return m;
+}
+
+
+void test_model_semantics() {
+    strata::core::ModelGeometry g{};
+    g.n_layers = 8;
+    g.n_embd = 2048;
+    g.n_vocab = 1000;
+    g.n_expert = 0;
+    g.n_expert_used = 0;
+    g.qsa_interval = 4;
+    const ModelSpec spec = model_spec_from_geometry(g, {1});
+    const ModelTopology topo(spec);
+    CHECK(topo.layers() == 8);
+    CHECK(topo.layers(MixerKind::Qsa) == 2);
+    CHECK(topo.layers(MixerKind::Gdn) == 6);
+    CHECK(topo.layer(0).is_gdn() && topo.layer(0).is_recurrent());
+    CHECK(topo.layer(3).is_qsa() && topo.layer(3).is_paged_kv());
+    CHECK(topo.layer(7).is_qsa());
+    CHECK(topo.layer(1).has_hook(LayerHook::Ple));
+    CHECK(!topo.layer(0).has_hook(LayerHook::Ple));
+    CHECK(topo.count_before(7, MixerKind::Qsa) == 1);
+    CHECK(topo.count_before(3, MixerKind::Gdn) == 3);
+    CHECK(topo.spec().layer_spec(3).is_qsa());
+
+    using strata::model::TensorRole;
+    using strata::model::classify_tensor_role;
+    CHECK(classify_tensor_role("blk.0.ssm_out.weight") == TensorRole::StateOut);
+    CHECK(classify_tensor_role("blk.3.ffn_gate_shexp.weight") == TensorRole::SharedGate);
+    CHECK(classify_tensor_role("blk.3.ffn_up_shexp.weight") == TensorRole::SharedUp);
+    CHECK(classify_tensor_role("blk.3.attn_qkv.weight") == TensorRole::MixerQkv);
+    CHECK(classify_tensor_role("blk.3.attn_gate.weight") == TensorRole::MixerGate);
+    CHECK(classify_tensor_role("blk.3.attn_q.weight") == TensorRole::QsaProjection);
+    CHECK(classify_tensor_role("blk.3.attn_output.weight") == TensorRole::QsaProjection);
+    CHECK(classify_tensor_role("blk.3.unknown.weight") == TensorRole::Unknown);
+    CHECK(classify_tensor_role("other.3.attn_qkv.weight") == TensorRole::Unknown);
 }
 
 void test_generic_topology() {
@@ -618,6 +655,7 @@ void test_multi_device_scheduling() {
 
 int main() {
     test_generic_topology();
+    test_model_semantics();
     test_geometry_adapter();
     test_stage_masks();
     test_single_request_rounds();

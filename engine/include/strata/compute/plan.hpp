@@ -4,9 +4,8 @@
 // scheduling facts they share, in a model-independent form, so that none of them has to re-derive them from a
 // geometry or a Qwen4 constant:
 //
-//   * ModelSpec / ModelTopology: per-layer mixer state kind (none / recurrent state / paged KV), optional layer
-//     hooks (e.g. PLE), and each layer's global ordinal within its state kind.  Any hybrid or dense model can be
-//     described; `model_spec_from_geometry` is only an adapter for the engine's current ModelGeometry.
+//   * ModelSpec / ModelTopology: 已收敛到 strata/model/model.hpp（含 mixer/state/hook 语义），这里通过别名继续
+//     供调度计划使用；`model_spec_from_geometry` 只是 ModelGeometry 的过渡适配器。
 //   * LayerStage: the canonical block stage order shared by execution, graph capture and timing.
 //   * RoundPlan: what one executor round computes (rows, positions, layer range, device), with RowSpan tying every
 //     row back to a request and its KV/state slot.
@@ -18,6 +17,7 @@
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/model/model.hpp"
 
 #include <cstdint>
 #include <vector>
@@ -28,87 +28,17 @@ using DeviceId = std::uint32_t;
 using RequestId = std::uint64_t;
 using SlotId = std::int32_t;
 
-/// Per-layer state mutated across positions.
-enum class StateKind : std::uint8_t {
-    None,       ///< no per-position state slot in the scheduler
-    Recurrent,  ///< per-layer recurrent state slice (e.g. GDN state + conv history)
-    PagedKv,    ///< paged KV cache indexed by sequence position (attention layers)
-};
-
-/// Optional hooks scheduled around the standard block stages.
-enum class LayerHook : std::uint32_t {
-    None = 0,
-    Ple = 1u << 0,   ///< PLE residual update before the layer's attention read
-};
-
-constexpr std::uint32_t hook_bit(LayerHook hook) noexcept {
-    return static_cast<std::uint32_t>(hook);
-}
-
-struct LayerSpec {
-    StateKind state = StateKind::Recurrent;
-    std::uint32_t hooks = 0;   ///< OR of hook_bit(LayerHook)
-
-    bool has_hook(LayerHook hook) const noexcept { return (hooks & hook_bit(hook)) != 0; }
-};
-
-/// Static description of a model's per-layer schedule.  Model independent: a dense transformer is every layer
-/// PagedKv, a pure SSM is every layer Recurrent, a hybrid lists whatever mixture it uses.
-struct ModelSpec {
-    int64_t layers = 0;
-    std::vector<LayerSpec> per_layer;   ///< when non-empty, per-layer overrides; shorter lists fall back to default_layer
-    LayerSpec default_layer{};
-    int64_t hidden = 0;
-    int64_t vocab = 0;
-    int64_t experts = 0;         ///< 0 = dense; >0 = routed MoE with this many experts
-    int64_t experts_used = 0;    ///< top-k for MoE models, 0 = dense
-
-    bool is_moe() const noexcept { return experts > 0 && experts_used > 0; }
-    LayerSpec layer_spec(int64_t index) const noexcept;
-};
-
-/// Adapter: builds a ModelSpec from the engine's current ModelGeometry.  Full-attention layers follow the
-/// geometry's `qsa_interval` pattern (`layer % qsa_interval == qsa_interval - 1`); the rest are recurrent.
-/// `ple_layers` marks layers carrying the PLE residual hook (pass empty for models without PLE).
-ModelSpec model_spec_from_geometry(const strata::core::ModelGeometry& g,
-                                   const std::vector<int64_t>& ple_layers = {1});
-
-/// One layer's scheduling slot.  `state_ord` is the GLOBAL ordinal among layers of the same StateKind (counted
-/// from layer 0), matching the engine's state-store indexing for slices.
-struct LayerSlot {
-    int64_t layer = 0;
-    StateKind state = StateKind::None;
-    int64_t state_ord = -1;
-    std::uint32_t hooks = 0;
-
-    bool has_hook(LayerHook hook) const noexcept { return (hooks & hook_bit(hook)) != 0; }
-    bool is_recurrent() const noexcept { return state == StateKind::Recurrent; }
-    bool is_paged_kv() const noexcept { return state == StateKind::PagedKv; }
-};
-
-/// Static layer topology derived once from a ModelSpec.
-class ModelTopology {
-public:
-    ModelTopology() = default;
-    explicit ModelTopology(const ModelSpec& spec);
-
-    int64_t layers() const noexcept { return spec_.layers; }
-    int64_t layers(StateKind kind) const noexcept;
-    /// Number of layers of `kind` in [0, layer).
-    int64_t count_before(int64_t layer, StateKind kind) const noexcept;
-    LayerSlot layer(int64_t index) const noexcept;
-
-    int64_t experts() const noexcept { return spec_.experts; }
-    int64_t experts_used() const noexcept { return spec_.experts_used; }
-    int64_t hidden() const noexcept { return spec_.hidden; }
-    int64_t vocab() const noexcept { return spec_.vocab; }
-    bool is_moe() const noexcept { return spec_.is_moe(); }
-
-private:
-    ModelSpec spec_;
-    std::vector<int64_t> prefix_recurrent_;   ///< size layers + 1
-    std::vector<int64_t> prefix_paged_;       ///< size layers + 1
-};
+// 模型静态语义（ModelSpec / ModelTopology / StateKind / LayerHook / MixerKind）已收敛到
+// strata/model/model.hpp；这里做名字转发以保持既有调用点无痛迁移，并让 compute 层只关注调度计划。
+using model::LayerHook;
+using model::LayerSlot;
+using model::LayerSpec;
+using model::MixerKind;
+using model::ModelSpec;
+using model::ModelTopology;
+using model::StateKind;
+using model::hook_bit;
+using model::model_spec_from_geometry;
 
 /// The canonical stage order of one block.  The numeric values are the timing slots used by
 /// core::stage_mark_begin/end and block_layer_pre/post.

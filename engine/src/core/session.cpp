@@ -517,8 +517,10 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
 /// Sets `s.gdn.state`/`conv_state` for `layer`, which is what makes one layer's GDN state its own.  Shared by
 /// the direct and captured paths so the two cannot disagree about which slice a layer owns.
 void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
-    if (is_qsa_layer(g, layer)) return;
-    const int64_t gdn_index = session_topology(g).layer(layer).state_ord;
+    const auto topo = session_topology(g);
+    const auto slot = topo.layer(layer);
+    if (slot.is_qsa()) return;
+    const int64_t gdn_index = slot.state_ord;
     s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
     s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
 }

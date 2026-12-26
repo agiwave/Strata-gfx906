@@ -1,3 +1,4 @@
+#include "strata/model/model.hpp"
 #include "strata/platform/runtime.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
@@ -1438,6 +1439,8 @@ struct Prefill::Impl {
     int upload_depth=0;
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
+    model::ModelSpec model_spec{};
+    model::ModelTopology topology{};
     core::SessionState* ss = nullptr;
     core::ExpertSource* src = nullptr;
     const core::ExpertCache* cache = nullptr;
@@ -2386,6 +2389,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     int64_t tr_last = pf_alloc_trace() ? pf_free_mib() : 0;
     pf_mark("init: start (chunk, then the sign tables)", tr_last);
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
+    m.model_spec = model::model_spec_from_geometry(g);
+    m.topology = model::ModelTopology(m.model_spec);
     m.T = chunk; m.cs = (strata::rt::Stream) stream; m.stats = &stats_;
     m.routed_upload=prefill_policy_.routed;
     m.selector_op=selector_op_;
@@ -4774,13 +4779,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             cyc_vis_ != nullptr ? cyc_vis_->steps
                                 : strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, LB, LE, loop_bypass_);
         int64_t qsa_index = 0, gdn_index = 0;
-        for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
+        for (int64_t l = 0; l < LB; ++l) (m.topology.is_qsa(l) ? qsa_index : gdn_index) += 1;
         int64_t kv_pending = -1;
         auto kv_prefetch_after = [&](int64_t layer, int64_t ordinal) -> bool {
             if (!kv_prefetch || p0 <= 0 || loop_on) return true;
             if (kv_pending >= 0) return true;   // one staging pool: the pending prefetch has not been consumed yet
             for (int64_t l = layer; l < LE; ++l) {
-                if (!core::is_qsa_layer(g, l)) continue;
+                if (!m.topology.is_qsa(l)) continue;
                 const core::QsaState& state = ss.qsa_states[ordinal];
                 if (state.kv_mode != 1) { ++ordinal; continue; }
                 // Reuse one KV pool only after its last attention reader completes. The next layer's
@@ -4865,7 +4870,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             auto kva_skips_layer = [&](int64_t l) {
                 return kva_approx && !loop_on && l >= kva_split &&
                        (kva.only == KvaConfig::Only::All ||
-                        (kva.only == KvaConfig::Only::Gdn) == !core::is_qsa_layer(g, l));
+                        (kva.only == KvaConfig::Only::Gdn) == !m.topology.is_qsa(l));
             };
             for (size_t si = 0; si < loop_plan.size(); ++si) {
                 const int64_t l = loop_plan[si].layer;
@@ -5188,7 +5193,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // state advances; `kva_subst` means the block input itself is replayed from a capture (oracle mode).
             const bool kva_layer = kva_approx && !loop_on && l >= kva_split &&
                                    (kva.only == KvaConfig::Only::All ||
-                                    (kva.only == KvaConfig::Only::Gdn) == !core::is_qsa_layer(g, l));
+                                    (kva.only == KvaConfig::Only::Gdn) == !m.topology.is_qsa(l));
             // STRATA_KVA_SKIP=moe: the layer's attention half (GDN or QSA, outputs included) runs in full and only the MoE
             // half is skipped; `kva_state_only` is the default form, where only the state advances
             const bool kva_moe_only = kva_layer && kva.skip == KvaConfig::Skip::Moe;
@@ -5439,7 +5444,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         strata::kernels::df2_tap_rows_strided(m.mixed + (size_t) land_t0 * N, tap_land_dev_ + (size_t) tap_slot[(size_t) l] * N,
                                                               (int64_t) tap_local_.size() * N, N, 1, (int) land_rows, tap_land_stride_, m.cs);
                 }
-                if (half == 0 && !core::is_qsa_layer(g, l)) {
+                if (half == 0 && !m.topology.is_qsa(l)) {
                     // ======================= GDN =======================
                     const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
                                           *wo = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
@@ -9537,7 +9542,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             }
 
             // ---- Half 0: Attention (GDN or QSA) per segment at exact M=S_i against seg's SessionState (0-ULP).
-            if (!core::is_qsa_layer(g, l)) {
+            if (!m.topology.is_qsa(l)) {
                 const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
                                       *wo = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),
                                       *wb = need(v, "ssm_beta.weight", err), *wc = need(v, "ssm_conv1d.weight", err),
@@ -10563,7 +10568,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             };
             if (!lb.r_dev && l > 0) issue_up(0);
             int64_t qsa_index = 0, gdn_index = 0;
-            for (int64_t i = 0; i < std::min(l, L); ++i) (core::is_qsa_layer(g, i) ? qsa_index : gdn_index) += 1;
+            for (int64_t i = 0; i < std::min(l, L); ++i) (m.topology.is_qsa(i) ? qsa_index : gdn_index) += 1;
             const int64_t qsa_index0 = qsa_index, gdn_index0 = gdn_index;
             for (int64_t c = 0; c < nc; ++c) {
                 if (should_stop && should_stop()) { err = "cancelled"; return false; }
@@ -10753,7 +10758,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     }
                     stats_.ms_ple += ms_since(tp);
                 }
-                if (core::is_qsa_layer(g, l)) {   // the QSA step records of this sub-chunk's positions
+                if (m.topology.is_qsa(l)) {   // the QSA step records of this sub-chunk's positions
                     for (int64_t t = 0; t < T; ++t)
                         strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
                     // the host table is rewritten by the next QSA sub-chunk: its upload has read it by then (#1996: from a
@@ -10807,7 +10812,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                                                           tap_dev_ + (size_t) (t0 + lo - tap_s0) * tap_lm.size() * (size_t) N + (size_t) tap_slot[(size_t) l] * (size_t) N,
                                                           (int64_t) tap_lm.size() * N, N, 1, (int) (T - lo), cs);
                     }
-                    if (half == 0 && !core::is_qsa_layer(g, l)) {
+                    if (half == 0 && !m.topology.is_qsa(l)) {
                         // ======================= GDN (run_impl's) =======================
                         const core::WeightRef *wqkv = need(v, "attn_qkv.weight", err), *wg = need(v, "attn_gate.weight", err),
                                               *wo = need(v, "ssm_out.weight", err), *wa = need(v, "ssm_alpha.weight", err),

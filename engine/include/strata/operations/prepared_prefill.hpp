@@ -1,4 +1,5 @@
 #pragma once
+#include "strata/model/tensor_role.hpp"
 #include "strata/execution/numerical_contract.hpp"
 #include <vector>
 #include "strata/memory/kv_format.hpp"
@@ -9,15 +10,19 @@ struct DenseRoles {
     enum : unsigned { state_out=1, shared_gate=2, shared_up=4, mixer_qkv=8, mixer_gate=16, qsa=32, all=63 };
     unsigned mask=all;
     constexpr bool includes(std::string_view name) const noexcept {
-        const auto dot=name.find('.',4);
-        if(name.substr(0,4)!="blk." || dot==name.npos || dot==4)return false;
-        const auto role=name.substr(dot+1);
-        const unsigned bit=role=="ssm_out.weight"?state_out:
-            role=="ffn_gate_shexp.weight"?shared_gate:role=="ffn_up_shexp.weight"?shared_up:
-            role=="attn_qkv.weight"?mixer_qkv:role=="attn_gate.weight"?mixer_gate:
-            (role=="attn_q.weight" || role=="attn_k.weight" || role=="attn_v.weight" ||
-             role=="attn_output.weight")?qsa:0u;
-        return (mask&bit)!=0;
+        const unsigned bit = bit_for(model::classify_tensor_role(name));
+        return bit != 0 && (mask & bit) != 0;
+    }
+    static constexpr unsigned bit_for(model::TensorRole role) noexcept {
+        switch (role) {
+        case model::TensorRole::StateOut: return state_out;
+        case model::TensorRole::SharedGate: return shared_gate;
+        case model::TensorRole::SharedUp: return shared_up;
+        case model::TensorRole::MixerQkv: return mixer_qkv;
+        case model::TensorRole::MixerGate: return mixer_gate;
+        case model::TensorRole::QsaProjection: return qsa;
+        default: return 0u;
+        }
     }
 };
 struct LayerScales {float gate, down;};
