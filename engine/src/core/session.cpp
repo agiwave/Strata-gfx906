@@ -3,6 +3,7 @@
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
 #include "strata/core/session.hpp"
+#include "strata/memory/arena.hpp"
 #include "strata/compute/plan.hpp"
 #include "strata/exec/block_runner.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -233,13 +234,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
                       int64_t layer_lo, int64_t layer_hi, const SharedKvSessionConfig* shared_kv) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
-    uint8_t* p = (uint8_t*) base;
-    uint64_t used = 0;
-    auto take = [&](uint64_t bytes) {
-        uint8_t* r = p + used;
-        used = align_up(used + bytes, SESSION_STATE_ALIGN);
-        return r;
-    };
+    strata::memory::ArenaCarver carver(base);
+    auto take = [&](uint64_t bytes) { return carver.take_bytes(bytes, SESSION_STATE_ALIGN); };
 
     s.max_cells = max_cells;
     s.k = k;
@@ -352,7 +348,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.meta_only = false;
-    return used;
+    return carver.aligned_used();
 }
 
 bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, SessionState& s,

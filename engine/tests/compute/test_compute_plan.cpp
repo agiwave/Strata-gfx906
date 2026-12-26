@@ -7,6 +7,7 @@
 #include "strata/compute/plan.hpp"
 #include "strata/blocks/block.hpp"
 #include "strata/graph/graph.hpp"
+#include "strata/memory/arena.hpp"
 #include "strata/model/tensor_role.hpp"
 
 #include <cstdint>
@@ -897,6 +898,25 @@ void test_blocks_layout() {
     CHECK(!is_mixer(BlockKind::MoeFfn));
 }
 
+void test_arena_carver() {
+    using namespace strata::memory;
+    alignas(256) static std::uint8_t storage[4096];
+    ArenaCarver c(storage, sizeof(storage));
+    std::uint8_t* a = c.take_bytes(3, 256);
+    CHECK(a == storage);
+    CHECK(c.used() == 3);
+    CHECK(c.aligned_used() == 256);
+    const BufferView<float> f = c.take<float>(16, 256);
+    CHECK(f.data == reinterpret_cast<float*>(storage + 256));
+    CHECK(f.count == 16 && !f.empty());
+    const BufferView<float> g = c.take<float>(1, 256);
+    CHECK(reinterpret_cast<std::uintptr_t>(g.data) % 256 == 0);
+    CHECK(!c.overflowed());
+    ArenaCarver small(storage, 64);
+    (void) small.take_bytes(128, 64);
+    CHECK(small.overflowed());
+}
+
 }  // namespace
 
 int main() {
@@ -911,6 +931,7 @@ int main() {
     test_multi_device_scheduling();
     test_graph_ir();
     test_blocks_layout();
+    test_arena_carver();
     test_layer_boundaries();
     if (g_fails == 0) {
         std::printf("test_compute_plan: ALL %d CHECKS PASSED\n", g_checks);
