@@ -2,7 +2,7 @@
 #include "strata/platform/runtime.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
-#include "strata/core/dflash2.hpp"
+#include "dflash2.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"

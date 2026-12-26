@@ -1,0 +1,290 @@
+// tests/module/test_module_kernels.cpp - 内核计算模块的设备级冒烟测试。
+// 有可用设备时验证 elementwise/quantization/gemm/sampler 的 compute op 真实执行；
+// 无设备环境（纯宿主 CI）打印跳过并返回 0。
+#include "strata/module/module.hpp"
+#include "strata/platform/runtime.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+using namespace strata::module;
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                       \
+    do {                                                                       \
+        ++g_checks;                                                            \
+        if (!(cond)) {                                                         \
+            ++g_failures;                                                      \
+            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg); \
+        }                                                                      \
+    } while (0)
+
+void* dev_alloc(size_t bytes) {
+    void* p = nullptr;
+    if (strata::rt::malloc(&p, bytes ? bytes : 1) != strata::rt::Ok) return nullptr;
+    return p;
+}
+
+bool h2d(void* dst, const void* src, size_t bytes) {
+    return strata::rt::memcpy(dst, src, bytes, strata::rt::CopyHostToDevice) == strata::rt::Ok;
+}
+
+bool d2h(void* dst, const void* src, size_t bytes) {
+    return strata::rt::memcpy(dst, src, bytes, strata::rt::CopyDeviceToHost) == strata::rt::Ok;
+}
+
+}  // namespace
+
+int main() {
+    if (strata::rt::init() != strata::rt::Ok) {
+        std::printf("MODULE_KERNELS_TEST_SKIP: runtime init unavailable\n");
+        return 0;
+    }
+    if (strata::rt::device_count() <= 0) {
+        std::printf("MODULE_KERNELS_TEST_SKIP: no compute device\n");
+        return 0;
+    }
+    if (strata::rt::set_device(0) != strata::rt::Ok) {
+        std::printf("MODULE_KERNELS_TEST_SKIP: cannot select device 0\n");
+        return 0;
+    }
+    strata::rt::Stream stream = nullptr;
+    if (strata::rt::stream_create(&stream) != strata::rt::Ok) {
+        std::printf("MODULE_KERNELS_TEST_SKIP: cannot create stream\n");
+        return 0;
+    }
+
+    // ---- elementwise: cast_bf16 ----
+    {
+        const ModuleInterface* el = get("elementwise");
+        CHECK(el != nullptr, "elementwise module present");
+        if (el) {
+            constexpr int64_t n = 32;
+            std::vector<float> x(n);
+            for (int64_t i = 0; i < n; ++i) x[i] = 0.25f * static_cast<float>(i + 1);
+            void* xd = dev_alloc(n * sizeof(float));
+            void* yd = dev_alloc(n * sizeof(uint16_t));
+            CHECK(xd && yd, "alloc cast buffers");
+            if (xd && yd && h2d(xd, x.data(), n * sizeof(float))) {
+                CreateArgs ca;
+                CreateResult cr = el->create(ca);
+                CHECK(cr.status == kOk && cr.instance, "elementwise create");
+                if (cr.instance) {
+                    TensorPort in{{xd}, n * sizeof(float)};
+                    TensorPort out{{yd}, n * sizeof(uint16_t)};
+                    KernelOpArgs ka;
+                    ka.n = n;
+                    ComputeCall call;
+                    call.op = op_id(el->describe(), "cast_bf16");
+                    call.inputs = &in;
+                    call.input_count = 1;
+                    call.outputs = &out;
+                    call.output_count = 1;
+                    call.args = &ka;
+                    call.stream = stream;
+                    CHECK(el->compute(cr.instance, call) == kOk, "cast_bf16 computes");
+                    CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "cast_bf16 stream sync");
+                    std::vector<uint16_t> y(n);
+                    if (d2h(y.data(), yd, n * sizeof(uint16_t))) {
+                        for (int64_t i = 0; i < n; ++i) {
+                            uint32_t bits = static_cast<uint32_t>(y[i]) << 16;
+                            float fy = 0.0f;
+                            std::memcpy(&fy, &bits, sizeof fy);
+                            const float tol = 0.01f * std::fmax(1.0f, std::fabs(x[i]));
+                            CHECK(std::fabs(fy - x[i]) <= tol, "cast_bf16 matches within BF16 precision");
+                        }
+                    }
+                    el->destroy(cr.instance);
+                }
+            }
+            if (xd) strata::rt::free(xd);
+            if (yd) strata::rt::free(yd);
+        }
+    }
+
+    // ---- elementwise: rms_norm ----
+    {
+        const ModuleInterface* el = get("elementwise");
+        if (el) {
+            constexpr int64_t cols = 4;
+            std::vector<float> x = {1.0f, 2.0f, 3.0f, 4.0f};
+            std::vector<float> gamma = {1.0f, 1.0f, 1.0f, 1.0f};
+            void* xd = dev_alloc(cols * sizeof(float));
+            void* gd = dev_alloc(cols * sizeof(float));
+            void* yd = dev_alloc(cols * sizeof(float));
+            CHECK(xd && gd && yd, "alloc norm buffers");
+            if (xd && gd && yd && h2d(xd, x.data(), cols * sizeof(float)) &&
+                h2d(gd, gamma.data(), cols * sizeof(float))) {
+                CreateArgs ca;
+                CreateResult cr = el->create(ca);
+                if (cr.instance) {
+                    TensorPort in[2] = {{{xd}, cols * sizeof(float)}, {{gd}, cols * sizeof(float)}};
+                    TensorPort out{{yd}, cols * sizeof(float)};
+                    KernelOpArgs ka;
+                    ka.rows = 1;
+                    ka.cols = cols;
+                    ka.eps = 1e-6f;
+                    ComputeCall call;
+                    call.op = op_id(el->describe(), "rms_norm");
+                    call.inputs = in;
+                    call.input_count = 2;
+                    call.outputs = &out;
+                    call.output_count = 1;
+                    call.args = &ka;
+                    call.stream = stream;
+                    CHECK(el->compute(cr.instance, call) == kOk, "rms_norm computes");
+                    CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "rms_norm stream sync");
+                    std::vector<float> y(cols);
+                    if (d2h(y.data(), yd, cols * sizeof(float))) {
+                        float rms = std::sqrt((1.0f + 4.0f + 9.0f + 16.0f) / 4.0f + 1e-6f);
+                        for (int64_t c = 0; c < cols; ++c) {
+                            const float expect = x[c] / rms;
+                            CHECK(std::fabs(y[c] - expect) <= 1e-3f * std::fmax(1.0f, std::fabs(expect)),
+                                  "rms_norm matches reference");
+                        }
+                    }
+                    el->destroy(cr.instance);
+                }
+            }
+            if (xd) strata::rt::free(xd);
+            if (gd) strata::rt::free(gd);
+            if (yd) strata::rt::free(yd);
+        }
+    }
+
+    // ---- quantization + gemm：Q8_0 权重 × Q8_1 激活 ----
+    {
+        const ModuleInterface* qz = get("quantization");
+        const ModuleInterface* gm = get("gemm");
+        CHECK(qz && gm, "quantization and gemm modules present");
+        if (qz && gm) {
+            constexpr int64_t n_in = 32;
+            constexpr int64_t n_out = 2;
+            std::vector<float> x(n_in, 1.0f);
+            // 两个 GGUF Q8_0 块：{ half d ; int8 qs[32] }。row0: d=1.0, row1: d=2.0，qs 全 1。
+            std::vector<uint8_t> w(n_out * 34, 0);
+            uint16_t d1 = 0x3C00, d2 = 0x4000;
+            std::memcpy(w.data(), &d1, sizeof d1);
+            std::memcpy(w.data() + 34, &d2, sizeof d2);
+            for (int64_t r = 0; r < n_out; ++r)
+                for (int64_t i = 0; i < 32; ++i) w[static_cast<size_t>(r * 34 + 2 + i)] = 1;
+
+            void* xd = dev_alloc(n_in * sizeof(float));
+            void* wd = dev_alloc(w.size());
+            void* sd = dev_alloc(36);
+            void* yd = dev_alloc(n_out * sizeof(float));
+            void* qdz = dev_alloc(36);
+            CHECK(xd && wd && sd && yd && qdz, "alloc gemm buffers");
+            if (xd && wd && sd && yd && qdz && h2d(xd, x.data(), x.size() * sizeof(float)) &&
+                h2d(wd, w.data(), w.size())) {
+                CreateArgs ca;
+                CreateResult cq = qz->create(ca);
+                if (cq.instance) {
+                    TensorPort in{{xd}, n_in * sizeof(float)};
+                    TensorPort out{{qdz}, 36};
+                    KernelOpArgs ka;
+                    ka.kind = 0;
+                    ka.n_in = n_in;
+                    ka.rows = 1;
+                    ComputeCall call;
+                    call.op = op_id(qz->describe(), "quantize");
+                    call.inputs = &in;
+                    call.input_count = 1;
+                    call.outputs = &out;
+                    call.output_count = 1;
+                    call.args = &ka;
+                    call.stream = stream;
+                    CHECK(qz->compute(cq.instance, call) == kOk, "quantization computes q8_1");
+                    qz->destroy(cq.instance);
+                }
+                CreateResult cg = gm->create(ca);
+                if (cg.instance) {
+                    TensorPort in[3] = {{{xd}, n_in * sizeof(float)}, {{wd}, w.size()}, {{sd}, 36}};
+                    TensorPort out{{yd}, n_out * sizeof(float)};
+                    KernelOpArgs ka;
+                    ka.kind = 8;  // GGUF Q8_0
+                    ka.n_in = n_in;
+                    ka.n_out = n_out;
+                    ka.rows = 1;
+                    ComputeCall call;
+                    call.op = op_id(gm->describe(), "gemv");
+                    call.inputs = in;
+                    call.input_count = 3;
+                    call.outputs = &out;
+                    call.output_count = 1;
+                    call.args = &ka;
+                    call.stream = stream;
+                    CHECK(gm->compute(cg.instance, call) == kOk, "gemv computes");
+                    CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "gemv stream sync");
+                    std::vector<float> y(n_out, 0.0f);
+                    if (d2h(y.data(), yd, y.size() * sizeof(float))) {
+                        CHECK(std::fabs(y[0] - 32.0f) <= 0.5f, "gemv row0 = sum(x)");
+                        CHECK(std::fabs(y[1] - 64.0f) <= 1.0f, "gemv row1 = 2*sum(x)");
+                    }
+                    gm->destroy(cg.instance);
+                }
+            }
+            if (xd) strata::rt::free(xd);
+            if (wd) strata::rt::free(wd);
+            if (sd) strata::rt::free(sd);
+            if (yd) strata::rt::free(yd);
+            if (qdz) strata::rt::free(qdz);
+        }
+    }
+
+    // ---- sampler: 贪心 argmax ----
+    {
+        const ModuleInterface* sp = get("sampler");
+        CHECK(sp != nullptr, "sampler module present");
+        if (sp) {
+            std::vector<float> logits = {0.0f, 3.0f, 1.0f, 2.0f};
+            void* ld = dev_alloc(logits.size() * sizeof(float));
+            void* od = dev_alloc(sizeof(int32_t));
+            CHECK(ld && od, "alloc sample buffers");
+            if (ld && od && h2d(ld, logits.data(), logits.size() * sizeof(float))) {
+                CreateArgs ca;
+                CreateResult cr = sp->create(ca);
+                if (cr.instance) {
+                    TensorPort in{{ld}, logits.size() * sizeof(float)};
+                    TensorPort out{{od}, sizeof(int32_t)};
+                    KernelOpArgs ka;
+                    ka.rows = 1;
+                    ka.n_out = static_cast<int64_t>(logits.size());
+                    ka.top_k = 0;
+                    ka.greedy = 1;
+                    ka.temperature = 0.0f;
+                    ComputeCall call;
+                    call.op = op_id(sp->describe(), "sample");
+                    call.inputs = &in;
+                    call.input_count = 1;
+                    call.outputs = &out;
+                    call.output_count = 1;
+                    call.args = &ka;
+                    call.stream = stream;
+                    CHECK(sp->compute(cr.instance, call) == kOk, "sampler computes");
+                    CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "sampler stream sync");
+                    int32_t tok = -1;
+                    if (d2h(&tok, od, sizeof tok)) CHECK(tok == 1, "greedy sample picks argmax");
+                    sp->destroy(cr.instance);
+                }
+            }
+            if (ld) strata::rt::free(ld);
+            if (od) strata::rt::free(od);
+        }
+    }
+
+    strata::rt::stream_destroy(stream);
+    if (g_failures == 0) {
+        std::printf("MODULE_KERNELS_TEST_OK checks=%d\n", g_checks);
+        return 0;
+    }
+    std::fprintf(stderr, "MODULE_KERNELS_TEST_FAILED checks=%d failures=%d\n", g_checks, g_failures);
+    return 1;
+}

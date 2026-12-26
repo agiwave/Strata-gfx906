@@ -1,5 +1,10 @@
 // Speculative Decoding 计算功能模块（DFlash2/MTP 为内部实现变体；对外唯一入口 strata_module_entry_speculative_decoding）。
+// 当前 ACE 后端尚未移植耦合草稿采样/草稿验证拒绝内核（coupled_* / spec_verify_merge），
+// 模块只暴露安全的验证采样入口：不支持时返回 kRuntimeError，让调用方回退到标准采样；
+// draft 返回 kNotSupported，不启动空描述符。
 #include "strata/module/module.hpp"
+
+#include "strata/kernels/sampler.hpp"
 
 #include <new>
 
@@ -11,19 +16,25 @@ struct InstanceData {
     CreateArgs create{};
 };
 
-const PortDesc kIn[] = {{"tokens", "token_ids", 0}, {"logits", "logits", 0}};
-const PortDesc kOut[] = {{"draft_tokens", "token_ids", 0}};
-const OpDesc kOps[] = {
-    {1, "draft", kIn, 2, kOut, 1, nullptr, 0, kOpStateful | kOpDeviceLocal},
-    {2, "verify", kIn, 2, kOut, 1, nullptr, 0, kOpStateful | kOpDeviceLocal},
+const PortDesc kVerifyIn[] = {
+    {"logits", "f32", 0},
+    {"history", "i32", 1},
+    {"draft_tokens", "i32", 1},
+    {"draft_probs", "i32", 1},
 };
-const StateDesc kStates[] = {{"draft_state", 1, 0}};
+const PortDesc kVerifyOut[] = {{"tokens", "i32", 0}};
+const OpDesc kOps[] = {
+    {1, "draft", nullptr, 0, nullptr, 0, nullptr, 0, kOpStateful | kOpDeviceLocal},
+    // kind: 0=sample_tokens_spec, 1=sample_tokens_proposal
+    {2, "verify", kVerifyIn, 4, kVerifyOut, 1, nullptr, 0, kOpStateful | kOpDeviceLocal},
+};
+const StateDesc kStates[] = {{"draft_state", 1, kParallelShardableState}};
 const PolicyFieldDesc kPolicies[] = {
     {"speculative_decoding.draft.kind", "STRATA_DRAFT", 0, "auto"},
 };
 const ModuleSchema kSchema{"speculative_decoding", Category::Compute, 1,
                            kOps, 2, nullptr, 0, kStates, 1, kPolicies, 1,
-                           kParallelData | kParallelTensor};
+                           kParallelData | kParallelTensor | kParallelShardableState};
 
 const ModuleSchema& describe() noexcept { return kSchema; }
 
@@ -41,7 +52,61 @@ CreateResult create(const CreateArgs& args) noexcept {
 
 void destroy(Instance h) noexcept { delete reinterpret_cast<InstanceData*>(h); }
 
-std::uint32_t compute(Instance, const ComputeCall&) noexcept { return kNotSupported; }
+inline void* in_ptr(const ComputeCall& call, std::uint16_t index) {
+    if (call.inputs == nullptr || index >= call.input_count) return nullptr;
+    return call.inputs[index].data;
+}
+
+strata::kernels::SamplerParams make_params(const KernelOpArgs& a) {
+    strata::kernels::SamplerParams p;
+    p.top_k = a.top_k;
+    p.top_p = a.top_p;
+    p.min_p = a.min_p;
+    p.temperature = a.temperature;
+    p.min_keep = a.min_keep;
+    p.penalty_last_n = a.penalty_last_n;
+    p.penalty_repeat = a.penalty_repeat;
+    p.penalty_freq = a.penalty_freq;
+    p.penalty_present = a.penalty_present;
+    p.seed = a.seed;
+    p.counter = a.counter;
+    p.greedy = a.greedy != 0;
+    p.logit_bias = a.logit_bias;
+    p.gumbel = a.gumbel != 0;
+    return p;
+}
+
+std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
+    if (!call.args) return kInvalidArgument;
+    switch (call.op) {
+    case 1:
+        return kNotSupported;  // 耦合草稿采样内核尚未移植到 ACE
+    case 2: {
+        if (!call.args) return kInvalidArgument;
+        const auto* a = static_cast<const KernelOpArgs*>(call.args);
+        const auto* logits = static_cast<const float*>(in_ptr(call, 0));
+        const auto* history = static_cast<const int*>(in_ptr(call, 1));
+        const auto* dtok = static_cast<const int32_t*>(in_ptr(call, 2));
+        const auto* qbuf = static_cast<const int32_t*>(in_ptr(call, 3));
+        if (!logits || call.outputs == nullptr || call.output_count == 0 ||
+            call.outputs[0].data == nullptr)
+            return kInvalidArgument;
+        auto* out = static_cast<int*>(call.outputs[0].data);
+        const int n_tokens = static_cast<int>(a->rows > 0 ? a->rows : a->n);
+        const int n_vocab = static_cast<int>(a->n_out);
+        if (n_tokens <= 0 || n_vocab <= 0) return kInvalidArgument;
+        const strata::kernels::SamplerParams p = make_params(*a);
+        const bool ok = a->kind == 0
+            ? strata::kernels::sample_tokens_spec(logits, n_tokens, n_vocab, history, a->history_len, p,
+                                                  dtok, qbuf, a->n_q, out, call.stream)
+            : strata::kernels::sample_tokens_proposal(logits, n_tokens, n_vocab, history, a->history_len, p,
+                                                      dtok, qbuf, a->n_q, out, call.stream);
+        return ok ? kOk : kRuntimeError;
+    }
+    default:
+        return kNotSupported;
+    }
+}
 
 const ModuleInterface kInterface{describe, create, destroy, compute};
 

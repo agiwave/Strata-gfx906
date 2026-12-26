@@ -81,11 +81,20 @@ std::uint32_t compute(Instance h, const ComputeCall& call) noexcept {
         inst->run_status = strata_program_generate_main(pa->argc, pa->argv);
         return inst->run_status == 0 ? kOk : kRuntimeError;
     }
+    case 6: {
+        // 采样委托给 sampler 计算功能模块（同一输入/输出端口与 KernelOpArgs 契约）。
+        const ModuleInterface* sampler = get("sampler");
+        if (sampler == nullptr) return kNotFound;
+        const OpId sample_op = op_id(sampler->describe(), "sample");
+        if (sample_op == 0) return kNotSupported;
+        ComputeCall sub = call;
+        sub.op = sample_op;
+        return sampler->compute(nullptr, sub);
+    }
     case 2:
     case 3:
     case 4:
     case 5:
-    case 6:
     default:
         return kNotSupported;
     }

@@ -15,7 +15,7 @@
 #include "strata/core/pcie_fetch_overlap.hpp"
 #include "strata/core/doorbell_res.hpp"
 #include "strata/kernels/gfx_arch.hpp"
-#include "strata/core/verify.hpp"
+#include "verify.hpp"
 #include "strata/model/model.hpp"
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_parallel.hpp"

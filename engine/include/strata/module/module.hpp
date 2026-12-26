@@ -124,6 +124,28 @@ struct ShardSpec {
     std::uint64_t range_end = 0;
 };
 
+// 纯宿主放置规划辅助：由设备拓扑/分片计划构造交给模块 create 的 placement/shard。
+inline DevicePlacement make_placement(const void* devices, std::uint16_t device_count,
+                                      std::uint16_t device_index, std::uint16_t shard_rank,
+                                      std::uint16_t shard_count, void* comm_group = nullptr) noexcept {
+    DevicePlacement p;
+    p.devices = devices;
+    p.device_count = device_count;
+    p.device_index = device_index;
+    p.shard_rank = shard_rank;
+    p.shard_count = shard_count;
+    p.comm_group = comm_group;
+    return p;
+}
+
+inline ShardSpec make_shard(const char* axis, std::uint64_t range_begin, std::uint64_t range_end) noexcept {
+    ShardSpec s;
+    s.axis = axis;
+    s.range_begin = range_begin;
+    s.range_end = range_end;
+    return s;
+}
+
 // 基础设施服务表（runtime/设备拓扑/流/通信、memory、policy、artifact、ace_backend、诊断）。
 // 由框架实现并注入；不属于模块接口，不注册 module id。
 struct HostServices {
@@ -182,6 +204,45 @@ struct ModuleInterface {
 struct ProgramArgs {
     int argc = 0;
     char** argv = nullptr;
+};
+
+// 无状态内核模块（gemm/quantization/elementwise/sampler/speculative_decoding）的统一 op 参数。
+// 作为 ComputeCall::args 传入；调用方只填当前 op 需要字段，其余保持默认值。
+// kind 子类型约定写在对应模块的 schema/op 名称与 docs/MODULE_ARCHITECTURE.md。
+struct KernelOpArgs {
+    int64_t n = 0;                  // 元素数 / 行数 / 块数（按 op 解释）
+    int64_t n_in = 0;               // GEMV 输入宽度
+    int64_t n_out = 0;              // GEMV 输出宽度 / 词表大小
+    int64_t rows = 0;               // 批量行数（gemm）或 token 行数（sample）
+    int64_t cols = 0;               // 列宽（rms_norm / sample history 等）
+    int32_t kind = 0;               // op 子类型选择
+    int32_t code_bits = 0;          // S-form: 2/4/8
+    int32_t code_bias = 0;          // S-form: 整数域偏置
+    int32_t group_elems = 0;        // S-form: 每组 scale 元素数
+    int32_t codebook = 0;           // S-form: 0=Affine, 1=Iq4Nl
+    int32_t has_offset = 0;         // S-form: 是否有 offset 平面
+    int32_t act_kind = 0;           // S-form: 激活契约 0=Q8_0, 1=Q8_K
+    int32_t threads_per_row = 32;   // S2 GEMV 每行线程数
+    int32_t n_q = 0;                // 投机验证：草稿概率行数
+    int32_t cap = 0;                // 草稿采样 ring 容量
+    int32_t step = 0;               // 草稿采样链步号
+    int32_t top_k = 0;              // 采样参数
+    int32_t min_keep = 1;
+    int32_t penalty_last_n = 0;
+    int32_t history_len = 0;
+    int32_t greedy = 0;
+    float scalar = 0.0f;            // scale / 通用标量
+    float eps = 0.0f;               // rms_norm epsilon
+    float top_p = 0.95f;
+    float min_p = 0.0f;
+    float temperature = 1.0f;
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
+    uint64_t seed = 0;
+    uint64_t counter = 0;
+    int32_t gumbel = 0;
+    const float* logit_bias = nullptr;
 };
 
 // 每个计算模块只定义唯一入口函数（统一签名/宏），无模块专属公共头。

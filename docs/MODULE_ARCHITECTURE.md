@@ -24,7 +24,7 @@
 
 | 模块 id | Category | 说明 |
 | --- | --- | --- |
-| `qwen4` | Model | 根模型模块；当前通过 `run_cli` 桥接 legacy 引擎主流程 |
+| `qwen4` | Model | 根模型模块；`run_cli` 桥接完整主流程，`sample` 委托 `sampler` |
 | `hyper_connection` | Block | Hyper-Connections 多流残差 |
 | `gated_deltanet` | Block | Gated DeltaNet（GDN） |
 | `sparse_attention` | Block | Sparse Attention（当前 QSA 实现） |
@@ -32,20 +32,28 @@
 | `shared_expert` | Block | Shared Expert |
 | `per_layer_embedding` | Block | Per-Layer Embedding（PLE） |
 | `feed_forward` | Block | Dense FFN |
-| `gemm` | Kernel | GEMM/GEMV/量化投影内核架构 |
-| `quantization` | Kernel | 量化/反量化 |
-| `elementwise` | Kernel | 逐元素/归约 |
-| `sampler` | Compute | 采样/接受拒绝 |
-| `speculative_decoding` | Compute | 投机解码（DFlash2/MTP 为内部实现变体） |
+| `gemm` | Kernel | native 量化权重 MMVQ（FP32 激活先量化 Q8_1），`gemm`/`gemv` 真实执行 |
+| `quantization` | Kernel | Q8_1 激活量化（`quantize`，kind 0/1）真实执行 |
+| `elementwise` | Kernel | ACE 已移植的 `cast_bf16`/`rms_norm`/`gate_apply` 真实执行 |
+| `sampler` | Compute | `sample` 真实执行；`verify_sample` 在投机内核缺失时安全返回错误 |
+| `speculative_decoding` | Compute | `verify` 安全桥接；`draft` 暂返回 `kNotSupported`（ACE 耦合草稿内核待移植） |
+
+### 内核模块 op 参数
+
+无状态内核模块的 `compute` 通过 `ComputeCall::args` 接收统一 POD `KernelOpArgs`（定义在 `module.hpp`），使用
+`TensorPort` 传递设备缓冲区、`kind` 选择子类型。模块只声明当前 ACE 后端确实有 `ACE_KERNEL` 实现的 op，
+不桥接空描述符遗留封装，避免运行期致命失败。
 
 ## 多设备支持
 
 - `DevicePlacement`：设备列表、主设备索引、分片 rank/count、通信域 handle。
 - `ShardSpec`：切分轴与分片范围。
+- `module::make_placement` / `module::make_shard`：纯宿主放置/分片规划辅助，供模型/框架在 `create` 前构造。
 - `ModuleSchema.parallelism`：模块声明支持的并行/切分能力。
 - 设备拓扑、流/事件/图捕获、peer 传输与集合通信由 `runtime`/`comm` 基础设施提供；权重/状态/workspace 按设备由 `memory` 分配。
 
 ## 验证
 
-- `test_modules`：自动发现、schema 完整性、平级目录/统一入口边界、基础设施不混入模块、多设备字段与生命周期测试。
-- `test_compute_plan`、Qwen4 块级 golden、smoke、长提示与 8K prefill 基线继续作为回归门槛。
+- `test_modules`：自动发现、schema 完整性、平级目录/统一入口边界、基础设施不混入模块、多分片 placement/shard 实例创建销毁测试。
+- `test_module_kernels`：有可用设备时在真实设备上验证 `elementwise`/`quantization`/`gemm`/`sampler` 的 compute op，无设备时打印跳过并返回成功。
+- `test_compute_plan`、Qwen4 块级 golden、多轮 smoke、长提示与 8K prefill 基线继续作为回归门槛。

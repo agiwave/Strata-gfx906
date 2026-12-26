@@ -1,5 +1,5 @@
 // src/core/verify_report.cpp - Verifier 的 profile / route 统计报告（从 verify.cpp 拆出）。
-#include "strata/core/verify.hpp"
+#include "verify.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/platform/runtime.hpp"
 

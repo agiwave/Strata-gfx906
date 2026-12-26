@@ -111,6 +111,67 @@ int main() {
     CHECK(invoke("gated_deltanet", "__missing__", nullptr) == kNotSupported, "invoke rejects unknown op");
     CHECK(invoke("runtime", "x", nullptr) == kNotFound, "invoke rejects non-module infrastructure");
 
+    // 2b. 内核模块 compute op 分派与参数校验；placement/shard 纯宿主规划辅助
+    {
+        const void* fake_devices = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x1000));
+        void* comm = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x2000));
+        const ModuleInterface* qwen = get("qwen4");
+        CHECK(qwen != nullptr, "qwen4 available for multi-shard create");
+        for (std::uint16_t rank = 0; rank < 2 && qwen; ++rank) {
+            DevicePlacement dp = make_placement(fake_devices, 2, rank, rank, 2, comm);
+            ShardSpec ss = make_shard("layer", static_cast<std::uint64_t>(rank) * 24,
+                                      static_cast<std::uint64_t>(rank + 1) * 24);
+            CHECK(dp.device_count == 2 && dp.device_index == rank && dp.shard_rank == rank &&
+                      dp.shard_count == 2 && dp.comm_group == comm,
+                  "placement helper carries shard/device/comm fields");
+            CHECK(std::string(ss.axis) == "layer" && ss.range_begin == static_cast<std::uint64_t>(rank) * 24 &&
+                      ss.range_end == static_cast<std::uint64_t>(rank + 1) * 24,
+                  "shard helper carries axis and range");
+            CreateArgs cargs;
+            cargs.placement = &dp;
+            cargs.shard = &ss;
+            CreateResult cr = qwen->create(cargs);
+            CHECK(cr.status == kOk && cr.instance != nullptr, "per-shard model instance created");
+            if (cr.instance) qwen->destroy(cr.instance);
+        }
+    }
+    {
+        const char* const kernel_modules[] = {"gemm", "quantization", "elementwise", "sampler",
+                                              "speculative_decoding"};
+        for (const char* id : kernel_modules) {
+            const ModuleInterface* m = get(id);
+            if (!m) continue;
+            CreateArgs cargs;
+            CreateResult cr = m->create(cargs);
+            CHECK(cr.status == kOk && cr.instance != nullptr, "kernel module creates instance");
+            if (!cr.instance) continue;
+            ComputeCall call;
+            call.op = m->describe().ops[0].id;
+            CHECK(m->compute(cr.instance, call) != kOk, "kernel module op rejects missing args");
+            KernelOpArgs ka{};
+            call.args = &ka;
+            const std::uint32_t st = m->compute(cr.instance, call);
+            CHECK(st == kInvalidArgument || st == kNotSupported,
+                  "kernel module op rejects missing tensor ports");
+            call.op = 0xffff;
+            CHECK(m->compute(cr.instance, call) == kNotSupported, "kernel module rejects unknown op");
+            m->destroy(cr.instance);
+        }
+        const ModuleInterface* el = get("elementwise");
+        const ModuleInterface* qz = get("quantization");
+        const ModuleInterface* gm = get("gemm");
+        const ModuleInterface* sp = get("sampler");
+        const ModuleInterface* sd = get("speculative_decoding");
+        if (el) CHECK(op_id(el->describe(), "cast_bf16") != 0 && op_id(el->describe(), "rms_norm") != 0,
+                      "elementwise exposes real ACE-backed ops");
+        if (qz) CHECK(op_id(qz->describe(), "quantize") != 0, "quantization exposes real ACE-backed op");
+        if (gm) CHECK(op_id(gm->describe(), "gemm") != 0 && op_id(gm->describe(), "gemv") != 0,
+                      "gemm exposes native MMVQ-backed ops");
+        if (sp) CHECK(op_id(sp->describe(), "sample") != 0, "sampler exposes sample op");
+        if (sd) CHECK(op_id(sd->describe(), "draft") != 0 && op_id(sd->describe(), "verify") != 0,
+                      "speculative_decoding exposes draft/verify ops");
+    }
+
     // 3. 边界检查：公共头唯一、src/modules 全平级、单入口、基础设施不混入
     const fs::path root = STRATA_ENGINE_SOURCE_DIR;
     CHECK(fs::exists(root / "include/strata/module/module.hpp"), "unified module header exists");
@@ -204,6 +265,13 @@ int main() {
     CHECK(!fs::exists(root / "include/strata/module/module_any_extra.hpp"), "sanity");
     CHECK(fs::exists(root / "src/modules/gated_deltanet/block.cpp"), "gated_deltanet owns block.cpp");
     CHECK(fs::exists(root / "src/modules/mixture_of_experts/experts.cpp"), "mixture_of_experts owns experts.cpp");
+    for (const char* h : {"qwen4_blocks.hpp", "verify.hpp", "verify_bitplane_state.hpp", "dflash2.hpp",
+                          "mtp.hpp", "mtp_slim.hpp", "mtp_head_rule.hpp", "mtp_indirect_contract.hpp",
+                          "session_save_reclaim.hpp"}) {
+        CHECK(!fs::exists(root / "include/strata/core" / h),
+              "model-private header removed from public include/strata/core");
+        CHECK(fs::exists(root / "src/modules/qwen4" / h), "qwen4 owns moved model-private header");
+    }
 
     // 6. qwen4 架构与嵌套/并行能力
     const ModuleInterface* qwen = get("qwen4");

@@ -1,5 +1,5 @@
 // src/core/verify_taps.cpp - Verifier 的 tap 采集/转发/落盘（从 verify.cpp 拆出）。
-#include "strata/core/verify.hpp"
+#include "verify.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/p2p_safe.hpp"
 #include "strata/core/tap_plan.hpp"

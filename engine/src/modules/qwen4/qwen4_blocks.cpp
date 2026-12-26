@@ -4,7 +4,7 @@
 // 确定性 RNG 生成，输出逐字节计算 128-bit 哈希（两个 64-bit 独立哈希拼接），与 golden 文件比对。
 // bench 模式对同一块做 warmup + 多轮 steady_clock（每次 stream_sync）取中位数。
 
-#include "strata/core/qwen4_blocks.hpp"
+#include "qwen4_blocks.hpp"
 
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/geometry.hpp"
