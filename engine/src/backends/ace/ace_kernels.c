@@ -201,6 +201,15 @@ ACE_DEVICE_LIB(strata_ace_common,
         v.u = u;
         return v.f;
     }
+    /* 24 位整数乘：原生 i8 专家内核用 __mul24（gfx906 v_mul_i32_i24）；
+     * 调用方保证两个操作数在 signed 24 位内，此时与普通 int 乘法结果一致。 */
+    int strata_ace_mul24(int a, int b) {
+#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
+        return __mul24(a, b);
+#else
+        return a * b;
+#endif
+    }
     /* prefill/kernels.cu 的 bf()（f32->bf16 RNE，NaN 保持 quiet）与 bf_lo /
      * bf_to_hf_conv：gr_silu4 / gr_mix_r / gr_write_norm_rs 的激活镜像逐位一致。 */
     unsigned short strata_ace_bf16_from_f32(float f) {
@@ -227,15 +236,42 @@ ACE_DEVICE_LIB(strata_ace_common,
      * 顺序与原生 dot8u / unpack8 逐位一致。 */
     float strata_ace_dot8_u4(unsigned int a, unsigned int b, unsigned int c, unsigned int d,
                              const float* x) {
+        /* 调用方保证 x 16 字节对齐：用两条 128-bit 读取取代 8 条标量 LDS/global 读 */
+        float x0;
+        float x1;
+        float x2;
+        float x3;
+        float x4;
+        float x5;
+        float x6;
+        float x7;
+        k_vload4f_a(x, 0, x0, x1, x2, x3);
+        k_vload4f_a(x, 1, x4, x5, x6, x7);
+        float acc = 0.0f;
+        acc = k_fma(strata_ace_u32_as_f32(a << 16), x0, acc);
+        acc = k_fma(strata_ace_u32_as_f32(a & 0xffff0000u), x1, acc);
+        acc = k_fma(strata_ace_u32_as_f32(b << 16), x2, acc);
+        acc = k_fma(strata_ace_u32_as_f32(b & 0xffff0000u), x3, acc);
+        acc = k_fma(strata_ace_u32_as_f32(c << 16), x4, acc);
+        acc = k_fma(strata_ace_u32_as_f32(c & 0xffff0000u), x5, acc);
+        acc = k_fma(strata_ace_u32_as_f32(d << 16), x6, acc);
+        acc = k_fma(strata_ace_u32_as_f32(d & 0xffff0000u), x7, acc);
+        return acc;
+    }
+    /* 转置共享布局的 8-FMA：8 个激活元素位于 x[0],x[64],...,x[448]，
+     * 每个 lane 的 LDS 读跨连续 bank，消除 32-byte stride 的 bank conflict。
+     * FMA 顺序与 dot8_u4 完全一致，因此结果逐位相等。 */
+    float strata_ace_dot8_t_u4(unsigned int a, unsigned int b, unsigned int c, unsigned int d,
+                               const float* x) {
         float acc = 0.0f;
         acc = k_fma(strata_ace_u32_as_f32(a << 16), x[0], acc);
-        acc = k_fma(strata_ace_u32_as_f32(a & 0xffff0000u), x[1], acc);
-        acc = k_fma(strata_ace_u32_as_f32(b << 16), x[2], acc);
-        acc = k_fma(strata_ace_u32_as_f32(b & 0xffff0000u), x[3], acc);
-        acc = k_fma(strata_ace_u32_as_f32(c << 16), x[4], acc);
-        acc = k_fma(strata_ace_u32_as_f32(c & 0xffff0000u), x[5], acc);
-        acc = k_fma(strata_ace_u32_as_f32(d << 16), x[6], acc);
-        acc = k_fma(strata_ace_u32_as_f32(d & 0xffff0000u), x[7], acc);
+        acc = k_fma(strata_ace_u32_as_f32(a & 0xffff0000u), x[64], acc);
+        acc = k_fma(strata_ace_u32_as_f32(b << 16), x[128], acc);
+        acc = k_fma(strata_ace_u32_as_f32(b & 0xffff0000u), x[192], acc);
+        acc = k_fma(strata_ace_u32_as_f32(c << 16), x[256], acc);
+        acc = k_fma(strata_ace_u32_as_f32(c & 0xffff0000u), x[320], acc);
+        acc = k_fma(strata_ace_u32_as_f32(d << 16), x[384], acc);
+        acc = k_fma(strata_ace_u32_as_f32(d & 0xffff0000u), x[448], acc);
         return acc;
     }
     /* 8-lane 子组 XOR 归约（4, 2, 1），与原生 xor8 一致 */
@@ -249,8 +285,10 @@ ACE_DEVICE_LIB(strata_ace_common,
      * global load，单条 load_dword 取代 4 次字节拼装；其他后端保持逐字节安全读。 */
     unsigned int strata_ace_ld_u32(const unsigned char* p) {
 #if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+        /* 显式 global 地址空间：避免 flat_load 计入 lgkmcnt 后阻塞 LDS 预取 */
         typedef unsigned int strata_ace_u32a __attribute__((aligned(2)));
-        return *(const strata_ace_u32a*)p;
+        typedef const __attribute__((address_space(1))) strata_ace_u32a* strata_ace_gp32a;
+        return *reinterpret_cast<strata_ace_gp32a>((unsigned long long)(unsigned long)p);
 #elif defined(__CUDACC__)
         unsigned int v;
         __builtin_memcpy(&v, p, 4);
@@ -258,6 +296,32 @@ ACE_DEVICE_LIB(strata_ace_common,
 #else
         return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
                ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+#endif
+    }
+    void strata_ace_st_u32(unsigned char* p, unsigned int v) {
+#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+        typedef unsigned int strata_ace_su32a __attribute__((aligned(2)));
+        typedef __attribute__((address_space(1))) strata_ace_su32a* strata_ace_gp32w;
+        *reinterpret_cast<strata_ace_gp32w>((unsigned long long)(unsigned long)p) = v;
+#else
+        p[0] = (unsigned char)(v & 0xffu);
+        p[1] = (unsigned char)((v >> 8) & 0xffu);
+        p[2] = (unsigned char)((v >> 16) & 0xffu);
+        p[3] = (unsigned char)((v >> 24) & 0xffu);
+#endif
+    }
+    unsigned long long strata_ace_ld_u64(const unsigned char* p) {
+#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+        typedef unsigned long long strata_ace_u64a __attribute__((aligned(8)));
+        typedef const __attribute__((address_space(1))) strata_ace_u64a* strata_ace_gp64a;
+        return *reinterpret_cast<strata_ace_gp64a>((unsigned long long)(unsigned long)p);
+#elif defined(__CUDACC__)
+        unsigned long long v;
+        __builtin_memcpy(&v, p, 8);
+        return v;
+#else
+        return (unsigned long long)strata_ace_ld_u32(p) |
+               ((unsigned long long)strata_ace_ld_u32(p + 4) << 32);
 #endif
     }
     unsigned int strata_ace_f32_bits(float x) {
@@ -325,6 +389,29 @@ ACE_DEVICE_LIB(strata_ace_common,
      * （L=4 时 16 块/wave 遍，L=2 时 32 块/wave 遍），R = 每个 wave 并发的行数，
      * NCOLS = 同时计算的激活列数。归约顺序 32,16,8,4,2,1 与原生
      * __shfl_xor(v, off, 64) 完全一致。 */
+    void strata_ace_q8p_load_w(const unsigned char* p, int L, unsigned int* w) {
+        if (L == 2) {
+            k_vload4u_a(p, 0, w[0], w[1], w[2], w[3]);
+        } else if (L == 4) {
+            const unsigned long long v = strata_ace_ld_u64(p);
+            w[0] = (unsigned int)v;
+            w[1] = (unsigned int)(v >> 32);
+        } else {
+            k_vload4u_a(p, 0, w[0], w[1], w[2], w[3]);
+            k_vload4u_a(p + 16, 0, w[4], w[5], w[6], w[7]);
+        }
+    }
+    float strata_ace_q8p_load_x(const unsigned char* xb, int NI, int sub, unsigned int* uv) {
+        const unsigned char* u = xb + 4 + 4 * NI * sub;
+        for (int i = 0; i < NI; ++i) uv[i] = strata_ace_ld_u32(u + 4 * i);
+        const unsigned int dsv = strata_ace_ld_u32(xb);
+        return k_f16_to_f32((unsigned short)(dsv & 0xFFFFu));
+    }
+    int strata_ace_q8p_dot(const unsigned int* w, const unsigned int* uv, int NI) {
+        int s = 0;
+        for (int i = 0; i < NI; ++i) s = k_dot4_i8((int)w[i], (int)uv[i], s);
+        return s;
+    }
     void strata_ace_q8p_wave(const signed char* qs, const unsigned short* dpl,
                              const unsigned char* x, float* y,
                              int n_in, int n_out, int row_stride, int grid_blocks,
@@ -339,41 +426,145 @@ ACE_DEVICE_LIB(strata_ace_common,
         const int BPIW = 64 / L;
         const int NI = 8 / L;
         const int total_groups = (n_out + 4 * R - 1) / (4 * R);
+        if (ncols == 1 && R == 1 && (L == 2 || L == 4)) {
+            for (int g = BID_X; g < total_groups; g += grid_blocks) {
+                const int row = g * 4 + warp;
+                if (row >= n_out) continue;
+                const unsigned char* wp = (const unsigned char*)qs +
+                    (long long)row * row_stride + (long long)blk0 * 32 + (32 / L) * sub;
+                const unsigned short* dp = dpl + (long long)row * nb + blk0;
+                const unsigned char* xp = x + (long long)blk0 * 36;
+                float tmp = 0.0f;
+                int k = blk0;
+                for (; k + 3 * BPIW < nb; k += 4 * BPIW) {
+                    unsigned int wa[8];
+                    unsigned int wb[8];
+                    unsigned int wc[8];
+                    unsigned int wd[8];
+                    unsigned int ua[8];
+                    unsigned int ub[8];
+                    unsigned int uc[8];
+                    unsigned int ud[8];
+                    strata_ace_q8p_load_w(wp, L, wa);
+                    strata_ace_q8p_load_w(wp + BPIW * 32, L, wb);
+                    strata_ace_q8p_load_w(wp + 2 * BPIW * 32, L, wc);
+                    strata_ace_q8p_load_w(wp + 3 * BPIW * 32, L, wd);
+                    const float d0a = k_f16_to_f32(dp[0]);
+                    const float d0b = k_f16_to_f32(dp[BPIW]);
+                    const float d0c = k_f16_to_f32(dp[2 * BPIW]);
+                    const float d0d = k_f16_to_f32(dp[3 * BPIW]);
+                    const float d1a = strata_ace_q8p_load_x(xp, NI, sub, ua);
+                    const float d1b = strata_ace_q8p_load_x(xp + BPIW * 36, NI, sub, ub);
+                    const float d1c = strata_ace_q8p_load_x(xp + 2 * BPIW * 36, NI, sub, uc);
+                    const float d1d = strata_ace_q8p_load_x(xp + 3 * BPIW * 36, NI, sub, ud);
+                    tmp += d0a * d1a * (float)strata_ace_q8p_dot(wa, ua, NI);
+                    tmp += d0b * d1b * (float)strata_ace_q8p_dot(wb, ub, NI);
+                    tmp += d0c * d1c * (float)strata_ace_q8p_dot(wc, uc, NI);
+                    tmp += d0d * d1d * (float)strata_ace_q8p_dot(wd, ud, NI);
+                    wp += 4 * BPIW * 32;
+                    dp += 4 * BPIW;
+                    xp += 4 * BPIW * 36;
+                }
+                for (; k + BPIW < nb; k += 2 * BPIW) {
+                    unsigned int wa[8];
+                    unsigned int wb[8];
+                    unsigned int ua[8];
+                    unsigned int ub[8];
+                    strata_ace_q8p_load_w(wp, L, wa);
+                    strata_ace_q8p_load_w(wp + BPIW * 32, L, wb);
+                    const float d0a = k_f16_to_f32(dp[0]);
+                    const float d0b = k_f16_to_f32(dp[BPIW]);
+                    const float d1a = strata_ace_q8p_load_x(xp, NI, sub, ua);
+                    const float d1b = strata_ace_q8p_load_x(xp + BPIW * 36, NI, sub, ub);
+                    tmp += d0a * d1a * (float)strata_ace_q8p_dot(wa, ua, NI);
+                    tmp += d0b * d1b * (float)strata_ace_q8p_dot(wb, ub, NI);
+                    wp += 2 * BPIW * 32;
+                    dp += 2 * BPIW;
+                    xp += 2 * BPIW * 36;
+                }
+                if (k < nb) {
+                    unsigned int wa[8];
+                    unsigned int ua[8];
+                    strata_ace_q8p_load_w(wp, L, wa);
+                    const float d0a = k_f16_to_f32(dp[0]);
+                    const float d1a = strata_ace_q8p_load_x(xp, NI, sub, ua);
+                    tmp += d0a * d1a * (float)strata_ace_q8p_dot(wa, ua, NI);
+                }
+                if (k_wave_size() >= 64) {
+                    for (int off = 32; off > 0; off >>= 1)
+                        tmp += k_shuffle_xor_w(tmp, off, 64);
+                } else {
+                    tmp = k_subgroup_reduce_sum(tmp, 32);
+                }
+                if (lane == 0) y[row] = tmp;
+            }
+            return;
+        }
         for (int g = BID_X; g < total_groups; g += grid_blocks) {
             const int row0 = (g * 4 + warp) * R;
             if (row0 >= n_out) continue;
             float tmp[4][8];
             for (int r = 0; r < R; ++r)
                 for (int j = 0; j < ncols; ++j) tmp[r][j] = 0.0f;
+            const unsigned char* wp[4];
+            const unsigned short* dp[4];
+            for (int r = 0; r < R; ++r) {
+                if (row0 + r < n_out) {
+                    wp[r] = (const unsigned char*)qs +
+                        (long long)(row0 + r) * row_stride +
+                        (long long)blk0 * 32 + (32 / L) * sub;
+                    dp[r] = dpl + (long long)(row0 + r) * nb + blk0;
+                } else {
+                    wp[r] = 0;
+                    dp[r] = 0;
+                }
+            }
+            const unsigned char* xb0 = x + (long long)blk0 * 36;
             for (int kbx = blk0; kbx < nb; kbx += BPIW) {
-                int wv[4][8];
+                unsigned int wv[4][8];
                 float d0[4];
                 for (int r = 0; r < R; ++r) {
-                    if (row0 + r < n_out) {
-                        const unsigned char* p = (const unsigned char*)qs +
-                            (long long)(row0 + r) * row_stride + (long long)kbx * 32 + (32 / L) * sub;
-                        for (int i = 0; i < NI; ++i)
-                            wv[r][i] = (int)strata_ace_ld_u32(p + 4 * i);
-                        d0[r] = k_f16_to_f32(dpl[(long long)(row0 + r) * nb + kbx]);
+                    if (wp[r]) {
+                        const unsigned char* p = wp[r];
+                        if (L == 2) {
+                            k_vload4u_a(p, 0, wv[r][0], wv[r][1], wv[r][2], wv[r][3]);
+                        } else if (L == 4) {
+                            unsigned long long w64 = strata_ace_ld_u64(p);
+                            wv[r][0] = (unsigned int)w64;
+                            wv[r][1] = (unsigned int)(w64 >> 32);
+                        } else {
+                            k_vload4u_a(p, 0, wv[r][0], wv[r][1], wv[r][2], wv[r][3]);
+                            k_vload4u_a(p + 16, 0, wv[r][4], wv[r][5], wv[r][6], wv[r][7]);
+                        }
+                        d0[r] = k_f16_to_f32(dp[r][0]);
                     } else {
                         for (int i = 0; i < NI; ++i) wv[r][i] = 0;
                         d0[r] = 0.0f;
                     }
                 }
                 for (int j = 0; j < ncols; ++j) {
-                    const unsigned char* xb = x + ((long long)j * x_stride + kbx) * 36;
+                    const unsigned char* xb = xb0 + (long long)j * x_stride * 36;
                     const unsigned char* u = xb + 4 + 4 * NI * sub;
-                    int uv[8];
-                    for (int i = 0; i < NI; ++i) uv[i] = (int)strata_ace_ld_u32(u + 4 * i);
-                    const float d1 = k_f16_to_f32((unsigned short)(xb[0] | ((unsigned short)xb[1] << 8)));
+                    unsigned int uv[8];
+                    for (int i = 0; i < NI; ++i) uv[i] = strata_ace_ld_u32(u + 4 * i);
+                    const unsigned int dsv = strata_ace_ld_u32(xb);
+                    const float d1 = k_f16_to_f32((unsigned short)(dsv & 0xFFFFu));
                     for (int r = 0; r < R; ++r) {
-                        if (row0 + r < n_out) {
+                        if (wp[r]) {
                             int sumi = 0;
-                            for (int i = 0; i < NI; ++i) sumi = k_dot4_i8(wv[r][i], uv[i], sumi);
+                            for (int i = 0; i < NI; ++i)
+                                sumi = k_dot4_i8((int)wv[r][i], (int)uv[i], sumi);
                             tmp[r][j] += d0[r] * d1 * (float)sumi;
                         }
                     }
                 }
+                for (int r = 0; r < R; ++r) {
+                    if (wp[r]) {
+                        wp[r] += BPIW * 32;
+                        dp[r] += BPIW;
+                    }
+                }
+                xb0 += BPIW * 36;
             }
             for (int r = 0; r < R; ++r) {
                 if (row0 + r >= n_out) continue;
@@ -381,6 +572,141 @@ ACE_DEVICE_LIB(strata_ace_common,
                     float v = tmp[r][j];
                     /* gfx906 wave64 与原生 64-lane XOR 树逐位一致；窄 wave 后端
                      * （CUDA 32-lane）退化为 32-lane 子组归约，仅作功能验证。 */
+                    if (k_wave_size() >= 64) {
+                        for (int off = 32; off > 0; off >>= 1)
+                            v += k_shuffle_xor_w(v, off, 64);
+                    } else {
+                        v = k_subgroup_reduce_sum(v, 32);
+                    }
+                    if (lane == 0) y[(long long)j * n_out + row0 + r] = v;
+                }
+            }
+        }
+    }
+    /* Q8_PACKED wave64 GEMV 的共享激活暂存变体（native_q8_0_packed_wave_smem_kernel
+     * 的逐位移植）：每个 block 把当前 kb0 分片的 NCOLS 个激活块载入 LDS，
+     * 供 4 个 wave 共用，减少全局激活读流量。布局：sq 每块 8 个 uint，
+     * 前 4 个为 qs[0..15]，后 4 个为 qs[16..31]。 */
+    void strata_ace_q8p_wave_smem(const signed char* qs, const unsigned short* dpl,
+                                  const unsigned char* x, float* y,
+                                  int n_in, int n_out, int row_stride, int grid_blocks,
+                                  int ncols, int R, int L,
+                                  unsigned int* sq, float* sd) {
+        const int tid = LID;
+        const int lane = tid & 63;
+        const int warp = tid >> 6;
+        const int nb = n_in / 32;
+        const int x_stride = n_in / 32;
+        const int sub = lane & (L - 1);
+        const int blk0 = lane / L;
+        const int BPIW = 64 / L;
+        const int NI = 8 / L;
+        const int total_groups = (n_out + 4 * R - 1) / (4 * R);
+        for (int g = BID_X; g < total_groups; g += grid_blocks) {
+            const int row0 = (g * 4 + warp) * R;
+            const bool valid = row0 < n_out;
+            float tmp[4][8];
+            for (int r = 0; r < R; ++r)
+                for (int j = 0; j < ncols; ++j) tmp[r][j] = 0.0f;
+            for (int kb0 = 0; kb0 < nb; kb0 += BPIW) {
+                const int sb = (nb - kb0 < BPIW) ? (nb - kb0) : BPIW;
+                if (sb == BPIW) {
+                    for (int idx = tid; idx < ncols * BPIW * 2; idx += 256) {
+                        const int half16 = idx & 1;
+                        const int q = idx >> 1;
+                        const int b = q % BPIW;
+                        const int j = q / BPIW;
+                        const unsigned char* xb = x +
+                            ((long long)j * x_stride + kb0 + b) * 36;
+                        const unsigned char* u = xb + 4 + 16 * half16;
+                        const unsigned int v0 = strata_ace_ld_u32(u);
+                        const unsigned int v1 = strata_ace_ld_u32(u + 4);
+                        const unsigned int v2 = strata_ace_ld_u32(u + 8);
+                        const unsigned int v3 = strata_ace_ld_u32(u + 12);
+                        k_vstore4u_a(sq, (j * BPIW + b) * 2 + half16, v0, v1, v2, v3);
+                    }
+                    for (int idx = tid; idx < ncols * BPIW; idx += 256) {
+                        const int b = idx % BPIW;
+                        const int j = idx / BPIW;
+                        const unsigned char* xb = x +
+                            ((long long)j * x_stride + kb0 + b) * 36;
+                        const unsigned int dsv = strata_ace_ld_u32(xb);
+                        sd[j * BPIW + b] = k_f16_to_f32((unsigned short)(dsv & 0xFFFFu));
+                    }
+                } else {
+                    const int chunks = ncols * sb * 2;
+                    for (int idx = tid; idx < chunks; idx += 256) {
+                        int rr = idx;
+                        const int half16 = rr & 1;
+                        rr >>= 1;
+                        const int b = rr % sb;
+                        const int j = rr / sb;
+                        const unsigned char* xb = x +
+                            ((long long)j * x_stride + kb0 + b) * 36;
+                        const unsigned char* u = xb + 4 + 16 * half16;
+                        const unsigned int v0 = strata_ace_ld_u32(u);
+                        const unsigned int v1 = strata_ace_ld_u32(u + 4);
+                        const unsigned int v2 = strata_ace_ld_u32(u + 8);
+                        const unsigned int v3 = strata_ace_ld_u32(u + 12);
+                        k_vstore4u_a(sq, (j * BPIW + b) * 2 + half16, v0, v1, v2, v3);
+                    }
+                    for (int idx = tid; idx < ncols * sb; idx += 256) {
+                        const int b = idx % sb;
+                        const int j = idx / sb;
+                        const unsigned char* xb = x +
+                            ((long long)j * x_stride + kb0 + b) * 36;
+                        const unsigned int dsv = strata_ace_ld_u32(xb);
+                        sd[j * BPIW + b] = k_f16_to_f32((unsigned short)(dsv & 0xFFFFu));
+                    }
+                }
+                BARRIER();
+                if (valid && blk0 < sb) {
+                    const int blk = kb0 + blk0;
+                    unsigned int wv[4][8];
+                    float d0[4];
+                    for (int r = 0; r < R; ++r) {
+                        if (row0 + r < n_out) {
+                            const unsigned char* p = (const unsigned char*)qs +
+                                (long long)(row0 + r) * row_stride +
+                                (long long)blk * 32 + (32 / L) * sub;
+                            strata_ace_q8p_load_w(p, L, wv[r]);
+                            d0[r] = k_f16_to_f32(dpl[(long long)(row0 + r) * nb + blk]);
+                        } else {
+                            for (int i = 0; i < NI; ++i) wv[r][i] = 0;
+                            d0[r] = 0.0f;
+                        }
+                    }
+                    for (int j = 0; j < ncols; ++j) {
+                        unsigned int uv[8];
+                        if (L == 2) {
+                            k_vload4u_a(sq, (j * BPIW + blk0) * 2 + sub,
+                                        uv[0], uv[1], uv[2], uv[3]);
+                        } else if (L == 4) {
+                            const int su = (j * BPIW + blk0) * 8 + 2 * sub;
+                            uv[0] = sq[su];
+                            uv[1] = sq[su + 1];
+                        } else {
+                            const int su = (j * BPIW + blk0) * 8;
+                            for (int i = 0; i < NI; ++i) uv[i] = sq[su + i];
+                        }
+                        const float d1 = sd[j * BPIW + blk0];
+                        for (int r = 0; r < R; ++r) {
+                            if (row0 + r < n_out) {
+                                int sumi = 0;
+                                for (int i = 0; i < NI; ++i)
+                                    sumi = k_dot4_i8((int)wv[r][i], (int)uv[i], sumi);
+                                tmp[r][j] += d0[r] * d1 * (float)sumi;
+                            }
+                        }
+                    }
+                }
+                BARRIER();
+            }
+            if (!valid) continue;
+            for (int r = 0; r < R; ++r) {
+                if (row0 + r >= n_out) continue;
+                for (int j = 0; j < ncols; ++j) {
+                    float v = tmp[r][j];
                     if (k_wave_size() >= 64) {
                         for (int off = 32; off > 0; off >>= 1)
                             v += k_shuffle_xor_w(v, off, 64);
@@ -445,7 +771,8 @@ ACE_DEVICE_LIB(strata_ace_common,
     unsigned short strata_ace_ld_u16(const unsigned char* p) {
 #if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
         typedef unsigned short strata_ace_u16a __attribute__((aligned(2)));
-        return *(const strata_ace_u16a*)p;
+        typedef const __attribute__((address_space(1))) strata_ace_u16a* strata_ace_gp16a;
+        return *reinterpret_cast<strata_ace_gp16a>((unsigned long long)(unsigned long)p);
 #elif defined(__CUDACC__)
         unsigned short v;
         __builtin_memcpy(&v, p, 2);
@@ -495,6 +822,7 @@ ACE_DEVICE_LIB(strata_ace_common,
         v[0] = (int)strata_ace_ld_u32(b + 16 + qoff);
         v[1] = (int)strata_ace_ld_u32(b + 16 + qoff + 16);
         strata_ace_k_scale_min(b + 4, bq8_offset, aux);
+        ACE_LOOP_UNROLL
         for (int i = 0; i < 2; ++i) {
             const unsigned char* q8 = xq + (size_t)(kbx * 8 + bq8_offset + i) * 36;
             d8[i] = k_f16_to_f32(strata_ace_ld_u16(q8));
@@ -503,6 +831,7 @@ ACE_DEVICE_LIB(strata_ace_common,
         }
         float sumf_d = 0.0f;
         float sumf_m = 0.0f;
+        ACE_LOOP_UNROLL
         for (int i = 0; i < 2; ++i) {
             const int v0i = (v[0] >> (4 * i)) & 0x0F0F0F0F;
             const int v1i = (v[1] >> (4 * i)) & 0x0F0F0F0F;
@@ -595,6 +924,7 @@ ACE_DEVICE_LIB(strata_ace_ext,
         vh[0] = (int)(strata_ace_ld_u32(b + 16 + hoff) >> bq8_offset);
         vh[1] = (int)(strata_ace_ld_u32(b + 16 + hoff + 16) >> bq8_offset);
         strata_ace_k_scale_min(b + 4, bq8_offset, aux);
+        ACE_LOOP_UNROLL
         for (int i = 0; i < 2; ++i) {
             const unsigned char* q8 = xq + (size_t)(kbx * 8 + bq8_offset + i) * 36;
             d8[i] = k_f16_to_f32(strata_ace_ld_u16(q8));
@@ -603,6 +933,7 @@ ACE_DEVICE_LIB(strata_ace_ext,
         }
         float sumf_d = 0.0f;
         float sumf_m = 0.0f;
+        ACE_LOOP_UNROLL
         for (int i = 0; i < 2; ++i) {
             const int vl0i = (vl[0] >> (4 * i)) & 0x0F0F0F0F;
             const int vl1i = (vl[1] >> (4 * i)) & 0x0F0F0F0F;
@@ -629,6 +960,7 @@ ACE_DEVICE_LIB(strata_ace_ext,
         const unsigned char* scales = b + 192 + scale_offset;
         int vi[2];
         int sc[2];
+        ACE_LOOP_UNROLL
         for (int i = 0; i < 2; ++i) {
             sc[i] = (int)(signed char)scales[4 * i];
             const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
@@ -638,6 +970,7 @@ ACE_DEVICE_LIB(strata_ace_ext,
         }
         const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
         float sumf = 0.0f;
+        ACE_LOOP_UNROLL
         for (int i = 0; i < 2; ++i) {
             const unsigned char* q8 = xq + (size_t)(kbx * 8 + bq8_offset + 2 * i) * 36;
             const int u = (int)strata_ace_ld_u32(q8 + 4 + 4 * (iqs % 8));

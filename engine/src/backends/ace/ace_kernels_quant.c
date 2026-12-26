@@ -272,9 +272,40 @@ ACE_KERNEL(ace_dequant_q8_0_packed_h16,
         const unsigned char* qp = (const unsigned char*)qs +
             (row0 + r) * cols + gi * 32 + 8 * piece;
         unsigned short* dst = out + r * ld + gi * 32 + 8 * piece;
-        for (int k = 0; k < 8; ++k) {
-            const int q = (int)(signed char)qp[k];
-            dst[k] = k_f32_to_f16((float)q * d);
+        const unsigned long long in_addr = (unsigned long long)(unsigned long)qs |
+                                           (unsigned long long)cols;
+        const unsigned long long out_addr = (unsigned long long)(unsigned long)out |
+                                            (unsigned long long)(ld * 2) |
+                                            (unsigned long long)(gi * 64);
+        if ((in_addr & 7ULL) == 0ULL && (out_addr & 15ULL) == 0ULL) {
+            const unsigned int w0 = strata_ace_ld_u32(qp);
+            const unsigned int w1 = strata_ace_ld_u32(qp + 4);
+            unsigned short h0;
+            unsigned short h1;
+            unsigned short h2;
+            unsigned short h3;
+            unsigned short h4;
+            unsigned short h5;
+            unsigned short h6;
+            unsigned short h7;
+            h0 = k_f32_to_f16((float)(int)(signed char)(w0 & 0xFFu) * d);
+            h1 = k_f32_to_f16((float)(int)(signed char)((w0 >> 8) & 0xFFu) * d);
+            h2 = k_f32_to_f16((float)(int)(signed char)((w0 >> 16) & 0xFFu) * d);
+            h3 = k_f32_to_f16((float)(int)(signed char)((w0 >> 24) & 0xFFu) * d);
+            h4 = k_f32_to_f16((float)(int)(signed char)(w1 & 0xFFu) * d);
+            h5 = k_f32_to_f16((float)(int)(signed char)((w1 >> 8) & 0xFFu) * d);
+            h6 = k_f32_to_f16((float)(int)(signed char)((w1 >> 16) & 0xFFu) * d);
+            h7 = k_f32_to_f16((float)(int)(signed char)((w1 >> 24) & 0xFFu) * d);
+            const unsigned int u0 = (unsigned int)h0 | ((unsigned int)h1 << 16);
+            const unsigned int u1 = (unsigned int)h2 | ((unsigned int)h3 << 16);
+            const unsigned int u2 = (unsigned int)h4 | ((unsigned int)h5 << 16);
+            const unsigned int u3 = (unsigned int)h6 | ((unsigned int)h7 << 16);
+            k_vstore4u_a(dst, 0, u0, u1, u2, u3);
+        } else {
+            for (int k = 0; k < 8; ++k) {
+                const int q = (int)(signed char)qp[k];
+                dst[k] = k_f32_to_f16((float)q * d);
+            }
         }
     }
 )
@@ -396,6 +427,146 @@ ACE_KERNEL(ace_q8p_wave_nc8_l4,
         strata_ace_q8p_wave(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 8, 1, 4);
     }
 )
+ACE_KERNEL(ace_q8p_smem_nc2_l2,
+    void ace_q8p_smem_nc2_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 2 * 32 * 8);
+        ACE_SHARED(float, sd, 2 * 32);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 2, 1, 2, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc3_l2,
+    void ace_q8p_smem_nc3_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 3 * 32 * 8);
+        ACE_SHARED(float, sd, 3 * 32);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 3, 1, 2, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc4_l2,
+    void ace_q8p_smem_nc4_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 4 * 32 * 8);
+        ACE_SHARED(float, sd, 4 * 32);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 4, 1, 2, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc5_l2,
+    void ace_q8p_smem_nc5_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 5 * 32 * 8);
+        ACE_SHARED(float, sd, 5 * 32);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 5, 1, 2, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc6_l2,
+    void ace_q8p_smem_nc6_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 6 * 32 * 8);
+        ACE_SHARED(float, sd, 6 * 32);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 6, 1, 2, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc7_l2,
+    void ace_q8p_smem_nc7_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 7 * 32 * 8);
+        ACE_SHARED(float, sd, 7 * 32);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 7, 1, 2, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc8_l2,
+    void ace_q8p_smem_nc8_l2(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 8 * 32 * 8);
+        ACE_SHARED(float, sd, 8 * 32);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 8, 1, 2, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc2_l4,
+    void ace_q8p_smem_nc2_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 2 * 16 * 8);
+        ACE_SHARED(float, sd, 2 * 16);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 2, 1, 4, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc3_l4,
+    void ace_q8p_smem_nc3_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 3 * 16 * 8);
+        ACE_SHARED(float, sd, 3 * 16);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 3, 1, 4, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc4_l4,
+    void ace_q8p_smem_nc4_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 4 * 16 * 8);
+        ACE_SHARED(float, sd, 4 * 16);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 4, 1, 4, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc5_l4,
+    void ace_q8p_smem_nc5_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 5 * 16 * 8);
+        ACE_SHARED(float, sd, 5 * 16);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 5, 1, 4, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc6_l4,
+    void ace_q8p_smem_nc6_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 6 * 16 * 8);
+        ACE_SHARED(float, sd, 6 * 16);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 6, 1, 4, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc7_l4,
+    void ace_q8p_smem_nc7_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 7 * 16 * 8);
+        ACE_SHARED(float, sd, 7 * 16);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 7, 1, 4, sq, sd);
+    }
+)
+ACE_KERNEL(ace_q8p_smem_nc8_l4,
+    void ace_q8p_smem_nc8_l4(const signed char* qs, const unsigned short* dpl,
+                const unsigned char* x, float* y,
+                int n_in, int n_out, int row_stride, int grid_blocks) {
+        ACE_SHARED(unsigned int, sq, 8 * 16 * 8);
+        ACE_SHARED(float, sd, 8 * 16);
+        strata_ace_q8p_wave_smem(qs, dpl, x, y, n_in, n_out, row_stride, grid_blocks, 8, 1, 4, sq, sd);
+    }
+)
+ace_kernel_t strata_ace_get_q8p_smem_nc2_l2(void) { return _ace_get_ace_q8p_smem_nc2_l2(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc3_l2(void) { return _ace_get_ace_q8p_smem_nc3_l2(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc4_l2(void) { return _ace_get_ace_q8p_smem_nc4_l2(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc5_l2(void) { return _ace_get_ace_q8p_smem_nc5_l2(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc6_l2(void) { return _ace_get_ace_q8p_smem_nc6_l2(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc7_l2(void) { return _ace_get_ace_q8p_smem_nc7_l2(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc8_l2(void) { return _ace_get_ace_q8p_smem_nc8_l2(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc2_l4(void) { return _ace_get_ace_q8p_smem_nc2_l4(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc3_l4(void) { return _ace_get_ace_q8p_smem_nc3_l4(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc4_l4(void) { return _ace_get_ace_q8p_smem_nc4_l4(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc5_l4(void) { return _ace_get_ace_q8p_smem_nc5_l4(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc6_l4(void) { return _ace_get_ace_q8p_smem_nc6_l4(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc7_l4(void) { return _ace_get_ace_q8p_smem_nc7_l4(); }
+ace_kernel_t strata_ace_get_q8p_smem_nc8_l4(void) { return _ace_get_ace_q8p_smem_nc8_l4(); }
 ace_kernel_t strata_ace_get_mmvq_q8_0_q8_1(void) { return _ace_get_ace_mmvq_q8_0_q8_1(); }
 ace_kernel_t strata_ace_get_rdna2_f16_to_f32(void) { return _ace_get_ace_rdna2_f16_to_f32(); }
 ace_kernel_t strata_ace_get_rdna2_bf16_to_f32(void) { return _ace_get_ace_rdna2_bf16_to_f32(); }
@@ -795,13 +966,13 @@ ACE_KERNEL(NAME, \
                                     s1 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s1); \
                                     s1 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s1); \
                                     s1 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s1); \
-                                    t = s1 * (int)rc[i][1] + s0 * (int)rc[i][0]; \
+                                    t = strata_ace_mul24(s1, (int)rc[i][1]) + strata_ace_mul24(s0, (int)rc[i][0]); \
                                 } else { \
                                     s0 = k_dot4_i8((int)wv1[i][0], (int)a1[0], s0); \
                                     s0 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s0); \
                                     s0 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s0); \
                                     s0 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s0); \
-                                    t = s0 * (int)rc[i][0]; \
+                                    t = strata_ace_mul24(s0, (int)rc[i][0]); \
                                 } \
                                 const float scale = strata_ace_fmul_rn(strata_ace_u32_as_f32(rc[i][2]), ax); \
                                 acc[j][i] = k_fma((float)t, scale, acc[j][i]); \
@@ -842,13 +1013,13 @@ ACE_KERNEL(NAME, \
                                     s1 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s1); \
                                     s1 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s1); \
                                     s1 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s1); \
-                                    t = s1 * (int)rc[i][1] + s0 * (int)rc[i][0]; \
+                                    t = strata_ace_mul24(s1, (int)rc[i][1]) + strata_ace_mul24(s0, (int)rc[i][0]); \
                                 } else { \
                                     s0 = k_dot4_i8((int)wv1[i][0], (int)a1[0], s0); \
                                     s0 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s0); \
                                     s0 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s0); \
                                     s0 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s0); \
-                                    t = s0 * (int)rc[i][0]; \
+                                    t = strata_ace_mul24(s0, (int)rc[i][0]); \
                                 } \
                                 const float scale = strata_ace_fmul_rn(strata_ace_u32_as_f32(rc[i][2]), ax); \
                                 acc[j][i] = k_fma((float)t, scale, acc[j][i]); \
@@ -902,10 +1073,7 @@ ACE_KERNEL(NAME, \
                                 hb[4 + tx + 16] = (unsigned char)c1; \
                                 if (tx == 0) { \
                                     const unsigned int bits = (amax == 0.0f) ? 0u : strata_ace_f32_bits(1.0f / d_inv); \
-                                    hb[0] = (unsigned char)(bits & 0xffu); \
-                                    hb[1] = (unsigned char)((bits >> 8) & 0xffu); \
-                                    hb[2] = (unsigned char)((bits >> 16) & 0xffu); \
-                                    hb[3] = (unsigned char)((bits >> 24) & 0xffu); \
+                                    strata_ace_st_u32(hb, bits); \
                                 } \
                             } \
                         } \
@@ -947,10 +1115,7 @@ ACE_KERNEL(NAME, \
                             hb[4 + tx + 16] = (unsigned char)c1; \
                             if (tx == 0) { \
                                 const unsigned int bits = (amax == 0.0f) ? 0u : strata_ace_f32_bits(1.0f / d_inv); \
-                                hb[0] = (unsigned char)(bits & 0xffu); \
-                                hb[1] = (unsigned char)((bits >> 8) & 0xffu); \
-                                hb[2] = (unsigned char)((bits >> 16) & 0xffu); \
-                                hb[3] = (unsigned char)((bits >> 24) & 0xffu); \
+                                strata_ace_st_u32(hb, bits); \
                             } \
                         } \
                     } \
@@ -1271,13 +1436,13 @@ ACE_KERNEL(NAME, \
                                 s1 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s1); \
                                 s1 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s1); \
                                 s1 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s1); \
-                                t = s1 * (int)rc[i][1] + s0 * (int)rc[i][0]; \
+                                t = strata_ace_mul24(s1, (int)rc[i][1]) + strata_ace_mul24(s0, (int)rc[i][0]); \
                             } else { \
                                 s0 = k_dot4_i8((int)wv1[i][0], (int)a1[0], s0); \
                                 s0 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s0); \
                                 s0 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s0); \
                                 s0 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s0); \
-                                t = s0 * (int)rc[i][0]; \
+                                t = strata_ace_mul24(s0, (int)rc[i][0]); \
                             } \
                             const float scale = strata_ace_fmul_rn(strata_ace_u32_as_f32(rc[i][2]), ax); \
                             acc[j][i] = k_fma((float)t, scale, acc[j][i]); \
@@ -1311,10 +1476,7 @@ ACE_KERNEL(NAME, \
                         hb[4 + lane] = (unsigned char)code; \
                         if (lane == 0) { \
                             const unsigned int bits = (amax == 0.0f) ? 0u : strata_ace_f32_bits(1.0f / d_inv); \
-                            hb[0] = (unsigned char)(bits & 0xffu); \
-                            hb[1] = (unsigned char)((bits >> 8) & 0xffu); \
-                            hb[2] = (unsigned char)((bits >> 16) & 0xffu); \
-                            hb[3] = (unsigned char)((bits >> 24) & 0xffu); \
+                            strata_ace_st_u32(hb, bits); \
                         } \
                     } \
                 } \

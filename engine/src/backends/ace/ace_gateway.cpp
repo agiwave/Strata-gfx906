@@ -93,6 +93,20 @@ ace_kernel_t strata_ace_get_ace_q8p_wave_nc5_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc6_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc7_l4(void);
 ace_kernel_t strata_ace_get_ace_q8p_wave_nc8_l4(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc2_l2(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc3_l2(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc4_l2(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc5_l2(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc6_l2(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc7_l2(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc8_l2(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc2_l4(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc3_l4(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc4_l4(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc5_l4(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc6_l4(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc7_l4(void);
+ace_kernel_t strata_ace_get_q8p_smem_nc8_l4(void);
 /* 9x：Q8_0 native_mmvq_wave 7-column (SmallTraits<Q80Block,8>) */
 ace_kernel_t strata_ace_get_mmvq_wave_q80_nc7_r1(void);
 ace_kernel_t strata_ace_get_gr_norm_split_fast(void);
@@ -110,6 +124,11 @@ ace_kernel_t strata_ace_get_native_down_kq(void);
 ace_kernel_t strata_ace_get_native_down_multi_kq(void);
 ace_kernel_t strata_ace_get_native_gu_iq4xs(void);
 ace_kernel_t strata_ace_get_native_down_lds_kq(void);
+ace_kernel_t strata_ace_get_native_gu_q4k(void);
+ace_kernel_t strata_ace_get_native_gu_q5k(void);
+ace_kernel_t strata_ace_get_native_down_lds_q4k(void);
+ace_kernel_t strata_ace_get_native_down_lds_q5k(void);
+ace_kernel_t strata_ace_get_native_down_lds_q6k(void);
 ace_kernel_t strata_ace_get_gr_down_silu(void);
 ace_kernel_t strata_ace_get_gr_pre_gated_fused(void);
 ace_kernel_t strata_ace_get_gr_pre_gated_plain(void);
@@ -3894,33 +3913,33 @@ void register_migrations() {
          * （源码注释保证 + 逐位测试验证），故复用同一批 q8p_wave getter。
          * NC=1 需 STRATA_Q8P_SMEM1=1 才走 smem，生产未启用，不登记。 */
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi2ELi1ELi2EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc2_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc2_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi3ELi1ELi2EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc3_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc3_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi4ELi1ELi2EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc4_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc4_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi5ELi1ELi2EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc5_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc5_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi6ELi1ELi2EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc6_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc6_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi7ELi1ELi2EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc7_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc7_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi8ELi1ELi2EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc8_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc8_l2, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi2ELi1ELi4EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc2_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc2_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi3ELi1ELi4EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc3_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc3_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi4ELi1ELi4EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc4_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc4_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi5ELi1ELi4EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc5_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc5_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi6ELi1ELi4EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc6_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc6_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi7ELi1ELi4EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc7_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc7_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi8ELi1ELi4EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
-         strata_ace_get_ace_q8p_wave_nc8_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
+         strata_ace_get_q8p_smem_nc8_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         /* 9x：native_mmvq_wave_kernel<SmallTraits<Q80Block,8>, NCOLS, 1>（Q8_0 多列 wave64 GEMV） */
         {"_ZN6strata7kernels12_GLOBAL__N_123native_mmvq_wave_kernelINS1_11SmallTraitsINS1_8Q80BlockELi8EEELi1ELi1EEEvPKNT_5BlockEPKNS1_8Q81BlockEPfii",
          strata_ace_get_mmvq_wave_q80_nc1_r1, ACE_DTYPE_FLOAT32, mmvq_wave_q80_args, 5, mmvq_wave_q80_filter},
@@ -3982,9 +4001,9 @@ void register_migrations() {
          strata_ace_get_gr_down_finish, ACE_DTYPE_FLOAT32, gr_args, 1, gr_down_finish_filter, adapt_gr},
         /* 第三批 MoE 专家：Q4_K(12)/Q5_K(13) gate/up、Q4_K/Q5_K row_dot down 与通用 multi down（含 Q6_K 14） */
         {"_ZN6strata7kernels12_GLOBAL__N_116native_gu_kernelILi12EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfSB_",
-         strata_ace_get_native_gu_kq, ACE_DTYPE_FLOAT32, moe_gu_args, 1, moe_gu_kq_filter, adapt_gu_kq},
+         strata_ace_get_native_gu_q4k, ACE_DTYPE_FLOAT32, moe_gu_args, 1, moe_gu_kq_filter, adapt_gu_kq},
         {"_ZN6strata7kernels12_GLOBAL__N_116native_gu_kernelILi13EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPfSB_",
-         strata_ace_get_native_gu_kq, ACE_DTYPE_FLOAT32, moe_gu_args, 1, moe_gu_kq_filter, adapt_gu_kq},
+         strata_ace_get_native_gu_q5k, ACE_DTYPE_FLOAT32, moe_gu_args, 1, moe_gu_kq_filter, adapt_gu_kq},
         {"_ZN6strata7kernels12_GLOBAL__N_118native_down_kernelILi13EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf",
          strata_ace_get_native_down_kq, ACE_DTYPE_FLOAT32, moe_dn_args, 1, moe_down_kq_filter, adapt_dn_kq},
         {"_ZN6strata7kernels12_GLOBAL__N_118native_down_kernelILi12EEEvPKyPKiS6_S6_PK10block_q8_1NS0_18NativeExpertLayoutEPf",
@@ -4007,11 +4026,11 @@ void register_migrations() {
         {"_ZN6strata7kernels20native_gu_lds_kernelILi23ELi1ELb0EEEvPKyPKiS5_S5_PK10block_q8_1NS0_18NativeExpertLayoutEPfSA_",
          strata_ace_get_native_gu_iq4xs, ACE_DTYPE_FLOAT32, moe_gu_iq_args, 1, moe_gu_lds_iq_filter, adapt_gu_iq64, true},
         {"_ZN6strata7kernels22native_down_lds_kernelILi12ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS5_S5_PK10block_q8_1NS0_18NativeExpertLayoutEPfS5_",
-         strata_ace_get_native_down_lds_kq, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
+         strata_ace_get_native_down_lds_q4k, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
         {"_ZN6strata7kernels22native_down_lds_kernelILi13ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS5_S5_PK10block_q8_1NS0_18NativeExpertLayoutEPfS5_",
-         strata_ace_get_native_down_lds_kq, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
+         strata_ace_get_native_down_lds_q5k, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
         {"_ZN6strata7kernels22native_down_lds_kernelILi14ELi256ELb0ELb0ELb0ELi4ELb0ELi99999ELb0EEEvPKyPKiS5_S5_PK10block_q8_1NS0_18NativeExpertLayoutEPfS5_",
-         strata_ace_get_native_down_lds_kq, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
+         strata_ace_get_native_down_lds_q6k, ACE_DTYPE_FLOAT32, moe_dn_lds_args, 1, moe_down_lds_kq_filter, adapt_dn_lds, true},
         /* 第四批：GR postops（native_gr_postops.cu，elementwise，几何全参数传入） */
         {"_ZN6strata7kernels12_GLOBAL__N_19down_siluEPfif",
          strata_ace_get_gr_down_silu, ACE_DTYPE_FLOAT32, gr_down_silu_args, 3, nullptr},

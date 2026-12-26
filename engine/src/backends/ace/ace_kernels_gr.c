@@ -43,6 +43,7 @@ ACE_KERNEL(ace_gr_norm_split_fast,
         float rr[3][4];
         float gg[3][4];
         int ok[3];
+        ACE_LOOP_UNROLL
         for (int j = 0; j < KS; ++j) {
             const int i = t * 4 + (k0 + j) * 256 * 4;
             ok[j] = i < (c + 1) * N;
@@ -61,6 +62,7 @@ ACE_KERNEL(ace_gr_norm_split_fast,
             }
         }
         float ss = 0.0f;
+        ACE_LOOP_UNROLL
         for (int j = 0; j < KS; ++j) {
             if (ok[j]) {
                 const float sq = rr[j][0] * rr[j][0] + rr[j][1] * rr[j][1] +
@@ -83,6 +85,7 @@ ACE_KERNEL(ace_gr_norm_split_fast,
         }
         BARRIER();
         const float rs = s_rs_buf[0];
+        ACE_LOOP_UNROLL
         for (int j = 0; j < KS; ++j) {
             if (ok[j]) {
                 float* xp = xn + t * 4 + (k0 + j) * 256 * 4;
@@ -140,21 +143,22 @@ ACE_KERNEL(ace_gr_up_fast,
             }
         }
         BARRIER();
-        for (int p = 0; p < 2; ++p) {
+        ACE_LOOP_UNROLL
+    for (int p = 0; p < 2; ++p) {
             const int r = grp + 32 * p;
             const int c = r / 16;
             const int dd = r - c * 16;
             const int i = c * N + d0 + dd;
             const unsigned int* w4 = (const unsigned int*)(m.w_up + (size_t)i * LR);
             unsigned int wv[8][4];
+            ACE_LOOP_UNROLL
             for (int q = 0; q < 4; ++q) {
-                const unsigned int* p4 = w4 + (size_t)(j + 8 * q) * 4;
-                wv[q][0] = p4[0]; wv[q][1] = p4[1]; wv[q][2] = p4[2]; wv[q][3] = p4[3];
+                k_vload4u_a(w4, j + 8 * q, wv[q][0], wv[q][1], wv[q][2], wv[q][3]);
             }
+            ACE_LOOP_UNROLL
             for (int mm = 0; mm < TM; ++mm) {
-                const unsigned int* p4 = w4 + (size_t)(32 + j + 8 * mm) * 4;
-                wv[4 + mm][0] = p4[0]; wv[4 + mm][1] = p4[1];
-                wv[4 + mm][2] = p4[2]; wv[4 + mm][3] = p4[3];
+                k_vload4u_a(w4, 32 + j + 8 * mm,
+                            wv[4 + mm][0], wv[4 + mm][1], wv[4 + mm][2], wv[4 + mm][3]);
             }
             float rv = 0.0f;
             float wn = 0.0f;
@@ -168,20 +172,37 @@ ACE_KERNEL(ace_gr_up_fast,
                 if (apply) { bo = m.bo_prev[j][d0 + dd]; ip = m.inj_prev[j][c]; }
             }
             float mine = 0.0f;
+            ACE_LOOP_UNROLL
             for (int k = 0; k < 8; ++k) {
                 if (k >= nt) break;
                 const float* l = slo + k * 512;
-                float pq[4];
-                for (int mm = 0; mm < 4; ++mm) {
-                    pq[mm] = strata_ace_dot8_u4(wv[mm][0], wv[mm][1], wv[mm][2], wv[mm][3],
-                                                l + (j + 8 * mm) * 8);
-                    if (mm < TM)
-                        pq[mm] += strata_ace_dot8_u4(wv[4 + mm][0], wv[4 + mm][1],
-                                                     wv[4 + mm][2], wv[4 + mm][3],
-                                                     l + (32 + j + 8 * mm) * 8);
+                float sv;
+                if (TM == 1) {
+                    const float q0 = strata_ace_dot8_u4(wv[0][0], wv[0][1], wv[0][2], wv[0][3],
+                                                        l + j * 8) +
+                        strata_ace_dot8_u4(wv[4][0], wv[4][1], wv[4][2], wv[4][3],
+                                           l + (32 + j) * 8);
+                    const float q1 = strata_ace_dot8_u4(wv[1][0], wv[1][1], wv[1][2], wv[1][3],
+                                                       l + (j + 8) * 8);
+                    const float q2 = strata_ace_dot8_u4(wv[2][0], wv[2][1], wv[2][2], wv[2][3],
+                                                       l + (j + 16) * 8);
+                    const float q3 = strata_ace_dot8_u4(wv[3][0], wv[3][1], wv[3][2], wv[3][3],
+                                                       l + (j + 24) * 8);
+                    sv = strata_ace_xor8((q0 + q2) + (q1 + q3));
+                } else {
+                    float pq[4];
+                    ACE_LOOP_UNROLL
+                    for (int mm = 0; mm < 4; ++mm) {
+                        pq[mm] = strata_ace_dot8_u4(wv[mm][0], wv[mm][1], wv[mm][2], wv[mm][3],
+                                                    l + (j + 8 * mm) * 8);
+                        if (mm < TM)
+                            pq[mm] += strata_ace_dot8_u4(wv[4 + mm][0], wv[4 + mm][1],
+                                                         wv[4 + mm][2], wv[4 + mm][3],
+                                                         l + (32 + j + 8 * mm) * 8);
+                    }
+                    sv = strata_ace_xor8((pq[0] + pq[2]) + (pq[1] + pq[3]));
                 }
-                const float s = strata_ace_xor8((pq[0] + pq[2]) + (pq[1] + pq[3]));
-                if (j == k) mine = s;
+                if (j == k) mine = sv;
             }
             if (j < nt) {
                 float x0 = rv;
@@ -223,16 +244,62 @@ ACE_KERNEL(ace_gr_down_split,
             : m.w_down;
         unsigned int wv[4][4];
         if (active) {
+            const unsigned int* wrow4 = (const unsigned int*)wrow;
+            ACE_LOOP_UNROLL
             for (int q = 0; q < 4; ++q) {
-                const unsigned int* p4 = (const unsigned int*)wrow +
-                                         (size_t)(sl * 256 + lane + 64 * q) * 4;
-                wv[q][0] = p4[0]; wv[q][1] = p4[1]; wv[q][2] = p4[2]; wv[q][3] = p4[3];
+                k_vload4u_a(wrow4, sl * 256 + lane + 64 * q,
+                            wv[q][0], wv[q][1], wv[q][2], wv[q][3]);
             }
         }
+        if (k_wave_size() >= 64) {
+            ACE_SHARED(float, tile, 2048);
+            /* 每个 token 的 2048-float 分片由 block 内所有 row-wave 共享，
+             * 逐 token 完成归约并直接写回 part，无需跨 token 累加数组。 */
+            ACE_LOOP_UNROLL
+            for (int k = 0; k < 8; ++k) {
+                if (k >= nt) break;
+                if (t < 512) {
+                    const float* src = m.xn + (size_t)k * D + (size_t)sl * 2048 +
+                                       (size_t)t * 4;
+                    float v0;
+                    float v1;
+                    float v2;
+                    float v3;
+                    k_vload4f_a(src, 0, v0, v1, v2, v3);
+                    const int j = t >> 1;
+                    const int q = j >> 6;
+                    const int lc = j & 63;
+                    const int half = t & 1;
+                    float* dst = tile + q * 512 + lc + (half * 4) * 64;
+                    dst[0] = v0;
+                    dst[64] = v1;
+                    dst[128] = v2;
+                    dst[192] = v3;
+                }
+                BARRIER();
+                if (active) {
+                    float acc = 0.0f;
+                    ACE_LOOP_UNROLL
+                    for (int q = 0; q < 4; ++q) {
+                        acc += strata_ace_dot8_t_u4(wv[q][0], wv[q][1], wv[q][2], wv[q][3],
+                                                    tile + q * 512 + lane);
+                    }
+                    float v = acc;
+                    for (int off = 32; off > 0; off >>= 1) v += k_shuffle_xor_w(v, off, 64);
+                    if (lane == 0) m.part[((size_t)sl * 8 + k) * GS_ROWS + row] = v;
+                }
+                BARRIER();
+            }
+            return;
+        }
+        /* 32-lane wave 后端（CUDA/OpenCL 验证用）：直接读全局激活并按 64-lane
+         * XOR 树顺序折叠，结果与 wave64 分支逐位一致。 */
         float acc[8];
         for (int k = 0; k < 8; ++k) acc[k] = 0.0f;
         if (active) {
+            ACE_LOOP_UNROLL
             for (int q = 0; q < 4; ++q) {
+                ACE_LOOP_UNROLL
                 for (int k = 0; k < 8; ++k) {
                     if (k >= nt) continue;
                     const float* x = m.xn + (size_t)k * D + (size_t)sl * 2048 +
@@ -241,18 +308,6 @@ ACE_KERNEL(ace_gr_down_split,
                 }
             }
         }
-        if (k_wave_size() >= 64) {
-            if (!active) return;
-            for (int k = 0; k < 8; ++k) {
-                if (k >= nt) break;
-                float v = acc[k];
-                for (int off = 32; off > 0; off >>= 1) v += k_shuffle_xor_w(v, off, 64);
-                if (lane == 0) m.part[((size_t)sl * 8 + k) * GS_ROWS + row] = v;
-            }
-            return;
-        }
-        /* 32-lane wave 后端（CUDA/OpenCL 验证用）：块内共享内存按 64-lane XOR 树
-         * 的加法顺序折叠，结果与 wave64 分支逐位一致。 */
         ACE_SHARED(float, red, 576);
         for (int k = 0; k < 8; ++k) {
             if (k >= nt) break;

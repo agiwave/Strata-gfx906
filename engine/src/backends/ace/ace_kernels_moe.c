@@ -197,23 +197,42 @@ ACE_KERNEL(ace_native_down_lds_kq,
             const int e1 = m.base.grp_start[ci + 1];
             if (e0 >= e1) continue;
             const unsigned char* blob = (const unsigned char*)(size_t)m.base.grp_ptr[ci];
-            for (int rr = warp; rr < rpb; rr += nw) {
-                const int r = (int)BID_X * rpb + rr;
-                if (r >= nembd) continue;
-                const unsigned char* wr = blob + (size_t)m.base.L.down_off +
-                                          (size_t)r * (size_t)m.base.L.d_row;
+            for (int rr = warp; rr < rpb; rr += 2 * nw) {
+                const int r0 = (int)BID_X * rpb + rr;
+                if (r0 >= nembd) continue;
+                const int rr1 = rr + nw;
+                const int r1 = (int)BID_X * rpb + rr1;
+                const bool two = rr1 < rpb && r1 < nembd;
+                const unsigned char* wr0 = blob + (size_t)m.base.L.down_off +
+                                           (size_t)r0 * (size_t)m.base.L.d_row;
+                const unsigned char* wr1 = two
+                    ? blob + (size_t)m.base.L.down_off + (size_t)r1 * (size_t)m.base.L.d_row
+                    : wr0;
                 for (int e = e0; e < e1; ++e) {
                     const unsigned char* x = m.base.hq + (size_t)e * hstride;
-                    float s = 0.0f;
+                    float s0 = 0.0f;
+                    float s1 = 0.0f;
                     for (int k = lane; k < n_items; k += 32) {
                         const int kbx = k / ipb;
                         const int iqs = step * (k % ipb);
-                        if (m.base.td == 14) s += strata_ace_dot_q6k(wr, x, kbx, iqs);
-                        else if (m.base.td == 13) s += strata_ace_dot_q5k(wr, x, kbx, iqs);
-                        else s += strata_ace_dot_q4k(wr, x, kbx, iqs);
+                        if (m.base.td == 14) {
+                            s0 += strata_ace_dot_q6k(wr0, x, kbx, iqs);
+                            s1 += strata_ace_dot_q6k(wr1, x, kbx, iqs);
+                        } else if (m.base.td == 13) {
+                            s0 += strata_ace_dot_q5k(wr0, x, kbx, iqs);
+                            s1 += strata_ace_dot_q5k(wr1, x, kbx, iqs);
+                        } else {
+                            s0 += strata_ace_dot_q4k(wr0, x, kbx, iqs);
+                            s1 += strata_ace_dot_q4k(wr1, x, kbx, iqs);
+                        }
                     }
-                    s = strata_ace_warp_sum_xor(s);
-                    if (lane == 0) m.base.out[(size_t)m.base.ent_dst[e] * (size_t)nembd + r] = s;
+                    s0 = strata_ace_warp_sum_xor(s0);
+                    s1 = strata_ace_warp_sum_xor(s1);
+                    if (lane == 0) {
+                        const size_t obase = (size_t)m.base.ent_dst[e] * (size_t)nembd;
+                        m.base.out[obase + r0] = s0;
+                        if (two) m.base.out[obase + r1] = s1;
+                    }
                 }
             }
         }
@@ -224,6 +243,233 @@ ace_kernel_t strata_ace_get_native_gu_kq(void) { return _ace_get_ace_native_gu_k
 ace_kernel_t strata_ace_get_native_down_kq(void) { return _ace_get_ace_native_down_kq(); }
 ace_kernel_t strata_ace_get_native_down_multi_kq(void) { return _ace_get_ace_native_down_multi_kq(); }
 ace_kernel_t strata_ace_get_native_gu_iq4xs(void) { return _ace_get_ace_native_gu_iq4xs(); }
+ACE_KERNEL(ace_native_gu_q4k,
+    void ace_native_gu_q4k(strata_ace_gu_t m) {
+        const int lane = LID & 31;
+        const int warp = LID >> 5;
+        const long long nff = m.L.n_ff;
+        const int row = BID_X * 8 + warp;
+        if (row >= 2 * nff) return;
+        const bool is_up = row >= nff;
+        const int r = is_up ? row - (int)nff : row;
+        const size_t off = (size_t)(is_up ? m.L.up_off : 0ULL) + (size_t)r * (size_t)m.L.gu_row;
+        const int nb = (int)(m.L.n_embd / 256);
+        const size_t xstride = (size_t)(m.L.n_embd / 32) * 36;
+        const int ng = *m.n_groups;
+        for (int g = BID_Y; g < ng; g += GRID_Y) {
+            const int e0 = m.grp_start[g];
+            const int e1 = m.grp_start[g + 1];
+            if (e0 >= e1) continue;
+            const unsigned char* blob = (const unsigned char*)(size_t)m.grp_ptr[g];
+            const unsigned char* wr = blob + off;
+            for (int e = e0; e < e1; ++e) {
+                const unsigned char* x = m.xq + (size_t)m.ent_tok[e] * xstride;
+                float s = 0.0f;
+                for (int k = lane; k < nb * 16; k += 32) {
+                    const int kbx = k / 16;
+                    const int iqs = 2 * (k % 16);
+                    s += strata_ace_dot_q4k(wr, x, kbx, iqs);
+                }
+                s = strata_ace_warp_sum_xor(s);
+                if (lane == 0) {
+                    if (is_up) m.up[(size_t)e * nff + r] = s;
+                    else m.gate[(size_t)e * nff + r] = s;
+                }
+            }
+        }
+    }
+)
+ACE_KERNEL(ace_native_gu_q5k,
+    void ace_native_gu_q5k(strata_ace_gu_t m) {
+        const int lane = LID & 31;
+        const int warp = LID >> 5;
+        const long long nff = m.L.n_ff;
+        const int row = BID_X * 8 + warp;
+        if (row >= 2 * nff) return;
+        const bool is_up = row >= nff;
+        const int r = is_up ? row - (int)nff : row;
+        const size_t off = (size_t)(is_up ? m.L.up_off : 0ULL) + (size_t)r * (size_t)m.L.gu_row;
+        const int nb = (int)(m.L.n_embd / 256);
+        const size_t xstride = (size_t)(m.L.n_embd / 32) * 36;
+        const int ng = *m.n_groups;
+        for (int g = BID_Y; g < ng; g += GRID_Y) {
+            const int e0 = m.grp_start[g];
+            const int e1 = m.grp_start[g + 1];
+            if (e0 >= e1) continue;
+            const unsigned char* blob = (const unsigned char*)(size_t)m.grp_ptr[g];
+            const unsigned char* wr = blob + off;
+            for (int e = e0; e < e1; ++e) {
+                const unsigned char* x = m.xq + (size_t)m.ent_tok[e] * xstride;
+                float s = 0.0f;
+                for (int k = lane; k < nb * 16; k += 32) {
+                    const int kbx = k / 16;
+                    const int iqs = 2 * (k % 16);
+                    s += strata_ace_dot_q5k(wr, x, kbx, iqs);
+                }
+                s = strata_ace_warp_sum_xor(s);
+                if (lane == 0) {
+                    if (is_up) m.up[(size_t)e * nff + r] = s;
+                    else m.gate[(size_t)e * nff + r] = s;
+                }
+            }
+        }
+    }
+)
+ACE_KERNEL(ace_native_down_lds_q4k,
+    void ace_native_down_lds_q4k(strata_ace_dn_lds_t m) {
+        const int lane = LID & 31;
+        const int warp = LID >> 5;
+        const int nw = BSIZE >> 5;
+        const long long nembd = m.base.L.n_embd;
+        const int nb = (int)(m.base.L.n_ff / 256);
+        const int n_items = nb * 16;
+        const size_t hstride = (size_t)(m.base.L.n_ff / 32) * 36;
+        const int ng = *m.base.n_groups;
+        const int rpb = m.rpb;
+        if (BID_Y >= ng) return;
+        for (int ci = (int)BID_Y; ci < ng; ci += (int)GRID_Y) {
+            const int e0 = m.base.grp_start[ci];
+            const int e1 = m.base.grp_start[ci + 1];
+            if (e0 >= e1) continue;
+            const unsigned char* blob = (const unsigned char*)(size_t)m.base.grp_ptr[ci];
+            for (int rr = warp; rr < rpb; rr += 2 * nw) {
+                const int r0 = (int)BID_X * rpb + rr;
+                if (r0 >= nembd) continue;
+                const int rr1 = rr + nw;
+                const int r1 = (int)BID_X * rpb + rr1;
+                const bool two = rr1 < rpb && r1 < nembd;
+                const unsigned char* wr0 = blob + (size_t)m.base.L.down_off +
+                                           (size_t)r0 * (size_t)m.base.L.d_row;
+                const unsigned char* wr1 = two
+                    ? blob + (size_t)m.base.L.down_off + (size_t)r1 * (size_t)m.base.L.d_row
+                    : wr0;
+                for (int e = e0; e < e1; ++e) {
+                    const unsigned char* x = m.base.hq + (size_t)e * hstride;
+                    float s0 = 0.0f;
+                    float s1 = 0.0f;
+                    for (int k = lane; k < n_items; k += 32) {
+                        const int kbx = k / 16;
+                        const int iqs = 2 * (k % 16);
+                        s0 += strata_ace_dot_q4k(wr0, x, kbx, iqs);
+                        s1 += strata_ace_dot_q4k(wr1, x, kbx, iqs);
+                    }
+                    s0 = strata_ace_warp_sum_xor(s0);
+                    s1 = strata_ace_warp_sum_xor(s1);
+                    if (lane == 0) {
+                        const size_t obase = (size_t)m.base.ent_dst[e] * (size_t)nembd;
+                        m.base.out[obase + r0] = s0;
+                        if (two) m.base.out[obase + r1] = s1;
+                    }
+                }
+            }
+        }
+    }
+)
+ACE_KERNEL(ace_native_down_lds_q5k,
+    void ace_native_down_lds_q5k(strata_ace_dn_lds_t m) {
+        const int lane = LID & 31;
+        const int warp = LID >> 5;
+        const int nw = BSIZE >> 5;
+        const long long nembd = m.base.L.n_embd;
+        const int nb = (int)(m.base.L.n_ff / 256);
+        const int n_items = nb * 16;
+        const size_t hstride = (size_t)(m.base.L.n_ff / 32) * 36;
+        const int ng = *m.base.n_groups;
+        const int rpb = m.rpb;
+        if (BID_Y >= ng) return;
+        for (int ci = (int)BID_Y; ci < ng; ci += (int)GRID_Y) {
+            const int e0 = m.base.grp_start[ci];
+            const int e1 = m.base.grp_start[ci + 1];
+            if (e0 >= e1) continue;
+            const unsigned char* blob = (const unsigned char*)(size_t)m.base.grp_ptr[ci];
+            for (int rr = warp; rr < rpb; rr += 2 * nw) {
+                const int r0 = (int)BID_X * rpb + rr;
+                if (r0 >= nembd) continue;
+                const int rr1 = rr + nw;
+                const int r1 = (int)BID_X * rpb + rr1;
+                const bool two = rr1 < rpb && r1 < nembd;
+                const unsigned char* wr0 = blob + (size_t)m.base.L.down_off +
+                                           (size_t)r0 * (size_t)m.base.L.d_row;
+                const unsigned char* wr1 = two
+                    ? blob + (size_t)m.base.L.down_off + (size_t)r1 * (size_t)m.base.L.d_row
+                    : wr0;
+                for (int e = e0; e < e1; ++e) {
+                    const unsigned char* x = m.base.hq + (size_t)e * hstride;
+                    float s0 = 0.0f;
+                    float s1 = 0.0f;
+                    for (int k = lane; k < n_items; k += 32) {
+                        const int kbx = k / 16;
+                        const int iqs = 2 * (k % 16);
+                        s0 += strata_ace_dot_q5k(wr0, x, kbx, iqs);
+                        s1 += strata_ace_dot_q5k(wr1, x, kbx, iqs);
+                    }
+                    s0 = strata_ace_warp_sum_xor(s0);
+                    s1 = strata_ace_warp_sum_xor(s1);
+                    if (lane == 0) {
+                        const size_t obase = (size_t)m.base.ent_dst[e] * (size_t)nembd;
+                        m.base.out[obase + r0] = s0;
+                        if (two) m.base.out[obase + r1] = s1;
+                    }
+                }
+            }
+        }
+    }
+)
+ACE_KERNEL(ace_native_down_lds_q6k,
+    void ace_native_down_lds_q6k(strata_ace_dn_lds_t m) {
+        const int lane = LID & 31;
+        const int warp = LID >> 5;
+        const int nw = BSIZE >> 5;
+        const long long nembd = m.base.L.n_embd;
+        const int nb = (int)(m.base.L.n_ff / 256);
+        const int n_items = nb * 32;
+        const size_t hstride = (size_t)(m.base.L.n_ff / 32) * 36;
+        const int ng = *m.base.n_groups;
+        const int rpb = m.rpb;
+        if (BID_Y >= ng) return;
+        for (int ci = (int)BID_Y; ci < ng; ci += (int)GRID_Y) {
+            const int e0 = m.base.grp_start[ci];
+            const int e1 = m.base.grp_start[ci + 1];
+            if (e0 >= e1) continue;
+            const unsigned char* blob = (const unsigned char*)(size_t)m.base.grp_ptr[ci];
+            for (int rr = warp; rr < rpb; rr += 2 * nw) {
+                const int r0 = (int)BID_X * rpb + rr;
+                if (r0 >= nembd) continue;
+                const int rr1 = rr + nw;
+                const int r1 = (int)BID_X * rpb + rr1;
+                const bool two = rr1 < rpb && r1 < nembd;
+                const unsigned char* wr0 = blob + (size_t)m.base.L.down_off +
+                                           (size_t)r0 * (size_t)m.base.L.d_row;
+                const unsigned char* wr1 = two
+                    ? blob + (size_t)m.base.L.down_off + (size_t)r1 * (size_t)m.base.L.d_row
+                    : wr0;
+                for (int e = e0; e < e1; ++e) {
+                    const unsigned char* x = m.base.hq + (size_t)e * hstride;
+                    float s0 = 0.0f;
+                    float s1 = 0.0f;
+                    for (int k = lane; k < n_items; k += 32) {
+                        const int kbx = k / 32;
+                        const int iqs = k % 32;
+                        s0 += strata_ace_dot_q6k(wr0, x, kbx, iqs);
+                        s1 += strata_ace_dot_q6k(wr1, x, kbx, iqs);
+                    }
+                    s0 = strata_ace_warp_sum_xor(s0);
+                    s1 = strata_ace_warp_sum_xor(s1);
+                    if (lane == 0) {
+                        const size_t obase = (size_t)m.base.ent_dst[e] * (size_t)nembd;
+                        m.base.out[obase + r0] = s0;
+                        if (two) m.base.out[obase + r1] = s1;
+                    }
+                }
+            }
+        }
+    }
+)
+ace_kernel_t strata_ace_get_native_gu_q4k(void) { return _ace_get_ace_native_gu_q4k(); }
+ace_kernel_t strata_ace_get_native_gu_q5k(void) { return _ace_get_ace_native_gu_q5k(); }
+ace_kernel_t strata_ace_get_native_down_lds_q4k(void) { return _ace_get_ace_native_down_lds_q4k(); }
+ace_kernel_t strata_ace_get_native_down_lds_q5k(void) { return _ace_get_ace_native_down_lds_q5k(); }
+ace_kernel_t strata_ace_get_native_down_lds_q6k(void) { return _ace_get_ace_native_down_lds_q6k(); }
 ace_kernel_t strata_ace_get_native_down_lds_kq(void) { return _ace_get_ace_native_down_lds_kq(); }
 /* ============================================================================
  * 9a 子批：MoE decode 族（Qwen4 实测启动清单，逐位镜像原生内核）
