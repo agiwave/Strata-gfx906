@@ -3,7 +3,7 @@
 #include "strata/platform/runtime.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
-#include "../prefill/terminal.hpp"
+#include "../modules/qwen4/prefill/terminal.hpp"
 #include "strata/artifact/pack_file.hpp"
 #include "strata/model/model.hpp"
 #include "strata/core/dispatch_stats.hpp"

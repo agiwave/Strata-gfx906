@@ -168,10 +168,14 @@ int main() {
     for (const auto& f : fs::recursive_directory_iterator(root / "src/core")) {
         if (f.is_regular_file() && f.path().extension() == ".cpp") engine_sources.push_back(f.path());
     }
-    for (const auto& f : fs::recursive_directory_iterator(root / "src/prefill")) {
+    for (const auto& f : fs::recursive_directory_iterator(root / "src/modules/qwen4")) {
         if (f.is_regular_file() && (f.path().extension() == ".cpp" || f.path().extension() == ".hpp"))
             engine_sources.push_back(f.path());
     }
+    CHECK(fs::exists(root / "src/modules/qwen4/layer.cpp"), "qwen4 owns layer orchestration");
+    CHECK(fs::exists(root / "src/modules/qwen4/prefill/prefill_lm.cpp"), "qwen4 owns prefill implementation");
+    CHECK(!fs::exists(root / "src/prefill"), "legacy top-level prefill directory removed");
+    CHECK(!fs::exists(root / "src/core/layer.cpp"), "legacy core layer implementation moved");
     for (const fs::path& f : engine_sources) {
         const std::string text = read_file(f);
         for (const char* fn : legacy_block_fns) {

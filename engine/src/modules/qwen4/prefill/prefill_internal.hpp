@@ -118,19 +118,19 @@ bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default 
 }  // namespace strata::kernels
 #include "strata/core/defaults_026.hpp"
 #include "strata/prefill/kernels.hpp"
-#include "../modules/gated_deltanet/block.hpp"
+#include "../../gated_deltanet/block.hpp"
 #include "strata/compute/op_binding.hpp"
-#include "../modules/hyper_connection/block.hpp"
-#include "../modules/mixture_of_experts/block.hpp"
-#include "../modules/mixture_of_experts/experts.hpp"
+#include "../../hyper_connection/block.hpp"
+#include "../../mixture_of_experts/block.hpp"
+#include "../../mixture_of_experts/experts.hpp"
 using strata::mixture_of_experts::MoeCombineArgs;
 using strata::mixture_of_experts::moe_combine_batch;
 using strata::mixture_of_experts::MoeSharedInitArgs;
 using strata::mixture_of_experts::moe_shared_init_batch;
-#include "../modules/per_layer_embedding/block.hpp"
-#include "../modules/shared_expert/block.hpp"
-#include "../modules/sparse_attention/block.hpp"
-#include "../modules/gemm/projection.hpp"
+#include "../../per_layer_embedding/block.hpp"
+#include "../../shared_expert/block.hpp"
+#include "../../sparse_attention/block.hpp"
+#include "../../gemm/projection.hpp"
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the optional approximate-prefill plan (research, off by default)
 #include <algorithm>
 #include <array>

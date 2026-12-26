@@ -11,7 +11,7 @@
 #include "strata/platform/runtime.hpp"
 #include "strata/prefill/kernels.hpp"
 
-#include "../../prefill/wmma_gemm.h"
+#include "../qwen4/prefill/wmma_gemm.h"
 
 #include <algorithm>
 #include <exception>

@@ -72,14 +72,10 @@ set(STRATA_HOST_SOURCES
     src/core/conversation_state.cpp
     src/core/cpu_moe_pool.cpp
     src/core/device.cpp
-    src/core/dflash2.cpp
     src/core/expert_cache.cpp
     src/core/expert_source.cpp
     src/core/graph.cpp
-    src/core/layer.cpp
-    src/core/qwen4_blocks.cpp
     src/core/layout.cpp
-    src/core/mtp.cpp
     src/core/native_dense.cpp
     src/core/native_head.cpp
     src/core/nv_defaults.cpp
@@ -88,15 +84,7 @@ set(STRATA_HOST_SOURCES
     src/core/pinned.cpp
     src/core/remote_expert_opt.cpp
     src/core/remote_experts.cpp
-    src/core/session.cpp
-    src/core/session_elastic.cpp
     src/core/shared_kv_pool.cpp
-    src/core/verify.cpp
-    src/core/verify_batch.cpp
-    src/core/verify_pipeline.cpp
-    src/core/verify_report.cpp
-    src/core/verify_taps.cpp
-    src/core/verify_window.cpp
     src/core/vmm.cpp
     src/core/weights.cpp
     src/compute/plan.cpp
@@ -117,10 +105,6 @@ set(STRATA_HOST_SOURCES
     src/quant/dequant.cpp
     src/quant/act_ref.cpp
     src/quant/sk_codecs.cpp
-    src/prefill/prefill.cpp
-    src/prefill/prefill_init.cpp
-    src/prefill/prefill_lm.cpp
-    src/prefill/prefill_run.cpp
     src/spec/controller.cpp
     src/spec/draft_policy.cpp
     src/spec/draft_source.cpp
@@ -128,10 +112,6 @@ set(STRATA_HOST_SOURCES
     src/spec/suffix_drafter.cpp
     src/program/generate.cpp
     src/program/generate_support.cpp
-    src/prefill/mmq_absent.cpp
-    src/prefill/dense_fp4_tc_absent.cpp
-    src/prefill/moe_fp4_tc_absent.cpp
-    src/prefill/moe_fp8_mxf_tc_absent.cpp
     src/host/nvfp4_decode_sm120_absent.cpp
     src/artifact/strata_reader.cpp
     src/q4lite/q4_file.cpp
@@ -174,7 +154,7 @@ string(APPEND STRATA_MODULES_INDEX_CONTENT
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/modules_index.cpp" "${STRATA_MODULES_INDEX_CONTENT}")
 
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/qwen4/prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
 add_library(strata_objs OBJECT
     ${STRATA_HOST_SOURCES}
     ${STRATA_MODULE_SOURCES}
