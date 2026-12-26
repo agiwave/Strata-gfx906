@@ -96,7 +96,9 @@ set(STRATA_HOST_SOURCES
     src/compute/plan.cpp
     src/model/model.cpp
     src/graph/graph.cpp
+    src/blocks/projection.cpp
     src/blocks/ple/block.cpp
+    src/blocks/gdn/block.cpp
     src/platform/direct_file.cpp
     src/platform/io_priority.cpp
     src/platform/memory.cpp

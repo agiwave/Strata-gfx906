@@ -139,7 +139,9 @@ bool ple_batch_enabled() {
 }  // namespace
 #include "strata/core/defaults_026.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/blocks/gdn/block.hpp"
 #include "strata/blocks/ple/block.hpp"
+#include "strata/blocks/projection.hpp"
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the optional approximate-prefill plan (research, off by default)
 #include <algorithm>
 #include <array>
@@ -224,6 +226,10 @@ bool ple_copy_stream_on() {
 }
 }  // namespace
 namespace strata::prefill {
+using strata::blocks::bf16_proj;
+using strata::blocks::GdnMixerArgs;
+using strata::blocks::gdn_prefill_mixer;
+using strata::blocks::native_proj;
 namespace {
 
 inline bool tilecert_qsa_on() {
@@ -3971,77 +3977,6 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
     if (!r) err = v.name(suffix) + " is missing";
     return r;
 }
-// STRATA_COLD_TRACE=1 (diagnostic): the wall time of the first 80 dense projections of the process, each synchronized, to show
-// which first calls pay a one-time cost (library / code object loads).
-struct ColdTrace {
-    bool on; int n = 0; std::chrono::steady_clock::time_point t0;
-    ColdTrace() { const char* e = std::getenv("STRATA_COLD_TRACE"); on = e != nullptr && e[0] == '1'; }
-    bool begin() {
-        if (!on || n >= 80) return false;
-        strata::rt::device_sync();
-        t0 = std::chrono::steady_clock::now();
-        return true;
-    }
-    void end(const char* what, const std::string& name, int64_t T, int64_t N, int64_t K) {
-        strata::rt::device_sync();
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        ++n;
-        std::fprintf(stderr, "strata cold-trace: #%d %s %s T=%lld N=%lld K=%lld %.2f ms\n", n, what, name.c_str(), (long long) T,
-                     (long long) N, (long long) K, ms);
-    }
-};
-ColdTrace g_cold;
-bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-                 std::string& err, int64_t ldy = 0, int64_t ldx = 0, const uint16_t* X_bf16 = nullptr) {
-    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
-    const bool ct = g_cold.begin();
-    gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, X_bf16);
-    if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
-    return true;
-}
-bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
-               std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr, int64_t ldx = 0,
-               void* stream = nullptr, bool x_f16 = false) {
-    if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
-    const uint16_t* wb = (const uint16_t*) w->data;
-    strata::core::PerDeviceScratch<uint16_t>::Lease hc_lease;
-    if (w->q8_scale != nullptr) {
-        // STRATA_HC_REQ8: the GEMM takes bf16, so the int8 codes are expanded into a per-device reused scratch on this stream
-        int hc_dev = -1;
-        if (strata::rt::get_device(&hc_dev) != strata::rt::Ok || hc_dev < 0) {
-            (void) strata::rt::last_error();
-            err = "prefill: the STRATA_HC_REQ8 device";
-            return false;
-        }
-        static strata::core::PerDeviceScratch<uint16_t> s_hc_req8;
-        hc_lease = s_hc_req8.ensure(
-            hc_dev, w->elements, w->elements,
-            [&] { (void) strata::rt::stream_sync((strata::rt::Stream) stream); },
-            [](uint16_t* p) { (void) strata::rt::free(p); },
-            [](uint16_t** p, int64_t elems) {
-                if (strata::rt::malloc((void**) p, (size_t) elems * sizeof(uint16_t)) == strata::rt::Ok) return true;
-                (void) strata::rt::last_error();
-                return false;
-            });
-        if (hc_lease.ptr == nullptr) {
-            err = "prefill: the STRATA_HC_REQ8 scratch";
-            return false;
-        }
-        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, hc_lease.ptr, (long long) w->elements, stream);
-        wb = hc_lease.ptr;
-    }
-    const bool ct = g_cold.begin();
-    // hc_bf16_view (w->hc_q8) and STRATA_HC_REQ8 (w->q8_scale) expand into reused scratch buffers;
-    // never key the MXFP8 weight cache by a transient scratch address across layers.
-    const bool transient_w = (w->hc_q8 != nullptr || w->q8_scale != nullptr);
-    gm.set_bf16_nocache(transient_w);
-    gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);
-    if (ct) g_cold.end("bf16", name, T, w->ne1, w->ne0);
-    if (X_lo) gm.bf16(X_lo, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 1.0f);
-    if (transient_w) gm.set_bf16_nocache(false);
-    return true;
-}
-
 }  // namespace
 
 namespace {
@@ -4095,6 +4030,17 @@ struct PfTimer {
         for (strata::rt::Event e : ev) strata::rt::event_destroy(e);
     }
 };
+struct GdnTimingCtx {
+    PfTimer* pt;
+    strata::rt::Stream cs;
+};
+void gdn_timing_mark(void* ctx, strata::blocks::BlockStage stage) {
+    auto* c = (GdnTimingCtx*) ctx;
+    const int phase = stage == strata::blocks::BlockStage::Conv       ? kPfGdnConv
+                      : stage == strata::blocks::BlockStage::Recurrence ? kPfGdnRec
+                                                                        : kPfGdnOut;
+    c->pt->mark(phase, c->cs);
+}
 // multi-GPU: the peer's own timeline (STRATA_PREFILL_TIMING): marks on the peer stream, folded with the primary's
 enum PePhase { kPeIdle, kPeMoeIn, kPeMoeGemm, kPeMoeOut, kPeCount };
 const char* const kPeNames[kPeCount] = {"idle", "moe in", "moe gemm", "moe out"};
@@ -4248,35 +4194,6 @@ struct KvaTap {
         }
         return true;
     }
-};
-
-// Shared GDN mixer composition for the batched prompt paths.  Decode keeps its per-token kernels in
-// core::gdn_layer; the batched paths share this exact kernel order so the two prefill walkers cannot drift.
-struct GdnMixerArgs {
-    Gemm& gemm;
-    const core::ModelGeometry& g;
-    const core::LayerView& v;
-    const uint16_t* mixed_h = nullptr;
-    const uint16_t* mixed_bf = nullptr;
-    const uint16_t* mixed_bf_lo = nullptr;
-    float* qkv = nullptr;
-    float* z = nullptr;
-    float* ab = nullptr;
-    float* gate = nullptr;
-    float* beta = nullptr;
-    float* hbuf = nullptr;
-    float* y = nullptr;
-    uint16_t* y_h = nullptr;
-    float* bo = nullptr;
-    float* state = nullptr;
-    float* conv = nullptr;
-    int64_t n = 0;
-    int64_t ld_y = 0;
-    bool allow_fused = false;
-    bool proj_x_bf16 = false;
-    void* stream = nullptr;
-    PfTimer* pt = nullptr;
-    std::string* err = nullptr;
 };
 
 // Shared QSA batched mixer composition for the prompt paths: projections, norm/rope, KV append (and optional
@@ -4519,51 +4436,6 @@ bool qsa_prefill_mixer(const QsaMixerArgs& args) {
     return true;
 }
 
-bool gdn_prefill_mixer(const GdnMixerArgs& args) {
-    const core::LayerView& v = args.v;
-    const core::ModelGeometry& g = args.g;
-    const strata::rt::Stream cs = (strata::rt::Stream) args.stream;
-    const core::WeightRef* wqkv = need(v, "attn_qkv.weight", *args.err);
-    const core::WeightRef* wg = need(v, "attn_gate.weight", *args.err);
-    const core::WeightRef* wo = need(v, "ssm_out.weight", *args.err);
-    const core::WeightRef* wa = need(v, "ssm_alpha.weight", *args.err);
-    const core::WeightRef* wb = need(v, "ssm_beta.weight", *args.err);
-    const core::WeightRef* wc = need(v, "ssm_conv1d.weight", *args.err);
-    const core::WeightRef* wnm = need(v, "ssm_norm.weight", *args.err);
-    const core::WeightRef* wdt = need(v, "ssm_dt.bias", *args.err);
-    const core::WeightRef* wsa = need(v, "ssm_a", *args.err);
-    if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-    const uint16_t* x_bf16 = args.proj_x_bf16 ? args.mixed_bf : nullptr;
-    if (!native_proj(args.gemm, wqkv, args.mixed_h, args.qkv, args.n, v.name("attn_qkv.weight"), *args.err, 0, 0,
-                     x_bf16)) return false;
-    if (!native_proj(args.gemm, wg, args.mixed_h, args.z, args.n, v.name("attn_gate.weight"), *args.err, 0, 0,
-                     x_bf16)) return false;
-    if (!bf16_proj(args.gemm, wa, args.mixed_bf, args.ab, args.n, v.name("ssm_alpha.weight"), *args.err, 2 * HV,
-                   args.mixed_bf_lo)) return false;
-    if (!bf16_proj(args.gemm, wb, args.mixed_bf, args.ab + HV, args.n, v.name("ssm_beta.weight"), *args.err,
-                   2 * HV, args.mixed_bf_lo)) return false;
-    if (args.pt) args.pt->mark(kPfGdnConv, cs);
-    gdn_gates(args.ab, (const float*) wdt->data, (const float*) wsa->data, args.gate, args.beta, args.n, cs);
-    bool fused_gdn = false;
-    bool gdn_y_bf16 = false;
-    if (args.allow_fused) {
-        fused_gdn = gdn_conv_recurrence_fused(
-            args.conv, args.qkv, (const float*) wc->data, args.hbuf, args.state, args.gate, args.beta, args.z,
-            (const float*) wnm->data, EPS, EPS, args.y, args.y_h, args.n, cs, 0, &gdn_y_bf16);
-    }
-    if (!fused_gdn) {
-        gdn_conv(args.conv, args.qkv, (const float*) wc->data, args.hbuf, args.n, EPS, cs);
-    }
-    if (args.pt) args.pt->mark(kPfGdnRec, cs);
-    if (!fused_gdn) {
-        gdn_recurrence(args.state, args.hbuf, args.gate, args.beta, args.z, (const float*) wnm->data, EPS, args.y,
-                       args.y_h, args.n, cs, args.ld_y);
-    }
-    if (args.pt) args.pt->mark(kPfGdnOut, cs);
-    if (!native_proj(args.gemm, wo, args.y_h, args.bo, args.n, v.name("ssm_out.weight"), *args.err, 0, args.ld_y,
-                     gdn_y_bf16 ? args.y_h : nullptr)) return false;
-    return true;
-}
 }  // namespace
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
@@ -10998,7 +10870,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ga.allow_fused = true;
                         ga.proj_x_bf16 = true;
                         ga.stream = cs;
-                        ga.pt = &pt;
+                        GdnTimingCtx timing{&pt, cs};
+                        ga.timing.ctx = &timing;
+                        ga.timing.mark_fn = &gdn_timing_mark;
                         ga.err = &err;
                         if (!gdn_prefill_mixer(ga)) return false;
                         ++gdn_index;

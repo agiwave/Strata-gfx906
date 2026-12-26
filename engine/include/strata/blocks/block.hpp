@@ -27,4 +27,16 @@ inline bool is_mixer(BlockKind kind) noexcept {
     return kind == BlockKind::GdnMixer || kind == BlockKind::QsaMixer;
 }
 
+/// 块内阶段标记（用于可选计时诊断，由执行器注入回调，块本身不依赖 prefill 计时器）。
+enum class BlockStage : int { Conv = 0, Recurrence = 1, Output = 2 };
+
+struct BlockTiming {
+    void* ctx = nullptr;
+    void (*mark_fn)(void*, BlockStage) = nullptr;
+    void mark(BlockStage stage) const {
+        if (mark_fn) mark_fn(ctx, stage);
+    }
+    explicit operator bool() const noexcept { return mark_fn != nullptr; }
+};
+
 }  // namespace strata::blocks
