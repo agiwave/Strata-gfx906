@@ -15,10 +15,6 @@
 #pragma once
 
 #include <cstdint>
-#if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)   // PR #638: the gfx906 compat build only
-#include <hip/hip_runtime.h>
-#endif
-
 #include "strata/kernels/rope_scaling.hpp"
 
 namespace strata::kernels {
@@ -47,20 +43,11 @@ RopeTab rope_table_for(const RopeScaling& scaling);
 /// True when STRATA_ROPE_TABLE=1: the native rope kernels read the registered table.
 bool rope_table_opted_in();
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
 /// ggml rope_multi, is_imrope, sections {11, 11, 10, 0}: sector = pair % 32; sector % 3 == 1 -> h (sector < 33),
 /// == 2 -> w (sector < 30), == 0 -> t (sector < 33).  For pairs 0..31 all three bounds hold, so it is pair % 3.
-__device__ __forceinline__ int mrope_pos(const int32_t* tab, int pos, int pair) {
-    return tab ? __ldg(tab + (size_t) pos * 3 + pair % 3) : pos;
-}
+
 /// cos and sin of rotary position p, pair `pair` (0..31) from the table (scaling and magnitude included); false
 /// when there is no table or p lies past it - then the caller computes the angle as it always did
-__device__ __forceinline__ bool rope_tab_cs(const RopeTab& t, int p, int pair, float& c, float& s) {
-    if (t.cos == nullptr || p < 0 || p >= t.max_pos) return false;
-    c = __ldg(t.cos + (size_t) p * 32 + pair);
-    s = __ldg(t.sin + (size_t) p * 32 + pair);
-    return true;
-}
-#endif
+
 
 }  // namespace strata::kernels

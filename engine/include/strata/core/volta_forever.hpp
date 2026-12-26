@@ -16,16 +16,13 @@
 #include <cstdlib>
 #include <cstring>
 
-#if !defined(_WIN32)
 #include <dlfcn.h>
-#endif
 
 namespace strata::core {
 
 /// Queries `volta_forever_version()` via `dlsym(RTLD_DEFAULT, ...)` on POSIX without linking against any library.
 /// Returns nullptr when volta-forever is not loaded in the current process.
 inline const char* volta_forever_version_str() noexcept {
-#if !defined(_WIN32)
     using Fn = const char* (*)();
     void* sym = dlsym(RTLD_DEFAULT, "volta_forever_version");
     if (sym != nullptr) {
@@ -33,7 +30,6 @@ inline const char* volta_forever_version_str() noexcept {
         std::memcpy(&fn, &sym, sizeof(sym));
         return fn ? fn() : "loaded";
     }
-#endif
     return nullptr;
 }
 
@@ -83,11 +79,7 @@ inline bool apply_default_cuda_module_loading() noexcept {
     const bool vf = volta_forever_active();
     if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
         const char* mode = default_cuda_module_loading(vf);
-#if defined(_WIN32)
-        _putenv_s("CUDA_MODULE_LOADING", mode);
-#else
         setenv("CUDA_MODULE_LOADING", mode, 0);
-#endif
         return vf;
     }
     return false;

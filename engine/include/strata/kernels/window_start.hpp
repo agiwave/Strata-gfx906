@@ -6,11 +6,7 @@
 // One function for the device kernel and for the host test.
 #pragma once
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define STRATA_WINDOW_START_HD __host__ __device__
-#else
-#define STRATA_WINDOW_START_HD
-#endif
+#define STRATA_WINDOW_START_HD    
 
 namespace strata::kernels {
 

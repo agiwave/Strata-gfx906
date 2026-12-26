@@ -1,4 +1,5 @@
 #pragma once
+#include "strata/platform/runtime.hpp"
 // include/strata/core/host_ranges.hpp - host memory registered in pieces, and async copies that never span two ranges.
 //
 // STRATA_KV_HOST_LAZY=1 (src/core/layer.cpp) registers a streamed state's KV host copy in incremental steps, each a
@@ -29,11 +30,6 @@
 #include <mutex>
 #include <shared_mutex>
 #include <vector>
-
-#ifndef STRATA_HOST_RANGES_NO_GPU
-#include <cuda_runtime.h>
-#endif
-
 namespace strata::core {
 
 struct HostRangeState {
@@ -113,19 +109,18 @@ inline void forget_registered_range(const void* begin) {
     host_range_refresh_envelope_locked(s);
 }
 
-#ifndef STRATA_HOST_RANGES_NO_GPU
 /// cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream) split into pieces that each stay inside at most one
 /// noted range on both source and destination. With no overlapping noted range this is one plain call with no lock.
-inline cudaError_t copy_split_async(void* dst, const void* src, size_t bytes, cudaStream_t stream) {
+inline strata::rt::Error copy_split_async(void* dst, const void* src, size_t bytes, strata::rt::Stream stream) {
     auto& st = host_range_state();
     if (!st.any.load(std::memory_order_acquire))
-        return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream);
+        return strata::rt::memcpy_async(dst, src, bytes, strata::rt::CopyDefault, stream);
     const uintptr_t lo = st.env_lo.load(std::memory_order_acquire);
     const uintptr_t hi = st.env_hi.load(std::memory_order_acquire);
     const uintptr_t d0 = reinterpret_cast<uintptr_t>(dst);
     const uintptr_t s0 = reinterpret_cast<uintptr_t>(src);
     if (!host_range_overlaps(lo, hi, s0, bytes) && !host_range_overlaps(lo, hi, d0, bytes))
-        return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream);
+        return strata::rt::memcpy_async(dst, src, bytes, strata::rt::CopyDefault, stream);
 
     // Collect all piece lengths under one shared_lock acquisition, then issue async copies unlocked.
     constexpr size_t kInlineCap = 16;
@@ -156,13 +151,12 @@ inline cudaError_t copy_split_async(void* dst, const void* src, size_t bytes, cu
     auto* sp = static_cast<const uint8_t*>(src);
     for (size_t i = 0; i < count; ++i) {
         const size_t n = lens[i];
-        const cudaError_t e = cudaMemcpyAsync(dp, sp, n, cudaMemcpyDefault, stream);
-        if (e != cudaSuccess) return e;
+        const strata::rt::Error e = strata::rt::memcpy_async(dp, sp, n, strata::rt::CopyDefault, stream);
+        if (e != strata::rt::Ok) return e;
         dp += n;
         sp += n;
     }
-    return cudaSuccess;
+    return strata::rt::Ok;
 }
-#endif
 
 }  // namespace strata::core

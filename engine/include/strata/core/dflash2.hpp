@@ -14,13 +14,12 @@
 // it, so a rejected draft leaves nothing to roll back.  One CUDA graph per context-row count n = 1..block_rows() holds the context
 // update and the block; the host stages the positions and the anchor and waits for the drafts.
 #pragma once
+#include "strata/platform/runtime.hpp"
 #include <cstdlib>
 #include "strata/core/tap_pages.hpp"
 
 #include "strata/core/session.hpp"
 #include "strata/kernels/dflash2.hpp"
-
-#include <cuda_runtime.h>
 #include "strata/core/green_ctx.hpp"
 
 #include <chrono>
@@ -66,7 +65,7 @@ public:
     void share_head(const SharedHead& s) { shared_ = s; }
     bool head_shared() const { return dhead_shared_; }
     /// Tests: an embedding callback and a head given as raw rows of `head_type` (a native_mmvq type).
-    using EmbedFn = std::function<void(const int32_t* tokens_dev, int n, float* out, cudaStream_t)>;
+    using EmbedFn = std::function<void(const int32_t* tokens_dev, int n, float* out, strata::rt::Stream)>;
     bool bind_raw(EmbedFn embed, const void* head_w, int head_type, int64_t head_rows, const std::vector<int32_t>& vocab, std::string& err);
 
     /// Batch slots and layer splits.  A slot's drafter shares this one's immutable pack, embedding callback and draft head (same card) and owns only
@@ -95,22 +94,14 @@ public:
     const float* deferred_row(int64_t pos) const { return dpend_.row(pos, taps_.size() * (size_t) N_); }
     /// Replays the held rows below `upto` (at most the last 2047 of them) into the ring and drops them from the run (rows from `upto` on stay held).
     bool catch_up(int64_t upto, std::string& err);
-#ifdef STRATA_RTX30_CUDA
-    void clear_deferred();
-#else  // not STRATA_RTX30_CUDA: the base text
     void clear_deferred() { dpend_lo_ = dpend_hi_ = 0; }
-#endif  // STRATA_RTX30_CUDA
     int64_t n_catchups = 0, n_catchup_rows = 0, n_deferred_rows = 0;
     double ms_catchup = 0;
 
     /// A new request: the ring is empty again (clears parked stash too).
     void reset();
     /// Invalidate only the live ring without wiping parked conversation lineages in stash_.
-#if defined(STRATA_GPU_METAL)
-    void discard_live() { reset(); }
-#else
     void discard_live();
-#endif
     /// Serve: a request starts with prompt `ids` (n tokens) and the session continues at `resume`.  The drafter keeps the token history of the rows its ring
     /// was filled for, and (RING LOG, below) the activation rows those K/V rows were made from.  The window the first draft will read is the n - 2047 ... n - 1
     /// positions; the part of it below `resume` is not read again by the prompt, so it must already be in the ring:
@@ -187,15 +178,9 @@ public:
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);
     bool draft_finish(int32_t* drafts, float* probs, std::string& err);
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
-    void enable_shared_head() {}
-    static bool shared_head(Dflash2Drafter**, int, std::string&) { return true; }
-    bool ensure_drafts(int, int32_t*, float*, std::string&) { return true; }
-#else
     void enable_shared_head();
     static bool shared_head(Dflash2Drafter** slots, int count, std::string& err);
     bool ensure_drafts(int count, int32_t* drafts, float* probs, std::string& err);
-#endif
 
     /// Batched multi-slot DFlash2 drafting: runs `n_items` (2..8) slot drafters through ONE batched context pass and ONE batched
     /// block/head/topk pass (reading the shared pack weights once instead of n_items times), while writing/reading each slot's private KV ring.
@@ -210,30 +195,13 @@ public:
         bool taps_in_batch = false;       ///< true when caller already gathered this slot's taps into batch_taps() at its contiguous offset
     };
     static constexpr int kMaxBatchSlots = 8;
-#if defined(STRATA_GPU_METAL)
-    float* batch_taps(std::string&) { return nullptr; }
-    bool can_draft_slots(const BatchSlotItem*, int) const { return false; }
-    bool draft_slots(const BatchSlotItem*, int, int, std::string&) { return false; }
-#else
     float* batch_taps(std::string& err);
     bool can_draft_slots(const BatchSlotItem* items, int n_items) const;
     bool draft_slots(const BatchSlotItem* items, int n_items, int max_drafts, std::string& err);
-#endif
 
     /// Captures the block_rows()+1 round graphs (n_new = 0..block_rows()) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-    /// Opt-in (STRATA_DF2_OVERLAP_CTX=1): pre-capture context-only CUDA graphs ctx_exec_[1..kRows] on cs2_
-    /// so speculative context updates can overlap the target's lm_head via an external taps_ready event.
-    bool prepare_spec_ctx(const float* taps_dev, std::string& err);
-    /// Queue speculative context update for `n` rows at `pos0` on cs2_, waiting on `taps_ready_ev` before running ctx_exec_[n].
-    void spec_ctx_launch(cudaEvent_t taps_ready_ev, int n, int64_t pos0);
-    /// Synchronize (bounded by timeout_ms) and discard any in-flight speculative context update, invalidating host and GPU ring tags.
-    void spec_ctx_cancel(int timeout_ms = 5000);
-    bool spec_ctx_ready() const { return spec_ctx_ready_; }
-    bool spec_ctx_in_flight() const { return spec_ctx_in_flight_; }
-#endif
 
     /// The most drafts a window will use (the engine's widest window - 1, 1..kDrafts; default kDrafts).  The head, the top-k and the selector's walk run for that
     /// many rows only: the first `n` drafts and probabilities are bitwise the ones a full block makes (every row is its own column, the walk goes left to right);
@@ -261,7 +229,7 @@ public:
     const std::vector<int>& tap_layers() const { return taps_; }
     const std::string& pack_tap() const { return pack_tap_; }
     const std::string& pack_source() const { return pack_source_; }
-    cudaStream_t stream() const { return cs_; }
+    strata::rt::Stream stream() const { return cs_; }
     /// Opt-in G2 disjoint Green Context partition (#8962): bind drafter streams to decode_ctx.
     void set_green_ctx(const GreenPartition* gp) { green_ = gp; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
@@ -280,29 +248,24 @@ private:
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
-    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
-    bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true,
+    void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, strata::rt::Stream cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
+    bool record_context(const float* taps, int n, strata::rt::Stream cs, std::string& err, bool rope = true,
                         const int32_t* pos_dev = nullptr, const int32_t* epoch_dev = nullptr);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
-    void select_head(const float* logits, int count, cudaStream_t stream);
+    bool record_block(strata::rt::Stream cs, std::string& err, bool rope = true);
+    void select_head(const float* logits, int count, strata::rt::Stream stream);
     bool split_head_ = false;
     bool split_block_ = false;
     bool pending_block_ = false;
     bool partial_block_ = false;
-    cudaGraphExec_t slot_graph_ = nullptr;
+    strata::rt::GraphExec slot_graph_ = nullptr;
     Dflash2Drafter* partners_[2] = {};
     bool joint_block(Dflash2Drafter** slots, std::string& err);
     bool finish_block(std::string& err);
     int head_done_ = 0;
     bool capture(int n, const float* taps, std::string& err);
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-    bool capture_spec_ctx(int n, const float* taps, std::string& err);
-    cudaError_t clear_ring_tags_gpu(int64_t pos0, int count, cudaStream_t cs);
-    void spec_ctx_cancel_impl(int timeout_ms, cudaStream_t extra_drain);
-#endif
     bool alloc(std::string& err);
     /// The draft head over `rows` (<= max_drafts()) rows of x, in column chunks the Q8_1 kernel accepts; logits_ gets [rows][n_dvocab_].
-    void head_mmvq(const float* x, int rows, cudaStream_t cs);
+    void head_mmvq(const float* x, int rows, strata::rt::Stream cs);
     struct Prof;
     Prof* prof_ = nullptr;
     void stamp(const char* name);
@@ -312,17 +275,12 @@ private:
 
     int device_ = -1;
     const GreenPartition* green_ = nullptr;
-    cudaStream_t cs_ = nullptr;
+    strata::rt::Stream cs_ = nullptr;
     std::vector<Tensor> tensors_;
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
     TapRing dpend_;        ///< pinned host (or bounded-pool pageable fallback on STRATA_RTX30_CUDA): deferred taps, row = position % kRing2048
-#ifdef STRATA_RTX30_CUDA
-    size_t dpend_bytes_ = 0;
-    bool dpend_pinned_ = true;
-    bool dpend_pooled_ = false;
-#endif  // STRATA_RTX30_CUDA
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
@@ -375,15 +333,15 @@ private:
     bool ring_bf16_ = false;        ///< CUDA sm_80+ BF16 KV ring (halves KV ring VRAM & bandwidth, bit-exact with TC attention)
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + block_rows_ * 128
     double* rope_inv_ = nullptr;   ///< theta^(-2 i / 128), once
-    cudaEvent_t ev_hs_[2] = {};     ///< the selector's projection runs beside the head
+    strata::rt::Event ev_hs_[2] = {};     ///< the selector's projection runs beside the head
     uint8_t* xq_ = nullptr;         ///< the head's q8_1 activations
     uint8_t* xil_ = nullptr;        ///< their interleaved copy (the head's native_mmvq_il kernel, CUDA)
     uint8_t* xqp_ = nullptr;        ///< planar activations of the drafter's own GEMMs (kernels/dflash2.hpp)
     float* xdp_ = nullptr;
     uint8_t* xqc_ = nullptr;        ///< the same for the context update, which runs beside the block
     float* xdc_ = nullptr;
-    cudaStream_t cs2_ = nullptr;    ///< the context update's branch of the round graph
-    cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[kMaxLayers] = {};
+    strata::rt::Stream cs2_ = nullptr;    ///< the context update's branch of the round graph
+    strata::rt::Event ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[kMaxLayers] = {};
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
@@ -391,17 +349,17 @@ private:
     float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
-    cudaGraphExec_t exec_[kMaxRows + 1] = {};
-    cudaGraphExec_t exec_tree_[kMaxRows + 1] = {};
-    cudaGraphExec_t exec_eagle_[5] = {};
-    cudaGraphExec_t exec_2br_[5] = {};
-    cudaGraphExec_t exec_2br_eagle_[5] = {};
+    strata::rt::GraphExec exec_[kMaxRows + 1] = {};
+    strata::rt::GraphExec exec_tree_[kMaxRows + 1] = {};
+    strata::rt::GraphExec exec_eagle_[5] = {};
+    strata::rt::GraphExec exec_2br_[5] = {};
+    strata::rt::GraphExec exec_2br_eagle_[5] = {};
     float* fn_2br_ = nullptr;
     double ms_eagle_gpu = 0.0;
     double ms_2br_gpu = 0.0;
     int eagle_rounds = 0;
     int rounds_2br = 0;
-    bool record_block_2branch(cudaStream_t cs, int n_prefix, bool use_eagle, std::string& err, bool rope = true);
+    bool record_block_2branch(strata::rt::Stream cs, int n_prefix, bool use_eagle, std::string& err, bool rope = true);
     bool capture_2branch(int n_prefix, bool use_eagle, std::string& err);
     // ---- R9700 Addition 1: 128K QSA-sparse KV pool & Eagle-3 feature conditioning
     static constexpr int kPosMapCap = 135168;
@@ -428,7 +386,7 @@ private:
     float* eagle_feat_ = nullptr;
     float* kdraft_[kMaxLayers] = {};
     float* vdraft_[kMaxLayers] = {};
-    bool record_block_eagle(cudaStream_t cs, int n_prefix, std::string& err, bool rope = true);
+    bool record_block_eagle(strata::rt::Stream cs, int n_prefix, std::string& err, bool rope = true);
     bool capture_eagle(int n_prefix, std::string& err);
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;
@@ -466,7 +424,7 @@ private:
     bool rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err);
     void stash_push(Lineage&& l);
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them
-    bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err,
+    bool record_kv(int n, strata::rt::Stream cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err,
                    const int32_t* epoch_dev = nullptr);
     // Opt-in STRATA_DF2_KV_FUSE=1 and STRATA_DF2_ATTN_SPLIT=1 device state
     int attn_chunks_ = kernels::kDf2MaxChunks;
@@ -475,27 +433,11 @@ private:
     kernels::Df2KvLayerDesc* d_kv_desc_ = nullptr;
     float* kc_all_ = nullptr;
     float* vc_all_ = nullptr;
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-    // Opt-in STRATA_DF2_OVERLAP_CTX=1 speculative context overlap state
-    cudaGraphExec_t ctx_exec_[kMaxRows + 1] = {};
-    int32_t* d_ctx_meta_ = nullptr;
-    int32_t* h_ctx_meta_ = nullptr;
-    int32_t* m_ctx_meta_ = nullptr;
-    cudaEvent_t ev_spec_ctx_done_ = nullptr;
-    const float* spec_ctx_taps_ = nullptr;
-    bool spec_ctx_ready_ = false;
-    bool spec_ctx_in_flight_ = false;
-    bool spec_ctx_ev_valid_ = false;
-    bool spec_ctx_timed_out_ = false;
-    int spec_ctx_n_ = 0;
-    int64_t spec_ctx_pos0_ = -1;
-    int32_t spec_ctx_epoch_ = 0;
-#endif
     int64_t ring_hi_ = 0;           ///< one past the highest position written in this epoch
     bool ctx_pending_ = false;      ///< context_async() queued rows nobody has waited for yet
     int32_t epoch_ = 0;             ///< stamped into the ring tags: a new epoch makes every older slot invalid
     int64_t* tag_ = nullptr;        ///< per ring slot: (epoch << 32 | position) of the row it holds, -1 none
-    cudaEvent_t ev_a_ = nullptr, ev_b_ = nullptr;
+    strata::rt::Event ev_a_ = nullptr, ev_b_ = nullptr;
     bool timing_ = false;
     bool launched_ = false;         ///< draft_launch ran, draft_finish has not
     int launch_n_ = 0;

@@ -3,10 +3,8 @@
 // Internal to moe_fused_iq.cu, which owns the native experts' tables and launches.
 #pragma once
 
+#include "strata/platform/runtime.hpp"
 #include <cstdint>
-
-#include <cuda_runtime.h>
-
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 
@@ -19,12 +17,12 @@ bool covers(int gu_type);
 /// `ts`, `tiles`, `off` are fused::group's tables (at most `work_bound` tiles); `n` the layer's routed rows over
 /// `n_expert` experts; `act` the int8 activations (quantize_act_native); `out` H.
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n,
-             int n_expert, int64_t work_bound, const uint8_t* act, const int32_t* src, uint8_t* out, cudaStream_t s);
+             int n_expert, int64_t work_bound, const uint8_t* act, const int32_t* src, uint8_t* out, strata::rt::Stream s);
 
 /// The down type has a kernel here (Q5_1).
 bool covers_down(int d_type);
 /// Down for the same experts and tiles: H (int8, `h`) to the routed rows' FP32 outputs in `dm`.
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n, int n_expert,
-          int64_t work_bound, const uint8_t* h, float* dm, cudaStream_t s, bool d16 = false);
+          int64_t work_bound, const uint8_t* h, float* dm, strata::rt::Stream s, bool d16 = false);
 
 }  // namespace strata::prefill::fused::f16kq

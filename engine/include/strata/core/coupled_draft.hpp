@@ -43,11 +43,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define STRATA_COUPLED_HD __host__ __device__
-#else
-#define STRATA_COUPLED_HD
-#endif
+#define STRATA_COUPLED_HD    
 
 namespace strata::core {
 

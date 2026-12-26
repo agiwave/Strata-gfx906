@@ -13,6 +13,7 @@
 // against a quantized weight disagrees with the oracle by 0.6-0.9%, which is 6-9x P2.S2's 1e-3 tolerance.
 #pragma once
 
+#include "strata/quant/host_blocks.hpp"
 #include <cstdint>
 
 namespace strata::kernels {

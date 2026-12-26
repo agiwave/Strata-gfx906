@@ -4,10 +4,8 @@
 // Internal to moe_fused_iq.cu, which owns the native experts' tables and launches.
 #pragma once
 
+#include "strata/platform/runtime.hpp"
 #include <cstdint>
-
-#include <cuda_runtime.h>
-
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 
@@ -20,9 +18,9 @@ bool takes(int gu_type, int d_type, bool l2);
 /// tokens, `ts`, `tiles`, `off` fused::group's tables (at most `work_bound` 64-row tiles in this batch); H as FP16 rows
 /// [routed row][n_ff] into `h16`.
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t work_bound,
-             const void* x16, const int32_t* src, void* h16, cudaStream_t s);
+             const void* x16, const int32_t* src, void* h16, strata::rt::Stream s);
 /// Down of that H: the routed rows' outputs as FP16 [routed row][n_embd] into `d16` (saturated at +-65504; moe_combine16 reads them).
 void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t work_bound,
-          const void* h16, void* d16, cudaStream_t s);
+          const void* h16, void* d16, strata::rt::Stream s);
 
 }  // namespace strata::prefill::fused::p1a

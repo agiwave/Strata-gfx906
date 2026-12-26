@@ -1,4 +1,7 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
+#include "strata/platform/runtime.hpp"
+#include "strata/ace/kernel_refs.hpp"
+#include "strata/quant/host_blocks.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/artifact/pack_file.hpp"
 #include <vector>
@@ -8,19 +11,13 @@
 #include "strata/platform/memory.hpp"
 
 #include <cinttypes>
-#include <cuda_runtime.h>
-
 #include <chrono>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
-#if defined(_WIN32)
-#include <io.h>
-#else
 #include <unistd.h>
-#endif
 
 namespace strata::core {
 namespace {
@@ -336,11 +333,11 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // one of the 90 widened tensors - a heap corruption that would have been blamed on whatever ran next.
     void* stage_in = nullptr;
     void* stage_out = nullptr;
-    if (cudaHostAlloc(&stage_in, CHUNK, cudaHostAllocDefault) != cudaSuccess ||
-        cudaHostAlloc(&stage_out, CHUNK * 2, cudaHostAllocDefault) != cudaSuccess) {
+    if (strata::rt::host_alloc(&stage_in, CHUNK, strata::rt::HostAllocDefault) != strata::rt::Ok ||
+        strata::rt::host_alloc(&stage_out, CHUNK * 2, strata::rt::HostAllocDefault) != strata::rt::Ok) {
         err = "cudaHostAlloc for the staging buffers failed";
-        if (stage_in) cudaFreeHost(stage_in);
-        if (stage_out) cudaFreeHost(stage_out);
+        if (stage_in) strata::rt::free_host(stage_in);
+        if (stage_out) strata::rt::free_host(stage_out);
         return false;
     }
 
@@ -385,21 +382,19 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         if (r.code_bits != 0 && r.dst_bytes == 0) {
             // plan v0.3 P6: a native pack's row that carries a shape only - the GGUF form must serve it
             err = r.name + ": this pack holds the tensor only in its GGUF form (run with --native SHARD1)";
-            cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+            strata::rt::free_host(stage_in); strata::rt::free_host(stage_out);
             return false;
         }
         if (r.file != cur_file) {
             const char* fn = file_name(r.file);
             const std::string p = pack_dir + "/" + (fn ? fn : "?");
             cur = strata::PackFile::open(p, err);
-            if (!cur) { cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+            if (!cur) { strata::rt::free_host(stage_in); strata::rt::free_host(stage_out); return false; }
             cur_file = r.file;
-#if !defined(_WIN32)
             // ask for this file's remaining rows up front so their reads overlap
             for (size_t j = row_i; cur->plain() && j < rows.size(); ++j)
                 if (rows[j].file == r.file && !skipped[j])
                     strata::platform::advise_willneed(fileno(cur->plain()), rows[j].src_off, rows[j].src_bytes);
-#endif
         }
 
         // ---- the segment list: what this tensor's bytes are, plane by plane, in both forms
@@ -462,14 +457,14 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             err = buf;
             bad = true;
         }
-        if (bad) { cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+        if (bad) { strata::rt::free_host(stage_in); strata::rt::free_host(stage_out); return false; }
 
         for (int si = 0; si < n_segs; ++si) {
             const Seg& s = segs[si];
             const bool widening = (s.conv == Conv::WidenF16);
             if (widening && (s.src_bytes & 1ull)) {
                 err = r.name + ": an fp16 plane with an odd source byte count";
-                cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+                strata::rt::free_host(stage_in); strata::rt::free_host(stage_out);
                 return false;
             }
             uint64_t done = 0;
@@ -478,11 +473,11 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 // WIDENING NEVER SPLITS AN ELEMENT.  CHUNK is even, so a full chunk cannot, but the tail of a
                 // plane whose length is odd would - and half an fp16 is a plausible-looking scale.
                 if (widening && (n & 1ull)) {
-                    if (n == 1) { err = r.name + ": an fp16 plane ending on a half element"; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+                    if (n == 1) { err = r.name + ": an fp16 plane ending on a half element"; strata::rt::free_host(stage_in); strata::rt::free_host(stage_out); return false; }
                     n -= 1;
                 }
                 if (!read_at(*cur, r.src_off + s.src_off + done, stage_in, (size_t) n, err, r.name.c_str())) {
-                    cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+                    strata::rt::free_host(stage_in); strata::rt::free_host(stage_out);
                     return false;
                 }
                 const uint8_t* src = (const uint8_t*) stage_in;
@@ -543,10 +538,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 }
 
                 const double u0 = now_ms();
-                if (cudaMemcpy(dst_base + r.dst_off + out_at, host_src, out_bytes, cudaMemcpyHostToDevice) !=
-                    cudaSuccess) {
+                if (strata::rt::memcpy(dst_base + r.dst_off + out_at, host_src, out_bytes, strata::rt::CopyHostToDevice) !=
+                    strata::rt::Ok) {
                     err = "cudaMemcpy failed for " + r.name;
-                    cudaFreeHost(stage_in); cudaFreeHost(stage_out);
+                    strata::rt::free_host(stage_in); strata::rt::free_host(stage_out);
                     return false;
                 }
                 upload_ms += now_ms() - u0;
@@ -583,13 +578,13 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             report_.bytes_saved += r.src_bytes - r.dst_bytes;
         }
     }
-    cudaFreeHost(stage_in);
-    cudaFreeHost(stage_out);
+    strata::rt::free_host(stage_in);
+    strata::rt::free_host(stage_out);
 
     report_.arena_bytes = pool;
     report_.read_ms = now_ms() - t_read0 - upload_ms;
     report_.upload_ms = upload_ms;
-    if (cudaDeviceSynchronize() != cudaSuccess) { err = "cudaDeviceSynchronize after the load failed"; return false; }
+    if (strata::rt::device_sync() != strata::rt::Ok) { err = "cudaDeviceSynchronize after the load failed"; return false; }
     return true;
 }
 
@@ -625,7 +620,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     uint64_t total = 0;
     for (const WeightRef* w : todo) total += al((uint64_t) w->elements) + al((uint64_t) w->elements / 32 * 4);
     uint8_t* dev = nullptr;
-    if (cudaMalloc((void**) &dev, total) != cudaSuccess) { err = "STRATA_HC_REQ8: cudaMalloc failed"; return false; }
+    if (strata::rt::malloc((void**) &dev, total) != strata::rt::Ok) { err = "STRATA_HC_REQ8: cudaMalloc failed"; return false; }
     std::vector<float> src;
     std::vector<int8_t> q;
     std::vector<float> sc;
@@ -663,8 +658,8 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         at += al(q.size());
         float* scales = (float*) (dev + at);
         at += al(sc.size() * 4);
-        if (cudaMemcpy(codes, q.data(), q.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
-            cudaMemcpy(scales, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (strata::rt::memcpy(codes, q.data(), q.size(), strata::rt::CopyHostToDevice) != strata::rt::Ok ||
+            strata::rt::memcpy(scales, sc.data(), sc.size() * 4, strata::rt::CopyHostToDevice) != strata::rt::Ok) {
             err = "STRATA_HC_REQ8: upload failed";
             return false;
         }

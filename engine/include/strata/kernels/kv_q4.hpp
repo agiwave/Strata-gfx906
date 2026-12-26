@@ -11,6 +11,9 @@
 // With KV streaming (--kv-resident) the codes live in the host copy and the resident slots like INT8's (KvHostPools
 // k_q4/v_q4, the same block granule), so both options combine.
 #pragma once
+#ifdef QK4_0
+#undef QK4_0
+#endif
 
 #include "strata/kernels/qsa.hpp"
 

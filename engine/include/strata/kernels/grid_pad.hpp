@@ -12,6 +12,7 @@
 // Opt-in with STRATA_GRID_PAD=1 on gfx12. Callers select the launches whose kernels skip empty workgroups.
 #pragma once
 
+#include "strata/platform/runtime.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 
 #include <algorithm>
@@ -42,7 +43,6 @@ inline unsigned grid_pad_rule(unsigned blocks, unsigned waves_per_block, unsigne
     return padded <= INT_MAX ? unsigned(padded) : blocks;
 }
 
-#if defined(__HIPCC__)
 /// The current device's wave slots and wave size, 0 slots where the padding is off (cached per device ordinal).
 struct GridPadDevice { unsigned slots = 0, wave = 32; };
 inline GridPadDevice grid_pad_device() {
@@ -54,11 +54,11 @@ inline GridPadDevice grid_pad_device() {
     static thread_local GridPadDevice cache[16];
     static thread_local bool known[16] = {};
     int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return {};
+    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 16) return {};
     if (!known[dev]) {
-        hipDeviceProp_t p;
+        strata::rt::DeviceProps p;
         GridPadDevice d;
-        if (hipGetDeviceProperties(&p, dev) == hipSuccess && gfx_arch_is_gfx12(p.gcnArchName) &&
+        if (strata::rt::get_device_properties(&p, dev) == strata::rt::Ok && gfx_arch_is_gfx12(p.gcnArchName) &&
             p.multiProcessorCount > 0 && p.warpSize > 0) {
             d.slots = unsigned(p.multiProcessorCount) * 64u;   // HIP counts WGPs on gfx12: 32 on the R9700 -> 2048
             d.wave = unsigned(p.warpSize);
@@ -73,8 +73,5 @@ inline unsigned grid_pad(unsigned blocks, unsigned threads_per_block) {
     const GridPadDevice d = grid_pad_device();
     return d.slots ? grid_pad_rule(blocks, (threads_per_block + d.wave - 1) / d.wave, d.slots) : blocks;
 }
-#else
-inline unsigned grid_pad(unsigned blocks, unsigned) { return blocks; }
-#endif
 
 }  // namespace strata::kernels

@@ -106,6 +106,10 @@ Error note(Error e) {
     return e;
 }
 
+inline ace_stream_t as_stream(Stream s) { return reinterpret_cast<ace_stream_t>(s); }
+inline ace_event_t as_event(Event e) { return reinterpret_cast<ace_event_t>(e); }
+inline ace_graph_t as_graph(Graph g) { return reinterpret_cast<ace_graph_t>(g); }
+
 Error ensure_init_locked();
 
 }  // namespace
@@ -216,10 +220,11 @@ Stream default_stream_for(Device dev) {
     std::lock_guard<std::mutex> lk(rt.mu);
     auto it = rt.default_streams.find(dev);
     if (it != rt.default_streams.end()) return it->second;
-    Stream s = nullptr;
+    ace_stream_t s = nullptr;
     if (ace_stream_wrap_native(dev, nullptr, &s) != Ok || !s) return nullptr;
-    rt.default_streams[dev] = s;
-    return s;
+    Stream sv = reinterpret_cast<Stream>(s);
+    rt.default_streams[dev] = sv;
+    return sv;
 }
 
 Stream resolve_stream(Stream s, Device fallback_dev) {
@@ -345,7 +350,7 @@ Error do_memcpy(void* dst, const void* src, size_t size, CopyKind kind, Stream s
         BufferRef db;
         Error e = acquire_exact(dst, sdev, &db);
         if (e != Ok) return e;
-        e = stream ? ace_buffer_write_async(db.buf, src, size, resolve_stream(stream, db.dev))
+        e = stream ? ace_buffer_write_async(db.buf, src, size, as_stream(resolve_stream(stream, db.dev)))
                    : ace_buffer_write(db.buf, src, size);
         release_ref(&db);
         return e;
@@ -354,7 +359,7 @@ Error do_memcpy(void* dst, const void* src, size_t size, CopyKind kind, Stream s
         BufferRef sb;
         Error e = acquire_exact(const_cast<void*>(src), sdev, &sb);
         if (e != Ok) return e;
-        e = stream ? ace_buffer_read_async(sb.buf, dst, size, resolve_stream(stream, sb.dev))
+        e = stream ? ace_buffer_read_async(sb.buf, dst, size, as_stream(resolve_stream(stream, sb.dev)))
                    : ace_buffer_read(sb.buf, dst, size);
         release_ref(&sb);
         return e;
@@ -369,7 +374,7 @@ Error do_memcpy(void* dst, const void* src, size_t size, CopyKind kind, Stream s
     }
     if (stream) {
         e = ace_buffer_copy_async(db.buf, db.offset, sb.buf, sb.offset, size,
-                                  resolve_stream(stream, db.dev));
+                                  as_stream(resolve_stream(stream, db.dev)));
     } else {
         if (db.offset == 0 && sb.offset == 0) {
             e = ace_buffer_copy(db.buf, sb.buf, size);
@@ -400,6 +405,12 @@ Error do_memcpy(void* dst, const void* src, size_t size, CopyKind kind, Stream s
 int device_count() {
     (void)init();
     return (int)state().devices.size();
+}
+
+Error get_device_count(int* count) {
+    if (!count) return note(ErrorInvalid);
+    *count = device_count();
+    return *count > 0 ? Ok : note(ErrorDevice);
 }
 
 Error set_device(int ordinal) {
@@ -448,10 +459,11 @@ Error get_device_properties(DeviceProps* props, int ordinal) {
     const DeviceSlot* s = slot_for(ordinal);
     if (!s) return note(ErrorDevice);
     *props = s->props;
+    std::strncpy(props->gcnArchName, props->arch, sizeof(props->gcnArchName) - 1);
     return Ok;
 }
 
-Error device_get_attribute(DeviceAttr attr, int* value, int ordinal) {
+Error device_get_attribute(int* value, DeviceAttr attr, int ordinal) {
     if (!value) return note(ErrorInvalid);
     const DeviceSlot* s = slot_for(ordinal);
     if (!s) return note(ErrorDevice);
@@ -469,12 +481,14 @@ Error device_get_attribute(DeviceAttr attr, int* value, int ordinal) {
         case DeviceAttr::ClockRate: *value = p.clock_rate_khz; break;
         case DeviceAttr::ReservedSharedMemoryPerBlock: *value = 0; break;
         case DeviceAttr::ClusterLaunch: *value = 0; break;
+        case DeviceAttr::MaxThreadsPerBlock: *value = (int)p.max_threads; break;
+        case DeviceAttr::WarpSize: *value = p.warp_size; break;
         default: *value = 0; break;
     }
     return Ok;
 }
 
-Error device_can_access_peer(int peer_ordinal, int* supported, int ordinal) {
+Error device_can_access_peer(int* supported, int peer_ordinal, int ordinal) {
     if (!supported) return note(ErrorInvalid);
     const DeviceSlot* a = slot_for(ordinal);
     const DeviceSlot* b = slot_for(peer_ordinal);
@@ -703,7 +717,75 @@ Error memcpy2d_async(void* dst, size_t dpitch, const void* src, size_t spitch,
         return note(e);
     }
     e = ace_buffer_copy_2d_async(db.buf, db.offset, dpitch, sb.buf, sb.offset, spitch,
-                                 width, height, resolve_stream(stream, db.dev));
+                                 width, height, as_stream(resolve_stream(stream, db.dev)));
+    release_ref(&db);
+    release_ref(&sb);
+    return note(e);
+}
+
+Error memcpy2d(void* dst, size_t dpitch, const void* src, size_t spitch,
+               size_t width, size_t height, CopyKind kind) {
+    if (width == 0 || height == 0) return Ok;
+    if (!dst || !src) return note(ErrorInvalid);
+    if (dpitch < width || spitch < width) return note(ErrorInvalid);
+    if (kind == CopyKind::Default) kind = infer_kind(dst, src);
+    if (kind == CopyKind::HostToHost) {
+        for (size_t r = 0; r < height; r++)
+            std::memcpy((unsigned char*)dst + r * dpitch,
+                        (const unsigned char*)src + r * spitch, width);
+        return Ok;
+    }
+    if (kind == CopyKind::HostToDevice || kind == CopyKind::DeviceToHost) {
+        for (size_t r = 0; r < height; r++) {
+            Error e = do_memcpy((unsigned char*)dst + r * dpitch,
+                                (const unsigned char*)src + r * spitch, width, kind, nullptr);
+            if (e != Ok) return note(e);
+        }
+        return Ok;
+    }
+    BufferRef db, sb;
+    Error e = acquire_range(dst, nullptr, &db);
+    if (e != Ok) return note(e);
+    e = acquire_range(const_cast<void*>(src), nullptr, &sb);
+    if (e != Ok) {
+        release_ref(&db);
+        return note(e);
+    }
+    e = ace_buffer_copy_2d(db.buf, db.offset, dpitch, sb.buf, sb.offset, spitch, width, height);
+    release_ref(&db);
+    release_ref(&sb);
+    return note(e);
+}
+
+Error memset2d_async(void* dst, size_t dpitch, int value, size_t width, size_t height,
+                     Stream stream) {
+    if (width == 0 || height == 0) return Ok;
+    if (!dst) return note(ErrorInvalid);
+    if (dpitch < width) return note(ErrorInvalid);
+    for (size_t r = 0; r < height; r++) {
+        Error e = memset_async((unsigned char*)dst + r * dpitch, value, width, stream);
+        if (e != Ok) return e;
+    }
+    return Ok;
+}
+
+Error memcpy_peer(void* dst, int dst_ordinal, const void* src, int src_ordinal, size_t size) {
+    if (size == 0) return Ok;
+    if (!dst || !src) return note(ErrorInvalid);
+    Device ddev = device_handle(dst_ordinal);
+    Device sdev = device_handle(src_ordinal);
+    if (!ddev || !sdev) return note(ErrorDevice);
+    BufferRef db, sb;
+    Error e = acquire_range(dst, ddev, &db);
+    if (e != Ok) return note(e);
+    e = acquire_range(const_cast<void*>(src), sdev, &sb);
+    if (e != Ok) {
+        release_ref(&db);
+        return note(e);
+    }
+    Stream st = resolve_stream(nullptr, ddev);
+    e = ace_buffer_copy_async(db.buf, db.offset, sb.buf, sb.offset, size, as_stream(st));
+    if (e == Ok) e = ace_stream_sync(as_stream(st));
     release_ref(&db);
     release_ref(&sb);
     return note(e);
@@ -727,7 +809,7 @@ Error memset_async(void* dst, int value, size_t size, Stream stream) {
     BufferRef b;
     Error e = acquire_range(dst, sdev, &b);
     if (e != Ok) return note(e);
-    e = ace_buffer_memset_async(b.buf, b.offset, value, size, resolve_stream(stream, b.dev));
+    e = ace_buffer_memset_async(b.buf, b.offset, value, size, as_stream(resolve_stream(stream, b.dev)));
     release_ref(&b);
     return note(e);
 }
@@ -748,7 +830,7 @@ Error memcpy_peer_async(void* dst, int dst_ordinal, const void* src, int src_ord
         release_ref(&db);
         return note(e);
     }
-    e = ace_buffer_copy_async(db.buf, db.offset, sb.buf, sb.offset, size, st);
+    e = ace_buffer_copy_async(db.buf, db.offset, sb.buf, sb.offset, size, as_stream(st));
     release_ref(&db);
     release_ref(&sb);
     return note(e);
@@ -810,14 +892,15 @@ Error stream_create(Stream* stream, unsigned flags, int priority, int ordinal) {
     *stream = nullptr;
     const DeviceSlot* s = slot_for(ordinal);
     if (!s) return note(ErrorDevice);
-    Stream st = nullptr;
+    ace_stream_t st = nullptr;
     Error e = ace_stream_create_with_priority(s->dev, priority, &st);
     if (e != Ok) return note(e);
+    Stream sv = reinterpret_cast<Stream>(st);
     {
         std::lock_guard<std::mutex> lk(g_stream_mu);
-        g_stream_devs[st] = s->dev;
+        g_stream_devs[sv] = s->dev;
     }
-    *stream = st;
+    *stream = sv;
     return Ok;
 }
 
@@ -831,41 +914,43 @@ Error stream_destroy(Stream stream) {
         std::lock_guard<std::mutex> lk(g_stream_mu);
         g_stream_devs.erase(stream);
     }
-    ace_stream_destroy(stream);
+    ace_stream_destroy(as_stream(stream));
     return Ok;
 }
+
+Stream stream_or_default(Stream stream) { return resolve_stream(stream, nullptr); }
 
 Error stream_sync(Stream stream) {
     Stream s = resolve_stream(stream, nullptr);
     if (!s) return note(ErrorDevice);
-    return note(ace_stream_sync(s));
+    return note(ace_stream_sync(as_stream(s)));
 }
 
 Error stream_query(Stream stream) {
     Stream s = resolve_stream(stream, nullptr);
     if (!s) return note(ErrorDevice);
-    return ace_stream_query(s);
+    return ace_stream_query(as_stream(s));
 }
 
 Error stream_wait_event(Stream stream, Event event, unsigned flags) {
     if (!event) return note(ErrorInvalid);
     Stream s = resolve_stream(stream, nullptr);
     if (!s) return note(ErrorDevice);
-    return note(ace_stream_wait_event(s, event, flags));
+    return note(ace_stream_wait_event(as_stream(s), as_event(event), flags));
 }
 
 Error stream_launch_host_func(Stream stream, void (*fn)(void*), void* user_data) {
     if (!fn) return note(ErrorInvalid);
     Stream s = resolve_stream(stream, nullptr);
     if (!s) return note(ErrorDevice);
-    return note(ace_stream_launch_host_func(s, fn, user_data));
+    return note(ace_stream_launch_host_func(as_stream(s), fn, user_data));
 }
 
 Error stream_begin_capture(Stream stream, CaptureMode mode) {
     (void)mode;
     Stream s = resolve_stream(stream, nullptr);
     if (!s) return note(ErrorDevice);
-    return note(ace_graph_begin_capture(s));
+    return note(ace_graph_begin_capture(as_stream(s)));
 }
 
 Error stream_end_capture(Stream stream, Graph* graph) {
@@ -873,7 +958,10 @@ Error stream_end_capture(Stream stream, Graph* graph) {
     Stream s = resolve_stream(stream, nullptr);
     if (!s) return note(ErrorDevice);
     *graph = nullptr;
-    return note(ace_graph_end_capture(s, graph));
+    ace_graph_t g = nullptr;
+    Error e = ace_graph_end_capture(as_stream(s), &g);
+    *graph = reinterpret_cast<Graph>(g);
+    return note(e);
 }
 
 Error stream_is_capturing(Stream stream, CaptureStatus* status) {
@@ -881,7 +969,7 @@ Error stream_is_capturing(Stream stream, CaptureStatus* status) {
     Stream s = resolve_stream(stream, nullptr);
     if (!s) return note(ErrorDevice);
     int cap = 0;
-    Error e = ace_stream_is_capturing(s, &cap);
+    Error e = ace_stream_is_capturing(as_stream(s), &cap);
     if (e != Ok) return note(e);
     *status = cap ? CaptureStatus::Active : CaptureStatus::None;
     return Ok;
@@ -890,7 +978,7 @@ Error stream_is_capturing(Stream stream, CaptureStatus* status) {
 Error stream_wait_value32(Stream stream, const void* addr, uint32_t value, unsigned flags) {
     Stream s = resolve_stream(stream, nullptr);
     if (!s) return note(ErrorDevice);
-    return note(ace_stream_wait_value32(s, addr, value, flags));
+    return note(ace_stream_wait_value32(as_stream(s), addr, value, flags));
 }
 
 Error event_create(Event* event, unsigned flags) {
@@ -899,7 +987,10 @@ Error event_create(Event* event, unsigned flags) {
     const DeviceSlot* s = current_slot();
     if (!s) return note(ErrorDevice);
     int f = (flags & EventDisableTiming) ? ACE_EVENT_DISABLE_TIMING : 0;
-    return note(ace_event_create(s->dev, f, event));
+    ace_event_t ev = nullptr;
+    Error e = ace_event_create(s->dev, f, &ev);
+    *event = reinterpret_cast<Event>(ev);
+    return note(e);
 }
 
 Error event_create_with_flags(Event* event, unsigned flags) {
@@ -907,7 +998,7 @@ Error event_create_with_flags(Event* event, unsigned flags) {
 }
 
 Error event_destroy(Event event) {
-    ace_event_destroy(event);
+    ace_event_destroy(as_event(event));
     return Ok;
 }
 
@@ -915,47 +1006,48 @@ Error event_record(Event event, Stream stream) {
     if (!event) return note(ErrorInvalid);
     Stream s = resolve_stream(stream, nullptr);
     if (!s) return note(ErrorDevice);
-    return note(ace_event_record(s, event));
+    return note(ace_event_record(as_stream(s), as_event(event)));
 }
 
 Error event_sync(Event event) {
     if (!event) return note(ErrorInvalid);
-    return note(ace_event_sync(event));
+    return note(ace_event_sync(as_event(event)));
 }
 
 Error event_query(Event event) {
     if (!event) return note(ErrorInvalid);
-    return ace_event_query(event);
+    return ace_event_query(as_event(event));
 }
 
-Error event_elapsed_time(Event start, Event end, float* ms) {
+Error event_elapsed_time(float* ms, Event start, Event end) {
     if (!start || !end || !ms) return note(ErrorInvalid);
-    return note(ace_event_elapsed_time(start, end, ms));
+    return note(ace_event_elapsed_time(as_event(start), as_event(end), ms));
 }
 
-Error graph_instantiate(GraphExec* exec, Graph graph) {
+Error graph_instantiate(GraphExec* exec, Graph graph, unsigned long long flags) {
+    (void)flags;
     if (!exec || !graph) return note(ErrorInvalid);
     *exec = nullptr;
-    return note(ace_graph_instantiate(graph, exec));
+    return note(ace_graph_instantiate(as_graph(graph), exec));
 }
 
 Error graph_launch(GraphExec exec, Stream stream) {
     if (!exec) return note(ErrorInvalid);
     Stream s = resolve_stream(stream, nullptr);
     if (!s) return note(ErrorDevice);
-    return note(ace_graph_launch(s, exec));
+    return note(ace_graph_launch(as_stream(s), exec));
 }
 
 Error graph_upload(GraphExec exec, Stream stream) {
     if (!exec) return note(ErrorInvalid);
     Stream s = resolve_stream(stream, nullptr);
     if (!s) return note(ErrorDevice);
-    return note(ace_graph_upload(s, exec));
+    return note(ace_graph_upload(as_stream(s), exec));
 }
 
 Error graph_destroy(Graph graph) {
     if (!graph) return Ok;
-    ace_graph_destroy(graph);
+    ace_graph_destroy(as_graph(graph));
     return Ok;
 }
 

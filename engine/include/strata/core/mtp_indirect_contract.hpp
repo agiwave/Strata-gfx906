@@ -20,12 +20,7 @@
 
 namespace strata::core::mtp_indirect {
 
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
-    !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-inline constexpr bool kBackendSupported = true;
-#else
 inline constexpr bool kBackendSupported = false;
-#endif
 
 inline constexpr int kStockMaxChunkM = 8;
 inline constexpr int kMaxChunkM = 16;

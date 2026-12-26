@@ -1,11 +1,14 @@
+#include "strata/platform/runtime.hpp"
+#include "strata/ace/kernel_refs.hpp"
+#include "strata/quant/host_blocks.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/peer_helper.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/remote_expert_opt.hpp"
 
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/hadamard.hpp"
+#include "strata/host/expert_layout.hpp"
+#include "strata/host/hadamard.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
@@ -36,34 +39,34 @@ struct RemoteMeta {
 struct DeviceScope {
     int previous = -1;
     bool ok = false;
-    cudaError_t status = cudaSuccess;
+    strata::rt::Error status = strata::rt::Ok;
     const char* failed_step = nullptr;
     explicit DeviceScope(int device) {
-        status = cudaGetDevice(&previous);
-        if (status != cudaSuccess) {
+        status = strata::rt::get_device(&previous);
+        if (status != strata::rt::Ok) {
             previous = -1;
             failed_step = "cudaGetDevice";
             return;
         }
-        status = cudaSetDevice(device);
-        if (status != cudaSuccess) {
+        status = strata::rt::set_device(device);
+        if (status != strata::rt::Ok) {
             failed_step = "cudaSetDevice";
             return;
         }
         ok = true;
     }
-    ~DeviceScope() { if (previous >= 0) cudaSetDevice(previous); }
+    ~DeviceScope() { if (previous >= 0) strata::rt::set_device(previous); }
     std::string error(int device) const {
         return std::string("CUDA") + std::to_string(device) + " experts: " +
                (failed_step ? failed_step : "device switch") +
-               "(" + std::to_string(device) + ") failed: " + cudaGetErrorString(status) +
+               "(" + std::to_string(device) + ") failed: " + strata::rt::error_string(status) +
                " (CUDA error " + std::to_string((int) status) + ")";
     }
 };
 
-bool check(cudaError_t result, const char* what, std::string& err, int device) {
-    if (result == cudaSuccess) return true;
-    err = "CUDA" + std::to_string(device) + " experts: " + what + ": " + cudaGetErrorString(result);
+bool check(strata::rt::Error result, const char* what, std::string& err, int device) {
+    if (result == strata::rt::Ok) return true;
+    err = "CUDA" + std::to_string(device) + " experts: " + what + ": " + strata::rt::error_string(result);
     return false;
 }
 } // namespace
@@ -76,7 +79,7 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
         return true;
     }
     int count = 0;
-    if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
+    if (!check(strata::rt::get_device_count(&count), "cudaGetDeviceCount", err, device)) return false;
     if (device < 0 || device >= count) {
         err = "CUDA" + std::to_string(device) + " experts: CUDA device is not visible";
         return false;
@@ -89,16 +92,11 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
     // The layer waits for this GPU on the CPU pool's critical path: spin instead of sleeping, whose wake-up
     // costs more than a small expert batch takes (measured: ~0.3 ms per round trip on Windows).  Only possible
     // before the device's context exists, so first thing; STRATA_REMOTE_SPIN=0 keeps the driver's default.
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-    const char* spin = std::getenv("STRATA_REMOTE_SPIN");
-    if (!(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
-    cudaGetLastError();
-#endif
     // HIP has no cudaInitDevice equivalent; retain its default scheduling policy.
     DeviceScope scope(device);
     if (!scope.ok) { err = scope.error(device); return false; }
     size_t free_bytes = 0, total_bytes = 0;
-    if (!check(cudaMemGetInfo(&free_bytes, &total_bytes), "preflight free memory", err, device)) return false;
+    if (!check(strata::rt::memory_info(&free_bytes, &total_bytes), "preflight free memory", err, device)) return false;
     free_gib = (double) free_bytes / 1073741824.0;
     return true;
 }
@@ -132,21 +130,21 @@ void RemoteExperts::close() {
     if (device_ < 0) return;
     DeviceScope scope(device_);
     if (scope.ok) {
-        if (stream_) cudaStreamSynchronize(stream_);
-        if (read_stream_) cudaStreamSynchronize(read_stream_);
+        if (stream_) strata::rt::stream_sync(stream_);
+        if (read_stream_) strata::rt::stream_sync(read_stream_);
         cache_.close();
-        if (d_x_) cudaFree(d_x_);
-        if (d_out_) cudaFree(d_out_);
-        if (d_q8_) cudaFree(d_q8_);
-        if (d_scales_) cudaFree(d_scales_);
-        if (d_xr_) cudaFree(d_xr_);
-        if (d_scratch_) cudaFree(d_scratch_);
-        if (d_meta_) cudaFree(d_meta_);
-        if (h_x_) cudaFreeHost(h_x_);
-        if (h_out_) cudaFreeHost(h_out_);
-        if (h_meta_) cudaFreeHost(h_meta_);
-        if (stream_) cudaStreamDestroy(stream_);
-        if (read_stream_) cudaStreamDestroy(read_stream_);
+        if (d_x_) strata::rt::free(d_x_);
+        if (d_out_) strata::rt::free(d_out_);
+        if (d_q8_) strata::rt::free(d_q8_);
+        if (d_scales_) strata::rt::free(d_scales_);
+        if (d_xr_) strata::rt::free(d_xr_);
+        if (d_scratch_) strata::rt::free(d_scratch_);
+        if (d_meta_) strata::rt::free(d_meta_);
+        if (h_x_) strata::rt::free_host(h_x_);
+        if (h_out_) strata::rt::free_host(h_out_);
+        if (h_meta_) strata::rt::free_host(h_meta_);
+        if (stream_) strata::rt::stream_destroy(stream_);
+        if (read_stream_) strata::rt::stream_destroy(read_stream_);
     }
     device_ = -1;
     stream_ = nullptr;
@@ -184,27 +182,15 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         // helper's PLE table plus cold experts.  Experts that do not fit stay unclaimed and fall through to
         // the CPU pool (or the file tier), so the run still works with less HIP VRAM.
         uint64_t budget_bytes = 0;
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
         if (const char* b = std::getenv("STRATA_CUDA_VRAM_BUDGET_BYTES")) {
-#else
-        if (const char* b = std::getenv("STRATA_HIP_VRAM_BUDGET_BYTES")) {
-#endif
             const unsigned long long v = std::strtoull(b, nullptr, 10);
             if (v > 0) budget_bytes = (uint64_t) v;
         }
         uint64_t ple_bytes = 0;
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
         const char* use_ple = std::getenv("STRATA_CUDA_HELPER_PLE");
-#else
-        const char* use_ple = std::getenv("STRATA_HIP_HELPER_PLE");
-#endif
         const bool ple_on = !(use_ple != nullptr && use_ple[0] == '0');
         if (budget_bytes > 0 && ple_on) {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
             const char* pp = std::getenv("STRATA_CUDA_HELPER_PLE_GGUF");
-#else
-            const char* pp = std::getenv("STRATA_HIP_HELPER_PLE_GGUF");
-#endif
             if (pp != nullptr && *pp != '\0') {
                 try {
                     strata::GgufFile gf(pp);
@@ -267,7 +253,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         return true;
     }
     int count = 0;
-    if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
+    if (!check(strata::rt::get_device_count(&count), "cudaGetDeviceCount", err, device)) return false;
     if (device < 0 || device >= count || slots <= 0 || ranked.empty() ||
         layers <= 0 || experts <= 0 || claimed.size() != (size_t) layers * (size_t) experts ||
         device == primary_device()) {   // the helper cannot be the primary device (any visible ordinal)
@@ -280,7 +266,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     n_expert_ = experts;
     const auto& lay = strata::kernels::cpu::expert_layout();
     size_t free_bytes = 0, total_bytes = 0;
-    if (!check(cudaMemGetInfo(&free_bytes, &total_bytes), "free memory", err, device)) { close(); return false; }
+    if (!check(strata::rt::memory_info(&free_bytes, &total_bytes), "free memory", err, device)) { close(); return false; }
     uint64_t needed = 0;
     std::vector<std::pair<int32_t, int32_t>> selected;
     selected.reserve((size_t) std::min<int64_t>(slots, layers * experts));
@@ -289,11 +275,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
         const size_t index = (size_t) pair.first * (size_t) experts + (size_t) pair.second;
         if (primary.slot_of(pair.first, pair.second) < 0 && !claimed[index] && !picked[index]) {
-#if defined(STRATA_HAVE_Q4S)
-            const uint64_t bytes = lay.native ? (lay.blob_bytes(pair.first, pair.second) + 255) / 256 * 256 : lay.max_blob;
-#else
             const uint64_t bytes = lay.native ? (lay.blob_bytes(pair.first) + 255) / 256 * 256 : lay.max_blob;
-#endif
             if (auto_size && needed + bytes + (512ull << 20) > free_bytes) break;
             selected.push_back(pair);
             needed += bytes;
@@ -309,11 +291,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     std::vector<int64_t> sizes;
     if (lay.native) {
         sizes.reserve(selected.size());
-#if defined(STRATA_HAVE_Q4S)
-        for (const auto& pair : selected) sizes.push_back((int64_t) lay.blob_bytes(pair.first, pair.second));
-#else
         for (const auto& pair : selected) sizes.push_back((int64_t) lay.blob_bytes(pair.first));
-#endif
     }
     // Leave room for the CUDA context, staging and later driver allocations, especially under WDDM.
     if (needed + (512ull << 20) > free_bytes) {
@@ -327,11 +305,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     for (const auto& pair : selected) {
         const int32_t slot = cache_.admit(pair.first, pair.second);
         const uint8_t* blob = source.blob(pair.first, pair.second);
-#if defined(STRATA_HAVE_Q4S)
-        if (slot < 0 || !blob || !cache_.fill_slot_blocking(slot, blob, err, (int64_t) lay.blob_bytes(pair.first, pair.second))) {
-#else
         if (slot < 0 || !blob || !cache_.fill_slot_blocking(slot, blob, err, (int64_t) lay.blob_bytes(pair.first))) {
-#endif
             err = "CUDA" + std::to_string(device) + " experts: " +
                   (err.empty() ? "cache fill failed" : err);
             close(); return false;
@@ -339,11 +313,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     }
     const auto& first = selected.front();
     if (!cache_.verify_slot(cache_.slot_of(first.first, first.second), source.blob(first.first, first.second),
-#if defined(STRATA_HAVE_Q4S)
-                            err, (int64_t) lay.blob_bytes(first.first, first.second))) {
-#else
                             err, (int64_t) lay.blob_bytes(first.first))) {
-#endif
         err = "CUDA" + std::to_string(device) + " experts: " + err;
         close(); return false;
     }
@@ -353,20 +323,20 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         strata::kernels::native_expert_scratch_bytes(CAP, FF));
     const size_t meta_bytes = sizeof(RemoteMeta) + (remote_opt_ ? remote_opt_->metadata_bytes() : 0);
     const bool allocated =
-        check(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err, device) &&
-        check(cudaHostAlloc((void**) &h_x_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err, device) &&
-        check(cudaHostAlloc((void**) &h_out_, (size_t) CAP * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err, device) &&
-        check(cudaHostAlloc(&h_meta_, meta_bytes, cudaHostAllocPortable), "metadata staging", err, device) &&
-        check(cudaMalloc((void**) &d_x_, (size_t) CAP * H * sizeof(float)), "input", err, device) &&
-        check(cudaMalloc((void**) &d_out_, (size_t) CAP * H * sizeof(float)), "result", err, device) &&
-        check(cudaMalloc((void**) &d_q8_, (size_t) CAP * (H / 32) * 36), "activation", err, device) &&
-        check(cudaMalloc((void**) &d_scales_, (size_t) CAP * (H / 32) * sizeof(float)), "activation scales", err, device) &&
-        check(cudaMalloc(&d_scratch_, scratch), "scratch", err, device) &&
-        check(cudaMalloc(&d_meta_, meta_bytes), "group metadata", err, device) &&
+        check(strata::rt::stream_create(&stream_, strata::rt::StreamNonBlocking), "stream", err, device) &&
+        check(strata::rt::host_alloc((void**) &h_x_, (size_t) CAP * H * sizeof(float), strata::rt::HostAllocPortable | strata::rt::HostAllocMapped), "input staging", err, device) &&
+        check(strata::rt::host_alloc((void**) &h_out_, (size_t) CAP * H * sizeof(float), strata::rt::HostAllocPortable | strata::rt::HostAllocMapped), "result staging", err, device) &&
+        check(strata::rt::host_alloc(&h_meta_, meta_bytes, strata::rt::HostAllocPortable), "metadata staging", err, device) &&
+        check(strata::rt::malloc((void**) &d_x_, (size_t) CAP * H * sizeof(float)), "input", err, device) &&
+        check(strata::rt::malloc((void**) &d_out_, (size_t) CAP * H * sizeof(float)), "result", err, device) &&
+        check(strata::rt::malloc((void**) &d_q8_, (size_t) CAP * (H / 32) * 36), "activation", err, device) &&
+        check(strata::rt::malloc((void**) &d_scales_, (size_t) CAP * (H / 32) * sizeof(float)), "activation scales", err, device) &&
+        check(strata::rt::malloc(&d_scratch_, scratch), "scratch", err, device) &&
+        check(strata::rt::malloc(&d_meta_, meta_bytes), "group metadata", err, device) &&
         (!strata::kernels::cpu::hadamard_spec().any() ||
-         check(cudaMalloc((void**) &d_xr_, (size_t) CAP * H * sizeof(float)), "rotated input", err, device));
+         check(strata::rt::malloc((void**) &d_xr_, (size_t) CAP * H * sizeof(float)), "rotated input", err, device));
     if (!allocated) { close(); return false; }
-    if (!check(cudaStreamCreateWithFlags(&read_stream_, cudaStreamNonBlocking), "cache read stream", err, device)) {
+    if (!check(strata::rt::stream_create(&read_stream_, strata::rt::StreamNonBlocking), "cache read stream", err, device)) {
         close();
         return false;
     }
@@ -378,9 +348,9 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     // directly - two copies fewer per layer, each of which is a PCIe round trip.  STRATA_REMOTE_ZEROCOPY=0 copies.
     const char* zc = std::getenv("STRATA_REMOTE_ZEROCOPY");
     zero_copy_ = !(zc && zc[0] == '0') &&
-                 cudaHostGetDevicePointer((void**) &z_x_, h_x_, 0) == cudaSuccess &&
-                 cudaHostGetDevicePointer((void**) &z_out_, h_out_, 0) == cudaSuccess;
-    cudaGetLastError();
+                 strata::rt::host_get_device_pointer((void**) &z_x_, h_x_, 0) == strata::rt::Ok &&
+                 strata::rt::host_get_device_pointer((void**) &z_out_, h_out_, 0) == strata::rt::Ok;
+    strata::rt::last_error();
     auto* meta = (RemoteMeta*) d_meta_;
     d_ptr_ = meta->ptr;
     d_start_ = meta->start;
@@ -515,11 +485,11 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     groups_ = (int32_t) group_id_.size();
-    const cudaStream_t s = stream_;
+    const strata::rt::Stream s = stream_;
     const bool staged =
-        (zero_copy_ || check(cudaMemcpyAsync(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), cudaMemcpyHostToDevice, s), "copy input", err, device_)) &&
-        check(cudaMemcpyAsync(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
-                              cudaMemcpyHostToDevice, s), "copy group metadata", err, device_);
+        (zero_copy_ || check(strata::rt::memcpy_async(d_x_, h_x_, (size_t) n_tok * H * sizeof(float), strata::rt::CopyHostToDevice, s), "copy input", err, device_)) &&
+        check(strata::rt::memcpy_async(d_meta_, h_meta_, sizeof(RemoteMeta) + (reduce ? remote_opt_->metadata_bytes() : 0),
+                              strata::rt::CopyHostToDevice, s), "copy group metadata", err, device_);
     if (!staged) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (lay.native) {
@@ -543,7 +513,7 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     const uint64_t compact_bytes = (uint64_t) (reduce ? n_tok : dst_.size()) * H * sizeof(float);
     if (reduce) {
         if (!remote_opt_->reduce(*this, (RemoteMeta*) d_meta_ + 1, err)) return false;
-    } else if (!zero_copy_ && !check(cudaMemcpyAsync(h_out_, d_out_, (size_t) compact_bytes, cudaMemcpyDeviceToHost, s),
+    } else if (!zero_copy_ && !check(strata::rt::memcpy_async(h_out_, d_out_, (size_t) compact_bytes, strata::rt::CopyDeviceToHost, s),
                "copy results", err, device_)) return false;
     ++launched_layers_;
     returned_bytes_ += compact_bytes;
@@ -579,22 +549,18 @@ bool RemoteExperts::finish(float* out, std::string& err) {
     // takes - on HIP especially, where the CUDA branch's cudaInitDevice(ScheduleSpin) does not exist and the
     // device keeps its default policy.  STRATA_REMOTE_SPIN=0 keeps the blocking sync (the same switch the CUDA
     // branch reads).
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)   // HIP only: the CUDA branch's cudaInitDevice(ScheduleSpin) already makes the sync spin
     static const bool spin = [] {
         const char* v = std::getenv("STRATA_REMOTE_SPIN");
         return !(v != nullptr && v[0] == '0');
     }();
     if (spin) {
-        cudaError_t e;
-        while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
+        strata::rt::Error e;
+        while ((e = strata::rt::stream_query(stream_)) == strata::rt::ErrorNotReady) {
         }
         if (!check(e, "finish", err, device_)) return false;
-    } else if (!check(cudaStreamSynchronize(stream_), "finish", err, device_)) {
+    } else if (!check(strata::rt::stream_sync(stream_), "finish", err, device_)) {
         return false;
     }
-#else
-    if (!check(cudaStreamSynchronize(stream_), "finish", err, device_)) return false;
-#endif
     ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
     if (remote_opt_ && remote_opt_->active()) { remote_opt_->accumulate(*this); return true; }
     for (size_t i = 0; i < original_row_.size(); ++i)
@@ -616,23 +582,19 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
         if (dst[i] == nullptr) continue;
         const int32_t slot = cache_.slot_of(layers[i], experts[i]);
         if (slot < 0) continue;
-#if defined(STRATA_HAVE_Q4S)
-        const size_t bytes = (size_t) lay.blob_bytes(layers[i], experts[i]);
-#else
         const size_t bytes = (size_t) lay.blob_bytes(layers[i]);
-#endif
-        if (!check(cudaMemcpyAsync(dst[i], cache_.device_slot(slot), bytes, cudaMemcpyDeviceToHost, read_stream_),
+        if (!check(strata::rt::memcpy_async(dst[i], cache_.device_slot(slot), bytes, strata::rt::CopyDeviceToHost, read_stream_),
                    "cache read", err, device_)) {
             // Nothing may still be writing a caller's buffer when this returns.  If the drain succeeds, the
             // hits queued before the failure are complete and the caller may keep them; if it does not,
             // forget every hit and let the caller refill all of them from its fallback.
-            if (cudaStreamSynchronize(read_stream_) != cudaSuccess) std::fill(hit, hit + n, 0);
+            if (strata::rt::stream_sync(read_stream_) != strata::rt::Ok) std::fill(hit, hit + n, 0);
             return false;
         }
         hit[i] = 1;
         queued = true;
     }
-    if (queued && !check(cudaStreamSynchronize(read_stream_), "cache read wait", err, device_)) {
+    if (queued && !check(strata::rt::stream_sync(read_stream_), "cache read wait", err, device_)) {
         std::fill(hit, hit + n, 0);   // a failed wait means no copied buffer may be trusted
         return false;
     }
@@ -649,11 +611,7 @@ bool RemotePrefillSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst)
             const bool ok = h->copy_cached_blobs(&l, &e, &d, 1, &got, err);
             if (got) {
                 helper_blobs_.fetch_add(1, std::memory_order_relaxed);
-#if defined(STRATA_HAVE_Q4S)
-                helper_bytes_.fetch_add(strata::kernels::cpu::expert_layout().blob_bytes(layer, expert),
-#else
                 helper_bytes_.fetch_add(strata::kernels::cpu::expert_layout().blob_bytes(layer),
-#endif
                                         std::memory_order_relaxed);
                 return true;
             }
@@ -699,11 +657,7 @@ bool RemotePrefillSource::copy_blobs(const int32_t* layers, const int32_t* exper
             if (got[j]) {
                 served[idx[j]] = 1;
                 ++blobs;
-#if defined(STRATA_HAVE_Q4S)
-                bytes += lay.blob_bytes(hl[j], he[j]);
-#else
                 bytes += lay.blob_bytes(hl[j]);
-#endif
             }
     }
     if (blobs != 0) {

@@ -20,6 +20,7 @@
 // table `block -> block % n_slots` and no resolve: the ring is refilled from the host copy on a resume.
 #pragma once
 
+#include "strata/quant/host_blocks.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"

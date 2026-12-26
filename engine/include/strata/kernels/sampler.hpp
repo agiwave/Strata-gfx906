@@ -10,11 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define STRATA_SAMPLER_HD __host__ __device__
-#else
-#define STRATA_SAMPLER_HD
-#endif
+#define STRATA_SAMPLER_HD    
 
 namespace strata::kernels {
 

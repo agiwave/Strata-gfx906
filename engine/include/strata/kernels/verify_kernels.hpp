@@ -25,11 +25,9 @@ namespace strata::kernels {
 /// rounds EVERY GDN state write-back, not just one of the two kernels.  Off by default: both then write bitwise as
 /// before.  The device helpers live inside those two .cu files (a header-level cuda_fp16.h include would clash with
 /// the __shfl_xor_sync overloads here).  CUDA / HIP only (SYCL / Metal paths do not read it).
-#if defined(__CUDACC__) || defined(__HIPCC__)
 /// Reads STRATA_GDN_STATE_ROUND once (the first call wins) and pushes the mode to the device flag.  Called at the top
 /// of every host entry that launches a rounding-aware GDN kernel (verify_kernels.cu, fused_gdn.cu).
 void sync_gdn_state_round();
-#endif
 
 /// The most rows one verify / batch window holds (8; 16 in the CUDA / HIP builds, window_limits.hpp).  A window of up to
 /// kVerifyNarrowT rows runs the kernels it always ran.
@@ -104,12 +102,6 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
 void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                              const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                              void* stream, bool state_only, void* xq_out);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
-/// Grouped gdn_conv_commit over up to kVerifyMaxT slot groups in one launch (grid.y = group; bit-identical to
-/// per-slot gdn_conv_commit).  Group i commits *groups.keep[i] rows from qkv + groups.first[i] * channels into
-/// groups.state[i] + conv_off.
-void gdn_conv_commit_groups(const GdnGroups& groups, int64_t conv_off, const float* qkv, int channels, void* stream);
-#endif
 
 /// Experimental deferred GDN state, one independently owned record per value head. Zero-initialize before use.
 /// Rank-one expansion changes FP32 rounding; validate error and performance against the ordinary recurrence.
@@ -221,7 +213,6 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
                    bool allow_partial = false);
-#ifdef STRATA_Q4_OPT
 /// Fused router top-8 (256 experts) + all-resident plan in a single launch (n_tok in 1..8, or 1..64 LPT-sorted when STRATA_VERIFY_MAX_T>=16); alesha-pro/Strata qwen4-opt.  CUDA sm_70+ only:
 /// `route_and_plan_256x8_supported()` says whether the device takes it (false on HIP and on Pascal, the two-launch path runs there).
 bool route_and_plan_256x8_supported();
@@ -245,7 +236,6 @@ void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvo
                             float* R_dst, int32_t* out_ids, float* out_probs,
                             int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
                             void* scratch, void* stream);
-#endif
 /// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
 /// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,
 /// hit_entries, 0}`), matching `expert_pool_dispatch_multi` when `fetches == 0` without waiting on `m_flagA_`/`m_flagB_`.

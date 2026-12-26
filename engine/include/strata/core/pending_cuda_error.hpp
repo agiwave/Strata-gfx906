@@ -7,20 +7,18 @@
 // that it was pending) and cleared, so it is not blamed on the capture's first launch; a sticky one (an illegal address, a lost device) stays and fails the
 // calls after it as it must.  Nothing is cleared that a launch of the capture produced.
 #pragma once
-
-#include <cuda_runtime.h>
-
+#include "strata/platform/runtime.hpp"
 #include <cstdio>
 
 namespace strata::core {
 
 /// the error pending in this thread's last-error slot before `where` (cudaSuccess when none); a non-sticky one is cleared and said once per text
-inline cudaError_t take_pending_cuda_error(const char* where) {
-    const cudaError_t e = cudaPeekAtLastError();
-    if (e == cudaSuccess) return e;
-    (void) cudaGetLastError();
+inline strata::rt::Error take_pending_cuda_error(const char* where) {
+    const strata::rt::Error e = strata::rt::peek_error();
+    if (e == strata::rt::Ok) return e;
+    (void) strata::rt::last_error();
     std::fprintf(stderr, "strata: a CUDA error was already pending before %s (%s, %d); it came from an earlier call that was not checked, and it is cleared "
-                         "so it is not blamed on the launches that follow\n", where, cudaGetErrorString(e), (int) e);
+                         "so it is not blamed on the launches that follow\n", where, strata::rt::error_string(e), (int) e);
     return e;
 }
 

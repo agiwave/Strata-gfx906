@@ -21,9 +21,7 @@
 // through these wrappers (the arena's, the verify window's, the session's, the KV copy's) fail once N MiB are
 // outstanding, which is what the WDDM ceiling does on Windows.  It lets Linux reproduce the exhaustion.
 #pragma once
-
-#include <cuda_runtime.h>
-
+#include "strata/platform/runtime.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -74,46 +72,42 @@ inline void sim_uncharge(State& s, const void* p) {
     s.sim_ptrs.erase(it);
 }
 
-inline cudaError_t alloc_locked(State& s, void** p, size_t bytes, unsigned flags) {
-    if (s.sim_budget != 0 && s.sim_used + bytes > s.sim_budget) return cudaErrorMemoryAllocation;
-    const cudaError_t e = cudaHostAlloc(p, bytes, flags);
-    if (e == cudaSuccess) sim_charge(s, *p, bytes);
+inline strata::rt::Error alloc_locked(State& s, void** p, size_t bytes, unsigned flags) {
+    if (s.sim_budget != 0 && s.sim_used + bytes > s.sim_budget) return strata::rt::ErrorMemory;
+    const strata::rt::Error e = strata::rt::host_alloc(p, bytes, flags);
+    if (e == strata::rt::Ok) sim_charge(s, *p, bytes);
     return e;
 }
 inline void free_locked(State& s, void* p) {
     if (p == nullptr) return;
-    (void) cudaFreeHost(p);
+    (void) strata::rt::free_host(p);
     sim_uncharge(s, p);
 }
 
 inline uint64_t soft_reserve_default_mib() {
     if (const char* e = std::getenv("STRATA_PIN_RESERVE_MIB"); e != nullptr && *e != '\0')
         return (uint64_t) std::strtoull(e, nullptr, 10);
-#if defined(_WIN32)   // Windows WDDM (CUDA and HIP): keep soft/hard headroom so verify/session/drafter mapped buffers succeed after arena pinning
-    return 640;
-#else
     return st().sim_budget != 0 ? 640 : 0;   // Linux: only when the test ceiling is on
-#endif
 }
 }  // namespace pin_detail
 
 /// cudaHostRegister through the (test) budget.
-inline cudaError_t pin_register(void* p, size_t bytes, unsigned flags) {
+inline strata::rt::Error pin_register(void* p, size_t bytes, unsigned flags) {
     auto& s = pin_detail::st();
-    if (s.sim_budget == 0) return cudaHostRegister(p, bytes, flags);
+    if (s.sim_budget == 0) return strata::rt::host_register(p, bytes, flags);
     std::lock_guard<std::mutex> g(s.mu);
-    if (s.sim_used + bytes > s.sim_budget) return cudaErrorMemoryAllocation;
-    const cudaError_t e = cudaHostRegister(p, bytes, flags);
-    if (e == cudaSuccess) pin_detail::sim_charge(s, p, bytes);
+    if (s.sim_used + bytes > s.sim_budget) return strata::rt::ErrorMemory;
+    const strata::rt::Error e = strata::rt::host_register(p, bytes, flags);
+    if (e == strata::rt::Ok) pin_detail::sim_charge(s, p, bytes);
     return e;
 }
-inline cudaError_t pin_unregister(void* p) {
+inline strata::rt::Error pin_unregister(void* p) {
     auto& s = pin_detail::st();
     if (s.sim_budget != 0) {
         std::lock_guard<std::mutex> g(s.mu);
         pin_detail::sim_uncharge(s, p);
     }
-    return cudaHostUnregister(p);
+    return strata::rt::host_unregister(p);
 }
 
 /// Take the reserves (call before the expert arena pins).  Never fails.
@@ -129,12 +123,12 @@ inline void pin_reserve_take() {
     auto take = [&](void*& p, uint64_t& got, uint64_t mib) {
         for (; mib >= 16; mib /= 2) {
             void* q = nullptr;
-            if (pin_detail::alloc_locked(s, &q, (size_t) (mib << 20), cudaHostAllocPortable) == cudaSuccess) {
+            if (pin_detail::alloc_locked(s, &q, (size_t) (mib << 20), strata::rt::HostAllocPortable) == strata::rt::Ok) {
                 p = q;
                 got = mib << 20;
                 return;
             }
-            (void) cudaGetLastError();
+            (void) strata::rt::last_error();
         }
     };
     take(s.hard, s.hard_bytes, hard_mib);
@@ -190,21 +184,21 @@ inline void pin_sim_report(const char* when) {
 
 /// cudaHostAlloc for a buffer the engine cannot run without.  On a refusal it hands the reserves back and tries once
 /// more; the caller still reports a second refusal.
-inline cudaError_t host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
+inline strata::rt::Error host_alloc_guarded(void** p, size_t bytes, unsigned flags) {
     auto& s = pin_detail::st();
     {
         std::lock_guard<std::mutex> g(s.mu);
-        const cudaError_t e = pin_detail::alloc_locked(s, p, bytes, flags);
-        if (e == cudaSuccess) return e;
-        (void) cudaGetLastError();
+        const strata::rt::Error e = pin_detail::alloc_locked(s, p, bytes, flags);
+        if (e == strata::rt::Ok) return e;
+        (void) strata::rt::last_error();
         if (s.hard == nullptr && s.soft == nullptr) return e;
         if (s.soft != nullptr) { pin_detail::free_locked(s, s.soft); s.soft = nullptr; s.soft_bytes = 0; }
         if (s.hard != nullptr) { pin_detail::free_locked(s, s.hard); s.hard = nullptr; s.hard_bytes = 0; }
         ++s.hard_retries;
         std::fprintf(stderr, "strata: pinned-memory headroom: a %llu KiB pinned buffer was refused; the held headroom is handed back "
                              "and the allocation retried\n", (unsigned long long) (bytes >> 10));
-        const cudaError_t e2 = pin_detail::alloc_locked(s, p, bytes, flags);
-        if (e2 != cudaSuccess) (void) cudaGetLastError();
+        const strata::rt::Error e2 = pin_detail::alloc_locked(s, p, bytes, flags);
+        if (e2 != strata::rt::Ok) (void) strata::rt::last_error();
         return e2;
     }
 }

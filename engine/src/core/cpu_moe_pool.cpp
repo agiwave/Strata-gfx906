@@ -1,4 +1,7 @@
 // src/core/cpu_moe_pool.cpp - Universal Concurrent CPU-Miss MoE Policy & Online Calibrator.
+#include "strata/platform/runtime.hpp"
+#include "strata/ace/kernel_refs.hpp"
+#include "strata/quant/host_blocks.hpp"
 #include "strata/core/cpu_moe_pool.hpp"
 
 #include "strata/core/pcie_share_rule.hpp"

@@ -1,4 +1,5 @@
 #pragma once
+#include "strata/platform/runtime.hpp"
 // dma_batch.hpp - independent host-to-device blob copies as one submission: copy_blobs.
 //
 // The batched path is midhatn's (PR #807, MIT-compatible contribution): cudaMemcpyBatchAsync for independent
@@ -13,8 +14,6 @@
 // Every other build (HIP, CUDA before 13) and every single copy or group over 128 takes the loop.  A batch the
 // runtime refuses is redone as the loop (with one warning), never dropped: readiness is signalled only for
 // uploads that were submitted.
-#include <cuda_runtime.h>
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -39,21 +38,21 @@ namespace detail {
 
 // A registered Windows host pointer may differ from its device-visible alias; the batch API needs the alias
 // (cudaMemcpyAsync(kind=HostToDevice) resolves it itself).  The experts' blobs are fixed, so each is looked up once.
-inline cudaError_t host_alias(const void* p, const void** out) {
+inline strata::rt::Error host_alias(const void* p, const void** out) {
     static std::mutex mu;
     static std::unordered_map<const void*, const void*> cache;
     {
         std::lock_guard<std::mutex> lk(mu);
         const auto it = cache.find(p);
-        if (it != cache.end()) { *out = it->second; return cudaSuccess; }
+        if (it != cache.end()) { *out = it->second; return strata::rt::Ok; }
     }
     void* alias = nullptr;
-    const cudaError_t e = cudaHostGetDevicePointer(&alias, const_cast<void*>(p), 0);
-    if (e != cudaSuccess) return e;
+    const strata::rt::Error e = strata::rt::host_get_device_pointer(&alias, const_cast<void*>(p), 0);
+    if (e != strata::rt::Ok) return e;
     std::lock_guard<std::mutex> lk(mu);
     cache.emplace(p, alias);
     *out = alias;
-    return cudaSuccess;
+    return strata::rt::Ok;
 }
 
 }  // namespace detail
@@ -62,63 +61,33 @@ inline cudaError_t host_alias(const void* p, const void** out) {
 /// blobs and the destinations disjoint; the caller keeps them alive until the stream completes.  Ordering with
 /// earlier and later work on the stream is that of the copies one by one.  Returns the first error (the loop
 /// continues past none: the first failing copy ends it).
-inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
-                              cudaStream_t stream, int batch_mode) {
-    if (n == 0) return cudaSuccess;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
-    constexpr size_t cap = 128;
-    if (batch_mode != 0 && n > 1 && n <= cap) {
-        std::array<const void*, cap> srcs{};
-        bool aliased = true;
-        for (size_t i = 0; i < n; ++i)
-            if (detail::host_alias(src[i], &srcs[i]) != cudaSuccess) { aliased = false; break; }
-        if (aliased) {
-            cudaMemcpyAttributes attr{};
-            attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-#if CUDART_VERSION >= 13040
-            if (batch_mode == 2) attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
-#endif
-            size_t first = 0;
-            std::array<void*, cap> dsts{};
-            std::array<size_t, cap> sizes{};
-            for (size_t i = 0; i < n; ++i) { dsts[i] = dst[i]; sizes[i] = bytes[i]; }
-            const cudaError_t e = cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), n, &attr, &first, 1, stream);
-            if (e == cudaSuccess) return cudaSuccess;
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
-                std::fprintf(stderr, "strata: cudaMemcpyBatchAsync failed (%s); the uploads go one copy at a time\n",
-                             cudaGetErrorString(e));
-            }
-            (void) cudaGetLastError();
-        }
-    }
-#else
+inline strata::rt::Error copy_blobs(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
+                              strata::rt::Stream stream, int batch_mode) {
+    if (n == 0) return strata::rt::Ok;
     (void) batch_mode;
-#endif
     for (size_t i = 0; i < n; ++i) {
-        const cudaError_t e = cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyHostToDevice, stream);
-        if (e != cudaSuccess) return e;
+        const strata::rt::Error e = strata::rt::memcpy_async(dst[i], src[i], bytes[i], strata::rt::CopyHostToDevice, stream);
+        if (e != strata::rt::Ok) return e;
     }
-    return cudaSuccess;
+    return strata::rt::Ok;
 }
 
 /// The verifier's form: `n` blobs of `bytes` each into consecutive slots of `dst`
 /// (or per-blob `dst2[i]` when `dst2 != nullptr && dst2[i] != 0`).
-inline cudaError_t copy_expert_blobs(uint8_t* dst, const uint8_t* const* src, int n, size_t bytes,
-                                     cudaStream_t stream, int batch_mode,
+inline strata::rt::Error copy_expert_blobs(uint8_t* dst, const uint8_t* const* src, int n, size_t bytes,
+                                     strata::rt::Stream stream, int batch_mode,
                                      const unsigned long long* dst2 = nullptr) {
-    if (n <= 0) return cudaSuccess;
+    if (n <= 0) return strata::rt::Ok;
     constexpr size_t cap = 128;
     if (batch_mode == 0 || (size_t) n > cap) {   // the old loop, with no staging of its own
         for (int i = 0; i < n; ++i) {
             uint8_t* d_i = (dst2 != nullptr && dst2[i] != 0)
                                ? reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst2[i]))
                                : (dst != nullptr ? (dst + (size_t) i * bytes) : nullptr);
-            const cudaError_t e = cudaMemcpyAsync(d_i, src[i], bytes, cudaMemcpyHostToDevice, stream);
-            if (e != cudaSuccess) return e;
+            const strata::rt::Error e = strata::rt::memcpy_async(d_i, src[i], bytes, strata::rt::CopyHostToDevice, stream);
+            if (e != strata::rt::Ok) return e;
         }
-        return cudaSuccess;
+        return strata::rt::Ok;
     }
     void* d[cap] = {};   // plain arrays: nvcc on Linux (13.0, g++) rejects std::array<T, cap> here ("template argument 2 is invalid")
     const void* s[cap] = {};

@@ -25,11 +25,9 @@
 #include <string>
 #include <thread>
 
-#if defined(__linux__)
 #include <dirent.h>
 #include <unistd.h>
 #include <cstdio>
-#endif
 
 namespace strata::core {
 
@@ -68,7 +66,6 @@ inline bool parse_evicted_ms(const std::string& text, int64_t& ms) {
     return true;
 }
 
-#if defined(__linux__)
 /// The folder KFD keeps for this process.
 inline std::string own_proc_dir() { return "/sys/class/kfd/kfd/proc/" + std::to_string((long long) getpid()); }
 
@@ -102,7 +99,6 @@ inline Reading read_own_evicted_ms(const std::string& proc_dir) {
     r.ms = sum;
     return r;
 }
-#endif
 
 struct Result {
     enum Why { NoCounter, Quiet, Cap } why = NoCounter;   // NoCounter: nothing to watch (or it vanished); Quiet: not moved for quiet_s; Cap: cap_s reached
@@ -136,7 +132,6 @@ Result settle(ReadFn read_fn, NowFn now_fn, SleepFn sleep_fn, double quiet_s, do
 /// The engine's call, just before it prints READY.  Does nothing unless the device class set the flag, STRATA_NO_KFD_SETTLE is not set
 /// (anything but empty or 0 turns it off), and the counter can be read.  Prints nothing.
 inline void settle_before_ready() {
-#if defined(__linux__)
     if (!kfd_settle_flag().load(std::memory_order_relaxed)) return;
     if (const char* e = std::getenv("STRATA_NO_KFD_SETTLE"); e != nullptr && e[0] != '\0' && e[0] != '0') return;
     const std::string dir = own_proc_dir();
@@ -146,7 +141,6 @@ inline void settle_before_ready() {
                   [&] { return std::chrono::duration<double>(clock::now() - base).count(); },
                   [](double s) { std::this_thread::sleep_for(std::chrono::duration<double>(s)); },
                   /*quiet_s*/ 2.0, /*cap_s*/ 10.0, /*poll_s*/ 0.2);
-#endif
 }
 
 }  // namespace kfd_settle

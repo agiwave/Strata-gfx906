@@ -19,6 +19,7 @@
 //   * all 512 routed experts live in VRAM (708 MB) and run through the grouped hit kernels.
 #pragma once
 
+#include "strata/platform/runtime.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/mtp_head_rule.hpp"
 #include "strata/core/pinned_ring.hpp"
@@ -27,9 +28,6 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"
-
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <cstdint>
 #include <functional>
@@ -175,7 +173,7 @@ public:
     /// input records sized for chunks of up to n rows now, with nothing in flight.  On the read's thread a capture or
     /// a free waits for the device, whose windows wait for the main thread's doorbell service (#31).
     bool reserve_prefill(int64_t n, std::string& err);
-    cudaStream_t stream() const { return cs_; }
+    strata::rt::Stream stream() const { return cs_; }
 
     /// Successful producer result, including a generated row that failed admission.
     /// budget is the actual producer max_steps; failure/entry resets both fields.
@@ -302,13 +300,13 @@ public:
     int64_t cell_floor() const { return cell_floor_; }
     int device() const { return device_; }
     bool idle(std::string& err) {
-        if (cs_ && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "mtp: its stream failed"; return false; }
+        if (cs_ && strata::rt::stream_sync(cs_) != strata::rt::Ok) { err = "mtp: its stream failed"; return false; }
         cs_busy_ = false;
         return true;
     }
 
 private:
-    bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
+    bool record_forward(int T, int step_row0, strata::rt::Stream cs, std::string& err);
     /// False (with `err`) while the experts are lent to a prompt: the prompt path's ring is pointed at their bytes
     /// (STRATA_MTP_ROOM_MIN), so a decode pass would read the prompt's staged blobs as experts.  Every decode entry
     /// checks this before it launches anything.
@@ -318,40 +316,40 @@ private:
     }
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
-    bool record_front(int T, int row0, cudaStream_t cs, std::string& err);
+    bool record_front(int T, int row0, strata::rt::Stream cs, std::string& err);
     /// The rest for row 0 at step row `step_row`: the attention from the q projection, the MLP, the final mixer,
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
-    bool record_rest(int step_row, cudaStream_t cs, std::string& err);
+    bool record_rest(int step_row, strata::rt::Stream cs, std::string& err);
     // STRATA_BATCH_MTP_FUSED=1: lazy staging, multi-slot front/rest recording, and LRU graph cache
     bool ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hint = 0);
     bool record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
-                            const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err,
+                            const float* Rin_d, QsaState* const* states, strata::rt::Stream cs, std::string& err,
                             const int32_t* pos_kv_d = nullptr,
                             const strata::kernels::QsaAttnPools* pools_d = nullptr);
-    bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, cudaStream_t cs,
+    bool record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states, strata::rt::Stream cs,
                            std::string& err, int64_t slot_window = -1, int64_t slot_cap = -1, int out_step = 0,
                            const int32_t* floor_d = nullptr,
                            const strata::kernels::QsaAttnPools* pools_d = nullptr,
                            int kv_mode = 0, bool kv_fp8 = false);
     bool capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
-                             QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err,
+                             QsaState* const* states_acc, strata::rt::GraphExec& out_exec, std::string& err,
                              int64_t slot_window = -1, int64_t slot_cap = -1, int n_drafts = 1, bool has_floor = false,
                              bool indirect = false, int kv_mode = 0, bool kv_fp8 = false);
-    void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
+    void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, strata::rt::Stream cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
-    bool record_round_body(int T, bool coupled, cudaStream_t cs, std::string& err);
-    bool record_step_body(int j, bool coupled, cudaStream_t cs, std::string& err);
+    bool record_round_body(int T, bool coupled, strata::rt::Stream cs, std::string& err);
+    bool record_step_body(int j, bool coupled, strata::rt::Stream cs, std::string& err);
     bool capture_round(int T, bool coupled, int tier, std::string& err);
     bool capture_step(int j, bool coupled, int tier, std::string& err);
-    bool capture_cond_chain(int T, int max_steps, bool coupled, int tier, cudaGraphExec_t& out_exec, std::string& err);
+    bool capture_cond_chain(int T, int max_steps, bool coupled, int tier, strata::rt::GraphExec& out_exec, std::string& err);
     bool drain_pending(std::string& err);
     void drain_pending_const() const;
     bool dual_stream_active() const;
     int64_t active_dvocab(int tier) const { return vocab_tier_.enabled() ? vocab_tier_.rows_for_tier(tier) : n_dvocab_; }
-    cudaGraphExec_t step_exec_[2][kMtpGraphT] = {};
+    strata::rt::GraphExec step_exec_[2][kMtpGraphT] = {};
     // STRATA_MTP_COND_GRAPH=1 (CUDA 12.4+, opt-in): lazily captured single-graph conditional draft chains
-    std::map<int, cudaGraphExec_t> cond_exec_;
+    std::map<int, strata::rt::GraphExec> cond_exec_;
     float *h_gate_ = nullptr, *m_gate_ = nullptr, *d_cum_ = nullptr;
     bool cond_disabled_ = false;
     mutable bool cs_busy_ = false;
@@ -372,8 +370,8 @@ private:
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);
-    cudaGraphExec_t round_exec_c_[2][kMtpGraphT] = {};
-    cudaGraphExec_t step_exec_c_[2][kMtpGraphT] = {};
+    strata::rt::GraphExec round_exec_c_[2][kMtpGraphT] = {};
+    strata::rt::GraphExec step_exec_c_[2][kMtpGraphT] = {};
     bool coupled_ok_ = false, coupled_active_ = false;
     bool coupled_rec_ = false;   ///< record_forward: the full layer ends in the coupled sampler (draft coupled_j_)
     int coupled_j_ = 0;
@@ -415,31 +413,28 @@ private:
     bool force_on_ = false, chain_live_ = false;
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick
-    cudaEvent_t ev_chain_ = nullptr;
-    cudaEvent_t ev_step_[8] = {};                       ///< after each of the first n_early outputs
+    strata::rt::Event ev_chain_ = nullptr;
+    strata::rt::Event ev_step_[8] = {};                       ///< after each of the first n_early outputs
     int steps_seen_ = 0, chain_n_ = 0, chain_early_ = 0, chain_tier_ = 0;
     int32_t chain_tok_[8] = {};
     float chain_prob_[8] = {};
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
-    cudaStream_t cs_ = nullptr;
-    cudaGraphExec_t prefill_exec_[kMtpGraphT] = {};
-    cudaGraphExec_t prefill_dev_exec_[kMtpGraphT] = {};
+    strata::rt::Stream cs_ = nullptr;
+    strata::rt::GraphExec prefill_exec_[kMtpGraphT] = {};
+    strata::rt::GraphExec prefill_dev_exec_[kMtpGraphT] = {};
     PinnedRing pf_ring_;          ///< #1996: the records above go up from a pinned slot, not from the pageable vector they are built in
     int32_t* pf_dev_ = nullptr;   ///< E-4: a prompt's rows' token / step / position records, uploaded at once
     int64_t pf_cap_ = 0;          ///< its capacity in ints
-    cudaStream_t side_ = nullptr;                    // the shared expert's branch of the draft graphs (CUDA)
-    cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
-    cudaGraphExec_t round_exec_[2][kMtpGraphT] = {};
+    strata::rt::Stream side_ = nullptr;                    // the shared expert's branch of the draft graphs (CUDA)
+    strata::rt::Event sh_fork_ = nullptr, sh_join_ = nullptr;
+    strata::rt::GraphExec round_exec_[2][kMtpGraphT] = {};
 
     struct Tensor { std::string name, kind; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
     std::vector<Tensor> tensors_;
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
     bool native_experts_ = false;
-#if defined(STRATA_HAVE_Q4S)
-    bool q4s_experts_ = false;
-#endif
     strata::kernels::NativeExpertLayout expert_layout_{};
     uint64_t expert_blob_bytes_ = 0;
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
@@ -510,9 +505,6 @@ private:
     unsigned long long* grp_ptr_ = nullptr;
     int32_t *grp_start_ = nullptr, *grp_counts_ = nullptr;
     float* hit_xs_ = nullptr;
-#if defined(STRATA_HAVE_Q4S)
-    float* q4s_xr_ = nullptr;
-#endif
     void* hit_scratch_ = nullptr;
     float* sh_scratch_ = nullptr;
     uint16_t* x_bf16_ = nullptr;
@@ -556,7 +548,7 @@ private:
     // STRATA_BATCH_MTP_INDIRECT=1|2 (opt-in, default off): mapped+device indirect pool & R-row tables (0 B when off)
     strata::kernels::QsaAttnPools *h_bm_pools_ = nullptr, *m_bm_pools_ = nullptr, *bm_pools_ = nullptr;
     const float **h_bm_R_src_ = nullptr, **m_bm_R_src_ = nullptr, **bm_R_src_ = nullptr;
-    std::map<std::vector<uintptr_t>, cudaGraphExec_t> bm_graphs_;
+    std::map<std::vector<uintptr_t>, strata::rt::GraphExec> bm_graphs_;
     std::map<std::vector<uintptr_t>, uint64_t> bm_used_;
     uint64_t bm_tick_ = 0;
 };

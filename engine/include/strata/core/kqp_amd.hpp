@@ -18,11 +18,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
-#include <cuda_runtime.h>
-#endif
-
 namespace strata::core {
 
 constexpr uint64_t kKqpAmdGiB = 1024ULL * 1024ULL * 1024ULL;
@@ -83,19 +78,7 @@ inline KqpR9700Req r9700_req() {
             return {(ex_set && kqp_amd_truthy(ex)) ? 1 : 2, true};
         }
         if (ex_set) return {kqp_amd_truthy(ex) ? 1 : 0, true};
-#if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
-        // Unset default on validated discrete 32 GiB R9700: mirror STRATA_R9700_Q4 (fast by default, exact if EXACT=1, off if =0).
-        const char* q = std::getenv("STRATA_R9700_Q4");
-        const char* qex = std::getenv("STRATA_R9700_Q4_EXACT");
-        if (q != nullptr && q[0] != '\0') {
-            if (!kqp_amd_truthy(q)) return {0, false};
-            return {(qex != nullptr && qex[0] != '\0' && kqp_amd_truthy(qex)) ? 1 : 2, false};
-        }
-        if (qex != nullptr && qex[0] != '\0') return {kqp_amd_truthy(qex) ? 1 : 0, false};
-        return {2, false};
-#else
         return {0, false};
-#endif
     }();
     return r;
 }
@@ -116,31 +99,11 @@ inline bool r9700_card_ok(int dev) {
     static std::atomic<int> cache[64]{};
     const int st = cache[dev].load(std::memory_order_acquire);
     if (st != 0) return st == 1;
-#if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
-    cudaDeviceProp p{};
-    const bool got = (cudaGetDeviceProperties(&p, dev) == cudaSuccess);
-    if (!got) (void) cudaGetLastError();
-    const bool ok = got && r9700_props_ok(p.gcnArchName, p.integrated, static_cast<uint64_t>(p.totalGlobalMem),
-                                          p.multiProcessorCount);
-    int exp = 0;
-    if (cache[dev].compare_exchange_strong(exp, ok ? 1 : 2, std::memory_order_acq_rel)) {
-        if (!ok && r9700_req().explicit_req) {
-            std::fprintf(stderr,
-                         "strata: STRATA_KQP_R9700 refused on device %d (%s, %d CUs, %.1f GiB, %s): "
-                         "requires discrete Radeon AI PRO R9700 (gfx1201, 64 CUs / 32 WGPs, >=28 GiB); running stock path\n",
-                         dev, got ? p.gcnArchName : "?", got ? p.multiProcessorCount : 0,
-                         got ? static_cast<double>(p.totalGlobalMem) / static_cast<double>(kKqpAmdGiB) : 0.0,
-                         got && p.integrated ? "integrated" : "discrete");
-        }
-    }
-    return ok;
-#else
     int exp = 0;
     if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel) && r9700_req().explicit_req) {
         std::fprintf(stderr, "strata: STRATA_KQP_R9700 refused on non-HIP build (device %d); running stock path\n", dev);
     }
     return false;
-#endif
 }
 
 inline bool strix_card_ok(int dev) {
@@ -148,39 +111,15 @@ inline bool strix_card_ok(int dev) {
     static std::atomic<int> cache[64]{};
     const int st = cache[dev].load(std::memory_order_acquire);
     if (st != 0) return st == 1;
-#if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
-    cudaDeviceProp p{};
-    const bool got = (cudaGetDeviceProperties(&p, dev) == cudaSuccess);
-    if (!got) (void) cudaGetLastError();
-    const bool ok = got && strix_props_ok(p.gcnArchName, p.integrated, p.multiProcessorCount);
-    int exp = 0;
-    if (cache[dev].compare_exchange_strong(exp, ok ? 1 : 2, std::memory_order_acq_rel)) {
-        if (!ok) {
-            std::fprintf(stderr,
-                         "strata: STRATA_KQP_STRIX refused on device %d (%s, %d CUs, %s): "
-                         "requires integrated Strix Halo Radeon 8060S (gfx1151, 40 CUs / 20 WGPs); running stock path\n",
-                         dev, got ? p.gcnArchName : "?", got ? p.multiProcessorCount : 0,
-                         got && p.integrated ? "integrated" : "discrete");
-        }
-    }
-    return ok;
-#else
     int exp = 0;
     if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
         std::fprintf(stderr, "strata: STRATA_KQP_STRIX refused on non-HIP build (device %d); running stock path\n", dev);
     }
     return false;
-#endif
 }
 
 inline int current_dev() {
-#if (defined(__HIPCC__) || defined(STRATA_USE_HIP)) && !defined(STRATA_HIP_GFX906)
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return -1; }
-    return dev;
-#else
     return 0;
-#endif
 }
 
 }  // namespace kqp_amd_detail

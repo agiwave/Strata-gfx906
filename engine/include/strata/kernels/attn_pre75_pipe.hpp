@@ -9,11 +9,7 @@
 
 namespace strata::kernels {
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define STRATA_ATTN_PIPE_HD __host__ __device__
-#else
-#define STRATA_ATTN_PIPE_HD
-#endif
+#define STRATA_ATTN_PIPE_HD    
 
 /// Modes for STRATA_ATTN_PRE75_PIPE (default 0 = stock a88dd1868 untouched):
 ///   0: OFF (byte-identical stock attn_chunk_*_pre75_kernel path)

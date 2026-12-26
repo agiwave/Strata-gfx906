@@ -56,11 +56,9 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_exact_env
         {"STRATA_Q8_PACKED", "1"},
         {"STRATA_Q6_PACKED", "1"},
         {"STRATA_MMVF_ROWS", "1"},
-#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
         // not in the HIP Qwen4 (q4_lite) build: an RX 7900 XT, Compact, decode +17 % / +21 % / +26 % / +29 % at d0 / 1K / 4K / 16K without it, prompt equal,
         // the same ids 12 of 12 (LITE-OUT boxia, 2026-12-16; R9700 and Strix Halo alike, see arch_defaults.cpp)
         {"STRATA_ATTN_LANECELL", "1"},
-#endif
         {"STRATA_ATTN_MERGE_V2", "1"},
         {"STRATA_ATTN_V3", "1"},
         {"STRATA_SELECT_LONG", "1"},
@@ -152,9 +150,6 @@ inline std::vector<std::pair<std::string, std::string>> gfx11_discrete_spec_env(
     std::vector<std::pair<std::string, std::string>> t;
     if (!strata::kernels::gfx_arch_is_discrete_rdna3(gcn_arch)) return t;
     if (gfx11_defaults_disabled(defaults026)) return t;
-#if defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP)
-    t.push_back({"STRATA_SPEC_COST", "1"});
-#endif
     return t;
 }
 

@@ -30,15 +30,11 @@ inline constexpr bool wide_lfuse_16_parse(const char* env) noexcept {
 
 /// Process-wide STRATA_WIDE_LFUSE_16 toggle (strictly default OFF; disabled on Metal/SYCL).
 inline bool wide_lfuse_16_enabled() {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
-    return false;
-#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_WIDE_LFUSE_16");
         return v != nullptr && v[0] == '1' && wide_lfuse_16_parse(v);
     }();
     return on;
-#endif
 }
 
 /// Effective upper token bound for lfuse_on(n) and hits_in_combine:

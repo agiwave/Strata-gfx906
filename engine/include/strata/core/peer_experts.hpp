@@ -15,12 +15,10 @@
 // holds into the peer's least-used slots (per layer, so a slot keeps its layer's blob size).
 #pragma once
 
+#include "strata/platform/runtime.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/kernels/window_limits.hpp"
-
-#include <cuda_runtime.h>
-
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -136,8 +134,8 @@ private:
     int32_t* d_gate_vals_ = nullptr;                     ///< device [n_layers]: the layer numbers, the source of the signal copies
     volatile int32_t* h_gate_ = nullptr;                 ///< pinned int those copies write (null: host functions)
     int64_t resident_ = 0, entries_ = 0, experts_ = 0, swaps_ = 0;
-    cudaStream_t stream_ = nullptr, refill_ = nullptr;
-    cudaEvent_t refill_ev_ = nullptr;
+    strata::rt::Stream stream_ = nullptr, refill_ = nullptr;
+    strata::rt::Event refill_ev_ = nullptr;
     float* h_x_ = nullptr;   float* d_x_ = nullptr;   // n_tok x n_embd
     float* h_out_ = nullptr; float* d_out_ = nullptr; // compact rows
     void* h_meta_ = nullptr; void* d_meta_ = nullptr; // groups: ptr | start | dst | tok | count
@@ -167,7 +165,7 @@ private:
     PeerPlanDevice* d_plans_ = nullptr;
     int* d_blocks_finished_arr_ = nullptr;
     int32_t* h_res_pin_ = nullptr;        ///< pinned copy of res_ the device table is uploaded from (a copy from pageable memory is not ordered)
-    cudaEvent_t res_ev_ = nullptr;        ///< recorded on refill_ after that upload; stream_ waits on it before a window's plan kernels
+    strata::rt::Event res_ev_ = nullptr;        ///< recorded on refill_ after that upload; stream_ waits on it before a window's plan kernels
     bool res_ev_pending_ = false;
     void upload_device_table();           ///< res_ -> d_res_peer_ on refill_, then res_ev_
 };

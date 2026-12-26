@@ -8,11 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define STRATA_Q6K_TC_EXACT_HD __host__ __device__
-#else
-#define STRATA_Q6K_TC_EXACT_HD
-#endif
+#define STRATA_Q6K_TC_EXACT_HD    
 
 namespace strata::kernels::q6k_tc_exact {
 

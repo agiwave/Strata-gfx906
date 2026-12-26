@@ -17,10 +17,6 @@
 
 #include "strata/core/halo_env.hpp"
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-#include <cuda_runtime.h>   // the HIP build's compat header (include/strata/hip_compat)
-#include "strata/kernels/gfx_arch.hpp"
-#endif
 
 namespace strata::core {
 
@@ -46,55 +42,15 @@ inline bool halo_q4_requested() {
     return r;
 }
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-/// Is HIP device `dev` a Strix Halo (gfx1151 + 40 CUs + integrated)?  Pure query, no message.
-inline bool halo_q4_card(int dev) {
-    cudaDeviceProp p{};
-    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    // Windows HIP reports RDNA 3.5 WGPs (20 WGPs = 40 CUs on Radeon 8060S); Linux ROCm reports 40 CUs (8050S is 16 WGPs / 32 CUs).
-#if defined(STRATA_HIP_GFX1150)
-    // Strix Point (gfx1150, Radeon 890M / 880M, integrated): the same RDNA 3.5 paths (builds with gfx1150 only)
-    if (p.integrated != 0 && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1150")) return true;
-#endif
-    return strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName) && (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) && p.integrated != 0;
-}
-#endif
 
 /// The switch is on AND every visible device is a Strix Halo.  One line on stderr the first time it is asked when the switch is set
 /// (taken, or refused and why); nothing at all when it is not set.
 inline bool halo_q4_active() {
     static const bool on = [] {
         if (!halo_q4_requested()) return false;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) {
-            (void) cudaGetLastError();
-            if (halo_q4_explicit_req())
-                std::fprintf(stderr, "strata: STRATA_HALO_Q4=1 refused: no HIP device; the engine runs without it\n");
-            return false;
-        }
-        for (int d = 0; d < n && d < 64; ++d) {
-            if (!halo_q4_card(d)) {
-                cudaDeviceProp p{};
-                const bool got = cudaGetDeviceProperties(&p, d) == cudaSuccess;
-                if (!got) (void) cudaGetLastError();
-                if (halo_q4_explicit_req())
-                    std::fprintf(stderr, "strata: STRATA_HALO_Q4=1 refused: device %d (%s, %d CUs, %s) is not a Strix Halo (gfx1151, 40 CUs, "
-                                         "integrated); the engine runs without it\n",
-                                 d, got ? p.gcnArchName : "?", got ? p.multiProcessorCount : 0, got && p.integrated ? "integrated" : "discrete");
-                return false;
-            }
-        }
-        std::fprintf(stderr, "strata: STRATA_HALO_Q4=1: Strix Halo (gfx1151, 40 CUs, integrated) matched, %s mode (%s)\n",
-                     halo_q4_env("STRATA_HALO_Q4_EXACT") ? "exact" : "fast",
-                     halo_q4_env("STRATA_HALO_Q4_EXACT") ? "STRATA_HALO_Q4_EXACT=1: greedy output identical to the switch off"
-                                                         : "STRATA_HALO_Q4_EXACT=1 keeps only the bitwise parts; STRATA_HALO_Q4=0 turns off");
-        return true;
-#else
         if (halo_q4_explicit_req())
             std::fprintf(stderr, "strata: STRATA_HALO_Q4=1 refused: not a HIP (gfx1151) build; the engine runs without it\n");
         return false;
-#endif
     }();
     return on;
 }

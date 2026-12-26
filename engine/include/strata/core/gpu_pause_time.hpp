@@ -18,10 +18,8 @@
 #include <cstring>
 #include <string>
 
-#if defined(__linux__)
 #include <dirent.h>
 #include <unistd.h>
-#endif
 
 namespace strata::core {
 
@@ -55,7 +53,6 @@ inline int64_t gpu_pause_read_ms(const std::string& path) {
 /// The paused time of process `pid`, summed over every GPU it has (every stats_<gpu id> folder under
 /// <root>/<pid>); -1 when there is none, or any one of them cannot be read (a partial sum would undercount).
 inline int64_t gpu_pause_ms(const char* root, long pid) {
-#if defined(__linux__)
     const std::string dir = std::string(root) + "/" + std::to_string(pid);
     DIR* d = opendir(dir.c_str());
     if (d == nullptr) return -1;
@@ -71,20 +68,11 @@ inline int64_t gpu_pause_ms(const char* root, long pid) {
     }
     closedir(d);
     return bad || gpus == 0 ? -1 : sum;
-#else
-    (void) root;
-    (void) pid;
-    return -1;
-#endif
 }
 
 /// This process, from the real tree.
 inline int64_t gpu_pause_ms_self() {
-#if defined(__linux__)
     return gpu_pause_ms(kKfdProcRoot, (long) getpid());
-#else
-    return -1;
-#endif
 }
 
 /// The stall report's line (two spaces in, no newline), or "" when the counter is not available.  `at_request` is

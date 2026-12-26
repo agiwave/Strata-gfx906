@@ -1,4 +1,5 @@
 #pragma once
+#include "strata/platform/runtime.hpp"
 // engine/include/strata/core/r9700_q4_pf.hpp
 // R9700 (gfx1201, discrete, >= 30 GiB VRAM) Qwen4 prefill switch & card guard.
 // Umbrella (resolved once for the whole main engine by r9700_q4_resolve, strata/core/r9700_q4.hpp):
@@ -9,11 +10,6 @@
 #include <cstring>
 
 #include "strata/core/r9700_q4.hpp"
-
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
-#include <hip/hip_runtime.h>
-#endif
-
 namespace strata::core {
 
 // 0 = off, 1 = exact, 2 = fast (the same request as r9700_q4.hpp and r9700_q4_draft.hpp)
@@ -32,17 +28,16 @@ inline int r9700_pf_sub_int(const char* name, int def_val) {
 }
 
 inline bool r9700_pf_device_ok(int dev = -1) {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
     static int cache[64] = {};   // 0=unknown, 1=R9700 gfx1201 >=30GiB, 2=no
     if (dev < 0) {
-        if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+        if (strata::rt::get_device(&dev) != strata::rt::Ok) { (void) strata::rt::last_error(); return false; }
     }
     if (dev < 0 || dev >= 64) return false;
     int st = cache[dev];
     if (st == 0) {
-        hipDeviceProp_t p{};
+        strata::rt::DeviceProps p{};
         bool ok = false;
-        if (hipGetDeviceProperties(&p, dev) == hipSuccess) {
+        if (strata::rt::get_device_properties(&p, dev) == strata::rt::Ok) {
             const char* colon = std::strchr(p.gcnArchName, ':');
             const size_t alen = colon ? static_cast<size_t>(colon - p.gcnArchName) : std::strlen(p.gcnArchName);
             const bool is_g1201 = (alen == 7 && std::strncmp(p.gcnArchName, "gfx1201", 7) == 0);
@@ -51,16 +46,12 @@ inline bool r9700_pf_device_ok(int dev = -1) {
             const bool is_64cu = (p.multiProcessorCount == 64 || p.multiProcessorCount == 32);
             ok = is_g1201 && is_disc && is_32g && is_64cu;
         } else {
-            (void) hipGetLastError();
+            (void) strata::rt::last_error();
         }
         st = ok ? 1 : 2;
         cache[dev] = st;
     }
     return st == 1;
-#else
-    (void) dev;
-    return false;
-#endif
 }
 
 inline int r9700_pf_mode(int dev = -1) {

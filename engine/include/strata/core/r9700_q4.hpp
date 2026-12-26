@@ -20,9 +20,6 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-#include <cuda_runtime.h>
-#endif
 
 namespace strata::core {
 
@@ -99,31 +96,11 @@ inline bool card_ok(int dev) {
     static std::atomic<int> cache[64]{};
     int st = cache[dev].load(std::memory_order_acquire);
     if (st != 0) return st == 1;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    cudaDeviceProp p{};
-    const bool got = (cudaGetDeviceProperties(&p, dev) == cudaSuccess);
-    if (!got) (void)cudaGetLastError();
-    const bool ok = got && r9700_card_props_ok(p.gcnArchName, p.integrated, static_cast<uint64_t>(p.totalGlobalMem),
-                                               p.multiProcessorCount);
-    int exp = 0;
-    if (cache[dev].compare_exchange_strong(exp, ok ? 1 : 2, std::memory_order_acq_rel)) {
-        if (!ok && r9700_q4_request().explicit_req) {   // the unset default is refused silently on every other card
-            std::fprintf(stderr,
-                         "strata: STRATA_R9700_Q4 refused on device %d (%s, %d CUs, %.1f GiB, %s): "
-                         "requires discrete Radeon AI PRO R9700 (gfx1201, 64 CUs / 32 WGPs, >=30 GiB)\n",
-                         dev, got ? p.gcnArchName : "?", got ? p.multiProcessorCount : 0,
-                         got ? static_cast<double>(p.totalGlobalMem) / static_cast<double>(kR9700GiB) : 0.0,
-                         got && p.integrated ? "integrated" : "discrete");
-        }
-    }
-    return ok;
-#else
     int exp = 0;
     if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel) && r9700_q4_request().explicit_req) {
         std::fprintf(stderr, "strata: STRATA_R9700_Q4 refused on non-HIP build (device %d); running stock path\n", dev);
     }
     return false;
-#endif
 }
 
 }  // namespace r9700_detail
@@ -136,13 +113,7 @@ inline int r9700_q4_mode(int dev) {
 
 inline int r9700_q4_mode() {
     if (r9700_detail::env_mode() < 0) return 0;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
-    return r9700_q4_mode(dev);
-#else
     return r9700_q4_mode(0);
-#endif
 }
 
 inline bool r9700_q4_active(int dev) { return r9700_q4_mode(dev) != 0; }

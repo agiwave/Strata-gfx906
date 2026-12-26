@@ -35,11 +35,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define STRATA_TP_HD __host__ __device__
-#else
-#define STRATA_TP_HD
-#endif
+#define STRATA_TP_HD    
 
 namespace strata::kernels::two_pass {
 

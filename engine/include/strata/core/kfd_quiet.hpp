@@ -30,10 +30,8 @@
 #include <string>
 #include <vector>
 
-#if defined(__linux__)
 #include <dirent.h>
 #include <cstdio>
-#endif
 
 namespace strata::core::kfd_quiet {
 
@@ -244,7 +242,6 @@ inline bool nodes_in_rdna2_class(const std::vector<Node>& nodes) {
     return gpus > 0;
 }
 
-#if defined(__linux__)
 /// The nodes under `topo` (normally /sys/class/kfd/kfd/topology/nodes); empty when the folder is not there.
 inline std::vector<Node> read_topology(const std::string& topo) {
     std::vector<Node> out;
@@ -265,7 +262,6 @@ inline std::vector<Node> read_topology(const std::string& topo) {
     closedir(d);
     return out;
 }
-#endif
 
 /// XFER: the value the engine sets, or nullptr when nothing is to be set.  `in_class`: the topology rule (nodes_in_class for the
 /// integrated class, nodes_in_rdna2_class for discrete gfx103x, #9873); `already`: GPU_PINNED_MIN_XFER_SIZE as the caller set it

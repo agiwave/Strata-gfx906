@@ -6,11 +6,7 @@ namespace strata::core::proposal {
 // Never a vocabulary ID or the existing no-draft marker (-1).
 inline constexpr int32_t kProposalSamplerErrorToken = -2147483647;
 enum class RowKind { MuOffer, PointOffer, NullTail, PlainBonus };
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define STRATA_PROPOSAL_HD __host__ __device__
-#else
-#define STRATA_PROPOSAL_HD
-#endif
+#define STRATA_PROPOSAL_HD    
 // Preconditions: 0 <= t < T, 0 <= nq <= T. The proposal API permits nq == T
 // for a NULL tail, which has no candidate token even when T == 1.
 STRATA_PROPOSAL_HD constexpr RowKind rowkind(int t, int T, int nq) {

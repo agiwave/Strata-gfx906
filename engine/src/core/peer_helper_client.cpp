@@ -1,33 +1,7 @@
 // src/core/peer_helper_client.cpp - local shared-memory client for a peer HIP device helper process.
-#if defined(_WIN32)
-#include "strata/core/peer_helper.hpp"
-namespace strata::core::peer {
-bool enabled() { return false; }
-bool active() { return false; }
-bool open(int, int, int, int, int, const std::vector<std::pair<int32_t, int32_t>>&, std::string& err) {
-    err = "HIP peer helper: local shared memory is not implemented on Windows yet";
-    return false;
-}
-void close() {}
-bool run_experts(int, int, int, int, const float*, const int32_t*, const uint8_t*, uint8_t*, float*, std::string& err) {
-    err = "HIP peer helper is not active";
-    return false;
-}
-bool submit_experts(int, int, int, int, const float*, const int32_t*, const uint8_t*, uint8_t*, float*, std::string& err) {
-    err = "HIP peer helper is not active";
-    return false;
-}
-bool wait_experts(std::string& err) {
-    err = "HIP peer helper is not active";
-    return false;
-}
-bool ple_gather(const uint32_t*, size_t, float*, uint64_t, std::string& err) {
-    err = "HIP peer helper is not active";
-    return false;
-}
-bool ple_gather_raw(const uint32_t*, size_t, uint8_t*, uint64_t) { return false; }
-} // namespace strata::core::peer
-#else
+#include "strata/platform/runtime.hpp"
+#include "strata/ace/kernel_refs.hpp"
+#include "strata/quant/host_blocks.hpp"
 #include "strata/core/peer_helper.hpp"
 #include "strata/core/peer_helper_ipc.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -44,36 +18,23 @@ bool ple_gather_raw(const uint32_t*, size_t, uint8_t*, uint64_t) { return false;
 #include <thread>
 #include <utility>
 #include <vector>
-#if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
-#endif
 
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/mman.h>
-#if defined(__linux__)
 #include <sys/prctl.h>
-#endif
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
 #define STRATA_PEER_HELPER_LABEL "CUDA"
 #define STRATA_PEER_HELPER_BIN_ENV "STRATA_CUDA_HELPER_BIN"
 #define STRATA_PEER_HELPER_SHM_ENV "STRATA_CUDA_HELPER_SHM"
 #define STRATA_PEER_HELPER_PLE_ENV "STRATA_CUDA_HELPER_PLE"
 #define STRATA_PEER_HELPER_PLE_GGUF_ENV "STRATA_CUDA_HELPER_PLE_GGUF"
 #define STRATA_PEER_HELPER_NAME_PREFIX "/strata-cuda-helper-"
-#else
-#define STRATA_PEER_HELPER_LABEL "HIP"
-#define STRATA_PEER_HELPER_BIN_ENV "STRATA_HIP_HELPER_BIN"
-#define STRATA_PEER_HELPER_SHM_ENV "STRATA_HIP_HELPER_SHM"
-#define STRATA_PEER_HELPER_PLE_ENV "STRATA_HIP_HELPER_PLE"
-#define STRATA_PEER_HELPER_PLE_GGUF_ENV "STRATA_HIP_HELPER_PLE_GGUF"
-#define STRATA_PEER_HELPER_NAME_PREFIX "/strata-hip-helper-"
-#endif
 
 namespace strata::core::peer {
 namespace {
@@ -153,7 +114,6 @@ void quantize_q8_1_rows_scalar(const float* x, int n_rows, int n_cols, uint8_t* 
     }
 }
 
-#if defined(__x86_64__) || defined(__i386__)
 __attribute__((target("avx2,f16c")))
 void quantize_q8_1_rows_avx2(const float* x, int n_rows, int n_cols, uint8_t* y) {
     const int nb = n_cols / 32;
@@ -203,10 +163,8 @@ void quantize_q8_1_rows_avx2(const float* x, int n_rows, int n_cols, uint8_t* y)
         }
     }
 }
-#endif
 
 void quantize_q8_1_rows_host(const float* x, int n_rows, int n_cols, uint8_t* y) {
-#if defined(__x86_64__) || defined(__i386__)
     static const bool avx2 = [] {
         __builtin_cpu_init();
         return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
@@ -215,7 +173,6 @@ void quantize_q8_1_rows_host(const float* x, int n_rows, int n_cols, uint8_t* y)
         quantize_q8_1_rows_avx2(x, n_rows, n_cols, y);
         return;
     }
-#endif
     quantize_q8_1_rows_scalar(x, n_rows, n_cols, y);
 }
 
@@ -234,11 +191,7 @@ void wait_done_seq_locked(uint32_t want) {
     int spin = 0;
     while (g_shm->done_seq.load(std::memory_order_acquire) < want) {
         if (++spin < 20000) {
-#if defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_pause();
-#else
-            std::this_thread::yield();
-#endif
         } else {
             std::this_thread::sleep_for(std::chrono::microseconds(20));
             spin = 0;
@@ -610,4 +563,3 @@ bool ple_gather_raw(const uint32_t* rows, size_t n_tokens, uint8_t* out, uint64_
 }
 
 } // namespace strata::core::peer
-#endif  // !_WIN32

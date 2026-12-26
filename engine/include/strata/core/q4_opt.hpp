@@ -15,22 +15,13 @@
 
 #include <cstdlib>
 
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/r9700_q4.hpp"
-#if defined(STRATA_Q4_OPT)
 #include "strata/core/xtx_q4.hpp"
-#endif
-#if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
-#include "strata/core/halo_q4.hpp"
-#endif
-#endif
 
 namespace strata::core {
 
-#if defined(STRATA_Q4_OPT)
 inline bool q4_opt_enabled() {
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
     // The HIP q4_lite build defines STRATA_Q4_OPT only so the STRATA_RDNA23 cards (RX 7900 XT; RX 6700 XT, RX 6750 XT, RX 6700, RX 6800 XT)
     // and the RX 7900 XTX (STRATA_XTX_Q4=1) can take these paths: on HIP they are on only where rdna23_active() / xtx_q4_active() say so,
     // and STRATA_Q4_OPT=0 switches them off there. Every other AMD card runs what a build without the macro ran (0.1.75.1), whatever
@@ -44,29 +35,12 @@ inline bool q4_opt_enabled() {
     if (strata::core::r9700_q4_active() && !strata::core::r9700_q4_exact()) return true;
     if (strata::core::xtx_q4_active()) return true;
     if (strata::core::q4_arch_enabled()) return true;
-#if defined(STRATA_HALO_Q4_BUILD)
-    return strata::core::halo_q4_active();   // the Strix Halo (STRATA_HALO_Q4=1 on a gfx1151, 40 CUs, integrated); a build without STRATA_HALO_Q4_BUILD never asks
-#else
     return false;
-#endif
-#else
-    static const bool on = [] { const char* v = std::getenv("STRATA_Q4_OPT"); return v == nullptr || v[0] != '0'; }();
-    return on;
-#endif
 }
-#else
-constexpr bool q4_opt_enabled() { return false; }
-#endif
 
 /// a q4_lite speed-up that does not round exactly as the path it replaces: on CUDA whenever q4_opt_enabled() (as before); on the HIP Strix Halo build
 /// not under STRATA_HALO_Q4_EXACT=1, and under STRATA_Q4_ARCH=1 not under STRATA_Q4_ARCH_EXACT=1 / STRATA_EXACT=1
-#if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
-inline bool q4_opt_lossy() { return q4_opt_enabled() && !halo_q4_exact() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
-#elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
 inline bool q4_opt_lossy() { return q4_opt_enabled() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
-#else
-inline bool q4_opt_lossy() { return q4_opt_enabled() && !(q4_arch_enabled() && q4_arch_exact()); }
-#endif
 
 /// the 256 experts / top-8 router shape of Qwen4-35B-A3B (the fused router and plan kernels exist for this shape only).  The router on the logits
 /// picks the same experts as router_top10 but its weights are within fp32 rounding of it: a lossy part.

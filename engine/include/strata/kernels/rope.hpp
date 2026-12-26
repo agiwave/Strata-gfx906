@@ -18,11 +18,7 @@
 
 #include "strata/kernels/rope_scaling.hpp"
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define STRATA_ROPE_HD __host__ __device__
-#else
-#define STRATA_ROPE_HD
-#endif
+#define STRATA_ROPE_HD    
 
 namespace strata::kernels {
 

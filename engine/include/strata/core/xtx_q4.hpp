@@ -13,9 +13,6 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-#include <cuda_runtime.h>   // the HIP build's compat header (include/strata/hip_compat)
-#endif
 
 namespace strata::core {
 
@@ -28,51 +25,14 @@ inline bool xtx_q4_requested() {
     return r;
 }
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-/// Is this device an RX 7900 XTX?  Pure query, no message.
-inline bool xtx_q4_props_match(const cudaDeviceProp& p) {
-    const char* arch = p.gcnArchName;
-    const bool gfx1100 = std::strncmp(arch, "gfx1100", 7) == 0 && (arch[7] == '\0' || arch[7] == ':');
-    // Linux ROCm reports 96 CUs; a runtime that counts WGPs reports 48.
-    const bool cus = p.multiProcessorCount == 96 || p.multiProcessorCount == 48;
-    const unsigned long long mem = (unsigned long long) p.totalGlobalMem;
-    return gfx1100 && cus && p.warpSize == 32 && p.integrated == 0 && mem >= (22ull << 30) && mem <= (26ull << 30);
-}
-#endif
 
 /// The switch is on AND every visible device is an RX 7900 XTX.  One line on stderr the first time it is asked when the switch is set
 /// (taken, or refused and why); nothing at all when it is not set.
 inline bool xtx_q4_active() {
     static const bool on = [] {
         if (!xtx_q4_requested()) return false;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) {
-            (void) cudaGetLastError();
-            std::fprintf(stderr, "strata: STRATA_XTX_Q4=1 refused: no HIP device; the engine runs without it\n");
-            return false;
-        }
-        for (int d = 0; d < n && d < 64; ++d) {
-            cudaDeviceProp p{};
-            if (cudaGetDeviceProperties(&p, d) != cudaSuccess) {
-                (void) cudaGetLastError();
-                std::fprintf(stderr, "strata: STRATA_XTX_Q4=1 refused: device %d's properties could not be read; the engine runs without it\n", d);
-                return false;
-            }
-            if (!xtx_q4_props_match(p)) {
-                std::fprintf(stderr, "strata: STRATA_XTX_Q4=1 refused: device %d (%s, %s, %d CUs, %.1f GiB, %s) is not an RX 7900 XTX (gfx1100, 96 CUs, "
-                                     "24 GiB, discrete); the engine runs without it\n",
-                             d, p.name, p.gcnArchName, p.multiProcessorCount, (double) p.totalGlobalMem / (double) (1ull << 30),
-                             p.integrated ? "integrated" : "discrete");
-                return false;
-            }
-        }
-        std::fprintf(stderr, "strata: STRATA_XTX_Q4=1: RX 7900 XTX (gfx1100, 96 CUs) matched, Q4_OPT paths on\n");
-        return true;
-#else
         std::fprintf(stderr, "strata: STRATA_XTX_Q4=1 refused: not a HIP (gfx1100) build; the engine runs without it\n");
         return false;
-#endif
     }();
     return on;
 }

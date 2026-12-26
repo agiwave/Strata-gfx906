@@ -15,6 +15,7 @@
 //     surviving rows (typically 1..16 rows per token), returning the bitwise-exact greedy argmax token ids.
 #pragma once
 
+#include "strata/quant/host_blocks.hpp"
 #include <cstddef>
 #include <cstdint>
 

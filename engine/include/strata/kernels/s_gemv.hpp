@@ -10,6 +10,7 @@
 // carries them per tensor (round 163 added the tests that keep it honest).
 #pragma once
 
+#include "strata/quant/host_blocks.hpp"
 #include <cstdint>
 
 namespace strata::kernels {

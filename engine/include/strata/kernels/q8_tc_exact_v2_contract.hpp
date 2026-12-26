@@ -32,20 +32,11 @@
 #include <cstddef>
 #include <cstdint>
 
-#if defined(__CUDACC__)
-#define STRATA_Q8_TC_EXACT_V2_HD __host__ __device__
-#else
 #define STRATA_Q8_TC_EXACT_V2_HD
-#endif
 
 namespace strata::kernels::q8_tc_exact_v2 {
 
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || \
-    defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
 inline constexpr bool kBackendSupported = false;
-#else
-inline constexpr bool kBackendSupported = true;
-#endif
 
 // Q8_0 weight & Q8_1 activation geometry (32-elem blocks)
 inline constexpr int kBlockElems = 32;

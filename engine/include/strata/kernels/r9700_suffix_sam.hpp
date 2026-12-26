@@ -8,8 +8,7 @@
 //   - Exact longest-suffix matching (up to 64 tokens) + up to 3 distinct continuation branches
 //     (next_tok, source_pos, count, last_pos, cont_toks[28]) per query.
 #pragma once
-
-#include <cuda_runtime.h>
+#include "strata/platform/runtime.hpp"
 #include <cstdint>
 
 namespace strata::kernels {
@@ -53,24 +52,24 @@ struct R9700GpuSuffixSam {
     int ring_cap = 0;
     int ring_len = 0;
 
-    bool init(int max_ctx, cudaStream_t s);
-    void reset(cudaStream_t s);
+    bool init(int max_ctx, strata::rt::Stream s);
+    void reset(strata::rt::Stream s);
     void destroy();
 
     /// Bulk host prompt ingest (wave-chunked parallel GPU kernel across 16/12/8/5/3/2-gram orders).
-    void ingest_host(const int32_t* h_toks, int n, cudaStream_t s);
+    void ingest_host(const int32_t* h_toks, int n, strata::rt::Stream s);
 
     /// Small incremental host ingest (n <= 64, reads/updates *d_ring_len on device).
-    void ingest_host_dyn(const int32_t* h_toks, int n, cudaStream_t s);
+    void ingest_host_dyn(const int32_t* h_toks, int n, strata::rt::Stream s);
 
     /// Bulk device token ingest.
-    void ingest_dev(const int32_t* d_toks, int n, cudaStream_t s);
+    void ingest_dev(const int32_t* d_toks, int n, strata::rt::Stream s);
 
     /// 100% HIP/CUDA-Graph capturable incremental ingest of `*d_keep` (<= max_n) committed tokens.
-    void ingest_dev_keep(const int32_t* d_toks, const int32_t* d_keep, int max_n, cudaStream_t s);
+    void ingest_dev_keep(const int32_t* d_toks, const int32_t* d_keep, int max_n, strata::rt::Stream s);
 
     /// Query longest suffix + top-3 continuation branches at current ring tail on device (HIP-Graph safe).
-    void query_root_dev(int min_match, int max_cont, R9700GpuSamResult* d_out, cudaStream_t s);
+    void query_root_dev(int min_match, int max_cont, R9700GpuSamResult* d_out, strata::rt::Stream s);
 
     /// Batched query for `n_queries` (<= kMaxBatchQ) speculative prefix extensions in ONE GPU launch.
     /// Query q extends ring tail with d_extra[q * extra_stride .. q * extra_stride + d_extra_len[q] - 1].
@@ -81,10 +80,10 @@ struct R9700GpuSuffixSam {
                          int min_match,
                          int max_cont,
                          R9700GpuSamResult* d_out,
-                         cudaStream_t s);
+                         strata::rt::Stream s);
 
     /// Synchronous host convenience wrapper for root query.
-    bool query_root_host(int min_match, int max_cont, R9700GpuSamResult& h_out, cudaStream_t s);
+    bool query_root_host(int min_match, int max_cont, R9700GpuSamResult& h_out, strata::rt::Stream s);
 };
 
 }  // namespace strata::kernels

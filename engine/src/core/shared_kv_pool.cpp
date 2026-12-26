@@ -1,17 +1,16 @@
 // src/core/shared_kv_pool.cpp - S10 Shared Paged KV Pool & Cross-Slot Prefix CoW (#9057).
+#include "strata/platform/runtime.hpp"
+#include "strata/ace/kernel_refs.hpp"
+#include "strata/quant/host_blocks.hpp"
 #include "strata/core/shared_kv_pool.hpp"
 
 #include "strata/core/device.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
-#include "strata/core/shared_idx_pool_contract.hpp"
 #include "strata/core/swarm_mtp.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
-
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -26,12 +25,12 @@ struct ScopedDevice {
     int prev = 0;
     bool switched = false;
     explicit ScopedDevice(int dev) {
-        if (cudaGetDevice(&prev) == cudaSuccess && prev != dev) {
-            if (cudaSetDevice(dev) == cudaSuccess) switched = true;
+        if (strata::rt::get_device(&prev) == strata::rt::Ok && prev != dev) {
+            if (strata::rt::set_device(dev) == strata::rt::Ok) switched = true;
         }
     }
     ~ScopedDevice() {
-        if (switched) (void) cudaSetDevice(prev);
+        if (switched) (void) strata::rt::set_device(prev);
     }
 };
 
@@ -45,16 +44,11 @@ bool env_flag_set(const char* name, bool& val) {
 }  // namespace
 
 bool shared_kv_pool_enabled() {
-#if defined(STRATA_GPU_METAL)
-    // Metal's window and slot copies do not use the shared page table.
-    return false;
-#else
     static const bool on = [] {
         bool v = false;
         return env_flag_set("STRATA_SHARED_KV_POOL", v) && v;
     }();
     return on;
-#endif
 }
 
 bool prefix_cow_enabled() {
@@ -79,7 +73,7 @@ int64_t shared_kv_pool_cells_env() {
 SharedKvArena::~SharedKvArena() {
     if (device_buf != nullptr) {
         const ScopedDevice on(device);
-        (void) cudaFree(device_buf);
+        (void) strata::rt::free(device_buf);
         device_buf = nullptr;
     }
 }
@@ -150,7 +144,7 @@ SharedKvBinding::~SharedKvBinding() {
     }
     if (host_page_table != nullptr) {
         if (host_pinned) {
-            (void) cudaFreeHost(host_page_table);
+            (void) strata::rt::free_host(host_page_table);
         } else {
             delete[] host_page_table;
         }
@@ -209,15 +203,8 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
     for (int a = 0; a < arena->n_arrays; ++a)
         per_layer_bytes += align256((uint64_t) total_pages * (uint64_t) arena->array_page_bytes[a]);
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-    const bool want_idx = enable_idx_pool &&
-                          shared_idx_pool::shared_idx_pool_enabled() &&
-                          strata::kernels::native_qsa_indexer_enabled() &&
-                          shared_idx_pool::shared_idx_pool_eligible(s.idx_block, s.page_size, s.idx_dim, total_pages);
-#else
     (void) enable_idx_pool;
     const bool want_idx = false;
-#endif
     if (want_idx) {
         arena->idx_pooled_enabled = true;
         arena->idx_page_bytes = (size_t) s.idx_dim * sizeof(float);
@@ -226,15 +213,15 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
     const uint64_t total_bytes = per_layer_bytes * (uint64_t) n_qsa_layers;
 
     const ScopedDevice on(device);
-    cudaError_t ce = cudaMalloc(&arena->device_buf, (size_t) total_bytes);
-    if (ce != cudaSuccess) {
+    strata::rt::Error ce = strata::rt::malloc(&arena->device_buf, (size_t) total_bytes);
+    if (ce != strata::rt::Ok) {
         err = std::string("shared_kv_pool: cudaMalloc failed (") +
-              std::to_string((double) total_bytes / (1024.0 * 1024.0)) + " MiB): " + cudaGetErrorString(ce);
+              std::to_string((double) total_bytes / (1024.0 * 1024.0)) + " MiB): " + strata::rt::error_string(ce);
         return nullptr;
     }
-    ce = cudaMemset(arena->device_buf, 0, (size_t) total_bytes);
-    if (ce != cudaSuccess) {
-        err = std::string("shared_kv_pool: cudaMemset failed: ") + cudaGetErrorString(ce);
+    ce = strata::rt::memset(arena->device_buf, 0, (size_t) total_bytes);
+    if (ce != strata::rt::Ok) {
+        err = std::string("shared_kv_pool: cudaMemset failed: ") + strata::rt::error_string(ce);
         return nullptr;
     }
     arena->device_bytes = total_bytes;
@@ -297,17 +284,17 @@ std::shared_ptr<SharedKvBinding> shared_kv_create_binding(const std::shared_ptr<
     b->active_pages = 0;
     const size_t bytes = (size_t) max_pages * sizeof(int32_t);
     const ScopedDevice on(arena->device);
-    if (cudaHostAlloc(reinterpret_cast<void**>(&b->host_page_table), bytes, cudaHostAllocPortable) == cudaSuccess) {
+    if (strata::rt::host_alloc(reinterpret_cast<void**>(&b->host_page_table), bytes, strata::rt::HostAllocPortable) == strata::rt::Ok) {
         b->host_pinned = true;
     } else {
-        (void) cudaGetLastError();
+        (void) strata::rt::last_error();
         b->host_page_table = new int32_t[(size_t) max_pages];
         b->host_pinned = false;
     }
     for (int64_t i = 0; i < max_pages; ++i) b->host_page_table[i] = -1;
-    const cudaError_t ce = cudaMemcpy(b->dev_page_table, b->host_page_table, bytes, cudaMemcpyHostToDevice);
-    if (ce != cudaSuccess) {
-        err = std::string("shared_kv_pool: init page_table upload failed: ") + cudaGetErrorString(ce);
+    const strata::rt::Error ce = strata::rt::memcpy(b->dev_page_table, b->host_page_table, bytes, strata::rt::CopyHostToDevice);
+    if (ce != strata::rt::Ok) {
+        err = std::string("shared_kv_pool: init page_table upload failed: ") + strata::rt::error_string(ce);
         return nullptr;
     }
     return b;
@@ -363,27 +350,27 @@ int64_t shared_kv_mapped_prefix_cells(const SharedKvBinding& b, int64_t upto_cel
     return mtp_shared_kv_mapped_prefix_cells(b.host_page_table, b.max_pages, a.page_size, upto_cells);
 }
 
-static bool copy_physical_page_d2d(SharedKvArena& a, int32_t src_phys, int32_t dst_phys, cudaStream_t cs,
+static bool copy_physical_page_d2d(SharedKvArena& a, int32_t src_phys, int32_t dst_phys, strata::rt::Stream cs,
                                    std::string& err) {
     for (int64_t l = 0; l < a.n_qsa_layers; ++l) {
         for (int arr = 0; arr < a.n_arrays; ++arr) {
             const size_t pb = a.array_page_bytes[arr];
             uint8_t* base = static_cast<uint8_t*>(a.layer_array_ptr(l, arr));
-            const cudaError_t ce = cudaMemcpyAsync(base + (size_t) dst_phys * pb, base + (size_t) src_phys * pb, pb,
-                                                   cudaMemcpyDeviceToDevice, cs);
-            if (ce != cudaSuccess) {
-                err = std::string("shared_kv_pool: CoW page copy failed: ") + cudaGetErrorString(ce);
+            const strata::rt::Error ce = strata::rt::memcpy_async(base + (size_t) dst_phys * pb, base + (size_t) src_phys * pb, pb,
+                                                   strata::rt::CopyDeviceToDevice, cs);
+            if (ce != strata::rt::Ok) {
+                err = std::string("shared_kv_pool: CoW page copy failed: ") + strata::rt::error_string(ce);
                 return false;
             }
         }
         if (a.idx_pooled_enabled) {
             uint8_t* idx_base = reinterpret_cast<uint8_t*>(a.layer_idx_pooled_ptr(l));
             const size_t ib = a.idx_page_bytes;
-            const cudaError_t ce = cudaMemcpyAsync(idx_base + (size_t) dst_phys * ib,
+            const strata::rt::Error ce = strata::rt::memcpy_async(idx_base + (size_t) dst_phys * ib,
                                                    idx_base + (size_t) src_phys * ib, ib,
-                                                   cudaMemcpyDeviceToDevice, cs);
-            if (ce != cudaSuccess) {
-                err = std::string("shared_kv_pool: CoW idx_pooled page copy failed: ") + cudaGetErrorString(ce);
+                                                   strata::rt::CopyDeviceToDevice, cs);
+            if (ce != strata::rt::Ok) {
+                err = std::string("shared_kv_pool: CoW idx_pooled page copy failed: ") + strata::rt::error_string(ce);
                 return false;
             }
         }
@@ -403,16 +390,16 @@ bool shared_kv_prepare_write(SharedKvBinding& b, int64_t pos0, int64_t n_tokens,
     if (res.dirty_hi < res.dirty_lo && res.cow_copies.empty()) return true;
 
     const ScopedDevice on(a.device);
-    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    strata::rt::Stream cs = static_cast<strata::rt::Stream>(stream);
     for (const SharedKvCowCopy& cc : res.cow_copies) {
         if (!copy_physical_page_d2d(a, cc.src, cc.dst, cs, err)) return false;
     }
     if (res.dirty_hi >= res.dirty_lo) {
         const size_t n_upload = (size_t) (res.dirty_hi - res.dirty_lo + 1);
-        const cudaError_t ce = cudaMemcpyAsync(b.dev_page_table + res.dirty_lo, b.host_page_table + res.dirty_lo,
-                                               n_upload * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
-        if (ce != cudaSuccess) {
-            err = std::string("shared_kv_pool: page_table H2D failed: ") + cudaGetErrorString(ce);
+        const strata::rt::Error ce = strata::rt::memcpy_async(b.dev_page_table + res.dirty_lo, b.host_page_table + res.dirty_lo,
+                                               n_upload * sizeof(int32_t), strata::rt::CopyHostToDevice, cs);
+        if (ce != strata::rt::Ok) {
+            err = std::string("shared_kv_pool: page_table H2D failed: ") + strata::rt::error_string(ce);
             return false;
         }
     }
@@ -441,11 +428,11 @@ bool shared_kv_share_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
     }
     if (n_pages > 0) {
         const ScopedDevice on(a.device);
-        const cudaError_t ce = cudaMemcpyAsync(to.dev_page_table, to.host_page_table,
-                                               (size_t) n_pages * sizeof(int32_t), cudaMemcpyHostToDevice,
-                                               static_cast<cudaStream_t>(stream));
-        if (ce != cudaSuccess) {
-            err = std::string("shared_kv_pool: share_prefix page_table upload failed: ") + cudaGetErrorString(ce);
+        const strata::rt::Error ce = strata::rt::memcpy_async(to.dev_page_table, to.host_page_table,
+                                               (size_t) n_pages * sizeof(int32_t), strata::rt::CopyHostToDevice,
+                                               static_cast<strata::rt::Stream>(stream));
+        if (ce != strata::rt::Ok) {
+            err = std::string("shared_kv_pool: share_prefix page_table upload failed: ") + strata::rt::error_string(ce);
             return false;
         }
     }
@@ -472,17 +459,17 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
     shared_kv_coalesce_copy_runs(src_pages, dst_pages, runs);
 
     const ScopedDevice on(a.device);
-    cudaStream_t cs = static_cast<cudaStream_t>(stream);
+    strata::rt::Stream cs = static_cast<strata::rt::Stream>(stream);
     for (int64_t l = 0; l < a.n_qsa_layers; ++l) {
         for (int arr = 0; arr < a.n_arrays; ++arr) {
             const size_t pb = a.array_page_bytes[arr];
             uint8_t* base = static_cast<uint8_t*>(a.layer_array_ptr(l, arr));
             for (const SharedKvCopyRun& r : runs) {
-                const cudaError_t ce = cudaMemcpyAsync(base + (size_t) r.dst_start * pb,
+                const strata::rt::Error ce = strata::rt::memcpy_async(base + (size_t) r.dst_start * pb,
                                                        base + (size_t) r.src_start * pb,
-                                                       (size_t) r.count * pb, cudaMemcpyDeviceToDevice, cs);
-                if (ce != cudaSuccess) {
-                    err = std::string("shared_kv_pool: clone_prefix D2D failed: ") + cudaGetErrorString(ce);
+                                                       (size_t) r.count * pb, strata::rt::CopyDeviceToDevice, cs);
+                if (ce != strata::rt::Ok) {
+                    err = std::string("shared_kv_pool: clone_prefix D2D failed: ") + strata::rt::error_string(ce);
                     return false;
                 }
             }
@@ -491,21 +478,21 @@ bool shared_kv_clone_prefix(SharedKvBinding& from, SharedKvBinding& to, int64_t 
             uint8_t* idx_base = reinterpret_cast<uint8_t*>(a.layer_idx_pooled_ptr(l));
             const size_t ib = a.idx_page_bytes;
             for (const SharedKvCopyRun& r : runs) {
-                const cudaError_t ce = cudaMemcpyAsync(idx_base + (size_t) r.dst_start * ib,
+                const strata::rt::Error ce = strata::rt::memcpy_async(idx_base + (size_t) r.dst_start * ib,
                                                        idx_base + (size_t) r.src_start * ib,
-                                                       (size_t) r.count * ib, cudaMemcpyDeviceToDevice, cs);
-                if (ce != cudaSuccess) {
-                    err = std::string("shared_kv_pool: clone_prefix idx_pooled D2D failed: ") + cudaGetErrorString(ce);
+                                                       (size_t) r.count * ib, strata::rt::CopyDeviceToDevice, cs);
+                if (ce != strata::rt::Ok) {
+                    err = std::string("shared_kv_pool: clone_prefix idx_pooled D2D failed: ") + strata::rt::error_string(ce);
                     return false;
                 }
             }
         }
     }
     if (n_pages > 0) {
-        const cudaError_t ce = cudaMemcpyAsync(to.dev_page_table, to.host_page_table,
-                                               (size_t) n_pages * sizeof(int32_t), cudaMemcpyHostToDevice, cs);
-        if (ce != cudaSuccess) {
-            err = std::string("shared_kv_pool: clone_prefix page_table upload failed: ") + cudaGetErrorString(ce);
+        const strata::rt::Error ce = strata::rt::memcpy_async(to.dev_page_table, to.host_page_table,
+                                               (size_t) n_pages * sizeof(int32_t), strata::rt::CopyHostToDevice, cs);
+        if (ce != strata::rt::Ok) {
+            err = std::string("shared_kv_pool: clone_prefix page_table upload failed: ") + strata::rt::error_string(ce);
             return false;
         }
     }

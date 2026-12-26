@@ -13,13 +13,14 @@
 
 #include "ace.h"
 #include "ace_runtime.h"
+#include "strata/platform/host_types.hpp"
 
 namespace strata::rt {
 
 using Device = ace_device_t;
-using Stream = ace_stream_t;
-using Event = ace_event_t;
-using Graph = ace_graph_t;
+using Stream = void*;
+using Event = void*;
+using Graph = void*;
 using GraphExec = void*;
 using Error = ace_error_t;
 
@@ -32,6 +33,8 @@ inline constexpr Error ErrorIo = ACE_ERROR_IO;
 inline constexpr Error ErrorBackend = ACE_ERROR_BACKEND;
 inline constexpr Error ErrorNotSupported = ACE_ERROR_NOT_SUPPORTED;
 inline constexpr Error ErrorNotReady = ACE_ERROR_NOT_READY;
+inline constexpr Error ErrorPeerAccessAlreadyEnabled = (Error)(-100);
+inline constexpr unsigned HostRegisterReadOnly = 0u;
 
 // ---- 错误状态（线程局部） ----
 const char* error_string(Error e);
@@ -41,28 +44,62 @@ void clear_error();
 void set_error(Error e);
 
 // ---- 设备上下文与元信息 ----
+
+// 宿主侧内核属性/占用率查询镜像：ACE 统一后端不向宿主暴露底层寄存器/共享内存细节，
+// 这里返回保守默认值（仅供并发规划启发式使用）。
+struct KernelAttributes {
+    int numRegs = 16;
+    size_t sharedSizeBytes = 0;
+    size_t constSizeBytes = 0;
+    size_t localSizeBytes = 0;
+    int maxThreadsPerBlock = 256;
+    int binaryVersion = 0;
+    int cacheModeCA = 0;
+    int ptxVersion = 0;
+};
+template <class... Rest>
+inline Error func_get_attributes(KernelAttributes* out, const void* desc, Rest&&...) {
+    (void) desc;
+    if (out) *out = KernelAttributes{};
+    return Ok;
+}
+template <class... Rest>
+inline Error occupancy_max_active_blocks(int* out, const void* desc, Rest&&...) {
+    (void) desc;
+    if (out) *out = 1;
+    return Ok;
+}
+template <class... Rest>
+inline Error occupancy_max_potential_block_size(int* out, const void* desc, Rest&&...) {
+    (void) desc;
+    if (out) *out = 256;
+    return Ok;
+}
+
 struct DeviceProps {
     int type = 0;
     char name[256] = {};
     char vendor[128] = {};
     char arch[64] = {};
-    size_t total_memory = 0;
-    int multi_processor_count = 0;
+    union { size_t total_memory; size_t totalGlobalMem; };
+    union { int multi_processor_count; int multiProcessorCount; };
     int major = 0;
     int minor = 0;
-    int warp_size = 0;
+    union { int warp_size; int warpSize; };
+    unsigned long long luid = 0;
     unsigned max_threads = 0;
-    size_t max_shared_memory = 0;
-    size_t max_shared_memory_optin = 0;
-    size_t max_shared_memory_per_mp = 0;
-    int max_threads_per_mp = 0;
-    size_t l2_cache_size = 0;
-    int memory_bus_width = 0;
-    int clock_rate_khz = 0;
+    union { size_t max_shared_memory; size_t sharedMemPerBlock; };
+    union { size_t max_shared_memory_optin; size_t sharedMemPerBlockOptin; };
+    union { size_t max_shared_memory_per_mp; size_t sharedMemPerMultiprocessor; };
+    union { int max_threads_per_mp; int maxThreadsPerMultiProcessor; };
+    union { size_t l2_cache_size; size_t l2CacheSize; };
+    union { int memory_bus_width; int memoryBusWidth; };
+    union { int clock_rate_khz; int clockRate; };
     int integrated = 0;
-    int pci_domain = 0;
-    int pci_bus = 0;
-    int pci_device = 0;
+    union { int pci_domain; int pciDomainID; };
+    union { int pci_bus; int pciBusID; };
+    union { int pci_device; int pciDeviceID; };
+    char gcnArchName[64] = {};
 };
 
 enum class DeviceAttr {
@@ -76,10 +113,13 @@ enum class DeviceAttr {
     ClockRate,
     ReservedSharedMemoryPerBlock,
     ClusterLaunch,
+    MaxThreadsPerBlock,
+    WarpSize,
 };
 
 Error init();
 int device_count();
+Error get_device_count(int* count);
 Error set_device(int ordinal);
 Error get_device(int* ordinal);
 int current_device();
@@ -87,8 +127,8 @@ Device device_handle(int ordinal = -1);
 Error device_sync();
 Error memory_info(size_t* free_bytes, size_t* total_bytes, int ordinal = -1);
 Error get_device_properties(DeviceProps* props, int ordinal = -1);
-Error device_get_attribute(DeviceAttr attr, int* value, int ordinal = -1);
-Error device_can_access_peer(int peer_ordinal, int* supported, int ordinal = -1);
+Error device_get_attribute(int* value, DeviceAttr attr, int ordinal = -1);
+Error device_can_access_peer(int* supported, int peer_ordinal, int ordinal = -1);
 Error device_enable_peer(int peer_ordinal, int ordinal = -1);
 Error device_disable_peer(int peer_ordinal, int ordinal = -1);
 Error device_get_stream_priority_range(int* least, int* greatest);
@@ -106,9 +146,12 @@ inline constexpr CopyKind CopyDeviceToHost = CopyKind::DeviceToHost;
 inline constexpr CopyKind CopyDeviceToDevice = CopyKind::DeviceToDevice;
 
 enum HostAllocFlags : unsigned {
+    HostAllocDefault = 0,
     HostAllocPortable = ACE_HOST_ALLOC_PORTABLE,
     HostAllocMapped = ACE_HOST_ALLOC_MAPPED,
 };
+inline constexpr unsigned HostRegisterPortable = ACE_HOST_ALLOC_PORTABLE;
+inline constexpr unsigned HostRegisterMapped = ACE_HOST_ALLOC_MAPPED;
 enum EventFlags : unsigned {
     EventDisableTiming = ACE_EVENT_DISABLE_TIMING,
     EventBlockingSync = 0,
@@ -162,17 +205,23 @@ Error host_register(void* host_ptr, size_t size, unsigned flags = HostAllocPorta
 Error host_unregister(void* host_ptr);
 
 Error memcpy(void* dst, const void* src, size_t size, CopyKind kind = CopyKind::Default);
-Error memcpy_async(void* dst, const void* src, size_t size, CopyKind kind, Stream stream);
+Error memcpy_async(void* dst, const void* src, size_t size, CopyKind kind = CopyKind::Default, Stream stream = nullptr);
+Error memcpy2d(void* dst, size_t dpitch, const void* src, size_t spitch,
+               size_t width, size_t height, CopyKind kind = CopyKind::Default);
 Error memcpy2d_async(void* dst, size_t dpitch, const void* src, size_t spitch,
                      size_t width, size_t height, CopyKind kind, Stream stream);
 Error memset(void* dst, int value, size_t size);
 Error memset_async(void* dst, int value, size_t size, Stream stream);
+Error memset2d_async(void* dst, size_t dpitch, int value, size_t width, size_t height,
+                     Stream stream);
+Error memcpy_peer(void* dst, int dst_ordinal, const void* src, int src_ordinal, size_t size);
 Error memcpy_peer_async(void* dst, int dst_ordinal, const void* src, int src_ordinal,
                         size_t size, Stream stream);
 Error pointer_get_attributes(PointerAttributes* attr, const void* ptr);
 Error pointer_get_device(int* ordinal, const void* ptr);
 
 // ---- 流 ----
+Stream stream_or_default(Stream stream);
 Error stream_create(Stream* stream, unsigned flags = 0, int priority = 0, int ordinal = -1);
 Error stream_create_with_priority(Stream* stream, unsigned flags, int priority);
 Error stream_destroy(Stream stream);
@@ -192,10 +241,10 @@ Error event_destroy(Event event);
 Error event_record(Event event, Stream stream = nullptr);
 Error event_sync(Event event);
 Error event_query(Event event);
-Error event_elapsed_time(Event start, Event end, float* ms);
+Error event_elapsed_time(float* ms, Event start, Event end);
 
 // ---- 图 ----
-Error graph_instantiate(GraphExec* exec, Graph graph);
+Error graph_instantiate(GraphExec* exec, Graph graph, unsigned long long flags = 0);
 Error graph_launch(GraphExec exec, Stream stream = nullptr);
 Error graph_upload(GraphExec exec, Stream stream = nullptr);
 Error graph_destroy(Graph graph);
@@ -204,8 +253,14 @@ Error graph_exec_destroy(GraphExec exec);
 // ---- 内核启动（宿主侧经由 ACE 网关路由到 ACE_KERNEL） ----
 struct Dim3 {
     unsigned x = 1, y = 1, z = 1;
+    constexpr Dim3(unsigned x_ = 1, unsigned y_ = 1, unsigned z_ = 1)
+        : x(x_), y(y_), z(z_) {}
 };
-inline Dim3 dim3(unsigned x, unsigned y = 1, unsigned z = 1) { return {x, y, z}; }
+inline Dim3 to_dim3(Dim3 d) { return d; }
+template <typename T>
+inline Dim3 to_dim3(const T& v) {
+    return Dim3((unsigned)v, 1, 1);
+}
 
 }  // namespace strata::rt
 
@@ -239,9 +294,7 @@ struct LaunchArgs {
                 overflow = true;
                 return;
             }
-            void* p = const_cast<void*>(
-                reinterpret_cast<const void*>(value));
-            std::memcpy(store + off, &p, sizeof(void*));
+            std::memcpy(store + off, &value, sizeof(void*));
             argv[n] = store + off;
             sizes[n] = 0;
             off += sizeof(void*);
@@ -262,16 +315,16 @@ struct LaunchArgs {
 
 }  // namespace detail
 
-template <typename... Args>
-Error launch_kernel(const void* func, Dim3 grid, Dim3 block, size_t shared_mem,
+template <typename F, typename... Args>
+Error launch_kernel(F func, Dim3 grid, Dim3 block, size_t shared_mem,
                     Stream stream, Args... args) {
     detail::LaunchArgs la;
     (la.push(args), ...);
     if (la.overflow) return ErrorInvalid;
     const size_t grid3[3] = {grid.x, grid.y, grid.z};
     const size_t block3[3] = {block.x, block.y, block.z};
-    void* s = reinterpret_cast<void*>(stream);
-    Error e = strata_ace_launch(func, grid3, block3, la.argv, shared_mem, s);
+    Error e = strata_ace_launch(reinterpret_cast<const void*>(func), grid3, block3, la.argv,
+                                shared_mem, stream_or_default(stream));
     if (e != Ok) set_error(e);
     return e;
 }

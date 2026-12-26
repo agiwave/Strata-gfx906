@@ -12,26 +12,15 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
-#if defined(__APPLE__)
-#include <climits>
-#include <cstdint>
-#include <mach-o/dyld.h>
-#endif
-#if !defined(_WIN32)
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
 
 namespace strata::core::kpack_path {
 
 // The ROCM_KPACK_PATH value for a package folder: every regular "*.kpack" file of <pkg_dir>/kpack, sorted by name, ':'-joined.
 // "" when the folder is missing or holds none (a package built against a ROCm without kpack, such as every release package).
 inline std::string list_for(const std::string& pkg_dir) {
-#if defined(_WIN32)
-    (void) pkg_dir;
-    return "";   // Windows packages keep rocm\.kpack beside rocm\bin, which the libraries find by themselves
-#else
     if (pkg_dir.empty()) return "";
     const std::string dir = pkg_dir + "/kpack";
     DIR* d = opendir(dir.c_str());
@@ -48,44 +37,26 @@ inline std::string list_for(const std::string& pkg_dir) {
     std::string out;
     for (const auto& n : names) out += (out.empty() ? "" : ":") + dir + "/" + n;
     return out;
-#endif
 }
 
 // The folder of the running program ("" when it cannot be read).
 inline std::string exe_dir() {
-#if defined(_WIN32)
-    return "";
-#else
     char buf[4096];
-#if defined(__APPLE__)
-    uint32_t size = sizeof(buf);
-    if (_NSGetExecutablePath(buf, &size) != 0) return "";
-    char resolved[PATH_MAX];
-    if (!realpath(buf, resolved)) return "";
-    std::string p(resolved);
-#else
     const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (n <= 0) return "";
     std::string p(buf, (size_t) n);
-#endif
     const size_t s = p.rfind('/');
     return s == std::string::npos ? std::string() : p.substr(0, s);
-#endif
 }
 
 // Sets ROCM_KPACK_PATH for this process when the caller set none and <pkg_dir>/kpack holds archives.  Returns the value it set,
 // "" when it set nothing.  Call it before the first HIP call.
 inline std::string apply(const std::string& pkg_dir) {
-#if defined(_WIN32)
-    (void) pkg_dir;
-    return "";
-#else
     if (std::getenv("ROCM_KPACK_PATH") != nullptr) return "";
     const std::string v = list_for(pkg_dir);
     if (v.empty()) return "";
     setenv("ROCM_KPACK_PATH", v.c_str(), 0);
     return v;
-#endif
 }
 
 }  // namespace strata::core::kpack_path

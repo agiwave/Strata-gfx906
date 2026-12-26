@@ -14,20 +14,11 @@
 #include <cstddef>
 #include <cstdint>
 
-#if defined(__CUDACC__)
-#define STRATA_T32_DENSE_EXACT_HD __host__ __device__
-#else
 #define STRATA_T32_DENSE_EXACT_HD
-#endif
 
 namespace strata::kernels::t32_dense_exact {
 
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
-    !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-inline constexpr bool kBackendSupported = true;
-#else
 inline constexpr bool kBackendSupported = false;
-#endif
 
 // Common T=17..32 512-thread (2 CTAs/SM) geometry: 8 KW x 2 TW x 32 lanes, NTILES=2 (32 cols)
 inline constexpr int kTypeQ8_0 = 8;

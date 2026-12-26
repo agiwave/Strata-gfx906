@@ -37,15 +37,8 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(__CUDACC__) && !defined(__HIPCC__)
-#include <cuda_fp16.h>
-#endif
 
-#if defined(__CUDACC__) && !defined(__HIPCC__)
-#define STRATA_E12_HD __host__ __device__ __forceinline__
-#else
 #define STRATA_E12_HD inline
-#endif
 
 namespace strata::kernels::e12_decode {
 
@@ -138,14 +131,7 @@ inline constexpr bool e12_decode_host_fp32_for_mode(int host_mode, bool is_batch
 }
 
 inline int e12_decode_mode() {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
     return kE12ModeOff;
-#else
-    static const int m = [] {
-        return parse_e12_mode_env(std::getenv("STRATA_E12_DECODE"));
-    }();
-    return m;
-#endif
 }
 
 inline bool e12_decode_enabled() {
@@ -157,15 +143,7 @@ inline bool e12_decode_fp16_enabled() {
 }
 
 inline int e12_decode_host_fp32_mode() {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
     return kHostFp32Off;
-#else
-    static const int m = [] {
-        return e12_decode_enabled() ? parse_host_fp32_mode_env(std::getenv("STRATA_E12_DECODE_HOST_FP32"))
-                                    : kHostFp32Off;
-    }();
-    return m;
-#endif
 }
 
 inline bool e12_decode_host_fp32_enabled() {
@@ -177,36 +155,21 @@ inline bool e12_decode_host_fp32_for_session(bool is_batch_slot) {
 }
 
 inline int64_t e12_decode_min_blocks() {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
     return kDefaultMinBlocksVram;
-#else
-    static const int64_t mb = [] {
-        return parse_min_blocks_env(std::getenv("STRATA_E12_DECODE_MIN_BLOCKS"), e12_decode_host_fp32_mode());
-    }();
-    return mb;
-#endif
 }
 
 // ---- Bitwise IEEE-754 primitives (zero UB, MSVC/GCC/Clang/NVCC clean) ----
 
 STRATA_E12_HD uint32_t float_to_bits(float x) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-    return __float_as_uint(x);
-#else
     uint32_t u = 0;
     std::memcpy(&u, &x, sizeof(u));
     return u;
-#endif
 }
 
 STRATA_E12_HD float bits_to_float(uint32_t u) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-    return __uint_as_float(u);
-#else
     float x = 0.0f;
     std::memcpy(&x, &u, sizeof(x));
     return x;
-#endif
 }
 
 STRATA_E12_HD bool is_finite_f32(float x) {
@@ -226,9 +189,6 @@ STRATA_E12_HD uint32_t order_key_f32(float s) {
 }
 
 STRATA_E12_HD uint16_t pack_f16_rn(float x) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-    return static_cast<uint16_t>(__half_as_ushort(__float2half_rn(x)));
-#else
     const uint32_t u = float_to_bits(x);
     const uint32_t sign = (u >> 16) & 0x8000u;
     const int32_t exp = static_cast<int32_t>((u >> 23) & 0xffu) - 127;
@@ -260,13 +220,9 @@ STRATA_E12_HD uint16_t pack_f16_rn(float x) {
     }
     if (hexp >= 31u) return static_cast<uint16_t>(sign | 0x7c00u);
     return static_cast<uint16_t>(sign | (hexp << 10) | hmant);
-#endif
 }
 
 STRATA_E12_HD float unpack_f16(uint16_t h) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-    return __half2float(__ushort_as_half(h));
-#else
     const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
     const uint32_t exp = (h >> 10) & 0x1fu;
     uint32_t mant = h & 0x03ffu;
@@ -282,7 +238,6 @@ STRATA_E12_HD float unpack_f16(uint16_t h) {
     }
     if (exp == 31u) return bits_to_float(sign | 0x7f800000u | (mant << 13));
     return bits_to_float(sign | ((exp + 112u) << 23) | (mant << 13));
-#endif
 }
 
 // Non-negative round-DOWN conversion to bfloat16 (exact truncation for x >= 0; subnormals/neg -> 0).
@@ -407,9 +362,6 @@ STRATA_E12_HD float double_plus_err_to_float_rd(double sum, double err) {
 }
 
 STRATA_E12_HD float fadd_ru(float a, float b) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-    return __fadd_ru(a, b);
-#else
     if (!is_finite_f32(a) || !is_finite_f32(b)) return a + b;
     const double da = static_cast<double>(a);
     const double db = static_cast<double>(b);
@@ -417,13 +369,9 @@ STRATA_E12_HD float fadd_ru(float a, float b) {
     const double bv = sum - da;
     const double err = (da - (sum - bv)) + (db - bv);
     return double_plus_err_to_float_ru(sum, err);
-#endif
 }
 
 STRATA_E12_HD float fadd_rd(float a, float b) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-    return __fadd_rd(a, b);
-#else
     if (!is_finite_f32(a) || !is_finite_f32(b)) return a + b;
     const double da = static_cast<double>(a);
     const double db = static_cast<double>(b);
@@ -431,13 +379,9 @@ STRATA_E12_HD float fadd_rd(float a, float b) {
     const double bv = sum - da;
     const double err = (da - (sum - bv)) + (db - bv);
     return double_plus_err_to_float_rd(sum, err);
-#endif
 }
 
 STRATA_E12_HD float fsub_rd(float a, float b) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-    return __fsub_rd(a, b);
-#else
     if (!is_finite_f32(a) || !is_finite_f32(b)) return a - b;
     const double da = static_cast<double>(a);
     const double db = -static_cast<double>(b);
@@ -445,23 +389,15 @@ STRATA_E12_HD float fsub_rd(float a, float b) {
     const double bv = sum - da;
     const double err = (da - (sum - bv)) + (db - bv);
     return double_plus_err_to_float_rd(sum, err);
-#endif
 }
 
 STRATA_E12_HD float fmul_ru(float a, float b) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-    return __fmul_ru(a, b);
-#else
     if (!is_finite_f32(a) || !is_finite_f32(b)) return a * b;
     const double prod = static_cast<double>(a) * static_cast<double>(b);
     return double_plus_err_to_float_ru(prod, 0.0);
-#endif
 }
 
 STRATA_E12_HD float fma_ru(float a, float b, float c) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-    return __fmaf_ru(a, b, c);
-#else
     if (!is_finite_f32(a) || !is_finite_f32(b) || !is_finite_f32(c)) return a * b + c;
     // Product of two binary32 floats has <= 48 mantissa bits, hence exact in binary64.
     const double prod = static_cast<double>(a) * static_cast<double>(b);
@@ -470,13 +406,9 @@ STRATA_E12_HD float fma_ru(float a, float b, float c) {
     const double bv = sum - prod;
     const double err = (prod - (sum - bv)) + (dc - bv);
     return double_plus_err_to_float_ru(sum, err);
-#endif
 }
 
 STRATA_E12_HD float fsqrt_ru(float a) {
-#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
-    return __fsqrt_ru(a);
-#else
     if (!is_finite_f32(a) || a <= 0.0f) return std::sqrt(a);
     const double r = std::sqrt(static_cast<double>(a));
     float f = static_cast<float>(r);
@@ -484,7 +416,6 @@ STRATA_E12_HD float fsqrt_ru(float a) {
     // Exact check: f*f <= a iff f <= sqrt(a), since f*f is exact in binary64.
     if (static_cast<double>(f) * static_cast<double>(f) < static_cast<double>(a)) f = next_up_f32(f);
     return f;
-#endif
 }
 
 // ---- Scratch & VRAM layout math (single source of truth for device & tests) ----

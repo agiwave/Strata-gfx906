@@ -14,9 +14,7 @@
 // free on return all the same.  A ring belongs to ONE device (the one current when it is first used) and is used by one
 // thread at a time.
 #pragma once
-
-#include <cuda_runtime.h>
-
+#include "strata/platform/runtime.hpp"
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -34,8 +32,8 @@ public:
     ~PinnedRing() { release(); }
 
     // dst (device) <- bytes from src (host, any kind of memory); src is free to change when this returns
-    cudaError_t h2d(void* dst, const void* src, size_t bytes, cudaStream_t s) {
-        if (bytes == 0) return cudaSuccess;
+    strata::rt::Error h2d(void* dst, const void* src, size_t bytes, strata::rt::Stream s) {
+        if (bytes == 0) return strata::rt::Ok;
         void* stage = acquire(bytes);
         if (stage == nullptr) return direct(dst, src, bytes, s);
         std::memcpy(stage, src, bytes);
@@ -48,27 +46,27 @@ public:
     void* acquire(size_t bytes) {
         if (bytes == 0 || pageable_forced()) return nullptr;
         int cur = -1;
-        if (cudaGetDevice(&cur) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+        if (strata::rt::get_device(&cur) != strata::rt::Ok) { strata::rt::last_error(); return nullptr; }
         if (dev_ < 0) dev_ = cur;
         if (cur != dev_) return nullptr;   // a ring is for one device
         Slot& sl = slots_[next_];
         next_ = (next_ + 1) % kSlots;
         if (sl.pending) {                  // the copy that last read this slot is done before it is refilled
             sl.pending = false;
-            if (cudaEventSynchronize(sl.ev) != cudaSuccess) { cudaGetLastError(); return nullptr; }
+            if (strata::rt::event_sync(sl.ev) != strata::rt::Ok) { strata::rt::last_error(); return nullptr; }
         }
         if (sl.cap < bytes) {
-            if (sl.p) { cudaFreeHost(sl.p); sl.p = nullptr; sl.cap = 0; }   // idle: its last copy was waited for above
+            if (sl.p) { strata::rt::free_host(sl.p); sl.p = nullptr; sl.cap = 0; }   // idle: its last copy was waited for above
             const size_t cap = bytes < kMinCap ? kMinCap : bytes;
-            if (cudaHostAlloc(&sl.p, cap, cudaHostAllocPortable) != cudaSuccess) {
-                cudaGetLastError();
+            if (strata::rt::host_alloc(&sl.p, cap, strata::rt::HostAllocPortable) != strata::rt::Ok) {
+                strata::rt::last_error();
                 sl.p = nullptr;
                 return nullptr;
             }
             sl.cap = cap;
         }
-        if (sl.ev == nullptr && cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
+        if (sl.ev == nullptr && strata::rt::event_create_with_flags(&sl.ev, strata::rt::EventDisableTiming) != strata::rt::Ok) {
+            strata::rt::last_error();
             sl.ev = nullptr;
             return nullptr;
         }
@@ -76,40 +74,40 @@ public:
         return sl.p;
     }
 
-    cudaError_t submit(void* dst, const void* stage, size_t bytes, cudaStream_t s) {
+    strata::rt::Error submit(void* dst, const void* stage, size_t bytes, strata::rt::Stream s) {
         Slot* sl = acquired_;
         acquired_ = nullptr;
-        cudaError_t e = cudaMemcpyAsync(dst, stage, bytes, cudaMemcpyHostToDevice, s);
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "strata: pinned upload of %zu bytes failed: %s\n", bytes, cudaGetErrorString(e));
+        strata::rt::Error e = strata::rt::memcpy_async(dst, stage, bytes, strata::rt::CopyHostToDevice, s);
+        if (e != strata::rt::Ok) {
+            std::fprintf(stderr, "strata: pinned upload of %zu bytes failed: %s\n", bytes, strata::rt::error_string(e));
             return e;
         }
-        if (sl != nullptr && cudaEventRecord(sl->ev, s) == cudaSuccess) {
+        if (sl != nullptr && strata::rt::event_record(sl->ev, s) == strata::rt::Ok) {
             sl->pending = true;
-            return cudaSuccess;
+            return strata::rt::Ok;
         }
-        cudaGetLastError();                // no event: the copy is waited for here instead
-        return cudaStreamSynchronize(s);
+        strata::rt::last_error();                // no event: the copy is waited for here instead
+        return strata::rt::stream_sync(s);
     }
 
     // the same copy without a pinned slot: from the caller's memory, the stream waited for
-    static cudaError_t direct(void* dst, const void* src, size_t bytes, cudaStream_t s) {
-        if (bytes == 0) return cudaSuccess;
-        cudaError_t e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s);
-        if (e == cudaSuccess) e = cudaStreamSynchronize(s);
-        if (e != cudaSuccess) std::fprintf(stderr, "strata: upload of %zu bytes failed: %s\n", bytes, cudaGetErrorString(e));
+    static strata::rt::Error direct(void* dst, const void* src, size_t bytes, strata::rt::Stream s) {
+        if (bytes == 0) return strata::rt::Ok;
+        strata::rt::Error e = strata::rt::memcpy_async(dst, src, bytes, strata::rt::CopyHostToDevice, s);
+        if (e == strata::rt::Ok) e = strata::rt::stream_sync(s);
+        if (e != strata::rt::Ok) std::fprintf(stderr, "strata: upload of %zu bytes failed: %s\n", bytes, strata::rt::error_string(e));
         return e;
     }
 
     // dst (pageable host) <- device bytes; the stream is drained and the bytes are in dst on return
-    cudaError_t d2h_sync(void* dst, const void* src, size_t bytes, cudaStream_t s) {
-        if (bytes == 0) return cudaSuccess;
+    strata::rt::Error d2h_sync(void* dst, const void* src, size_t bytes, strata::rt::Stream s) {
+        if (bytes == 0) return strata::rt::Ok;
         void* stage = acquire(bytes);
-        cudaError_t e = cudaMemcpyAsync(stage != nullptr ? stage : dst, src, bytes, cudaMemcpyDeviceToHost, s);
-        if (e == cudaSuccess) e = cudaStreamSynchronize(s);
-        if (e == cudaSuccess && stage != nullptr) std::memcpy(dst, stage, bytes);
+        strata::rt::Error e = strata::rt::memcpy_async(stage != nullptr ? stage : dst, src, bytes, strata::rt::CopyDeviceToHost, s);
+        if (e == strata::rt::Ok) e = strata::rt::stream_sync(s);
+        if (e == strata::rt::Ok && stage != nullptr) std::memcpy(dst, stage, bytes);
         if (stage != nullptr) acquired_ = nullptr;   // no event: the stream was drained
-        if (e != cudaSuccess) std::fprintf(stderr, "strata: download of %zu bytes failed: %s\n", bytes, cudaGetErrorString(e));
+        if (e != strata::rt::Ok) std::fprintf(stderr, "strata: download of %zu bytes failed: %s\n", bytes, strata::rt::error_string(e));
         return e;
     }
 
@@ -120,27 +118,27 @@ public:
     bool reserve(size_t bytes) {
         if (bytes == 0 || pageable_forced()) return true;
         int cur = -1;
-        if (cudaGetDevice(&cur) != cudaSuccess) { cudaGetLastError(); return false; }
+        if (strata::rt::get_device(&cur) != strata::rt::Ok) { strata::rt::last_error(); return false; }
         if (dev_ < 0) dev_ = cur;
         if (cur != dev_) return false;
         for (Slot& sl : slots_) {
             if (sl.cap >= bytes && sl.ev != nullptr) continue;
             if (sl.pending) {
                 sl.pending = false;
-                if (cudaEventSynchronize(sl.ev) != cudaSuccess) { cudaGetLastError(); return false; }
+                if (strata::rt::event_sync(sl.ev) != strata::rt::Ok) { strata::rt::last_error(); return false; }
             }
             if (sl.cap < bytes) {
-                if (sl.p) { cudaFreeHost(sl.p); sl.p = nullptr; sl.cap = 0; }
+                if (sl.p) { strata::rt::free_host(sl.p); sl.p = nullptr; sl.cap = 0; }
                 const size_t cap = bytes < kMinCap ? kMinCap : bytes;
-                if (cudaHostAlloc(&sl.p, cap, cudaHostAllocPortable) != cudaSuccess) {
-                    cudaGetLastError();
+                if (strata::rt::host_alloc(&sl.p, cap, strata::rt::HostAllocPortable) != strata::rt::Ok) {
+                    strata::rt::last_error();
                     sl.p = nullptr;
                     return false;
                 }
                 sl.cap = cap;
             }
-            if (sl.ev == nullptr && cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming) != cudaSuccess) {
-                cudaGetLastError();
+            if (sl.ev == nullptr && strata::rt::event_create_with_flags(&sl.ev, strata::rt::EventDisableTiming) != strata::rt::Ok) {
+                strata::rt::last_error();
                 sl.ev = nullptr;
                 return false;
             }
@@ -150,12 +148,12 @@ public:
 
     void release() {
         for (Slot& sl : slots_) {
-            if (sl.pending && sl.ev) cudaEventSynchronize(sl.ev);
-            if (sl.ev) cudaEventDestroy(sl.ev);
-            if (sl.p) cudaFreeHost(sl.p);
+            if (sl.pending && sl.ev) strata::rt::event_sync(sl.ev);
+            if (sl.ev) strata::rt::event_destroy(sl.ev);
+            if (sl.p) strata::rt::free_host(sl.p);
             sl = Slot{};
         }
-        cudaGetLastError();
+        strata::rt::last_error();
         acquired_ = nullptr;
         dev_ = -1;
         next_ = 0;
@@ -166,7 +164,7 @@ private:
     struct Slot {
         void* p = nullptr;
         size_t cap = 0;
-        cudaEvent_t ev = nullptr;
+        strata::rt::Event ev = nullptr;
         bool pending = false;
     };
     static bool pageable_forced() {

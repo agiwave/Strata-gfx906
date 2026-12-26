@@ -43,29 +43,8 @@ constexpr PersistentGridPlan compute_safe_persistent_grid(
     return {safe, fixed_ok};
 }
 
-#if defined(__HIPCC__)
 /// Bounded device-side spin-wait check for RDNA3 persistent/doorbell kernels.
 /// Samples wall_clock64() once every 256 iterations (~16 us) so spin loops add zero overhead while remaining TDR-proof.
-__device__ __forceinline__ bool rdna3_spin_expired(
-    uint64_t t0_ticks, uint32_t& iter, unsigned* mapped_stall = nullptr, unsigned code = 1u) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    if ((++iter & 255u) != 0u) return false;
-#if defined(_WIN32)
-    constexpr uint64_t kBudget = rdna3_spin_budget_ticks(true);
-#else
-    constexpr uint64_t kBudget = rdna3_spin_budget_ticks(false);
-#endif
-    const uint64_t now = (uint64_t) wall_clock64();
-    if (now - t0_ticks < kBudget) return false;
-    if (mapped_stall != nullptr) {
-        __hip_atomic_store(mapped_stall, code, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-    return true;
-#else
-    (void) t0_ticks; (void) iter; (void) mapped_stall; (void) code;
-    return false;
-#endif
-}
-#endif
+
 
 }  // namespace strata::kernels

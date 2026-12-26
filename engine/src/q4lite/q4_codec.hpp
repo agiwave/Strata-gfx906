@@ -18,11 +18,7 @@
 #include <cmath>
 #include <cstdint>
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define Q4_HD __host__ __device__
-#else
-#define Q4_HD
-#endif
+#define Q4_HD    
 
 namespace strata::q4lite {
 

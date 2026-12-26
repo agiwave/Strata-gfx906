@@ -9,13 +9,8 @@
 
 #include <cstdint>
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#define STRATA_Q3K_SCALE_HD __host__ __device__ __forceinline__
+#define STRATA_Q3K_SCALE_HD      
 #define STRATA_Q3K_SCALE_RESTRICT __restrict__
-#else
-#define STRATA_Q3K_SCALE_HD inline
-#define STRATA_Q3K_SCALE_RESTRICT
-#endif
 
 namespace strata::kernels {
 

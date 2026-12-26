@@ -19,15 +19,11 @@
 #include "strata/core/r9700_q4.hpp"
 #include "strata/kernels/window_limits.hpp"
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-#include <cuda_runtime.h>
-#include "strata/kernels/gfx_arch.hpp"
-#elif !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && \
-    (defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>))
-#include <cuda_runtime.h>
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) &&      (defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>))
 #include "strata/core/kqp_cuda.hpp"
 #define STRATA_R9700_DRAFT_CUDA_BUILT 1
 #endif
+#include "strata/core/kqp_cuda.hpp"
 
 namespace strata::core {
 
@@ -35,16 +31,6 @@ inline bool r9700_q4_draft_env(const char* name) { return halo_env_truthy(std::g
 
 inline bool r9700_q4_draft_requested() { return r9700_q4_request().mode != 0; }
 
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-inline bool r9700_q4_draft_card(int dev) {
-    cudaDeviceProp p{};
-    if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
-    const bool is_gfx1201 = p.gcnArchName[0] != '\0' && std::strstr(p.gcnArchName, "gfx1201") != nullptr;
-    const bool cu_ok = (p.multiProcessorCount == 64 || p.multiProcessorCount == 32);
-    const bool vram_ok = static_cast<uint64_t>(p.totalGlobalMem) >= (30ULL << 30);
-    return is_gfx1201 && cu_ok && vram_ok && (p.integrated == 0);
-}
-#endif
 
 /// True iff the R9700 path is requested on a validated R9700 (HIP), STRATA_KQP_R9700 / STRATA_KQP_STRIX is active on
 /// its validated AMD HIP card, OR STRATA_KQP_CUDA=1 is active on a wide (kWindowMaxT >= 16) discrete NVIDIA
@@ -52,48 +38,16 @@ inline bool r9700_q4_draft_card(int dev) {
 inline bool r9700_q4_draft_active() {
     static const bool on = [] {
         if (kqp_amd_active()) return true;
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-        if (!r9700_q4_draft_requested()) return false;
-        int n = 0;
-        if (cudaGetDeviceCount(&n) != cudaSuccess || n < 1) {
-            (void)cudaGetLastError();
-            if (r9700_q4_request().explicit_req) std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: no HIP device\n");
-            return false;
-        }
-        for (int d = 0; d < n && d < 64; ++d) {
-            if (!r9700_q4_draft_card(d)) {
-                cudaDeviceProp p{};
-                const bool got = cudaGetDeviceProperties(&p, d) == cudaSuccess;
-                if (!got) (void)cudaGetLastError();
-                if (r9700_q4_request().explicit_req)   // the unset default is refused silently
-                std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: device %d (%s, %d MPs, %.1f GiB, %s) "
-                                     "is not a Radeon AI PRO R9700 (gfx1201, 64 CUs/32 WGPs, >=30 GiB discrete)\n",
-                             d, got ? p.gcnArchName : "?", got ? p.multiProcessorCount : 0,
-                             got ? static_cast<double>(p.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0) : 0.0,
-                             got && p.integrated ? "integrated" : "discrete");
-                return false;
-            }
-        }
-        return true;
-#elif defined(STRATA_R9700_DRAFT_CUDA_BUILT)
         if (r9700_q4_request().explicit_req) {
             std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: not a HIP build\n");
         }
         return strata::kernels::kWindowMaxT >= 16 && kqp_cuda_active() && halo_env_truthy(std::getenv("STRATA_UBTREE"));
-#else
-        if (r9700_q4_request().explicit_req) std::fprintf(stderr, "strata: STRATA_R9700_Q4=1 drafter refused: not a HIP build\n");
-        return false;
-#endif
     }();
     return on;
 }
 
 inline bool r9700_q4_draft_exact() {
-#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
     static const bool e = r9700_q4_draft_active() && kqp_cuda_exact();
-#else
-    static const bool e = kqp_amd_exact() || (r9700_q4_draft_active() && r9700_q4_request().mode == 1);
-#endif
     return e;
 }
 
@@ -101,19 +55,11 @@ inline bool r9700_q4_draft_exact() {
 /// `<its 0.2.33 form> || kqp_draft_active()` is the 0.2.33 check by default.  CUDA builds: STRATA_KQP_CUDA (wide build,
 /// STRATA_UBTREE); HIP and the rest: STRATA_KQP_R9700 / STRATA_KQP_STRIX on their card.
 inline bool kqp_draft_active() {
-#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
     return r9700_q4_draft_active();
-#else
-    return kqp_amd_active();
-#endif
 }
 
 inline bool kqp_draft_exact() {
-#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
     return r9700_q4_draft_exact();
-#else
-    return kqp_amd_exact();
-#endif
 }
 
 inline bool r9700_q4_draft_part(const char* name, bool def_on = true) {
@@ -185,12 +131,7 @@ struct R9700LinearDinkelbach {
 
     static inline double prior_of(int t) {
         const int idx = std::clamp(t, 0, kMaxN);
-#if defined(STRATA_R9700_DRAFT_CUDA_BUILT)
         return kPriorCudaExact[idx];
-#else
-        if (q4s_prior_flag()) return kPriorQ4s[idx];
-        return r9700_q4_draft_exact() ? kPriorExact[idx] : kPriorFast[idx];
-#endif
     }
 
     void reset() {

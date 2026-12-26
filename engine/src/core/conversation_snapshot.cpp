@@ -1,3 +1,6 @@
+#include "strata/platform/runtime.hpp"
+#include "strata/ace/kernel_refs.hpp"
+#include "strata/quant/host_blocks.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -6,8 +9,6 @@
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
-#include <cuda_runtime.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -33,12 +34,11 @@ struct Layout {
 };
 
 bool sync_e12_shadow_quantize(const QsaState& st, int64_t rows, bool queued, std::string& error) {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
     if (st.idx_pooled_q8 == nullptr || st.idx_pooled_q8_meta == nullptr || rows <= 0) return true;
-    cudaStream_t cs = nullptr;
-    const cudaError_t se = conversation_detail::private_stream(cs);
-    if (se != cudaSuccess) {
-        error = std::string("conversation snapshot e12 shadow stream: ") + cudaGetErrorString(se);
+    strata::rt::Stream cs = nullptr;
+    const strata::rt::Error se = conversation_detail::private_stream(cs);
+    if (se != strata::rt::Ok) {
+        error = std::string("conversation snapshot e12 shadow stream: ") + strata::rt::error_string(se);
         return false;
     }
     try {
@@ -49,17 +49,13 @@ bool sync_e12_shadow_quantize(const QsaState& st, int64_t rows, bool queued, std
         return false;
     }
     if (!queued) {
-        const cudaError_t sy = cudaStreamSynchronize(cs);
-        if (sy != cudaSuccess) {
-            error = std::string("conversation snapshot e12 shadow sync: ") + cudaGetErrorString(sy);
+        const strata::rt::Error sy = strata::rt::stream_sync(cs);
+        if (sy != strata::rt::Ok) {
+            error = std::string("conversation snapshot e12 shadow sync: ") + strata::rt::error_string(sy);
             return false;
         }
     }
     return true;
-#else
-    (void) st; (void) rows; (void) queued; (void) error;
-    return true;
-#endif
 }
 
 bool sync_e12_shadow_copy(const QsaState& from, const QsaState& to, int64_t rows, int64_t idx_dim,
@@ -71,11 +67,11 @@ bool sync_e12_shadow_copy(const QsaState& from, const QsaState& to, int64_t rows
             : static_cast<size_t>(idx_dim);
         const size_t q8_bytes = (size_t) rows * row_bytes;
         const size_t meta_bytes = (size_t) rows * sizeof(uint32_t);
-        cudaError_t ce = conversation_detail::copy_nonblocking(to.idx_pooled_q8, from.idx_pooled_q8, q8_bytes, queued);
-        if (ce == cudaSuccess)
+        strata::rt::Error ce = conversation_detail::copy_nonblocking(to.idx_pooled_q8, from.idx_pooled_q8, q8_bytes, queued);
+        if (ce == strata::rt::Ok)
             ce = conversation_detail::copy_nonblocking(to.idx_pooled_q8_meta, from.idx_pooled_q8_meta, meta_bytes, queued);
-        if (ce != cudaSuccess) {
-            error = std::string("conversation snapshot e12 shadow copy: ") + cudaGetErrorString(ce);
+        if (ce != strata::rt::Ok) {
+            error = std::string("conversation snapshot e12 shadow copy: ") + strata::rt::error_string(ce);
             return false;
         }
         return true;
@@ -117,12 +113,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
     // (Q4_0 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid ? 16 : 0;
-#if defined(STRATA_KV_FP8)
     // --kv fp8 (E4M3 bytes in the INT8 layout) is a format of its own (+32): an INT8 state never restores an FP8 image, nor the reverse
     const int fp8 = st.kv_int8 && strata::kernels::kv_fp8_enabled() ? 32 : 0;
-#else
-    const int fp8 = 0;
-#endif
     const int fp16_pool = st.idx_pooled_f16 ? 64 : 0;
     const int ring_kv = st.kv_ring_cells > 0 ? 128 : 0;
     l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8 + fp16_pool + ring_kv + memory::snapshot_tag(st.storage), cells, pooled, s.page_size, 0, 0, 0, 0, 0};
@@ -216,11 +208,11 @@ size_t park_vram_budget() {
 bool park_trace() { static const bool on = std::getenv("STRATA_PARK_TRACE") != nullptr; return on; }
 void vram_kv_free(VramKvSlot& s) {
     int cur = s.dev;
-    (void) cudaGetDevice(&cur);
-    if (cur != s.dev) (void) cudaSetDevice(s.dev);
-    (void) cudaFree(s.p);
-    if (cur != s.dev) (void) cudaSetDevice(cur);
-    (void) cudaGetLastError();
+    (void) strata::rt::get_device(&cur);
+    if (cur != s.dev) (void) strata::rt::set_device(s.dev);
+    (void) strata::rt::free(s.p);
+    if (cur != s.dev) (void) strata::rt::set_device(cur);
+    (void) strata::rt::last_error();
     s.p = nullptr; s.cap = 0;
 }
 void vram_kv_release(VramKvSlot& s) { s.tag = 0; s.used = 0; s.parts.clear(); }   // free, kept for reuse
@@ -244,13 +236,13 @@ VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
         const size_t want = (need + ((size_t) 64 << 20) - 1) & ~(((size_t) 64 << 20) - 1);
         if (held > budget || want > budget - held) { why = "budget"; return nullptr; }
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < want + ((size_t) 3 << 29)) {
-            (void) cudaGetLastError();
+        if (strata::rt::memory_info(&fr, &tot) != strata::rt::Ok || fr < want + ((size_t) 3 << 29)) {
+            (void) strata::rt::last_error();
             why = "vram";
             return nullptr;
         }
         void* p = nullptr;
-        if (cudaMalloc(&p, want) != cudaSuccess) { (void) cudaGetLastError(); why = "cudaMalloc"; return nullptr; }
+        if (strata::rt::malloc(&p, want) != strata::rt::Ok) { (void) strata::rt::last_error(); why = "cudaMalloc"; return nullptr; }
         auto s = std::make_unique<VramKvSlot>();
         s->p = p; s->cap = want; s->dev = dev;
         best = s.get();
@@ -265,7 +257,7 @@ VramKvSlot* vram_kv_take(size_t need, int dev, const char*& why) {
 const VramKvSlot* vram_kv_find(uint64_t tag) {
     if (tag == 0) return nullptr;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return nullptr; }
+    if (strata::rt::get_device(&dev) != strata::rt::Ok) { (void) strata::rt::last_error(); return nullptr; }
     for (const auto& s : vram_kv().slots) {
         if (s->tag == 0 || s->dev != dev) continue;
         for (const auto& p : s->parts)
@@ -285,13 +277,13 @@ bool vram_kv_locate(const VramKvSlot& s, uint64_t tag, const std::array<size_t,5
 
 struct ParkAsync {
     std::mutex mu;
-    std::future<cudaError_t> pending;
+    std::future<strata::rt::Error> pending;
     struct Item { uint8_t* dst; size_t n, at; };
     std::vector<Item> items;
     uint8_t* stage = nullptr;
     size_t cap = 0, used = 0;
     void* host[2] = {nullptr, nullptr};   // pinned, 4 MiB each
-    cudaStream_t stream = nullptr;
+    strata::rt::Stream stream = nullptr;
     int dev = -1;
     bool active = false;
     VramKvSlot* slot = nullptr;   // STRATA_PARK_VRAM_MIB: the begun park's slot (the stage is not used then)
@@ -300,22 +292,11 @@ struct ParkAsync {
 ParkAsync& park_async() { static ParkAsync a; return a; }
 constexpr size_t kParkPiece = (size_t) 4 << 20;
 bool park_async_on() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
-#else
-    static const bool on = [] { const char* v = std::getenv("STRATA_PARK_ASYNC"); return v != nullptr && v[0] == '1'; }();
-    return on;
-#endif
 }
 bool on_device(const void* p) {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     (void) p;   // (no pointer-attribute query in the shims: the slot takes no part, as when the query fails)
     return false;
-#else
-    cudaPointerAttributes at{};
-    if (cudaPointerGetAttributes(&at, p) != cudaSuccess) { cudaGetLastError(); return false; }
-    return at.type == cudaMemoryTypeDevice;
-#endif
 }
 // STRATA_PARK_TRACE: where conversation_kv_save's time goes since the park's begin (ms): the pointer-attribute
 // queries, the host buffer resizes and the copies (into the stage, or the synchronous ones).  Read by the park trace.
@@ -330,9 +311,9 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
     // Default handles both device allocations and device-mapped host pool aliases.
-    const cudaError_t e = conversation_detail::copy_nonblocking(dst, src, n);
-    if (e == cudaSuccess) return true;
-    error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+    const strata::rt::Error e = conversation_detail::copy_nonblocking(dst, src, n);
+    if (e == strata::rt::Ok) return true;
+    error = std::string("conversation snapshot copy: ") + strata::rt::error_string(e);
     return false;
 }
 
@@ -601,8 +582,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
                                   (st.kv_mode == 0 || on_device(src[i]));   // (kv_mode 0: the pools are device memory)
                 if (fits) {
                     const size_t at0 = s.used;
-                    const cudaError_t e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0, src[i], sizes[i], true);
-                    if (e != cudaSuccess) { error = std::string("conversation snapshot slot copy: ") + cudaGetErrorString(e); return false; }
+                    const strata::rt::Error e = conversation_detail::copy_nonblocking(static_cast<uint8_t*>(s.p) + at0, src[i], sizes[i], true);
+                    if (e != strata::rt::Ok) { error = std::string("conversation snapshot slot copy: ") + strata::rt::error_string(e); return false; }
                     s.parts.push_back({image.dev_tag, i, at0, sizes[i]});
                     s.used += sizes[i];
                     dst[i]->resize_for_overwrite(sizes[i]);
@@ -637,8 +618,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         const bool copied = dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
                 const uint8_t* s = src[i] ? static_cast<const uint8_t*>(src[i]) + at : nullptr;
                 if (!staged) return transfer(p, s, n, error);
-                const cudaError_t e = conversation_detail::copy_nonblocking(a.stage + a.used, s, n, true);
-                if (e != cudaSuccess) { error = std::string("conversation snapshot stage copy: ") + cudaGetErrorString(e); return false; }
+                const strata::rt::Error e = conversation_detail::copy_nonblocking(a.stage + a.used, s, n, true);
+                if (e != strata::rt::Ok) { error = std::string("conversation snapshot stage copy: ") + strata::rt::error_string(e); return false; }
                 a.items.push_back({p, n, a.used});
                 a.used += n;
                 return true;
@@ -704,9 +685,9 @@ bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto,
         strata::kernels::kv_ring_restore(qsa_attn_pools(st), st.host, qsa_kv_format(st),
                                         std::max<int64_t>(0, end - st.n_slots), end, st.n_slots, shapes, nullptr);
     }
-    const auto status = cudaGetLastError();
-    if (status == cudaSuccess) return true;
-    error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
+    const auto status = strata::rt::last_error();
+    if (status == strata::rt::Ok) return true;
+    error = std::string("conversation snapshot residency restore: ") + strata::rt::error_string(status);
     return false;
 }
 
@@ -740,9 +721,9 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
     for (size_t i = 0; i < sizes.size(); ++i)
         if (sizes[i] && (!src[i] || !dst[i])) return true;   // (a pool this format does not have in VRAM: the reset)
     auto put = [&](void* d, const void* f, size_t bytes) {
-        const cudaError_t e = conversation_detail::copy_nonblocking(d, f, bytes, queued);
-        if (e == cudaSuccess) return true;
-        error = std::string("conversation snapshot residency copy: ") + cudaGetErrorString(e);
+        const strata::rt::Error e = conversation_detail::copy_nonblocking(d, f, bytes, queued);
+        if (e == strata::rt::Ok) return true;
+        error = std::string("conversation snapshot residency copy: ") + strata::rt::error_string(e);
         return false;
     };
     for (size_t i = 0; i < sizes.size(); ++i)
@@ -774,9 +755,9 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
     // `queued`: the copies are only queued, and a streamed state's refresh waits for them on the device (an event).
     if (from.shared_kv && to.shared_kv && from.shared_kv->arena == to.shared_kv->arena) {
-        cudaStream_t cs = nullptr;
-        const cudaError_t se = conversation_detail::private_stream(cs);
-        if (se != cudaSuccess) { error = std::string("shared_kv_copy stream: ") + cudaGetErrorString(se); return false; }
+        strata::rt::Stream cs = nullptr;
+        const strata::rt::Error se = conversation_detail::private_stream(cs);
+        if (se != strata::rt::Ok) { error = std::string("shared_kv_copy stream: ") + strata::rt::error_string(se); return false; }
         if (from.shared_kv_layer_idx == 0) {
             const bool ok = prefix_cow_enabled()
                 ? shared_kv_share_prefix(*from.shared_kv, *to.shared_kv, upto, (void*) cs, error)
@@ -785,12 +766,12 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         }
         if (lf.pooled > 0 && !(from.idx_pooled_shared && to.idx_pooled_shared)) {
             if (!from.idx_pooled || !to.idx_pooled) { error = "shared_kv_copy: missing idx_pooled"; return false; }
-            const cudaError_t ce = conversation_detail::copy_nonblocking(to.idx_pooled, from.idx_pooled, lf.pooled, queued);
-            if (ce != cudaSuccess) { error = std::string("shared_kv_copy idx_pooled: ") + cudaGetErrorString(ce); return false; }
+            const strata::rt::Error ce = conversation_detail::copy_nonblocking(to.idx_pooled, from.idx_pooled, lf.pooled, queued);
+            if (ce != strata::rt::Ok) { error = std::string("shared_kv_copy idx_pooled: ") + strata::rt::error_string(ce); return false; }
             if (!sync_e12_shadow_copy(from, to, lf.pooled_rows, g.idx_key_dim, queued, error)) return false;
         } else if (!queued && from.shared_kv_layer_idx == 0) {
-            const cudaError_t ce = cudaStreamSynchronize(cs);
-            if (ce != cudaSuccess) { error = std::string("shared_kv_copy sync: ") + cudaGetErrorString(ce); return false; }
+            const strata::rt::Error ce = strata::rt::stream_sync(cs);
+            if (ce != strata::rt::Ok) { error = std::string("shared_kv_copy sync: ") + strata::rt::error_string(ce); return false; }
         }
         return true;
     }
@@ -800,13 +781,13 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-        const cudaError_t e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
-        if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+        const strata::rt::Error e = conversation_detail::copy_nonblocking(dst[i], src[i], sizes[i], queued);
+        if (e != strata::rt::Ok) { error = std::string("conversation snapshot direct copy: ") + strata::rt::error_string(e); return false; }
     }
     if (lf.pooled > 0 && !sync_e12_shadow_copy(from, to, lf.pooled_rows, g.idx_key_dim, queued, error)) return false;
     if (queued && to.kv_mode != 0) {
-        const cudaError_t e = conversation_detail::order_after_queued();
-        if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
+        const strata::rt::Error e = conversation_detail::order_after_queued();
+        if (e != strata::rt::Ok) { error = std::string("conversation snapshot direct copy: ") + strata::rt::error_string(e); return false; }
     }
     bool resident = false;
     if (!copy_residency(from, to, g, queued, resident, error)) return false;
@@ -817,9 +798,9 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             sync_ring_positions(to, upto, upto);
     }
     if (resident) {
-        const auto status = cudaGetLastError();
-        if (status == cudaSuccess) return true;
-        error = std::string("conversation snapshot residency copy: ") + cudaGetErrorString(status);
+        const auto status = strata::rt::last_error();
+        if (status == strata::rt::Ok) return true;
+        error = std::string("conversation snapshot residency copy: ") + strata::rt::error_string(status);
         return false;
     }
     return refresh_residency(to, g, upto, error);
@@ -1080,71 +1061,9 @@ bool swap_ranges_valid(const ConversationSwapPlan& plan, const uint8_t* scratch,
 bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
                                   const SessionState& ss, const ModelGeometry& g,
                                   const QsaState* draft, int64_t active_tokens, std::string& error) {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     (void) plan; (void) incoming; (void) ss; (void) g; (void) draft; (void) active_tokens;
     error = "conversation swap: host mapping is not verified on this backend";
     return false;
-#else
-    const size_t main_layers = (size_t) std::max<int64_t>(ss.qsa_alloc, 0);
-    if (!main_layers || incoming.kv.size() != main_layers + (draft ? 1 : 0)) {
-        error = "conversation swap: incompatible layer count";
-        return false;
-    }
-    plan.layers.clear();
-    plan.layers.reserve(incoming.kv.size());
-    const int64_t incoming_tokens = (int64_t) incoming.live.ids.size();
-    for (size_t j = 0; j < incoming.kv.size(); ++j) {
-        const bool index = j < main_layers;
-        const QsaState& st = index ? ss.qsa_states[(size_t) ss.qsa_ord0 + j] : *draft;
-        ConversationKv& image = incoming.kv[j];
-        Layout a{}, b{};
-        if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
-            image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
-            !layout(st, g, active_tokens, index, a, error) || !valid(st, a, active_tokens, error) ||
-            !layout(st, g, incoming_tokens, index, b, error) || !valid(st, b, incoming_tokens, error) ||
-            !conversation_kv_validate(image, st, g, incoming_tokens, index, error)) {
-            if (error.empty()) error = "conversation swap: unsupported host K/V";
-            return false;
-        }
-        ConversationKvSwapLayer layer;
-        layer.state = &st;
-        layer.image = &image;
-        layer.active_bytes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
-        layer.incoming_bytes = {b.data, b.value_data, b.scales, b.value_scales, b.pooled};
-        if (index && st.idx_pooled_host_cpu != nullptr) {
-            error = "conversation swap: host-mapped idx_pooled (STRATA_E12_DECODE_HOST_FP32) does not support swap";
-            return false;
-        }
-        if (index && (st.idx_pooled != st.idx_pooled_allocation ||
-                      std::max(a.pooled, b.pooled) > st.idx_pooled_allocation_bytes ||
-                      !swap_range(st.idx_pooled_allocation, st.idx_pooled_allocation_bytes))) {
-            error = "conversation swap: device index outside its allocation";
-            return false;
-        }
-        layer.format = a.format; layer.cells = a.cells; layer.pooled_rows = a.pooled_rows; layer.page_size = a.page_size;
-        const auto aliases = pools(st);
-        const uintptr_t cpu = reinterpret_cast<uintptr_t>(st.host_cpu_base);
-        const uintptr_t base = reinterpret_cast<uintptr_t>(st.host_device_base);
-        if (!swap_range(st.host_cpu_base, st.host_allocation_bytes) ||
-            !swap_range(st.host_device_base, st.host_allocation_bytes)) {
-            error = "conversation swap: invalid mapped allocation";
-            return false;
-        }
-        for (size_t i = 0; i < 4; ++i) {
-            const size_t n = std::max(layer.active_bytes[i], layer.incoming_bytes[i]);
-            if (!n) continue;
-            const uintptr_t alias = reinterpret_cast<uintptr_t>(aliases[i]);
-            if (alias < base || alias - base > st.host_allocation_bytes ||
-                n > st.host_allocation_bytes - (alias - base)) {
-                error = "conversation swap: host alias outside its allocation";
-                return false;
-            }
-            layer.active[i] = reinterpret_cast<uint8_t*>(cpu + (alias - base));
-        }
-        plan.layers.push_back(std::move(layer));
-    }
-    return swap_ranges_valid(plan, nullptr, 0, error);
-#endif
 }
 
 bool conversation_kv_swap_reserve(ConversationSwapPlan& plan, uint8_t* scratch, size_t block_bytes,
@@ -1316,9 +1235,9 @@ bool conversation_park_join() {
     ParkAsync& a = park_async();
     std::lock_guard<std::mutex> lk(a.mu);
     if (a.pending.valid()) {
-        const cudaError_t e = a.pending.get();
-        if (e != cudaSuccess) {
-            std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: a parked K/V copy failed (%s)\n", cudaGetErrorString(e));
+        const strata::rt::Error e = a.pending.get();
+        if (e != strata::rt::Ok) {
+            std::fprintf(stderr, "strata: STRATA_PARK_ASYNC: a parked K/V copy failed (%s)\n", strata::rt::error_string(e));
             return false;
         }
     }
@@ -1343,7 +1262,7 @@ bool conversation_park_async_begin(size_t need) {
     a.slot_tag = 0;
     if (!park_async_on() || need == 0) return false;
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (strata::rt::get_device(&dev) != strata::rt::Ok) { (void) strata::rt::last_error(); return false; }
     // STRATA_PARK_VRAM_MIB: a slot of the whole K/V instead of the stage, while the budget allows - taken before the
     // stage would be re-allocated, so a growing conversation's park pays no cudaFree (a device sync) when it gets one
     const char* why = "";
@@ -1357,24 +1276,24 @@ bool conversation_park_async_begin(size_t need) {
     }
     if (a.stage != nullptr && ((a.slot == nullptr && a.cap < need) || a.dev != dev)) {
         const int cur = dev;
-        (void) cudaSetDevice(a.dev); (void) cudaFree(a.stage); (void) cudaSetDevice(cur);
+        (void) strata::rt::set_device(a.dev); (void) strata::rt::free(a.stage); (void) strata::rt::set_device(cur);
         a.stage = nullptr; a.cap = 0;
     }
     if (a.stream != nullptr && a.dev != dev) {
         const int cur = dev;
-        (void) cudaSetDevice(a.dev); (void) cudaStreamDestroy(a.stream);
-        (void) cudaFreeHost(a.host[0]); (void) cudaFreeHost(a.host[1]); (void) cudaSetDevice(cur);
+        (void) strata::rt::set_device(a.dev); (void) strata::rt::stream_destroy(a.stream);
+        (void) strata::rt::free_host(a.host[0]); (void) strata::rt::free_host(a.host[1]); (void) strata::rt::set_device(cur);
         a.stream = nullptr; a.host[0] = a.host[1] = nullptr;
     }
     a.dev = dev;
     if (a.stream == nullptr &&
-        (cudaStreamCreateWithFlags(&a.stream, cudaStreamNonBlocking) != cudaSuccess ||
-         cudaMallocHost(&a.host[0], kParkPiece) != cudaSuccess || cudaMallocHost(&a.host[1], kParkPiece) != cudaSuccess)) {
-        if (a.host[0]) (void) cudaFreeHost(a.host[0]);
-        if (a.host[1]) (void) cudaFreeHost(a.host[1]);
-        if (a.stream) (void) cudaStreamDestroy(a.stream);
+        (strata::rt::stream_create(&a.stream, strata::rt::StreamNonBlocking) != strata::rt::Ok ||
+         strata::rt::malloc_host(&a.host[0], kParkPiece) != strata::rt::Ok || strata::rt::malloc_host(&a.host[1], kParkPiece) != strata::rt::Ok)) {
+        if (a.host[0]) (void) strata::rt::free_host(a.host[0]);
+        if (a.host[1]) (void) strata::rt::free_host(a.host[1]);
+        if (a.stream) (void) strata::rt::stream_destroy(a.stream);
         a.stream = nullptr; a.host[0] = a.host[1] = nullptr;
-        (void) cudaGetLastError();
+        (void) strata::rt::last_error();
         if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
         return false;
     }
@@ -1387,10 +1306,10 @@ bool conversation_park_async_begin(size_t need) {
         // synchronizes the device, and the checkpoint DMA is in flight at this point)
         const size_t want = (need + ((size_t) 64 << 20) - 1) & ~(((size_t) 64 << 20) - 1);
         size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < want + ((size_t) 3 << 29) ||
-            cudaMalloc((void**) &a.stage, want) != cudaSuccess) {
+        if (strata::rt::memory_info(&fr, &tot) != strata::rt::Ok || fr < want + ((size_t) 3 << 29) ||
+            strata::rt::malloc((void**) &a.stage, want) != strata::rt::Ok) {
             a.stage = nullptr;
-            (void) cudaGetLastError();
+            (void) strata::rt::last_error();
             return false;
         }
         a.cap = want;
@@ -1404,9 +1323,9 @@ void conversation_park_async_abandon() {
     if (!a.active) return;
     a.active = false;
     a.items.clear();
-    cudaStream_t s = nullptr;
-    if (conversation_detail::private_stream(s) == cudaSuccess) (void) cudaStreamSynchronize(s);   // nothing reads the stage after
-    (void) cudaGetLastError();
+    strata::rt::Stream s = nullptr;
+    if (conversation_detail::private_stream(s) == strata::rt::Ok) (void) strata::rt::stream_sync(s);   // nothing reads the stage after
+    (void) strata::rt::last_error();
     if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
 }
 
@@ -1414,13 +1333,13 @@ bool conversation_park_async_launch(std::string& error) {
     ParkAsync& a = park_async();
     if (!a.active) return true;
     a.active = false;
-    cudaStream_t s = nullptr;
-    cudaError_t e = conversation_detail::private_stream(s);
-    if (e == cudaSuccess) e = cudaStreamSynchronize(s);   // the device-to-device copies into the stage
-    if (e != cudaSuccess) {
+    strata::rt::Stream s = nullptr;
+    strata::rt::Error e = conversation_detail::private_stream(s);
+    if (e == strata::rt::Ok) e = strata::rt::stream_sync(s);   // the device-to-device copies into the stage
+    if (e != strata::rt::Ok) {
         a.items.clear();
         if (a.slot != nullptr) { vram_kv_release(*a.slot); a.slot = nullptr; a.slot_tag = 0; }   // (STRATA_PARK_VRAM_MIB)
-        error = std::string("conversation snapshot stage: ") + cudaGetErrorString(e);
+        error = std::string("conversation snapshot stage: ") + strata::rt::error_string(e);
         return false;
     }
     // STRATA_PARK_VRAM_MIB: the host copies read the slot; it stays until the image and its K/V layers go (their tokens)
@@ -1430,37 +1349,37 @@ bool conversation_park_async_launch(std::string& error) {
     std::vector<ParkAsync::Item> items;
     items.swap(a.items);
     void* host[2] = {a.host[0], a.host[1]};
-    cudaStream_t st = a.stream;
+    strata::rt::Stream st = a.stream;
     const int dev = a.dev;
     std::lock_guard<std::mutex> lk(a.mu);
     // two pinned pieces in turn: the next piece's DMA runs while this one is copied into its segment
     a.pending = std::async(std::launch::async, [items = std::move(items), stage, host, st, dev] {
         conversation_detail::background_thread_placement();
-        (void) cudaSetDevice(dev);
-        cudaEvent_t done[2] = {nullptr, nullptr};
-        cudaError_t e = cudaEventCreateWithFlags(&done[0], cudaEventDisableTiming | cudaEventBlockingSync);
-        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&done[1], cudaEventDisableTiming | cudaEventBlockingSync);
+        (void) strata::rt::set_device(dev);
+        strata::rt::Event done[2] = {nullptr, nullptr};
+        strata::rt::Error e = strata::rt::event_create_with_flags(&done[0], strata::rt::EventDisableTiming | 0);
+        if (e == strata::rt::Ok) e = strata::rt::event_create_with_flags(&done[1], strata::rt::EventDisableTiming | 0);
         struct Piece { uint8_t* dst; size_t n; };
         Piece held[2] = {{nullptr, 0}, {nullptr, 0}};
         int b = 0;
         auto land = [&](int k) {
-            if (held[k].dst == nullptr || e != cudaSuccess) return;
-            e = cudaEventSynchronize(done[k]);
-            if (e == cudaSuccess) std::memcpy(held[k].dst, host[k], held[k].n);
+            if (held[k].dst == nullptr || e != strata::rt::Ok) return;
+            e = strata::rt::event_sync(done[k]);
+            if (e == strata::rt::Ok) std::memcpy(held[k].dst, host[k], held[k].n);
             held[k] = {nullptr, 0};
         };
         for (const auto& it : items)
-            for (size_t o = 0; e == cudaSuccess && o < it.n; o += kParkPiece) {
+            for (size_t o = 0; e == strata::rt::Ok && o < it.n; o += kParkPiece) {
                 const size_t n = std::min(kParkPiece, it.n - o);
                 land(b);
-                if (e == cudaSuccess) e = cudaMemcpyAsync(host[b], stage + it.at + o, n, cudaMemcpyDeviceToHost, st);
-                if (e == cudaSuccess) e = cudaEventRecord(done[b], st);
-                if (e == cudaSuccess) held[b] = {it.dst + o, n};
+                if (e == strata::rt::Ok) e = strata::rt::memcpy_async(host[b], stage + it.at + o, n, strata::rt::CopyDeviceToHost, st);
+                if (e == strata::rt::Ok) e = strata::rt::event_record(done[b], st);
+                if (e == strata::rt::Ok) held[b] = {it.dst + o, n};
                 b ^= 1;
             }
         land(b);
         land(b ^ 1);
-        for (cudaEvent_t d : done) if (d) (void) cudaEventDestroy(d);
+        for (strata::rt::Event d : done) if (d) (void) strata::rt::event_destroy(d);
         return e;
     });
     return true;
@@ -1488,11 +1407,11 @@ size_t conversation_park_vram_release_all() {
     }
     if (a.stage != nullptr && !a.active) {
         int cur = a.dev;
-        (void) cudaGetDevice(&cur);
-        if (cur != a.dev) (void) cudaSetDevice(a.dev);
-        (void) cudaFree(a.stage);
-        if (cur != a.dev) (void) cudaSetDevice(cur);
-        (void) cudaGetLastError();
+        (void) strata::rt::get_device(&cur);
+        if (cur != a.dev) (void) strata::rt::set_device(a.dev);
+        (void) strata::rt::free(a.stage);
+        if (cur != a.dev) (void) strata::rt::set_device(cur);
+        (void) strata::rt::last_error();
         freed += a.cap;
         a.stage = nullptr; a.cap = 0;
     }

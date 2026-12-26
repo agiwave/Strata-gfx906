@@ -1,10 +1,8 @@
 #pragma once
 
+#include "strata/platform/runtime.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
-
-#include <cuda_runtime.h>
-
 #include <atomic>
 #include <cstdint>
 #include <mutex>
@@ -86,8 +84,8 @@ private:
     uint64_t full_row_bytes_ = 0;
     double ms_begin_ = 0, ms_wait_ = 0;
     ExpertCache cache_;
-    cudaStream_t stream_ = nullptr;
-    cudaStream_t read_stream_ = nullptr;   ///< STRATA_PREFILL_HELPER_SOURCE: cache -> host copies
+    strata::rt::Stream stream_ = nullptr;
+    strata::rt::Stream read_stream_ = nullptr;   ///< STRATA_PREFILL_HELPER_SOURCE: cache -> host copies
     std::mutex read_mu_;                   ///< one cache reader at a time (the stager is threaded)
     float* h_x_ = nullptr;
     float* h_out_ = nullptr;

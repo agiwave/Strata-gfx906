@@ -15,6 +15,7 @@
 // guards and the Strata-only layouts (Q2_0) are Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
 
 // ============================================================================================================ part 1: block layouts
+#include "strata/quant/host_blocks.hpp"
 #ifndef GGML_COMMON_DECL
 
 #if defined(GGML_COMMON_DECL_C)
@@ -48,11 +49,10 @@ typedef half2 ggml_half2;
 #define GGML_COMMON_AGGR_S
 
 #define GGML_COMMON_DECL
-#elif defined(GGML_COMMON_DECL_CUDA)
+#elif defined(GGML_COMMON_DECL_CPP)
 #if defined(GGML_COMMON_DECL_MUSA)
 #include <musa_fp16.h>
 #else
-#include <cuda_fp16.h>
 #endif
 #include <cstdint>
 
@@ -63,8 +63,7 @@ typedef half2 ggml_half2;
 #define GGML_COMMON_AGGR_S data
 
 #define GGML_COMMON_DECL
-#elif defined(GGML_COMMON_DECL_HIP)
-#include <hip/hip_fp16.h>
+#elif defined(GGML_COMMON_DECL_CPP)
 #include <cstdint>
 
 typedef half  ggml_half;
@@ -87,7 +86,6 @@ typedef sycl::half2 ggml_half2;
 #define GGML_COMMON_DECL
 #endif
 
-#if defined(GGML_COMMON_DECL)
 
 #ifndef __cplusplus
 #ifndef static_assert
@@ -104,7 +102,7 @@ typedef sycl::half2 ggml_half2;
 #define QK_K 256
 #define K_SCALE_SIZE 12
 
-#if defined(GGML_COMMON_DECL_CUDA) || defined(GGML_COMMON_DECL_HIP) || defined(GGML_COMMON_DECL_SYCL)
+#if defined(GGML_COMMON_DECL_CPP) || defined(GGML_COMMON_DECL_CPP) || defined(GGML_COMMON_DECL_SYCL)
 // for the GPU dot products: QR = values that share one byte position, QI = 32-bit words of quants per block
 
 #define QI1_0 (QK1_0 / 32)
@@ -182,13 +180,9 @@ typedef sycl::half2 ggml_half2;
 #define QI3_S (QK_K / (4*QR3_S))
 #define QR3_S 4
 
-#endif // GGML_COMMON_DECL_CUDA || GGML_COMMON_DECL_HIP || GGML_COMMON_DECL_SYCL
+#endif // GGML_COMMON_DECL_CPP || GGML_COMMON_DECL_CPP || GGML_COMMON_DECL_SYCL
 
-#ifdef _MSC_VER
-#define GGML_EXTENSION
-#else // _MSC_VER
 #define GGML_EXTENSION __extension__
-#endif // _MSC_VER
 
 // block_q1_0: 1 bit per value and one scale
 #define QK1_0 128
@@ -457,7 +451,6 @@ typedef struct {
 static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs: 136 bytes per 256 values");
 
 #endif // GGML_COMMON_DECL
-#endif // GGML_COMMON_DECL
 
 // ============================================================================================================ part 2: codebooks
 #ifndef GGML_COMMON_IMPL
@@ -483,10 +476,10 @@ static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs: 136 bytes per 256 valu
 #define GGML_TABLE_END() };
 
 #define GGML_COMMON_IMPL
-#elif defined(GGML_COMMON_IMPL_CUDA) || defined(GGML_COMMON_IMPL_HIP) || defined(GGML_COMMON_IMPL_MUSA)
+#elif defined(GGML_COMMON_IMPL_CPP) || defined(GGML_COMMON_IMPL_CPP) || defined(GGML_COMMON_IMPL_MUSA)
 #include <cstdint>
 
-#define GGML_TABLE_BEGIN(type, name, size) static const __device__ type name[size] = {
+#define GGML_TABLE_BEGIN(type, name, size) static const   type name[size] = {
 #define GGML_TABLE_END() };
 
 #define GGML_COMMON_IMPL
@@ -500,7 +493,6 @@ static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs: 136 bytes per 256 valu
 #define GGML_COMMON_IMPL
 #endif
 
-#if defined(GGML_COMMON_IMPL)
 
 GGML_TABLE_BEGIN(uint8_t, kmask_iq2xs, 8)
     1, 2, 4, 8, 16, 32, 64, 128,
@@ -1912,5 +1904,4 @@ GGML_TABLE_BEGIN(uint32_t, iq1s_grid_gpu, NGRID_IQ1S)
 GGML_TABLE_END()
 #endif
 
-#endif // GGML_COMMON_IMPL
 #endif // GGML_COMMON_IMPL

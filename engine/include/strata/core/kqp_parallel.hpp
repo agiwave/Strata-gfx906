@@ -23,13 +23,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#if defined(STRATA_USE_HIP)
-#include "strata/core/kqp_amd.hpp"
-#endif
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && \
     (defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>))
-#include <cuda_runtime.h>
 #define STRATA_KQP_PARALLEL_CUDA_BUILT 1
 #else
 #define STRATA_KQP_PARALLEL_CUDA_BUILT 0
@@ -91,34 +87,6 @@ inline bool device_ok(int dev) {
     static std::atomic<int> cache[64]{};
     const int st = cache[dev].load(std::memory_order_acquire);
     if (st != 0) return st == 1;
-#if STRATA_KQP_PARALLEL_CUDA_BUILT
-    cudaDeviceProp p{};
-    const bool got = (cudaGetDeviceProperties(&p, dev) == cudaSuccess);
-    if (!got) (void) cudaGetLastError();
-    const bool ok = got && kqp_parallel_card_props_ok(p.major, p.minor, p.integrated,
-                                                      static_cast<uint64_t>(p.totalGlobalMem), p.multiProcessorCount);
-    int exp = 0;
-    if (cache[dev].compare_exchange_strong(exp, ok ? 1 : 2, std::memory_order_acq_rel)) {
-        if (kqp_parallel_request().explicit_req && kqp_parallel_request().mode > 0) {
-            if (!ok) {
-                std::fprintf(stderr,
-                             "strata: STRATA_KQP_PARALLEL refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB, %s): "
-                             "requires discrete CUDA sm_80+ GPU (>=6 GiB); running stock path\n",
-                             dev, got ? p.name : "?", got ? p.major : 0, got ? p.minor : 0,
-                             got ? p.multiProcessorCount : 0,
-                             got ? static_cast<double>(p.totalGlobalMem) / 1073741824.0 : 0.0,
-                             got && p.integrated ? "integrated" : "discrete");
-            } else {
-                std::fprintf(stderr,
-                             "strata: STRATA_KQP_PARALLEL=1 active on device %d (%s, sm_%d%d, %d SMs, %.1f GiB), %s mode\n",
-                             dev, p.name, p.major, p.minor, p.multiProcessorCount,
-                             static_cast<double>(p.totalGlobalMem) / 1073741824.0,
-                             kqp_parallel_request().mode == 1 ? "exact" : "fast");
-            }
-        }
-    }
-    return ok;
-#else
     int exp = 0;
     if (cache[dev].compare_exchange_strong(exp, 2, std::memory_order_acq_rel)) {
         if (kqp_parallel_request().explicit_req && kqp_parallel_request().mode > 0) {
@@ -128,20 +96,10 @@ inline bool device_ok(int dev) {
         }
     }
     return false;
-#endif
 }
 
 inline int current_device() {
-#if STRATA_KQP_PARALLEL_CUDA_BUILT
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return -1;
-    }
-    return dev;
-#else
     return 0;
-#endif
 }
 
 }  // namespace kqp_parallel_detail
@@ -211,11 +169,7 @@ inline int kqp_parallel_moe_tc_min() {
 }
 
 inline bool kqp_parallel_or_amd_batch() {
-#if defined(STRATA_USE_HIP)
-    return kqp_parallel_active() || kqp_amd_batch();
-#else
     return kqp_parallel_active();
-#endif
 }
 
 inline int kqp_parallel_df2_lease_count() {
@@ -247,11 +201,7 @@ inline bool kqp_parallel_coalesce_bgen_stacked() {
         if (v[0] == '2' || v[0] == 'f' || v[0] == 'F') return true;
         if (v[0] == 'e' || v[0] == 'E') return false;
     }
-#if defined(STRATA_USE_HIP)
-    return kqp_parallel_fast() || kqp_r9700_fast() || kqp_strix_fast();
-#else
     return kqp_parallel_fast();
-#endif
 }
 
 /// Power-of-two bucketed fixed graphs {8, 16, 32, 64, 128} under self-commit (default ON under STRATA_KQP_PARALLEL=1 or KQP AMD).

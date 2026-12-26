@@ -40,11 +40,7 @@ inline bool tuning_on() {
 /// The dot product change is compiled in unless the build says otherwise (cmake -DSTRATA_AMD_COMMUNITY_TUNING=OFF defines
 /// STRATA_AMD_COMMUNITY_DOT_OFF for the device code).
 inline constexpr bool dot4_gfx1010_built() {
-#if defined(STRATA_AMD_COMMUNITY_DOT_OFF)
-    return false;
-#else
     return true;
-#endif
 }
 
 /// A rocBLAS table made by a contributor for one architecture and one library build.

@@ -1,4 +1,7 @@
 // src/core/arch_defaults.cpp - see include/strata/core/arch_defaults.hpp.
+#include "strata/platform/runtime.hpp"
+#include "strata/ace/kernel_refs.hpp"
+#include "strata/quant/host_blocks.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/amd_community.hpp"
@@ -21,11 +24,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
 }
 
 std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gcn_arch, bool defaults026) {
-#if defined(_WIN32)
-    return arch_default_env(gcn_arch, defaults026, true);
-#else
     return arch_default_env(gcn_arch, defaults026, false);
-#endif
 }
 
 std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gcn_arch, bool defaults026, bool windows) {
@@ -52,12 +51,10 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         };
         if (defaults026) return t;   // STRATA_DEFAULTS=026: v0.2.6's table, the prompt half only
         // decode (bit-identical on the R9700 measurement above)
-#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
         // Not in the Qwen4-35B-A3B (q4_lite shape) build: its verify windows read the QSA top-2048 cells with 8 query heads a KV head, and there the
         // lane-cell scorer is the slow one: Ultra on a Windows R9700, the same ids (200 of 200, start and 16K), decode at 16K 161 tok/s without it
         // against 135 with it (+19 %), the 890M (gfx1150) +39 % / +40 % at 4K / 16K (R9700-DEC, GFX1150, 2026-12-16).  STRATA_ATTN_LANECELL=1 still turns it on.
         t.push_back({"STRATA_ATTN_LANECELL", "1"});
-#endif
         t.push_back({"STRATA_PF_PAD", "1"});
         t.push_back({"STRATA_TOPK_REG_MIN_BLOCKS", "4096"});
         t.push_back({"STRATA_Q8_PACKED", "1"});
@@ -110,36 +107,6 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         };
         return t;
     }
-#if defined(STRATA_HIP_GFX1150)
-    if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1150")) {
-        // 0.2.34 (GFX1150, builds with gfx1150 only): the Radeon 890M's own table, so a fresh install needs no environment.  It is the
-        // switch set setup used to write into a gfx1150 config (setup.py GFX1150_SWITCHES: the gfx1151 table less HCD_EXACT, which needs
-        // the gfx1151 hipBLASLt table) less ATTN_LANECELL (slow at long context: 890M decode after 4K / 16K +43 / +40 % without it), plus
-        // HIP_PROMPT_F16 (the prompt's 16-bit GEMMs in FP16).  Measured on the 890M (Qwen4 GSQ-RCO-IQ3_S, the Control's fresh config, the
-        // iGPU prompt set on, 2 rotated rounds): prompt 4K / 16K 364 / 352 -> 412 / 417 tok/s with HIP_PROMPT_F16, -> 440 / 428 with the
-        // switches too (notes-gfx1150.md).  STRATA_IGPU_DEFAULTS=0 turns the table off with the prompt set; a value in the environment wins.
-        const char* off1150 = std::getenv("STRATA_IGPU_DEFAULTS");
-        if (!windows || (off1150 != nullptr && off1150[0] == '0') || defaults026) return t;   // measured on Windows only: Linux keeps the empty table
-        t = {
-            {"STRATA_GDN_HEAD", "1"}, {"STRATA_GDN_PP", "2"}, {"STRATA_GDN_CONVL2", "1"}, {"STRATA_GDN_NOY", "1"},
-            {"STRATA_CVEC_FUSE", "1"}, {"STRATA_PF_PAD", "1"}, {"STRATA_HIP_PROMPT_F16", "1"},
-            {"STRATA_Q8_PACKED", "1"}, {"STRATA_Q6_PACKED", "1"}, {"STRATA_MMVF_ROWS", "1"}, {"STRATA_EXPERT_V2", "1"},
-            {"STRATA_TSUM", "1"}, {"STRATA_LFUSE", "1"}, {"STRATA_GDN_SPLIT", "1"}, {"STRATA_QFUSE", "1"},
-            {"STRATA_PLE_BATCH", "1"}, {"STRATA_SH_STREAM", "1"},
-            // the Wave32 decode GEMVs (rdna_gr / rdna_mmvq).  Not bit-identical; decode-path quality vs BF16 measured the same (golden probes
-            // teacher-forced one token per request, 36 x 160 tokens: top-1 0.96042 / KL 0.044561 against 0.95937 / 0.045222 without it, a repeat of
-            // the latter 0.95885 / 0.045756); GSQ decode at d0 / 4K / 16K 35.4 / 37.2 / 36.6 -> 37.5 / 38.6 / 37.8 tok/s.
-            {"STRATA_HIP_FAST_DEC", "1"},
-            // PP890 (0.2.34): the prompt experts of the i-quant pairs on the 890M's fused decode -> LDS -> WMMA kernels (STRATA_PP890_MOE) with FP16 down
-            // rows (STRATA_PF_DM16).  Compiled only into a gfx1150 build (STRATA_HIP_GFX1150).  Measured on the 890M (GSQ-RCO-IQ3_S, the Control's fresh
-            // config, plain runs, 2 rotated rounds): prompt 4K / 16K 444 / 432 -> 613 / 611 tok/s; golden vs BF16 (36 probes, prompt path) top-1 0.95972 /
-            // KL 0.044790 against 0.95972 / 0.044398 without.  STRATA_PP890_MOE=0 / STRATA_PF_DM16=0 in the environment turn them off.
-            {"STRATA_PP890_MOE", "1"},
-            {"STRATA_PF_DM16", "1"},
-        };
-        return t;
-    }
-#endif
     if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
     const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;
@@ -158,9 +125,7 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         {"STRATA_Q8_PACKED", "1"},       // the packed Q8_0 decode layout: +2.3% (S26)
         {"STRATA_Q6_PACKED", "1"},       // the packed Q6_K heads (S26)
         {"STRATA_MMVF_ROWS", "1"},       // bf16 multi-row GEMV, 4 rows per block (S25)
-#if !(defined(STRATA_Q4_OPT) && defined(STRATA_USE_HIP))
         {"STRATA_ATTN_LANECELL", "1"},   // decode attention scores, one cell per thread (S25); not in the HIP Qwen4 (q4_lite) build: see the gfx12 table above
-#endif
         {"STRATA_EXPERT_V2", "1"},       // the grouped decode experts, IQ3_S gate/up + IQ4_NL down (S26)
         {"STRATA_ATTN_V3", "1"},         // Wave32 V3 decode attention (#9519)
         {"STRATA_SELECT_LONG", "1"},     // Wave32 long-context decode QSA select (#9583)
@@ -226,13 +191,6 @@ bool igpu_prompt_set_enabled(const char* gcn_arch, bool windows) {
     // (0.0228 allowed), top-1 the same on every prompt.  Linux gfx1151 stays opt-in until it is measured there; gfx1103
     // keeps its own rule below.
     if ((windows || halo_q4_fast()) && strata::kernels::gfx_arch_is(gcn_arch, "gfx1151")) return true;
-#if defined(STRATA_HIP_GFX1150)
-    // 0.2.34 (GFX1150, builds with gfx1150 only): the Radeon 890M on Windows gets the matrix-core prompt set by default.  Measured on the
-    // 890M (EVO-X1, Qwen4-35B-A3B Compact v3 on the main strata, 3 rotated rounds): prompt 163.6 / 156.4 -> 349.2 / 341.5 tok/s at 4K / 16K
-    // (x2.13 / x2.18); golden vs BF16 top-1 0.94462 -> 0.94427, KL 0.076249 -> 0.075327 (pair KL 0.0042).  The set is the 780M's table
-    // below (igpu_default_env), not the gfx1151 one: PF_F16=2 / PF_P1A were slower on the 890M (notes-gfx1150.md).  STRATA_IGPU_PROMPT_SET=0 turns it off.
-    if (windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1150")) return true;
-#endif
     return kIgpuPromptSetDefaultOn && !windows && strata::kernels::gfx_arch_is(gcn_arch, "gfx1103");
 }
 
@@ -271,11 +229,7 @@ bool igpu_fused_prompt_default(const char* gcn_arch, bool integrated, bool windo
 std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gcn_arch, bool integrated) {
     std::vector<std::pair<std::string, std::string>> t;
     if (!integrated || !igpu_prompt_defaults_arch(gcn_arch)) return t;
-#if defined(_WIN32)
-    const bool win = true;
-#else
     const bool win = false;
-#endif
     if (!igpu_prompt_set_enabled(gcn_arch, win)) return t;
     // Measured on a Radeon 780M (gfx1103, P2006, Q2_0, notes-153-igpu.md / notes-148-amd.md): prompts 109.5 -> 214.7 tok/s
     // with the first four, 233 with HC_UPMIX, decode unchanged.  Dense projections are 63% of a prompt's GPU time there.
@@ -316,11 +270,7 @@ std::vector<std::pair<std::string, std::string>> igpu_default_env(const char* gc
 }
 
 static void set_default(const std::pair<std::string, std::string>& kv) {
-#if defined(_WIN32)
-    _putenv_s(kv.first.c_str(), kv.second.c_str());
-#else
     setenv(kv.first.c_str(), kv.second.c_str(), 0);
-#endif
 }
 
 static std::vector<std::pair<std::string, std::string>> parallel_stack_table() {
@@ -420,11 +370,7 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         set.push_back(kv.first);
     }
     {   // discrete RDNA3 (gfx1100 / gfx1101 / gfx1102, gfx11_extra.hpp); kept apart from the returned list like gfx12_extra.hpp
-#if defined(_WIN32)
-        const bool win11 = true;
-#else
         const bool win11 = false;
-#endif
         if (!integrated) {
             std::vector<std::string> ex11;
             for (const auto& kv : gfx11_discrete_exact_env(gcn_arch, win11)) {
@@ -477,11 +423,7 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
         }
     }
     {   // discrete RDNA2 (gfx1030 / gfx1031 / gfx1032, gfx103_extra.hpp); strictly separate from gfx11 / gfx12 / gfx1151
-#if defined(_WIN32)
-        const bool win103 = true;
-#else
         const bool win103 = false;
-#endif
         if (!integrated) {
             std::vector<std::string> ex103;
             for (const auto& kv : gfx103_discrete_exact_env(gcn_arch, win103)) {
@@ -565,18 +507,11 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
                              "Radeon 780M, the answers differ in the last bits): ", gcn_arch);
         for (size_t i = 0; i < igpu.size(); ++i) std::fprintf(stderr, "%s%s", i ? " " : "", igpu[i].c_str() + 7);
         std::fprintf(stderr, ".  Turn one off with NAME=0 (for example STRATA_HC_UPMIX=0), all of them with STRATA_IGPU_PROMPT_SET=0");
-#if defined(_WIN32)
-        std::fprintf(stderr, ".  Not yet tested on Windows");
-#endif
         std::fprintf(stderr, "\n");
         set.insert(set.end(), igpu.begin(), igpu.end());
     }
     std::vector<std::string> par;
-#if defined(_WIN32)
-    const bool win_host = true;
-#else
     const bool win_host = false;
-#endif
     // Linux integrated gfx11 (gfx1103 / gfx1150 / gfx1151): the prompt experts on Strata's fused int8 kernels.  Silent: the prefill's own line
     // ("prompt experts on the fused int8 kernels (STRATA_PF_FUSED=1 ...") is printed when the kernels are taken.  A value the user set is kept (=0 = MMQ).
     if (igpu_fused_prompt_default(gcn_arch, integrated, win_host) && std::getenv("STRATA_PF_FUSED") == nullptr)
@@ -604,7 +539,6 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
                      g12 ? "gfx12 (RDNA4)" : "gfx1151 (Strix Halo)", g12 ? "STRATA_GFX12_DEFAULTS" : "STRATA_GFX1151_DEFAULTS");
         set.insert(set.end(), lau.begin(), lau.end());
     }
-#if defined(__linux__)
     if (integrated) {
         if (std::FILE* osf = std::fopen("/proc/sys/kernel/osrelease", "r")) {
             char osrel[256] = {0};
@@ -616,7 +550,6 @@ std::vector<std::string> apply_arch_defaults(const char* gcn_arch, bool integrat
             std::fclose(osf);
         }
     }
-#endif
     return set;
 }
 

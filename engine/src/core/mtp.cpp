@@ -1,4 +1,7 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
+#include "strata/platform/runtime.hpp"
+#include "strata/ace/kernel_refs.hpp"
+#include "strata/quant/host_blocks.hpp"
 #include "strata/artifact/pack_file.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/batch_wide_groups.hpp"
@@ -19,18 +22,9 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/mtp_slim.hpp"
-#if defined(STRATA_HAVE_Q4S)
-#include "strata/core/q4s_header.hpp"
-#include "strata/artifact/strata_reader.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
-#include "strata/kernels/cpu/expert.hpp"
-#include "strata/kernels/q4s_expert.hpp"
-#else
-#include "strata/platform/memory.hpp"
-#include "strata/kernels/bf16_gemv.hpp"
-#include "strata/kernels/cpu/expert.hpp"
-#endif
+#include "strata/host/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gr.hpp"
@@ -76,45 +70,17 @@
 
 // --mtp-q4: the head rows' and projections' formats, dequantized and requantized at load: with the Strata quant layer (STRATA_OWN_CPU_QUANT) or, as
 // before, with ggml-base
-#if defined(STRATA_OWN_CPU_QUANT)
 #include "strata/quant/act.hpp"
 #include "strata/quant/dequant.hpp"
 #define STRATA_MTP_Q4 1
-#elif defined(STRATA_NATIVE_EXPERTS)
-#include "ggml.h"
-#define STRATA_MTP_Q4 1
-#endif
 
-#ifdef STRATA_MTP_Q4
 namespace {
-#if defined(STRATA_OWN_CPU_QUANT)
 bool mtp_to_float(int type, const void* src, float* dst, int64_t n) {
     return strata::quant::dequant_row((strata::quant::Type) type, src, dst, n);
 }
 void mtp_quant_q4_0(const float* x, void* dst, int64_t n) { strata::quant::quantize_q4_0_ref(x, dst, n); }
-#else
-bool mtp_to_float(int type, const void* src, float* dst, int64_t n) {
-    const auto* t = ggml_get_type_traits((ggml_type) type);
-    if (t == nullptr || t->to_float == nullptr) return false;
-    t->to_float(src, dst, n);
-    return true;
-}
-void mtp_quant_q4_0(const float* x, void* dst, int64_t n) { ggml_quantize_chunk(GGML_TYPE_Q4_0, x, dst, 0, 1, n, nullptr); }
-#endif
 }  // namespace
-#endif
 
-#if defined(STRATA_GPU_METAL)
-// The Metal backend's MTP drafter (metal/src/engine/window.cpp, beside the decode window it reads): load, prefill and
-// draft hand over to it; bind has nothing to bind there.
-namespace strata::metal_engine {
-bool mtp_load(const std::string& rt_dir, int max_t, std::string& err);
-void mtp_bind_state(strata::core::QsaState& st);
-bool mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
-bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs, float min_p,
-               int* n_drafts, std::string& err);
-}  // namespace strata::metal_engine
-#endif
 
 namespace strata::core {
 namespace {
@@ -146,39 +112,6 @@ bool mtp_2tier_vocab_env() {
     }();
     return on;
 }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION)
-bool mtp_dual_stream_env() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_DUAL_STREAM");
-        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
-    }();
-    return on;
-}
-bool mtp_fast_prob_sample_env() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_FAST_PROB_SAMPLE");
-        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
-    }();
-    return on;
-}
-#if CUDART_VERSION >= 12040
-bool mtp_cond_graph_env() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_MTP_COND_GRAPH");
-        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
-    }();
-    return on;
-}
-inline cudaError_t mtp_capture_deps(cudaStream_t s, cudaStreamCaptureStatus* st,
-                                    const cudaGraphNode_t** deps, size_t* n) {
-#if CUDART_VERSION >= 13000
-    return cudaStreamGetCaptureInfo(s, st, nullptr, nullptr, deps, nullptr, n);
-#else
-    return cudaStreamGetCaptureInfo_v3(s, st, nullptr, nullptr, deps, nullptr, n);
-#endif
-}
-#endif
-#endif
 constexpr int GGML_Q8_0 = 8;
 constexpr int GGML_Q4_0 = 2;
 using Clock = std::chrono::steady_clock;
@@ -195,9 +128,9 @@ struct Bump {
 };
 
 bool mapped(size_t bytes, void** h, void** d) {
-    if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
+    if (strata::core::host_alloc_guarded(h, bytes, strata::rt::HostAllocMapped | (peer_portable() ? strata::rt::HostAllocPortable : 0)) != strata::rt::Ok) return false;
     std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+    return strata::rt::host_get_device_pointer(d, *h, 0) == strata::rt::Ok;
 }
 
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes(g); }
@@ -211,9 +144,7 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out, uint64_t max_
     if (!f) { std::fprintf(stderr, "strata mtp: %s\n", err.c_str()); return false; }
     uint64_t n = f->size();
     if (max_bytes > 0 && n > max_bytes) n = max_bytes;
-#if !defined(_WIN32)
     if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, n);
-#endif
     out.resize((size_t) n);
     return f->read_at(0, out.data(), n);
 }
@@ -252,31 +183,7 @@ constexpr uint64_t kFlashNextS2Bytes = 512ull * 3ull * (2560ull * 640ull * 18ull
 int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     if (rt_dir.empty()) return base_mib;
     uint64_t exp_bytes = 0;
-#if defined(STRATA_HAVE_Q4S)
-    if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) {
-        // format q4s (MTP.strata): no experts.bin on disk; check referenced strata_file if larger than S2 baseline
-        if (std::ifstream em(rt_dir + "/experts.txt"); em) {
-            std::string line, fmt, strata_file;
-            while (std::getline(em, line)) {
-                if (line.empty() || line[0] == '#') continue;
-                std::istringstream is(line);
-                std::string k;
-                is >> k;
-                if (k == "format") is >> fmt;
-                else if (k == "strata_file") {
-                    std::getline(is >> std::ws, strata_file);
-                    while (!strata_file.empty() && (strata_file.back() == '\r' || strata_file.back() == ' ' || strata_file.back() == '\t'))
-                        strata_file.pop_back();
-                }
-            }
-            if (fmt != "q4s" || strata_file.empty() || !file_size_bytes(strata_file, exp_bytes)) return base_mib;
-        } else {
-            return base_mib;
-        }
-    }
-#else
     if (!file_size_bytes(rt_dir + "/experts.bin", exp_bytes)) return base_mib;
-#endif
     if (exp_bytes <= kFlashNextS2Bytes) return base_mib;
     const uint64_t extra_mib = ((exp_bytes - kFlashNextS2Bytes) + (1ull << 20) - 1ull) >> 20;
     return base_mib + (int64_t) extra_mib;
@@ -285,64 +192,64 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
 namespace { void flush_mtp_profile_and_timing(); }  // defined below with g_mp / g_dt
 
 MtpDrafter::~MtpDrafter() {
-    if (cs_) cudaStreamSynchronize(cs_);
+    if (cs_) strata::rt::stream_sync(cs_);
     cs_busy_ = false;
     flush_mtp_profile_and_timing();
-    for (auto& e : prefill_exec_) if (e) cudaGraphExecDestroy(e);
-    for (auto& e : prefill_dev_exec_) if (e) cudaGraphExecDestroy(e);
-    if (pf_dev_) cudaFree(pf_dev_);
-    if (dense4_) cudaFree(dense4_);
+    for (auto& e : prefill_exec_) if (e) strata::rt::graph_exec_destroy(e);
+    for (auto& e : prefill_dev_exec_) if (e) strata::rt::graph_exec_destroy(e);
+    if (pf_dev_) strata::rt::free(pf_dev_);
+    if (dense4_) strata::rt::free(dense4_);
     for (int tr = 0; tr < 2; ++tr) {
-        for (auto& e : round_exec_[tr]) if (e) cudaGraphExecDestroy(e);
-        for (auto& e : step_exec_[tr]) if (e) cudaGraphExecDestroy(e);
-        for (auto& e : round_exec_c_[tr]) if (e) cudaGraphExecDestroy(e);
-        for (auto& e : step_exec_c_[tr]) if (e) cudaGraphExecDestroy(e);
+        for (auto& e : round_exec_[tr]) if (e) strata::rt::graph_exec_destroy(e);
+        for (auto& e : step_exec_[tr]) if (e) strata::rt::graph_exec_destroy(e);
+        for (auto& e : round_exec_c_[tr]) if (e) strata::rt::graph_exec_destroy(e);
+        for (auto& e : step_exec_c_[tr]) if (e) strata::rt::graph_exec_destroy(e);
     }
-    for (auto& kv : cond_exec_) if (kv.second) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : cond_exec_) if (kv.second) strata::rt::graph_exec_destroy(kv.second);
     cond_exec_.clear();
-    if (d_cum_) cudaFree(d_cum_);
-    if (h_gate_) cudaFreeHost(h_gate_);
-    for (auto& kv : bm_graphs_) if (kv.second) cudaGraphExecDestroy(kv.second);
+    if (d_cum_) strata::rt::free(d_cum_);
+    if (h_gate_) strata::rt::free_host(h_gate_);
+    for (auto& kv : bm_graphs_) if (kv.second) strata::rt::graph_exec_destroy(kv.second);
     bm_graphs_.clear();
     bm_used_.clear();
-    if (bm_arena_) cudaFree(bm_arena_);
-    if (cparams_) cudaFree(cparams_);
-    if (cring_) cudaFree(cring_);
-    if (dinv_) cudaFree(dinv_);
-    if (cscratch_) cudaFree(cscratch_);
-    if (h_cparams_) cudaFreeHost(h_cparams_);
-    if (h_chist_) cudaFreeHost(h_chist_);
-    if (h_q_) cudaFreeHost(h_q_);
-    if (cs_) cudaStreamDestroy(cs_);
-    if (side_) cudaStreamDestroy(side_);
-    if (sh_fork_) cudaEventDestroy(sh_fork_);
-    if (sh_join_) cudaEventDestroy(sh_join_);
+    if (bm_arena_) strata::rt::free(bm_arena_);
+    if (cparams_) strata::rt::free(cparams_);
+    if (cring_) strata::rt::free(cring_);
+    if (dinv_) strata::rt::free(dinv_);
+    if (cscratch_) strata::rt::free(cscratch_);
+    if (h_cparams_) strata::rt::free_host(h_cparams_);
+    if (h_chist_) strata::rt::free_host(h_chist_);
+    if (h_q_) strata::rt::free_host(h_q_);
+    if (cs_) strata::rt::stream_destroy(cs_);
+    if (side_) strata::rt::stream_destroy(side_);
+    if (sh_fork_) strata::rt::event_destroy(sh_fork_);
+    if (sh_join_) strata::rt::event_destroy(sh_join_);
     if (owns_weights_ && dense_) {
         for (const auto& t : tensors_)   // the STRATA_MTP_Q8_SM60 registrations first (a no-op for the rest)
             if (t.kind == "q8_0") strata::kernels::native_q8_0_sm60_release(dense_ + t.off);
-        cudaFree(dense_);
+        strata::rt::free(dense_);
     }
-    if (owns_weights_ && experts_) cudaFree(experts_);
-    if (experts_host_) cudaFreeHost(experts_host_);   // the prompt room's host snapshot (the device copy never left)
+    if (owns_weights_ && experts_) strata::rt::free(experts_);
+    if (experts_host_) strata::rt::free_host(experts_host_);   // the prompt room's host snapshot (the device copy never left)
     strata::core::qsa_kv_host_release(st_);
     st_.shared_kv.reset();
     kv_arena_.reset();
-    if (state_arena_) cudaFree(state_arena_);
-    if (owns_arena_ && arena_) cudaFree(arena_);
-    if (owns_head_logits_ && head_logits_) cudaFree(head_logits_);
+    if (state_arena_) strata::rt::free(state_arena_);
+    if (owns_arena_ && arena_) strata::rt::free(arena_);
+    if (owns_head_logits_ && head_logits_) strata::rt::free(head_logits_);
     if (owns_draft_head_ && dhead_) {
         strata::kernels::native_q6_k_unpack(dhead_);
         strata::kernels::native_q8_0_sm60_release(dhead_);
-        cudaFree(dhead_);
+        strata::rt::free(dhead_);
     }
-    if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
-    if (ev_chain_) cudaEventDestroy(ev_chain_);
-    for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
-    if (top4_scratch_) cudaFree(top4_scratch_);
-    if (d_qsa_sel_) cudaFree(d_qsa_sel_);
+    if (owns_draft_head_ && dvocab_) strata::rt::free(dvocab_);
+    if (ev_chain_) strata::rt::event_destroy(ev_chain_);
+    for (strata::rt::Event e : ev_step_) if (e) strata::rt::event_destroy(e);
+    if (top4_scratch_) strata::rt::free(top4_scratch_);
+    if (d_qsa_sel_) strata::rt::free(d_qsa_sel_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_top4_tok_, h_top4_prob_, h_force_, h_floor_, h_qsa_floor_,
                      h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_pos_kv_, h_bm_floor_, h_bm_out_, h_bm_prob_, h_bm_cascade_, h_bm_pools_, h_bm_R_src_};
-    for (void* h : hosts) if (h) cudaFreeHost(h);
+    for (void* h : hosts) if (h) strata::rt::free_host(h);
 }
 
 const float* MtpDrafter::f32(const char* name) const {
@@ -367,7 +274,6 @@ const void* MtpDrafter::wq(const char* name, int& type) const {
 
 // --mtp-q4: every Q8_0 tensor of dense.bin as Q4_0 (ggml's reference quantizer), in one device buffer
 bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& err) {
-#ifdef STRATA_MTP_Q4
     uint64_t total = 0;
     std::vector<std::pair<const Tensor*, uint64_t>> plan;
     for (const auto& t : tensors_) {
@@ -386,55 +292,36 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
         }
         q4_off_.push_back({t->name, off});
     }
-    if (cudaMalloc((void**) &dense4_, (size_t) total) != cudaSuccess) { err = "mtp: the Q4_0 projections do not fit"; return false; }
-    cudaMemcpy(dense4_, host.data(), (size_t) total, cudaMemcpyHostToDevice);
+    if (strata::rt::malloc((void**) &dense4_, (size_t) total) != strata::rt::Ok) { err = "mtp: the Q4_0 projections do not fit"; return false; }
+    strata::rt::memcpy(dense4_, host.data(), (size_t) total, strata::rt::CopyHostToDevice);
     vram_ += total;
     std::fprintf(stderr, "strata mtp: --mtp-q4: %zu projections as Q4_0 (%.1f MiB)\n", plan.size(), (double) total / 1048576.0);
     return true;
-#else
-    (void) blob;
-    err = "mtp: --mtp-q4 needs a build with native experts (ggml)";
-    return false;
-#endif
 }
 
 // --mtp-q4: the draft head's subset rows as Q4_0 (dequantized from the main head's format)
 bool MtpDrafter::make_q4_head(std::string& err) {
-#ifdef STRATA_MTP_Q4
     const int64_t N = g_->n_embd;
     if (N % 32 != 0) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
     const size_t in_row = head_->row_bytes(), out_row = (size_t) (N / 32) * 18;
     std::vector<uint8_t> src((size_t) n_dvocab_ * in_row), dst((size_t) n_dvocab_ * out_row);
-    if (cudaMemcpy(src.data(), dhead_, src.size(), cudaMemcpyDeviceToHost) != cudaSuccess) { err = "mtp: reading the draft head"; return false; }
+    if (strata::rt::memcpy(src.data(), dhead_, src.size(), strata::rt::CopyDeviceToHost) != strata::rt::Ok) { err = "mtp: reading the draft head"; return false; }
     std::vector<float> row((size_t) N);
     for (int64_t r = 0; r < n_dvocab_; ++r) {
         if (!mtp_to_float(head_->type(), src.data() + (size_t) r * in_row, row.data(), N)) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
         mtp_quant_q4_0(row.data(), dst.data() + (size_t) r * out_row, N);
     }
     // the Q4_0 rows replace the subset in place (the buffer holds the wider of the two rows: bind, mtp_draft_head_row_cap)
-    if (cudaMemcpy(dhead_, dst.data(), dst.size(), cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: writing the draft head"; return false; }
+    if (strata::rt::memcpy(dhead_, dst.data(), dst.size(), strata::rt::CopyHostToDevice) != strata::rt::Ok) { err = "mtp: writing the draft head"; return false; }
     dhead_type_ = GGML_Q4_0;
     std::fprintf(stderr, "strata mtp: --mtp-q4: draft head over %lld tokens as Q4_0 (%.1f MiB read per step, was %.1f)\n",
                  (long long) n_dvocab_, (double) dst.size() / 1048576.0, (double) src.size() / 1048576.0);
     return true;
-#else
-    err = "mtp: --mtp-q4 needs a build with native experts (ggml)";
-    return false;
-#endif
 }
 
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared, bool skip_kv) {
-#if defined(STRATA_GPU_METAL)
-    (void) window; (void) shared; (void) skip_kv;
-    g_ = &g;
-    ss_ = &ss;
-    max_t_ = max_t;
-    if (!strata::metal_engine::mtp_load(rt_dir, max_t, err)) return false;
-    strata::metal_engine::mtp_bind_state(st_);   // the parked conversation's draft K/V is the window's own buffers
-    return true;
-#endif
-    cudaGetDevice(&device_);   // a layer split's last stage on another GPU: the drafter lives there
+    strata::rt::get_device(&device_);   // a layer split's last stage on another GPU: the drafter lives there
     g_ = &g;
     ss_ = &ss;
     if (ple_ss_ == nullptr) ple_ss_ = &ss;
@@ -456,9 +343,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         dense_ = shared->dense_;
         experts_ = shared->experts_;
         native_experts_ = shared->native_experts_;
-#if defined(STRATA_HAVE_Q4S)
-        q4s_experts_ = shared->q4s_experts_;
-#endif
         expert_layout_ = shared->expert_layout_;
         expert_blob_bytes_ = shared->expert_blob_bytes_;
         tensors_ = shared->tensors_;
@@ -509,34 +393,24 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         }
         std::vector<uint8_t> blob;
         if (!read_file(rt_dir + "/dense.bin", blob, dense_trim)) { err = "mtp: cannot read dense.bin"; return false; }
-        const cudaError_t alloc = cudaMalloc((void**) &dense_, blob.size());
-        if (alloc != cudaSuccess) {
+        const strata::rt::Error alloc = strata::rt::malloc((void**) &dense_, blob.size());
+        if (alloc != strata::rt::Ok) {
             size_t free_bytes = 0, total_bytes = 0;
-            const cudaError_t info = cudaMemGetInfo(&free_bytes, &total_bytes);
-            err = "mtp: dense weights allocation failed (" + std::string(cudaGetErrorString(alloc)) +
+            const strata::rt::Error info = strata::rt::memory_info(&free_bytes, &total_bytes);
+            err = "mtp: dense weights allocation failed (" + std::string(strata::rt::error_string(alloc)) +
                   "), requested " + std::to_string(blob.size() >> 20) + " MiB, CUDA0 free " +
-                  (info == cudaSuccess ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
+                  (info == strata::rt::Ok ? std::to_string(free_bytes >> 20) + " MiB" : "unknown");
             return false;
         }
-        cudaMemcpy(dense_, blob.data(), blob.size(), cudaMemcpyHostToDevice);
+        strata::rt::memcpy(dense_, blob.data(), blob.size(), strata::rt::CopyHostToDevice);
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
     }
-#if defined(STRATA_HAVE_Q4S)
-    // ---- the routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF or q4s .strata)
-    if (shared == nullptr) {
-        native_experts_ = false;
-        q4s_experts_ = false;
-        expert_layout_ = strata::kernels::NativeExpertLayout{};
-        expert_blob_bytes_ = strata::kernels::cpu::BLOB;
-        std::string strata_file;
-#else
     // ---- the 512 routed experts, one blob each (legacy S2 Q2_0 unless rt_dir/experts.txt declares native GGUF)
     if (shared == nullptr) {
         native_experts_ = false;
         expert_layout_ = strata::kernels::NativeExpertLayout{};
         expert_blob_bytes_ = strata::kernels::cpu::BLOB;
-#endif
         if (std::ifstream em(rt_dir + "/experts.txt"); em) {
             std::string fmt;
             int gu_type = -1, d_type = -1;
@@ -555,33 +429,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 else if (k == "n_embd") is >> f_embd;
                 else if (k == "n_ff") is >> f_ff;
                 else if (k == "blob_bytes") is >> f_blob;
-#if defined(STRATA_HAVE_Q4S)
-                else if (k == "strata_file") {
-                    std::getline(is >> std::ws, strata_file);
-                    while (!strata_file.empty() &&
-                           (strata_file.back() == '\r' || strata_file.back() == ' ' || strata_file.back() == '\t'))
-                        strata_file.pop_back();
-                }
-            }
-            if (fmt == "q4s") {
-                if ((f_ne > 0 && f_ne != g.n_expert) || (f_embd > 0 && f_embd != g.n_embd) || (f_ff > 0 && f_ff != g.n_ff)) {
-                    err = "mtp: experts.txt geometry does not match the model";
-                    return false;
-                }
-                if (g.n_embd <= 0 || g.n_ff <= 0 || (g.n_embd % 256) != 0 || (g.n_ff % 128) != 0) {
-                    err = "mtp: Q4S experts require n_embd % 256 == 0 and n_ff % 128 == 0";
-                    return false;
-                }
-                if (strata_file.empty()) {
-                    err = "mtp: experts.txt format q4s requires strata_file";
-                    return false;
-                }
-                q4s_experts_ = true;
-            } else if (fmt == "native") {
-#else
             }
             if (fmt == "native") {
-#endif
                 if ((f_ne > 0 && f_ne != g.n_expert) || (f_embd > 0 && f_embd != g.n_embd) || (f_ff > 0 && f_ff != g.n_ff)) {
                     err = "mtp: experts.txt geometry does not match the model (sidecar " +
                           mtp_geometry_text(f_ne, f_embd, f_ff) + "; model " +
@@ -606,110 +455,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 return false;
             }
         }
-#if defined(STRATA_HAVE_Q4S)
-        if (q4s_experts_) {
-            strata::artifact::StrataFileReader sr;
-            std::string serr;
-            if (!sr.open(strata_file, serr)) {
-                // Allow relative strata_file paths resolved against rt_dir
-                if (!sr.open(rt_dir + "/" + strata_file, serr)) {
-                    err = "mtp: cannot open Q4S MTP.strata (" + strata_file + "): " + serr;
-                    return false;
-                }
-            }
-            if (sr.header().layout != strata::artifact::StrataLayout::Page16K) {
-                err = "mtp: Q4S MTP.strata must use 16 KiB layout";
-                return false;
-            }
-            const auto& dir = sr.expert_directory();
-            if ((int64_t) dir.size() != g.n_expert) {
-                err = "mtp: MTP.strata Section 3 has " + std::to_string(dir.size()) + " experts, expected " +
-                      std::to_string(g.n_expert);
-                return false;
-            }
-            constexpr uint32_t kSkSbBytes[9] = {0, 58, 70, 102, 134, 166, 198, 70, 262};
-            const uint64_t sec4_bytes = sr.header().sections[4].byte_length;
-            uint64_t max_body = 0;
-            for (int64_t e = 0; e < g.n_expert; ++e) {
-                const auto& en = dir[(size_t) e];
-                if (en.expert_id != (uint16_t) e ||
-                    en.gu_code_id < 1 || en.gu_code_id > 8 || en.dn_code_id < 1 || en.dn_code_id > 8) {
-                    err = "mtp: MTP.strata expert " + std::to_string(e) + " has invalid directory metadata";
-                    return false;
-                }
-                const uint64_t gu_b = (uint64_t) (2 * g.n_ff) * (uint64_t) g.n_embd / 256ull * kSkSbBytes[en.gu_code_id];
-                const uint64_t dn_b = (uint64_t) g.n_embd * (uint64_t) g.n_ff / 256ull * kSkSbBytes[en.dn_code_id];
-                if ((uint64_t) en.dn_offset < gu_b || (uint64_t) en.dn_offset + dn_b > (uint64_t) en.body_bytes ||
-                    en.body_offset + (uint64_t) en.body_bytes > sec4_bytes) {
-                    err = "mtp: MTP.strata expert " + std::to_string(e) + " has out-of-range slab offsets";
-                    return false;
-                }
-                max_body = std::max<uint64_t>(max_body, (uint64_t) en.body_bytes);
-            }
-            // Uniform 256-B aligned slot stride so moe_group_resident(ids_, ..., experts_, expert_blob_bytes_, ...) works verbatim.
-            expert_blob_bytes_ = (kQ4sHeaderBytes + max_body + 255ull) & ~255ull;
-            const uint64_t total_bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
-            if (cudaMalloc((void**) &experts_, total_bytes) != cudaSuccess) {
-                err = "mtp: Q4S MTP experts (" + std::to_string(total_bytes >> 20) + " MiB) do not fit in VRAM";
-                return false;
-            }
-            std::vector<uint8_t> slot_buf((size_t) expert_blob_bytes_, 0);
-            std::vector<uint8_t> body;
-            for (int64_t e = 0; e < g.n_expert; ++e) {
-                const auto& en = dir[(size_t) e];
-                if (!sr.read_expert_body((size_t) e, body, serr)) {
-                    err = "mtp: MTP.strata read expert " + std::to_string(e) + " failed: " + serr;
-                    return false;
-                }
-                const uint64_t gu_b = (uint64_t) (2 * g.n_ff) * (uint64_t) g.n_embd / 256ull * kSkSbBytes[en.gu_code_id];
-                const bool has_sxd = ((uint64_t) en.dn_offset == (uint64_t) (2 * g.n_ff) + gu_b);
-                const Q4sBlobHeader hdr = make_q4s_blob_header(
-                    en.gu_code_id, en.dn_code_id, en.dn_offset, en.body_bytes,
-                    has_sxd ? 0 : -1, has_sxd ? (uint32_t) (2 * g.n_ff) : 0u,
-                    0u, (uint32_t) e);
-                std::memcpy(slot_buf.data(), &hdr, sizeof(hdr));
-                std::memcpy(slot_buf.data() + kQ4sHeaderBytes, body.data(), body.size());
-                const size_t used = kQ4sHeaderBytes + body.size();
-                if (used < slot_buf.size()) std::memset(slot_buf.data() + used, 0, slot_buf.size() - used);
-                if (cudaMemcpy(experts_ + (size_t) e * (size_t) expert_blob_bytes_, slot_buf.data(),
-                               slot_buf.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
-                    err = "mtp: Q4S MTP expert upload failed";
-                    return false;
-                }
-            }
-            vram_ += total_bytes;
-        } else {
-            const uint64_t bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
-            uint64_t actual_bytes = 0;
-            if (!file_size_bytes(rt_dir + "/experts.bin", actual_bytes)) { err = "mtp: cannot open experts.bin"; return false; }
-            if (actual_bytes != bytes) {
-                err = "mtp: experts.bin size mismatch (got " + std::to_string(actual_bytes) + " B, expected " +
-                      std::to_string(bytes) + " B" + (native_experts_ ? "" : "; missing experts.txt?") + ")";
-                return false;
-            }
-            // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
-            // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
-            const auto f = strata::PackFile::open(rt_dir + "/experts.bin", err);
-            if (!f) { err = "mtp: " + err; return false; }
-            if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
-#if !defined(_WIN32)
-            if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, bytes);
-#endif
-            std::vector<uint8_t> chunk(64u << 20);
-            for (uint64_t off = 0; off < bytes;) {
-                const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-                if (!f->read_at(off, chunk.data(), n)) { err = "mtp: experts.bin is truncated"; return false; }
-                cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
-                off += n;
-            }
-            vram_ += bytes;
-        }
-    }
-    // Pre-capture warmup: upload Q4S E8P / S1.5 device tables before any MTP CUDA/HIP graph capture begins.
-    if (q4s_experts_ && !strata::kernels::q4s_init(device_)) {
-        err = "mtp: Q4S device table initialization failed";
-        return false;
-#else
         const uint64_t bytes = (uint64_t) g.n_expert * expert_blob_bytes_;
         uint64_t actual_bytes = 0;
         if (!file_size_bytes(rt_dir + "/experts.bin", actual_bytes)) { err = "mtp: cannot open experts.bin"; return false; }
@@ -722,19 +467,16 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
         const auto f = strata::PackFile::open(rt_dir + "/experts.bin", err);
         if (!f) { err = "mtp: " + err; return false; }
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
-#if !defined(_WIN32)
+        if (strata::rt::malloc((void**) &experts_, bytes) != strata::rt::Ok) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
         if (f->plain()) strata::platform::advise_willneed(fileno(f->plain()), 0, bytes);
-#endif
         std::vector<uint8_t> chunk(64u << 20);
         for (uint64_t off = 0; off < bytes;) {
             const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
             if (!f->read_at(off, chunk.data(), n)) { err = "mtp: experts.bin is truncated"; return false; }
-            cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
+            strata::rt::memcpy(experts_ + off, chunk.data(), n, strata::rt::CopyHostToDevice);
             off += n;
         }
         vram_ += bytes;
-#endif
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
@@ -824,14 +566,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             const uint64_t base_sb = qsa_state_bytes(g, ring_cells, false, -1);
             const uint64_t pt_off = (base_sb + 15ull) & ~15ull;
             sb = pt_off + (uint64_t) full_pages * sizeof(int32_t) + 64ull;
-            if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
+            if (strata::rt::malloc(&state_arena_, sb) != strata::rt::Ok) {
                 qsa_set_kv_int8(kv_int8_was);
                 qsa_set_kv_hybrid(kv_hybrid_was);
                 err = "mtp: the ring K/V state does not fit";
                 return false;
             }
             if (qsa_state_init(g, ring_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], -1) == 0) {
-                cudaFree(state_arena_);
+                strata::rt::free(state_arena_);
                 state_arena_ = nullptr;
                 qsa_set_kv_int8(kv_int8_was);
                 qsa_set_kv_hybrid(kv_hybrid_was);
@@ -848,7 +590,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             ring = strata::core::mtp_slim_ring_fallback_arg(slim);   // force kv_mode=0 (2 dummy idx_pooled rows when slim)
             sb = qsa_state_bytes(g, max_cells, false, ring, /*external_kv_pool=*/true,
                                  /*with_page_table=*/true, /*external_idx_pool=*/kv_arena_->idx_pooled_enabled);
-            if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
+            if (strata::rt::malloc(&state_arena_, sb) != strata::rt::Ok) {
                 qsa_set_kv_int8(kv_int8_was);
                 qsa_set_kv_hybrid(kv_hybrid_was);
                 err = "mtp: the shared K/V page table does not fit";
@@ -864,7 +606,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             }
         } else {
             sb = qsa_state_bytes(g, max_cells, false, ring);
-            if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
+            if (strata::rt::malloc(&state_arena_, sb) != strata::rt::Ok) {
                 qsa_set_kv_int8(kv_int8_was);
                 qsa_set_kv_hybrid(kv_hybrid_was);
                 err = "mtp: the K/V state does not fit";
@@ -878,13 +620,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     return false;
                 }
                 std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
-                cudaGetLastError();
-                cudaFree(state_arena_);
+                strata::rt::last_error();
+                strata::rt::free(state_arena_);
                 state_arena_ = nullptr;
                 st_ = QsaState{};
                 ring = strata::core::mtp_slim_ring_fallback_arg(slim);   // fully resident (still no indexer when slim)
                 sb = qsa_state_bytes(g, max_cells, false, ring);
-                if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
+                if (strata::rt::malloc(&state_arena_, sb) != strata::rt::Ok) {
                     qsa_set_kv_int8(kv_int8_was);
                     qsa_set_kv_hybrid(kv_hybrid_was);
                     err = "mtp: the K/V state does not fit";
@@ -901,7 +643,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         qsa_set_kv_int8(kv_int8_was);
         qsa_set_kv_hybrid(kv_hybrid_was);
         qsa_state_zero(st_, g, nullptr);
-        cudaDeviceSynchronize();
+        strata::rt::device_sync();
         vram_ += sb;
     }
 
@@ -926,7 +668,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
               mapped(kTop4MaxSteps * 4 * 4 + 64, (void**) &h_top4_tok_, (void**) &m_top4_tok_) &&
               mapped(kTop4MaxSteps * 4 * 4 + 64, (void**) &h_top4_prob_, (void**) &m_top4_prob_) &&
               (!force_on_ || mapped(64, (void**) &h_force_, (void**) &m_force_)) &&
-              (cudaMalloc(&top4_scratch_, strata::kernels::kMtpTop4ScratchBytes) == cudaSuccess);
+              (strata::rt::malloc(&top4_scratch_, strata::kernels::kMtpTop4ScratchBytes) == strata::rt::Ok);
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     auto carve = [&](Bump& b, uint64_t carve_T, uint64_t carve_W) {
@@ -940,10 +682,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         lo_ = b.take<float>(carve_W * (uint64_t) g.hc_lr); rs_ = b.take<float>(carve_W * HC); bo_ = b.take<float>(carve_W * N);
         xn_ = b.take<float>(carve_W * HC * N);
         xq_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) std::max<int64_t>(NH * HD, std::max(N, (uint64_t) g.n_ff)), (int) std::max<uint64_t>(8, carve_W)));
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION)
-        if (mtp_dual_stream_env())
-            xq2_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) std::max<int64_t>(NH * HD, N), 8));
-#endif
         qfull_ = b.take<float>(carve_W * NH * 2 * HD); qcur_ = b.take<float>(carve_W * NH * HD);
         kcur_ = b.take<float>(carve_W * NKV * HD); vcur_ = b.take<float>(carve_W * NKV * HD);
         attn_ = b.take<float>(carve_W * NH * HD); attn32_ = b.take<float>(carve_W * NH * HD);
@@ -959,25 +697,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         hit_slot_ = b.take<int32_t>(carve_W * K); hit_dst_ = b.take<int32_t>(carve_W * K); hit_count_ = b.take<int32_t>(4);
         grp_ptr_ = b.take<unsigned long long>(carve_W * K); grp_start_ = b.take<int32_t>(carve_W * K + 1);
         grp_counts_ = b.take<int32_t>(4);
-#if defined(STRATA_HAVE_Q4S)
-        hit_xq_ = q4s_experts_
-                      ? nullptr
-                      : b.take<uint8_t>(native_experts_ ? (uint64_t) strata::kernels::native_q8_1_bytes((int) N, (int) carve_W)
-                                                        : carve_W * (N / 32) * 34);
-        hit_xs_ = (native_experts_ || q4s_experts_) ? nullptr : b.take<float>(carve_W * (N / 32));
-        q4s_xr_ = q4s_experts_ ? b.take<float>(carve_W * N) : nullptr;
-        hit_scratch_ = b.take<uint8_t>(
-            q4s_experts_ ? (uint64_t) strata::kernels::q4s_expert_scratch_bytes((int64_t) (carve_W * K), g.n_ff)
-                         : (native_experts_ ? (uint64_t) strata::kernels::native_expert_scratch_bytes((int64_t) (carve_W * K), g.n_ff)
-                                            : strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (carve_W * K), g.n_embd, g.n_ff)));
-#else
         hit_xq_ = b.take<uint8_t>(native_experts_ ? (uint64_t) strata::kernels::native_q8_1_bytes((int) N, (int) carve_W)
                                                   : carve_W * (N / 32) * 34);
         hit_xs_ = native_experts_ ? nullptr : b.take<float>(carve_W * (N / 32));
         hit_scratch_ = b.take<uint8_t>(
             native_experts_ ? (uint64_t) strata::kernels::native_expert_scratch_bytes((int64_t) (carve_W * K), g.n_ff)
                             : strata::kernels::moe_hit_grouped_scratch_bytes((int64_t) (carve_W * K), g.n_embd, g.n_ff));
-#endif
         sh_scratch_ = (float*) b.take<uint8_t>(strata::kernels::shared_expert_scratch_bytes(g.n_ff));
         x_bf16_ = b.take<uint16_t>(N);
         out_ids_ = b.take<int32_t>(carve_W + 4);
@@ -996,11 +721,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         share_arena_bytes = sc.used;
     }
     static const bool conc_read = strata::core::mtp_slim_concurrent_read_parse(std::getenv("STRATA_BATCH_CONCURRENT_READ"));
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-    const bool cond_graph_on = mtp_cond_graph_env();
-#else
     constexpr bool cond_graph_on = false;
-#endif
     strata::core::MtpArenaShareArgs share_args;
     share_args.slim = slim;
     share_args.has_shared = shared != nullptr;
@@ -1035,8 +756,8 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         real.base = (uint8_t*) arena_;
         carve(real, (uint64_t) shared->max_t_, shared_W);
     } else {
-        if (cudaMalloc(&arena_, count.used) != cudaSuccess) { err = "mtp: buffers do not fit"; return false; }
-        cudaMemset(arena_, 0, count.used);
+        if (strata::rt::malloc(&arena_, count.used) != strata::rt::Ok) { err = "mtp: buffers do not fit"; return false; }
+        strata::rt::memset(arena_, 0, count.used);
         arena_bytes_ = count.used;
         owns_arena_ = true;
         Bump real;
@@ -1047,60 +768,22 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             std::vector<int32_t> id((size_t) (W * (uint64_t) cap_));
             for (uint64_t t = 0; t < W; ++t)
                 for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
-            cudaMemcpy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
+            strata::rt::memcpy(ident_, id.data(), id.size() * 4, strata::rt::CopyHostToDevice);
         }
     }
     // --pipeline-windows 2 (the forcing graphs): the chain shares its card with stage 1's windows and the next launch
     // on stage 0 waits for it, so its stream gets the highest priority there (STRATA_MTP_PRIORITY=0: the default)
     bool prio = false;
-#if !defined(STRATA_USE_HIP)
     int prio_hi = 0;
-#endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // (HIP, Metal: the default priority)
-    static const bool hi_prio = [] { const char* v = std::getenv("STRATA_MTP_PRIORITY"); return v == nullptr || std::atoi(v) != 0; }();
-    int prio_lo = 0;
-#ifdef STRATA_Q4_OPT
-    const bool want_hi_prio = (force_on_ || strata::core::q4_opt_enabled()) && hi_prio;
-#else
-    const bool want_hi_prio = force_on_ && hi_prio;
-#endif
-    if (want_hi_prio && cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi) == cudaSuccess)
-        prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
-    cudaGetLastError();
-#endif
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    // engine-latency, STRATA_MTP_HIP_PRIO (default on gfx1200/gfx1201, =1 elsewhere opt-in, =0 off): the draft stream at the
-    // highest priority.  ROCm hands out hardware queues per priority (GPU_MAX_HW_QUEUES per level), so the drafter gets a
-    // queue of its own: its round no longer waits behind the commit graph that the verifier's stream launched just before
-    // it (the commit is only needed by the next window, and now runs beside the draft).  R9700, UD-Q4_K_XL: draft wall
-    // 5.8 -> 3.5 ms a window (notes-latency.md).
-    {
-        static strata::core::PerDeviceFlag<> gfx12_dev;   // per card (#4431): the drafter of each stage asks for its own card
-        const char* prio_env = std::getenv("STRATA_MTP_HIP_PRIO");
-        int prio_dev = 0;
-        if (cudaGetDevice(&prio_dev) != cudaSuccess) (void) cudaGetLastError();
-        const bool hip_prio = (prio_env != nullptr && *prio_env != 0)
-            ? std::atoi(prio_env) != 0
-            : (strata::core::halo_q4_active() || gfx12_dev.get(prio_dev, [](int d) {
-                  cudaDeviceProp prop{};
-                  return cudaGetDeviceProperties(&prop, d) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName);
-              }));
-        int lo = 0, hi = 0;
-        if (hip_prio && hipDeviceGetStreamPriorityRange(&lo, &hi) == hipSuccess)
-            prio = hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi) == hipSuccess;
-        (void) cudaGetLastError();
-    }
-#endif
-    if (!prio && cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) { err = "mtp: stream"; return false; }
-#if !defined(STRATA_USE_HIP)
-    bool side_ok = prio && cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
+    if (!prio && strata::rt::stream_create(&cs_, strata::rt::StreamNonBlocking) != strata::rt::Ok) { err = "mtp: stream"; return false; }
+    bool side_ok = prio && strata::rt::stream_create_with_priority(&side_, strata::rt::StreamNonBlocking, prio_hi) == strata::rt::Ok;
     if (!side_ok) {
-        (void) cudaGetLastError();
-        side_ok = cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) == cudaSuccess;
+        (void) strata::rt::last_error();
+        side_ok = strata::rt::stream_create(&side_, strata::rt::StreamNonBlocking) == strata::rt::Ok;
     }
     if (!side_ok ||
-        cudaEventCreateWithFlags(&sh_fork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&sh_join_, cudaEventDisableTiming) != cudaSuccess) {
+        strata::rt::event_create_with_flags(&sh_fork_, strata::rt::EventDisableTiming) != strata::rt::Ok ||
+        strata::rt::event_create_with_flags(&sh_join_, strata::rt::EventDisableTiming) != strata::rt::Ok) {
         err = "mtp: streams";
         return false;
     }
@@ -1108,32 +791,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         std::fprintf(stderr, "strata mtp: STRATA_MTP_DUAL_STREAM=1 active (CUDA%d side-stream overlap; single-card opt-in)\n",
                      device_);
     }
-#else
-    // HIP keeps the shared expert on cs_, so nothing uses this branch stream, and #1240 stopped creating it and its two
-    // events (an R9700 lost prompt speed with them after the first request).  On gfx103x the stream's existence alone
-    // makes prompts read faster: RX 6800, Windows, STRATA_HIP_PROMPT_F16=1, a 7.9K-token prompt at 798-808 tok/s
-    // with it and 584-596 without, all of it in the prompt path's "wait copy" phase (3,081 -> 75 ms); the two events
-    // change nothing.  So gfx103x creates the stream and no other HIP card does.  STRATA_MTP_SIDE_STREAM=1 / =0 forces
-    // either.
-    {
-        int dev = 0;
-        cudaDeviceProp prop{};
-        bool on = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
-                  std::strncmp(prop.gcnArchName, "gfx103", 6) == 0;
-        if (const char* v = std::getenv("STRATA_MTP_SIDE_STREAM"); v != nullptr && *v != 0) on = std::atoi(v) != 0;
-        if (on && cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess) {
-            err = "mtp: streams";
-            return false;
-        }
-    }
-#endif
     if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_SPARSE_KV", true)) {
         void *hqf = nullptr, *mqf = nullptr;
-        if (cudaMalloc((void**) &d_qsa_sel_, 2064 * sizeof(int32_t)) == cudaSuccess && mapped(sizeof(int32_t), &hqf, &mqf)) {
+        if (strata::rt::malloc((void**) &d_qsa_sel_, 2064 * sizeof(int32_t)) == strata::rt::Ok && mapped(sizeof(int32_t), &hqf, &mqf)) {
             h_qsa_floor_ = (int32_t*) hqf;
             m_qsa_floor_ = (int32_t*) mqf;
             *h_qsa_floor_ = 0;
-            cudaMemset(d_qsa_sel_, 0, 2064 * sizeof(int32_t));
+            strata::rt::memset(d_qsa_sel_, 0, 2064 * sizeof(int32_t));
             mtp_sparse_kv_on_ = true;
             if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_SPARSE_K"); e && e[0]) mtp_sparse_k_ = std::clamp(std::atoi(e), 32, 1024);
             if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_LOCAL_WIN"); e && e[0]) mtp_local_win_ = std::clamp(std::atoi(e), 64, 2048);
@@ -1146,17 +810,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                      owns_arena_ ? "" : " and scratch (STRATA_MTP_SLIM=1)", (double) vram_ / 1048576.0);
     } else {
         const double exp_bytes_d = (double) g.n_expert * (double) expert_blob_bytes_;
-#if defined(STRATA_HAVE_Q4S)
-        const std::string fmt_desc = q4s_experts_
-            ? std::string("Q4S .strata")
-            : (native_experts_
-                   ? std::string("native ") + mtp_ggml_type_name(expert_layout_.gu_type) + "/" + mtp_ggml_type_name(expert_layout_.d_type)
-                   : std::string("Q2_0 S2"));
-#else
         const std::string fmt_desc = native_experts_
             ? std::string("native ") + mtp_ggml_type_name(expert_layout_.gu_type) + "/" + mtp_ggml_type_name(expert_layout_.d_type)
             : std::string("Q2_0 S2");
-#endif
         std::fprintf(stderr, "strata mtp: draft layer loaded (%s%s), %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)\n",
                      fmt_desc.c_str(), kv_skipped_ ? ", shared-weights only" : "", (double) vram_ / 1048576.0, exp_bytes_d / 1048576.0,
                      (double) tensors_.back().off / 1048576.0, files_s,
@@ -1189,7 +845,7 @@ void MtpDrafter::record_top2(int j) {
     if ((int64_t) lg_host_.size() < nv) lg_host_.resize((size_t) nv);
     if ((int) top2_.size() < max_t_) top2_.assign((size_t) max_t_, -1);
     if (j < 0 || j >= max_t_) return;
-    if (cudaMemcpy(lg_host_.data(), head_logits_, (size_t) nv * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    if (strata::rt::memcpy(lg_host_.data(), head_logits_, (size_t) nv * sizeof(float), strata::rt::CopyDeviceToHost) != strata::rt::Ok) {
         top2_[(size_t) j] = -1;
         return;
     }
@@ -1218,8 +874,8 @@ bool MtpDrafter::experts_lend(std::string& err) {
     if (experts_host_ == nullptr) {
         // taken once and kept: the room opens and closes around every long prompt, and a second read of experts.bin
         // (675 MiB) per prompt is what this avoids
-        if (cudaMallocHost(&experts_host_, (size_t) bytes) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (strata::rt::malloc_host(&experts_host_, (size_t) bytes) != strata::rt::Ok) {
+            (void) strata::rt::last_error();
             err = "mtp: the 512 experts have no room in pinned host memory (they stay the decode's)";
             return false;
         }
@@ -1227,8 +883,8 @@ bool MtpDrafter::experts_lend(std::string& err) {
     }
     // The block stays in VRAM, where it is: the prompt path's room slots ARE these bytes (set_ring_room_base), so
     // this snapshot is what they are worth again once the prompt has read over them.
-    if (cudaMemcpy(experts_host_, experts_, (size_t) bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (strata::rt::memcpy(experts_host_, experts_, (size_t) bytes, strata::rt::CopyDeviceToHost) != strata::rt::Ok) {
+        (void) strata::rt::last_error();
         err = "mtp: copying the 512 experts to host memory failed (they stay the decode's)";
         return false;
     }
@@ -1241,8 +897,8 @@ bool MtpDrafter::experts_reclaim(std::string& err) {
     const OnDevice on_device(device_);
     if (!idle(err)) return false;
     // IN PLACE: the address is the one the round and step graphs were captured with, so there is nothing to drop
-    if (cudaMemcpy(experts_, experts_host_, (size_t) experts_host_bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (strata::rt::memcpy(experts_, experts_host_, (size_t) experts_host_bytes_, strata::rt::CopyHostToDevice) != strata::rt::Ok) {
+        (void) strata::rt::last_error();
         err = "mtp: copying the 512 experts back failed";
         return false;
     }
@@ -1298,8 +954,8 @@ bool MtpDrafter::setup_coupled(std::string& err) {
         return true;
     }
     const size_t ring = (size_t) (kCoupledHistCap + max_t_) * sizeof(int32_t);
-    if (cudaMalloc((void**) &cparams_, sizeof(strata::kernels::SamplerParams)) != cudaSuccess ||
-        cudaMalloc((void**) &cring_, ring) != cudaSuccess || cudaMalloc(&cscratch_, scratch) != cudaSuccess ||
+    if (strata::rt::malloc((void**) &cparams_, sizeof(strata::kernels::SamplerParams)) != strata::rt::Ok ||
+        strata::rt::malloc((void**) &cring_, ring) != strata::rt::Ok || strata::rt::malloc(&cscratch_, scratch) != strata::rt::Ok ||
         !mapped(sizeof(strata::kernels::SamplerParams), (void**) &h_cparams_, (void**) &m_cparams_) ||
         !mapped((size_t) kCoupledHistCap * sizeof(int32_t), (void**) &h_chist_, (void**) &m_chist_)) {
         err = "mtp: the coupled draft sampler's buffers do not fit";
@@ -1310,23 +966,23 @@ bool MtpDrafter::setup_coupled(std::string& err) {
         err = "mtp: the draft distributions' buffer does not fit";
         return false;
     }
-    cudaMemset(cring_, 0xff, ring);   // -1: no token
+    strata::rt::memset(cring_, 0xff, ring);   // -1: no token
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
     vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch;
     if (dhead_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties
         std::vector<int32_t> sub((size_t) n_dvocab_), inv((size_t) n_vocab_, -1);
-        cudaMemcpy(sub.data(), dvocab_, sub.size() * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        strata::rt::memcpy(sub.data(), dvocab_, sub.size() * sizeof(int32_t), strata::rt::CopyDeviceToHost);
         for (size_t i = 0; i < sub.size(); ++i)
             if (sub[i] >= 0 && sub[i] < n_vocab_ && inv[(size_t) sub[i]] < 0) inv[(size_t) sub[i]] = (int32_t) i;
-        if (cudaMalloc((void**) &dinv_, inv.size() * sizeof(int32_t)) != cudaSuccess) {
+        if (strata::rt::malloc((void**) &dinv_, inv.size() * sizeof(int32_t)) != strata::rt::Ok) {
             err = "mtp: the coupled draft sampler's token map does not fit";
             return false;
         }
-        cudaMemcpy(dinv_, inv.data(), inv.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        strata::rt::memcpy(dinv_, inv.data(), inv.size() * sizeof(int32_t), strata::rt::CopyHostToDevice);
         vram_ += inv.size() * sizeof(int32_t);
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        err = std::string("mtp: coupled setup: ") + cudaGetErrorString(cudaGetLastError());
+    if (strata::rt::device_sync() != strata::rt::Ok) {
+        err = std::string("mtp: coupled setup: ") + strata::rt::error_string(strata::rt::last_error());
         return false;
     }
     coupled_ok_ = true;
@@ -1360,8 +1016,8 @@ void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t 
 bool MtpDrafter::drain_pending(std::string& err) {
     if (!cs_busy_) return true;
     cs_busy_ = false;
-    if (cs_ != nullptr && cudaStreamSynchronize(cs_) != cudaSuccess) {
-        err = std::string("mtp: deferred stream sync: ") + cudaGetErrorString(cudaGetLastError());
+    if (cs_ != nullptr && strata::rt::stream_sync(cs_) != strata::rt::Ok) {
+        err = std::string("mtp: deferred stream sync: ") + strata::rt::error_string(strata::rt::last_error());
         return false;
     }
     return true;
@@ -1369,19 +1025,13 @@ bool MtpDrafter::drain_pending(std::string& err) {
 
 void MtpDrafter::drain_pending_const() const {
     if (!cs_busy_ || cs_ == nullptr) return;
-#if !defined(STRATA_GPU_METAL)
     const OnDevice on_device(device_);
-    (void) cudaStreamSynchronize(cs_);
-#endif
+    (void) strata::rt::stream_sync(cs_);
     cs_busy_ = false;
 }
 
 bool MtpDrafter::dual_stream_active() const {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION)
-    return mtp_dual_stream_env() && side_ != nullptr && sh_fork_ != nullptr && sh_join_ != nullptr && xq2_ != nullptr;
-#else
     return false;
-#endif
 }
 
 namespace {
@@ -1390,7 +1040,7 @@ namespace {
 // head does not fit" with no hint.  Text only, after the failure: nothing changes for a start that fits.
 void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
     size_t free_b = 0, total_b = 0;
-    const bool have_free = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+    const bool have_free = strata::rt::memory_info(&free_b, &total_b) == strata::rt::Ok;
     auto mib = [&](int64_t n) { return (double) (n * row_bytes) / 1048576.0; };
     std::string free_s;
     if (have_free) {
@@ -1426,10 +1076,6 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
 
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err,
                       const MtpDrafter* shared) {
-#if defined(STRATA_GPU_METAL)
-    (void) wt; (void) head; (void) window_R; (void) err; (void) shared;
-    return true;
-#endif
     const OnDevice on_device(device_);
     wt_ = &wt;
     head_ = head;
@@ -1455,7 +1101,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     const bool slim = strata::core::mtp_slim_enabled();
     const int wt_rows = bm_work_t_ > 0 ? bm_work_t_ : max_t_;
     if (!slim && head_logits_ == nullptr) {
-        if (cudaMalloc((void**) &head_logits_, (size_t) wt_rows * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
+        if (strata::rt::malloc((void**) &head_logits_, (size_t) wt_rows * (size_t) n_vocab_ * sizeof(float)) != strata::rt::Ok) {
             err = "mtp: the draft logits do not fit";
             return false;
         }
@@ -1486,7 +1132,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             strata::core::rdna23_active_for(device_) && (!strata::core::rdna23_exact() || force_mtp_sub) &&
             std::getenv("STRATA_RDNA23_NO_MTP_SUB") == nullptr) {
             size_t free_b = 0, total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= (1600ull << 20)) {
+            if (strata::rt::memory_info(&free_b, &total_b) == strata::rt::Ok && free_b >= (1600ull << 20)) {
                 const int64_t prefix_n = strata::core::rdna23_is_navi31(strata::core::rdna23_device_card(device_))
                     ? int64_t(49152) : int64_t(32768);
                 const int64_t tail_start = std::min<int64_t>(248000, n_vocab_);
@@ -1507,7 +1153,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                                  (long long) n_tok, (double) need_bytes / 1048576.0);
                 }
             } else {
-                (void) cudaGetLastError();
+                (void) strata::rt::last_error();
             }
         }
         if (have_vocab) {
@@ -1531,13 +1177,13 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
             // #5841: --mtp-q4 head/all rewrites the subset as Q4_0 rows in place; a head in IQ4_XS has the narrower row, so the buffer takes the wider one
             const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
-            if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
-                cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * head_cap)) != cudaSuccess) {
+            if (strata::rt::malloc((void**) &dvocab_, raw.size()) != strata::rt::Ok ||
+                strata::rt::malloc((void**) &dhead_, (size_t) (n_dvocab_ * head_cap)) != strata::rt::Ok) {
                 err = "mtp: the draft head does not fit";
                 draft_head_hint(n_dvocab_, row_bytes);
                 return false;
             }
-            cudaMemcpy(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
+            strata::rt::memcpy(dvocab_, raw.data(), raw.size(), strata::rt::CopyHostToDevice);
             dvocab_host_.resize((size_t) n_dvocab_);
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
             const int head_dev = head->device();
@@ -1549,26 +1195,26 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 bool ok_x = true;
                 {
                     const OnDevice on_head(head_dev);
-                    ok_x = cudaMalloc((void**) &tmp, (size_t) (n_dvocab_ * row_bytes)) == cudaSuccess &&
-                           cudaMalloc((void**) &dv, raw.size()) == cudaSuccess &&
-                           cudaMemcpy(dv, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
+                    ok_x = strata::rt::malloc((void**) &tmp, (size_t) (n_dvocab_ * row_bytes)) == strata::rt::Ok &&
+                           strata::rt::malloc((void**) &dv, raw.size()) == strata::rt::Ok &&
+                           strata::rt::memcpy(dv, raw.data(), raw.size(), strata::rt::CopyHostToDevice) == strata::rt::Ok;
                     if (ok_x) {
                         strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dv, n_dvocab_,
                                                      (uint8_t*) tmp, nullptr);
-                        ok_x = cudaDeviceSynchronize() == cudaSuccess;
+                        ok_x = strata::rt::device_sync() == strata::rt::Ok;
                     }
                 }
-                ok_x = ok_x && cudaMemcpy(dhead_, tmp, (size_t) (n_dvocab_ * row_bytes), cudaMemcpyDeviceToDevice) == cudaSuccess;
+                ok_x = ok_x && strata::rt::memcpy(dhead_, tmp, (size_t) (n_dvocab_ * row_bytes), strata::rt::CopyDeviceToDevice) == strata::rt::Ok;
                 {
                     const OnDevice on_head(head_dev);
-                    if (tmp) cudaFree(tmp);
-                    if (dv) cudaFree(dv);
+                    if (tmp) strata::rt::free(tmp);
+                    if (dv) strata::rt::free(dv);
                 }
                 if (!ok_x) { err = "mtp: the draft head's rows could not be copied from the head's card"; return false; }
             } else {
                 strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dvocab_, n_dvocab_, dhead_, nullptr);
             }
-            cudaDeviceSynchronize();
+            strata::rt::device_sync();
             vram_ += (uint64_t) (n_dvocab_ * head_cap) + raw.size();
             std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
                          (double) (n_dvocab_ * row_bytes) / 1048576.0);
@@ -1611,7 +1257,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             head_logits_cols_ = shared->head_logits_cols_;
             owns_head_logits_ = false;
         } else {
-            if (cudaMalloc((void**) &head_logits_, (size_t) wt_rows * (size_t) want_cols * sizeof(float)) != cudaSuccess) {
+            if (strata::rt::malloc((void**) &head_logits_, (size_t) wt_rows * (size_t) want_cols * sizeof(float)) != strata::rt::Ok) {
                 err = "mtp: the draft logits do not fit";
                 return false;
             }
@@ -1661,16 +1307,16 @@ struct MtpProf {
     }
     void init() {
         if (!on || d != nullptr) return;
-        if (cudaMalloc((void**) &d, (size_t) kMpSlots * kMpGraphs * 8) != cudaSuccess) { on = false; d = nullptr; (void) cudaGetLastError(); return; }
-        cudaMemset(d, 0, (size_t) kMpSlots * kMpGraphs * 8);
+        if (strata::rt::malloc((void**) &d, (size_t) kMpSlots * kMpGraphs * 8) != strata::rt::Ok) { on = false; d = nullptr; (void) strata::rt::last_error(); return; }
+        strata::rt::memset(d, 0, (size_t) kMpSlots * kMpGraphs * 8);
         h.assign((size_t) kMpSlots * kMpGraphs, 0);
     }
-    void stamp(int i, cudaStream_t cs) const {
+    void stamp(int i, strata::rt::Stream cs) const {
         if (on && d != nullptr && base >= 0) strata::kernels::gpu_stamp(d, base * kMpSlots + i, cs);
     }
     void collect(int n_steps_run) {   // after the round's sync: the round graph and steps 1..n_steps_run-1
         if (!on || d == nullptr) return;
-        cudaMemcpy(h.data(), d, h.size() * 8, cudaMemcpyDeviceToHost);
+        strata::rt::memcpy(h.data(), d, h.size() * 8, strata::rt::CopyDeviceToHost);
         for (int gi = 0; gi < n_steps_run && gi < kMpGraphs; ++gi) {
             const unsigned long long* s = h.data() + (size_t) gi * kMpSlots;
             const int k = gi == 0 ? 0 : 1;
@@ -1706,55 +1352,9 @@ struct MtpProf {
 MtpProf g_mp;
 
 // STRATA_VERIFY_NODES=1 also lists the draft graphs' nodes (kernel names on HIP; counts on CUDA)
-void mtp_list_nodes(cudaGraph_t graph, const char* what) {
-    if (std::getenv("STRATA_VERIFY_NODES") == nullptr || graph == nullptr) return;
-#if defined(STRATA_GPU_METAL)
-    (void) what;    // Metal has no graph nodes to list
-#else
-#if defined(STRATA_USE_HIP)
-    using NodeT = hipGraphNode_t;
-    using NodeTypeT = hipGraphNodeType;
-#define MTP_GET_NODES hipGraphGetNodes
-#define MTP_NODE_TYPE hipGraphNodeGetType
-#else
-    using NodeT = cudaGraphNode_t;
-    using NodeTypeT = cudaGraphNodeType;
-#define MTP_GET_NODES cudaGraphGetNodes
-#define MTP_NODE_TYPE cudaGraphNodeGetType
-#endif
-    size_t nn = 0;
-    MTP_GET_NODES(graph, nullptr, &nn);
-    std::vector<NodeT> nodes(nn);
-    MTP_GET_NODES(graph, nodes.data(), &nn);
-    std::vector<std::pair<std::string, int>> kinds;
-    for (NodeT nd : nodes) {
-        NodeTypeT ty;
-        MTP_NODE_TYPE(nd, &ty);
-        std::string name = "type" + std::to_string((int) ty);
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
-        if (ty == hipGraphNodeTypeKernel) {
-            hipKernelNodeParams kp{};
-            if (hipGraphKernelNodeGetParams(nd, &kp) == hipSuccess && kp.func != nullptr) {
-                const char* fn = hipKernelNameRefByPtr(kp.func, nullptr);
-                if (fn != nullptr) name = fn;
-            }
-        }
-#elif defined(STRATA_USE_HIP)
-        if (ty == hipGraphNodeTypeKernel) name = "kernel";
-#else
-        if (ty == cudaGraphNodeTypeKernel) name = "kernel";
-#endif
-        bool found = false;
-        for (auto& k : kinds)
-            if (k.first == name) { ++k.second; found = true; break; }
-        if (!found) kinds.push_back({name, 1});
-    }
-#undef MTP_GET_NODES
-#undef MTP_NODE_TYPE
-    std::fprintf(stderr, "strata mtp: the %s graph has %zu nodes:", what, nn);
-    for (auto& k : kinds) std::fprintf(stderr, "\n %4d x %.110s", k.second, k.first.c_str());
-    std::fprintf(stderr, "\n");
-#endif
+void mtp_list_nodes(strata::rt::Graph graph, const char* what) {
+    // ACE 图由运行时内部管理，宿主侧不再枚举底层节点（仅保留 STRATA_VERIFY_NODES 开关名）。
+    (void) graph; (void) what;
 }
 
 bool mtp_qfuse_hc_on() {
@@ -1765,57 +1365,29 @@ bool mtp_qfuse_hc_on() {
         return -1;
     }();
     if (env >= 0) return env != 0;
-#if defined(STRATA_USE_HIP)
-    static int per_dev[64];
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        cudaDeviceProp p;
-        per_dev[dev] = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
-                       strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) ? 2 : 1;
-    }
-    return per_dev[dev] == 2;
-#else
     return false;
-#endif
 }
 
 bool mtp_fuse_head_gr_on() {
     static const bool on = [] {
         if (const char* v = std::getenv("STRATA_MTP_FUSE_HEAD_GR")) return std::atoi(v) != 0;
         if (const char* v = std::getenv("STRATA_FUSE_HEAD_GR")) return std::atoi(v) != 0;
-#if defined(STRATA_USE_HIP)
-        if (strata::core::halo_q4_active() || strata::core::r9700_q4_draft_active()) return true;
-#endif
-#ifdef STRATA_Q4_OPT
         return strata::core::q4_opt_enabled();
-#else
-        return false;
-#endif
     }();
     return on;
 }
 
 bool mtp_head_mix_multi_on() {
-#if defined(STRATA_USE_HIP)
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");   // HIP: opt-in (=1); the gfx12 table sets it
-        if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
-        return strata::core::halo_q4_active() || strata::core::r9700_q4_draft_active();
-    }();
-    return on;
-#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
-#endif
 }
 }  // namespace
 
 // The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).
-bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::string& err) {
+bool MtpDrafter::record_forward(int T, int step_row0, strata::rt::Stream cs, std::string& err) {
     // step_row0 >= 0: the full layer on step rows [step_row0, +T); step_row0 < 0: K/V only on rows [-1 - step_row0, +T)
     const bool full = step_row0 >= 0;
     if (full && T != 1) { err = "mtp: the full layer runs one row at a time (its attention scratch is sized for one)"; return false; }
@@ -1823,7 +1395,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     return !full || record_rest(step_row0, cs, err);
 }
 
-bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err) {
+bool MtpDrafter::record_front(int T, int row0, strata::rt::Stream cs, std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
@@ -1841,7 +1413,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         const WeightRef* we = wt_->find("token_embd.weight");
         if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
         g_mp.stamp(0, cs);
-        auto record_embed_branch = [&](cudaStream_t e_cs, uint8_t* e_xq) {
+        auto record_embed_branch = [&](strata::rt::Stream e_cs, uint8_t* e_xq) {
             if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
                 ne->gather_dev(tok_, T, emb_, e_cs);
             } else {
@@ -1855,7 +1427,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             native_quantize_q8_1(en_, e_xq, (int) N, T, e_cs);
             native_mmvq(wt_fc_embedding, wp_fc_embedding, e_xq, e2_, (int) N, (int) N, T, e_cs);
         };
-        auto record_hidden_branch = [&](cudaStream_t h_cs, uint8_t* h_xq) {
+        auto record_hidden_branch = [&](strata::rt::Stream h_cs, uint8_t* h_xq) {
             if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
                 native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, h_cs);
             else
@@ -1868,17 +1440,17 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         };
         if (dual_stream_active() && !have_pre_rec_) {
             // STRATA_MTP_DUAL_STREAM=1: overlap embed+fc_embedding on side_ (using xq2_) with hnorm+fc_hidden on cs (using xq_)
-            if (cudaEventRecord(sh_fork_, cs) != cudaSuccess || cudaStreamWaitEvent(side_, sh_fork_, 0) != cudaSuccess) {
+            if (strata::rt::event_record(sh_fork_, cs) != strata::rt::Ok || strata::rt::stream_wait_event(side_, sh_fork_, 0) != strata::rt::Ok) {
                 err = "mtp: dual-stream input fork failed";
                 return false;
             }
             record_embed_branch(side_, xq2_);
-            if (cudaEventRecord(sh_join_, side_) != cudaSuccess) {
+            if (strata::rt::event_record(sh_join_, side_) != strata::rt::Ok) {
                 err = "mtp: dual-stream input join record failed";
                 return false;
             }
             record_hidden_branch(cs, xq_);
-            if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) {
+            if (strata::rt::stream_wait_event(cs, sh_join_, 0) != strata::rt::Ok) {
                 err = "mtp: dual-stream input join wait failed";
                 return false;
             }
@@ -1915,10 +1487,10 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
         g_mp.stamp(3, cs);
         // ---- attention: K/V into the layer's own cache
         if (!q8_attn) native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
-        cudaStream_t kv_cs = cs;
+        strata::rt::Stream kv_cs = cs;
         if (kv_defer_rec_ && dual_stream_active()) {
             // STRATA_MTP_DUAL_STREAM=1: overlap K/V proj + k_norm_rope + kv_append on side_ behind q_proj + q_norm_rope on cs
-            if (cudaEventRecord(sh_fork_, cs) != cudaSuccess || cudaStreamWaitEvent(side_, sh_fork_, 0) != cudaSuccess) {
+            if (strata::rt::event_record(sh_fork_, cs) != strata::rt::Ok || strata::rt::stream_wait_event(side_, sh_fork_, 0) != strata::rt::Ok) {
                 err = "mtp: dual-stream kv fork failed";
                 return false;
             }
@@ -1976,7 +1548,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                                    vcur_ + t * NKV * HD, s, kv_cs, &st_.host, st_.storage);
             }
         if (kv_cs == side_) {
-            if (cudaEventRecord(sh_join_, side_) != cudaSuccess) {
+            if (strata::rt::event_record(sh_join_, side_) != strata::rt::Ok) {
                 err = "mtp: dual-stream kv join record failed";
                 return false;
             }
@@ -1990,7 +1562,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     return true;
 }
 
-void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs) {
+void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, strata::rt::Stream cs) {
     using namespace strata::kernels;
     const QsaShapes s = shapes_of(*g_);
     native_qsa_rms_norm_weighted(data, gamma, data, cols, rows, EPS, cs);
@@ -1998,7 +1570,7 @@ void MtpDrafter::norm_rope(float* data, const float* gamma, int rows, int cols, 
     else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st_.cos_tab, st_.sin_tab, p, cs);
 }
 
-bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
+bool MtpDrafter::record_rest(int step_row, strata::rt::Stream cs, std::string& err) {
     using namespace strata::kernels;
     if (!decode_ready(err)) return false;   // this is the 512 experts' only reader
     const ModelGeometry& g = *g_;
@@ -2023,8 +1595,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
                                      (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos, cs);
         } else {
-            if (cudaMemcpy2DAsync(qcur_, (size_t) HD * 4, qfull_, (size_t) HD * 2 * 4, (size_t) HD * 4,
-                                  (size_t) (T * NH), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            if (strata::rt::memcpy2d_async(qcur_, (size_t) HD * 4, qfull_, (size_t) HD * 2 * 4, (size_t) HD * 4,
+                                  (size_t) (T * NH), strata::rt::CopyDeviceToDevice, cs) != strata::rt::Ok) {
                 err = "mtp: q split failed";
                 return false;
             }
@@ -2032,7 +1604,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         if (st_.kv_rot) fwht256_inplace_cuda(qcur_, (int64_t) T * NH, cs);
         if (kv_pending_) {
-            if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) {
+            if (strata::rt::stream_wait_event(cs, sh_join_, 0) != strata::rt::Ok) {
                 err = "mtp: dual-stream kv join wait failed";
                 return false;
             }
@@ -2095,16 +1667,12 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         // too) and writes shared_ and its xq_ scratch: a branch beside the router and the routed experts, joined before
         // the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
         static const bool branch_on = [] {
-#if defined(STRATA_USE_HIP)
-            return false;
-#else
             const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
             return v == nullptr || std::atoi(v) != 0;
-#endif
         }();
-        cudaStream_t sh_cs = cs;
+        strata::rt::Stream sh_cs = cs;
         if (branch_on) {
-            if (cudaEventRecord(sh_fork_, cs) != cudaSuccess || cudaStreamWaitEvent(side_, sh_fork_, 0) != cudaSuccess) {
+            if (strata::rt::event_record(sh_fork_, cs) != strata::rt::Ok || strata::rt::stream_wait_event(side_, sh_fork_, 0) != strata::rt::Ok) {
                 err = "mtp: the shared expert's branch";
                 return false;
             }
@@ -2120,7 +1688,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         };
         if (branch_on) {
             shared_rows();
-            if (cudaEventRecord(sh_join_, side_) != cudaSuccess) { err = "mtp: the shared expert's branch"; return false; }
+            if (strata::rt::event_record(sh_join_, side_) != strata::rt::Ok) { err = "mtp: the shared expert's branch"; return false; }
         }
         // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
         // one top-10 over all rows - each row bitwise the single-token call) and combines in one
@@ -2128,12 +1696,10 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
         }
-#ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite 256 x 8 router, one launch for the window (T >= 1)
         else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, K)) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_topk_logits(logits_, ids_, w_, T, cs);
         }
-#endif
         else {
         for (int t = 0; t < T; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
@@ -2147,18 +1713,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             } catch (const std::exception& e) { err = std::string("mtp route-resident: ") + e.what(); return false; }
         }
         g_mp.stamp(9, cs);
-#if defined(STRATA_HAVE_Q4S)
-        if (q4s_experts_) {
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_blob_bytes_, grp_ptr_,
-                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-            strata::kernels::q4s_fwht128(mixed_, q4s_xr_, T, (int) N, cs);
-            strata::kernels::q4s_expert_grouped(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
-                                                (int64_t) T * K, (int64_t) T * K, q4s_xr_, hit_scratch_, parts_,
-                                                (int) N, (int) g.n_ff, cs);
-        } else if (native_experts_) {
-#else
         if (native_experts_) {
-#endif
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
             if (!q8_mlp) native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
@@ -2173,7 +1728,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         }
         g_mp.stamp(10, cs);
         if (branch_on) {
-            if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) { err = "mtp: the shared expert's join"; return false; }
+            if (strata::rt::stream_wait_event(cs, sh_join_, 0) != strata::rt::Ok) { err = "mtp: the shared expert's join"; return false; }
         } else {
             shared_rows();
         }
@@ -2239,7 +1794,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         if (pre_next_rec_ && T == 1 && dual_stream_active()) {
             // STRATA_MTP_DUAL_STREAM=1: overlap next step's hnorm + 4-stream fc_hidden on side_ (reading R_, writing h2_)
             // behind this step's LM head GEMV on cs, avoiding both critical-path latency and the 32 KiB R_ -> Rin_ copy.
-            if (cudaEventRecord(sh_fork_, cs) != cudaSuccess || cudaStreamWaitEvent(side_, sh_fork_, 0) != cudaSuccess) {
+            if (strata::rt::event_record(sh_fork_, cs) != strata::rt::Ok || strata::rt::stream_wait_event(side_, sh_fork_, 0) != strata::rt::Ok) {
                 err = "mtp: dual-stream pre_next fork failed";
                 return false;
             }
@@ -2254,7 +1809,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                 native_quantize_q8_1(hn_ + (size_t) c0 * N, xq2_, (int) N, nc, side_);
                 native_mmvq(wt_fc_hidden, wp_fc_hidden, xq2_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, side_);
             }
-            if (cudaEventRecord(sh_join_, side_) != cudaSuccess) {
+            if (strata::rt::event_record(sh_join_, side_) != strata::rt::Ok) {
                 err = "mtp: dual-stream pre_next join record failed";
                 return false;
             }
@@ -2266,7 +1821,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
         if (pre_next_forked) {
-            if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) {
+            if (strata::rt::stream_wait_event(cs, sh_join_, 0) != strata::rt::Ok) {
                 err = "mtp: dual-stream pre_next join wait failed";
                 return false;
             }
@@ -2277,18 +1832,6 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
             // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
             if (m_q_ != nullptr) {   // STRATA_SPEC_PROB: a draw from q with its own stream, and q's list for the verifier
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION)
-                const MtpCondTail* cond_ptr = (cond_tail_.handle != 0ull) ? &cond_tail_ : nullptr;
-                if (mtp_fast_prob_sample_env() && T == 1 &&
-                    spec_draft_sample_select(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr,
-                                             (int) n_vocab_, cparams_, cring_, kCoupledHistCap, coupled_j_, step,
-                                             cscratch_, R_, HC * N, row_ + 1, r_dst, tok_, out_ids_, probs_, m_q_,
-                                             m_out_, m_prob_, spec_gate_pick(), spec_draft_temp_scale(), cs, cond_ptr)) {
-                    fused_select_done_ = true;
-                    if (cond_ptr != nullptr) cond_gate_fused_ = true;
-                    return true;
-                }
-#endif
                 spec_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                                   cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, m_q_,
                                   spec_gate_pick(), spec_draft_temp_scale(), cs);
@@ -2298,31 +1841,6 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
             }
             return true;
         }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_HIP_GFX906)
-        [[maybe_unused]] static const bool fuse_pick_env = [] {
-            const char* v = std::getenv("STRATA_MTP_FUSE_PICK");
-            return v == nullptr || std::atoi(v) != 0;
-        }();
-#if defined(CUDART_VERSION)
-        if (T == 1 && select_j_ >= 0 && cond_tail_.handle != 0ull && fuse_pick_env && arg_scratch_ != nullptr &&
-            mtp_greedy_select_prob_cond(head_logits_, (int) nv, sub ? dvocab_ : nullptr,
-                                        R_, HC * N, row_ + 1, r_dst, out_ids_, probs_,
-                                        tok_, m_out_, select_j_, m_prob_, arg_scratch_, &cond_tail_, cs)) {
-            fused_select_done_ = true;
-            cond_gate_fused_ = true;
-            g_mp.stamp(15, cs);
-        } else
-#endif
-#if defined(STRATA_Q4_OPT)
-        if (T == 1 && select_j_ >= 0 && strata::core::q4_opt_enabled() && fuse_pick_env && arg_scratch_ != nullptr) {
-            mtp_greedy_select_prob(head_logits_, (int) nv, sub ? dvocab_ : nullptr,
-                                   R_, HC * N, row_ + 1, r_dst, out_ids_, probs_,
-                                   tok_, m_out_, select_j_, m_prob_, arg_scratch_, cs);
-            fused_select_done_ = true;
-            g_mp.stamp(15, cs);
-        } else
-#endif
-#endif
         {
         if (argmax_rows_wanted()) {
             argmax_rows(head_logits_, T, (int) nv, arg_scratch_, out_ids_, cs);
@@ -2345,26 +1863,26 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
 }
 
 namespace {
-bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
+bool finish_capture(strata::rt::Stream cs, bool ok, strata::rt::GraphExec& exec, const char* what, std::string& err) {
+    strata::rt::Graph graph = nullptr;
+    const strata::rt::Error ce = strata::rt::stream_end_capture(cs, &graph);
     if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) strata::rt::graph_destroy(graph);
         return false;
     }
-    cudaGraphExec_t got = nullptr;   // (a failed instantiate leaves nothing in the member)
-    const cudaError_t ie = ce != cudaSuccess ? ce : cudaGraphInstantiate(&got, graph, 0);
-    if (ie != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
-        err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ie);   // the status that failed
+    strata::rt::GraphExec got = nullptr;   // (a failed instantiate leaves nothing in the member)
+    const strata::rt::Error ie = ce != strata::rt::Ok ? ce : strata::rt::graph_instantiate(&got, graph, 0);
+    if (ie != strata::rt::Ok) {
+        if (graph) strata::rt::graph_destroy(graph);
+        err = std::string("mtp: ") + what + " capture: " + strata::rt::error_string(ie);   // the status that failed
         return false;
     }
     exec = got;
     mtp_list_nodes(graph, what);
-    cudaGraphDestroy(graph);
+    strata::rt::graph_destroy(graph);
     // an explicit upload: the first launch's implicit one blocked behind a device-side spin (verify.cpp); only a warm-up,
     // so a failure (no VRAM left) is cleared and the first launch uploads it
-    if (cudaGraphUpload(exec, cs) != cudaSuccess || cudaStreamSynchronize(cs) != cudaSuccess) (void) cudaGetLastError();
+    if (strata::rt::graph_upload(exec, cs) != strata::rt::Ok || strata::rt::stream_sync(cs) != strata::rt::Ok) (void) strata::rt::last_error();
     return true;
 }
 }  // namespace
@@ -2375,7 +1893,7 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
     if (T < 1 || T >= kMtpGraphT) { err = "mtp: prefill window out of range"; return false; }
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    if (strata::rt::stream_begin_capture(cs_, strata::rt::CaptureModeThreadLocal) != strata::rt::Ok) { err = "mtp: begin capture"; return false; }
     copy_i32_from_mapped(tok_, m_tok_, T, cs_);
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
@@ -2386,12 +1904,12 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
     if (T < 1 || T >= kMtpGraphT) { err = "mtp: prefill window out of range"; return false; }
     if (prefill_dev_exec_[T]) return true;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    if (strata::rt::stream_begin_capture(cs_, strata::rt::CaptureModeThreadLocal) != strata::rt::Ok) { err = "mtp: begin capture"; return false; }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
-bool MtpDrafter::record_round_body(int T, bool coupled, cudaStream_t cs, std::string& err) {
+bool MtpDrafter::record_round_body(int T, bool coupled, strata::rt::Stream cs, std::string& err) {
     using namespace strata::kernels;
     struct Guard {
         MtpDrafter& d;
@@ -2462,7 +1980,7 @@ bool MtpDrafter::record_round_body(int T, bool coupled, cudaStream_t cs, std::st
     return ok;
 }
 
-bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::string& err) {
+bool MtpDrafter::record_step_body(int j, bool coupled, strata::rt::Stream cs, std::string& err) {
     using namespace strata::kernels;
     struct Guard {
         MtpDrafter& d;
@@ -2510,10 +2028,10 @@ bool MtpDrafter::record_step_body(int j, bool coupled, cudaStream_t cs, std::str
 
 bool MtpDrafter::capture_round(int T, bool coupled, int tier, std::string& err) {
     if (T < 1 || T >= kMtpGraphT || tier < 0 || tier > 1) { err = "mtp: round window out of range"; return false; }
-    cudaGraphExec_t& exec = coupled ? round_exec_c_[tier][T] : round_exec_[tier][T];
+    strata::rt::GraphExec& exec = coupled ? round_exec_c_[tier][T] : round_exec_[tier][T];
     if (exec) return true;
     g_mp.init();   // (its allocation before the capture)
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    if (strata::rt::stream_begin_capture(cs_, strata::rt::CaptureModeThreadLocal) != strata::rt::Ok) { err = "mtp: begin capture"; return false; }
     tier_rec_ = tier;
     have_pre_rec_ = false;
     pre_next_rec_ = dual_stream_active() && !top2_env();
@@ -2532,10 +2050,10 @@ bool MtpDrafter::capture_round(int T, bool coupled, int tier, std::string& err) 
 // residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
 bool MtpDrafter::capture_step(int j, bool coupled, int tier, std::string& err) {
     if (j < 1 || j >= kMtpGraphT || tier < 0 || tier > 1) { err = "mtp: step out of range"; return false; }
-    cudaGraphExec_t& exec = coupled ? step_exec_c_[tier][j] : step_exec_[tier][j];
+    strata::rt::GraphExec& exec = coupled ? step_exec_c_[tier][j] : step_exec_[tier][j];
     if (exec) return true;
     g_mp.init();
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
+    if (strata::rt::stream_begin_capture(cs_, strata::rt::CaptureModeThreadLocal) != strata::rt::Ok) { err = "mtp: begin capture"; return false; }
     tier_rec_ = tier;
     have_pre_rec_ = dual_stream_active() && !top2_env();
     pre_next_rec_ = dual_stream_active() && !top2_env();
@@ -2550,137 +2068,8 @@ bool MtpDrafter::capture_step(int j, bool coupled, int tier, std::string& err) {
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
 }
 
-bool MtpDrafter::capture_cond_chain(int T, int max_steps, bool coupled, int tier, cudaGraphExec_t& out_exec, std::string& err) {
+bool MtpDrafter::capture_cond_chain(int T, int max_steps, bool coupled, int tier, strata::rt::GraphExec& out_exec, std::string& err) {
     out_exec = nullptr;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION)
-#if CUDART_VERSION >= 12040
-    static_assert(sizeof(cudaGraphConditionalHandle) == sizeof(unsigned long long),
-                  "cudaGraphConditionalHandle must fit in unsigned long long");
-    if (cond_disabled_ || max_steps < 2 || max_steps >= 9) return false;
-    const int key = (tier << 12) | (coupled ? 1024 : 0) | (T << 4) | max_steps;
-    auto it = cond_exec_.find(key);
-    if (it != cond_exec_.end() && it->second != nullptr) {
-        out_exec = it->second;
-        return true;
-    }
-    if (h_gate_ == nullptr && !mapped(64, (void**) &h_gate_, (void**) &m_gate_)) {
-        cond_disabled_ = true;
-        return false;
-    }
-    if (d_cum_ == nullptr && cudaMalloc((void**) &d_cum_, 4 * sizeof(float)) != cudaSuccess) {
-        (void) cudaGetLastError();
-        cond_disabled_ = true;
-        return false;
-    }
-    cudaGraph_t root_g = nullptr;
-    auto reset_flags = [&]() {
-        tier_rec_ = 0;
-        have_pre_rec_ = false;
-        pre_next_rec_ = false;
-        cond_all_rows_ = false;
-        cond_copy_records_ = true;
-        cond_tail_ = {};
-        cond_gate_fused_ = false;
-    };
-    auto cleanup = [&]() {
-        reset_flags();
-        if (root_g) { cudaGraphDestroy(root_g); root_g = nullptr; }
-    };
-    auto fail_fallback = [&](const char* stage, cudaError_t e) -> bool {
-        cleanup();
-        std::fprintf(stderr, "strata mtp: STRATA_MTP_COND_GRAPH fallback at %s (%s); keeping per-step graphs\n",
-                     stage, e != cudaSuccess ? cudaGetErrorString(e) : err.c_str());
-        (void) cudaGetLastError();
-        cond_disabled_ = true;
-        err.clear();
-        return false;
-    };
-    // 1. Create root_g and conditional handles for steps 1..max_steps-1.
-    cudaError_t e = cudaGraphCreate(&root_g, 0);
-    if (e != cudaSuccess) return fail_fallback("create root", e);
-    cudaGraphConditionalHandle handles[9] = {};
-    for (int j = 1; j < max_steps; ++j) {
-        e = cudaGraphConditionalHandleCreate(&handles[j], root_g, 0, cudaGraphCondAssignDefault);
-        if (e != cudaSuccess) return fail_fallback("create cond handle", e);
-    }
-    // 2. Capture round body DIRECTLY into root_g (no child-graph wrapper; hoisted step/pos/gate staging;
-    //    fused cudaGraphSetConditional inside step-end kernel when supported, else stream-captured gate fallback).
-    e = cudaStreamBeginCaptureToGraph(cs_, root_g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal);
-    if (e != cudaSuccess) return fail_fallback("begin round", e);
-    tier_rec_ = tier;
-    have_pre_rec_ = false;
-    pre_next_rec_ = dual_stream_active() && !top2_env();
-    cond_all_rows_ = true;
-    cond_copy_records_ = true;
-    cond_tail_ = {nullptr, d_cum_, (unsigned long long) handles[1], 1};
-    cond_gate_fused_ = false;
-    bool bok = record_round_body(T, coupled, cs_, err);
-    if (bok && !cond_gate_fused_) {
-        strata::kernels::mtp_cond_launch_gate(probs_, d_cum_, nullptr, m_out_, 1, 1,
-                                              (unsigned long long) handles[1], cs_);
-    }
-    cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
-    const cudaGraphNode_t* raw_deps = nullptr;
-    size_t n_deps = 0;
-    const cudaError_t de = bok ? mtp_capture_deps(cs_, &cst, &raw_deps, &n_deps) : cudaErrorUnknown;
-    std::vector<cudaGraphNode_t> prev_deps;
-    if (de == cudaSuccess && raw_deps != nullptr && n_deps > 0) prev_deps.assign(raw_deps, raw_deps + n_deps);
-    cudaGraph_t cap_out = nullptr;
-    e = cudaStreamEndCapture(cs_, &cap_out);
-    if (cap_out != nullptr && cap_out != root_g) cudaGraphDestroy(cap_out);
-    if (!bok || de != cudaSuccess || e != cudaSuccess || prev_deps.empty())
-        return fail_fallback("end round", e != cudaSuccess ? e : de);
-    // 3. Add IF(h_j) nodes and capture each step DIRECTLY into body_g (no child-graph wrapper, no per-step copies).
-    for (int j = 1; j < max_steps; ++j) {
-        cudaGraphNodeParams cparams{};
-        cparams.type = cudaGraphNodeTypeConditional;
-        cparams.conditional.handle = handles[j];
-        cparams.conditional.type = cudaGraphCondTypeIf;
-        cparams.conditional.size = 1;
-        cudaGraphNode_t cond_node = nullptr;
-#if CUDART_VERSION >= 13000
-        e = cudaGraphAddNode(&cond_node, root_g, prev_deps.data(), nullptr, prev_deps.size(), &cparams);
-#else
-        e = cudaGraphAddNode(&cond_node, root_g, prev_deps.data(), prev_deps.size(), &cparams);
-#endif
-        if (e != cudaSuccess) return fail_fallback("add cond node", e);
-        cudaGraph_t body_g = cparams.conditional.phGraph_out[0];
-        e = cudaStreamBeginCaptureToGraph(cs_, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal);
-        if (e != cudaSuccess) return fail_fallback("begin step", e);
-        tier_rec_ = tier;
-        have_pre_rec_ = dual_stream_active() && !top2_env();
-        pre_next_rec_ = dual_stream_active() && (j + 1 < max_steps) && !top2_env();
-        cond_all_rows_ = false;
-        cond_copy_records_ = false;
-        if (j + 1 < max_steps) cond_tail_ = {nullptr, d_cum_, (unsigned long long) handles[j + 1], 0};
-        else cond_tail_ = {};
-        cond_gate_fused_ = false;
-        bok = record_step_body(j, coupled, cs_, err);
-        if (bok && j + 1 < max_steps && !cond_gate_fused_) {
-            strata::kernels::mtp_cond_launch_gate(probs_, d_cum_, nullptr, m_out_, j + 1, 0,
-                                                  (unsigned long long) handles[j + 1], cs_);
-        }
-        cudaGraph_t step_out = nullptr;
-        e = cudaStreamEndCapture(cs_, &step_out);
-        if (step_out != nullptr && step_out != body_g) cudaGraphDestroy(step_out);
-        if (!bok || e != cudaSuccess) return fail_fallback("end step", e);
-        prev_deps.assign(1, cond_node);
-    }
-    cudaGraphExec_t got = nullptr;
-    e = cudaGraphInstantiate(&got, root_g, 0);
-    if (e != cudaSuccess) return fail_fallback("instantiate", e);
-    mtp_list_nodes(root_g, coupled ? "cond chain (coupled)" : "cond chain");
-    cleanup();
-    if (cudaGraphUpload(got, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) (void) cudaGetLastError();
-    cond_exec_[key] = got;
-    if (cond_exec_.size() == 1) {
-        std::fprintf(stderr, "strata mtp: STRATA_MTP_COND_GRAPH=1 active (CUDA%d conditional graph chain, max_steps=%d; single-card opt-in)\n",
-                     device_, max_steps);
-    }
-    out_exec = got;
-    return true;
-#endif
-#endif
     (void) T; (void) max_steps; (void) coupled; (void) tier; (void) err;
     return false;
 }
@@ -2693,7 +2082,7 @@ void MtpDrafter::kv_restore(int64_t upto) {
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
     strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
-    cudaStreamSynchronize(cs_);
+    strata::rt::stream_sync(cs_);
 }
 
 bool MtpDrafter::prepare_prefill(std::string& err) {
@@ -2704,10 +2093,10 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
     if (!drain_pending(err)) return false;
     const int64_t per_row = 1 + 4 + g_->n_head;
     if (pf_cap_ < (int64_t) max_t_ * per_row) {
-        if (pf_dev_) cudaFree(pf_dev_);
+        if (pf_dev_) strata::rt::free(pf_dev_);
         pf_dev_ = nullptr;
         pf_cap_ = 0;
-        if (cudaMalloc((void**) &pf_dev_, (size_t) (max_t_ * per_row) * sizeof(int32_t)) != cudaSuccess) {
+        if (strata::rt::malloc((void**) &pf_dev_, (size_t) (max_t_ * per_row) * sizeof(int32_t)) != strata::rt::Ok) {
             err = "mtp prefill: the input records do not fit";
             return false;
         }
@@ -2722,11 +2111,7 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
 static bool prefill_per_group_sync() {
     static const bool v = [] {
         if (const char* e = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(e) != 0;
-#if defined(STRATA_USE_HIP)
-        return true;
-#else
         return false;
-#endif
     }();
     return v;
 }
@@ -2751,10 +2136,10 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
         std::fprintf(stderr, "strata mtp: the prompt records' pinned upload slots could not be reserved (they grow at "
                              "first use)\n");
     if (pf_cap_ >= n * per_row) return true;
-    if (pf_dev_) cudaFree(pf_dev_);
+    if (pf_dev_) strata::rt::free(pf_dev_);
     pf_dev_ = nullptr;
     pf_cap_ = 0;
-    if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
+    if (strata::rt::malloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != strata::rt::Ok) {
         err = "mtp prefill: the input records do not fit";
         return false;
     }
@@ -2765,10 +2150,6 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err,
                          bool sync) {
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
-#if defined(STRATA_GPU_METAL)
-    (void) R_rows; (void) sync;   // the rows are the decode window's own (the Metal drafter reads them in place)
-    return strata::metal_engine::mtp_prefill(next_tokens, n, cell0, err);
-#endif
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
@@ -2793,10 +2174,10 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const int64_t NHp = g_->n_head, per_row = 1 + 4 + NHp;
     if (!per_group_sync && n > 0) {
         if (pf_cap_ < n * per_row) {
-            if (pf_dev_) cudaFree(pf_dev_);
+            if (pf_dev_) strata::rt::free(pf_dev_);
             pf_dev_ = nullptr;
             pf_cap_ = 0;
-            if (cudaMalloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != cudaSuccess) {
+            if (strata::rt::malloc((void**) &pf_dev_, (size_t) (n * per_row) * sizeof(int32_t)) != strata::rt::Ok) {
                 err = "mtp prefill: the input records do not fit";
                 return false;
             }
@@ -2815,7 +2196,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             stp[i * 4 + 3] = (int32_t) (cell + 1);
             for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
         }
-        if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != cudaSuccess) {
+        if (pf_ring_.h2d(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cs_) != strata::rt::Ok) {
             err = "mtp prefill: the input records upload failed";
             return false;
         }
@@ -2826,23 +2207,23 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             const int T = (int) std::min<int64_t>(max_t_, n - c);
             if (cell0 + c + T <= first_needed) continue;
             if (!capture_prefill_dev(T, err)) return false;
-            if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
-                                cs_) != cudaSuccess ||
-                cudaGraphLaunch(prefill_dev_exec_[T], cs_) != cudaSuccess) {
-                err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+            if (strata::rt::memcpy_async(tok_, d_tk + c, (size_t) T * 4, strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok ||
+                strata::rt::memcpy_async(step_, d_stp + c * 4, (size_t) T * 16, strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok ||
+                strata::rt::memcpy_async(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok ||
+                strata::rt::memcpy_async(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), strata::rt::CopyDeviceToDevice,
+                                cs_) != strata::rt::Ok ||
+                strata::rt::graph_launch(prefill_dev_exec_[T], cs_) != strata::rt::Ok) {
+                err = std::string("mtp prefill: ") + strata::rt::error_string(strata::rt::last_error());
                 return false;
             }
         }
         if (!sync) {   // the caller orders on stream(); the records are staged (a pageable copy returns once taken)
-            (void) cudaStreamQuery(cs_);
+            (void) strata::rt::stream_query(cs_);
             ms_prefill += ms_since(t0);
             return true;
         }
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+        if (strata::rt::stream_sync(cs_) != strata::rt::Ok) {
+            err = std::string("mtp prefill: ") + strata::rt::error_string(strata::rt::last_error());
             return false;
         }
         ms_prefill += ms_since(t0);
@@ -2861,11 +2242,11 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             h_step_[t * 4 + 3] = (int32_t) (cell + 1);
             for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
         }
-        if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
-                            cs_) != cudaSuccess ||
-            cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess ||
-            cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+        if (strata::rt::memcpy_async(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), strata::rt::CopyDeviceToDevice,
+                            cs_) != strata::rt::Ok ||
+            strata::rt::graph_launch(prefill_exec_[T], cs_) != strata::rt::Ok ||
+            strata::rt::stream_sync(cs_) != strata::rt::Ok) {
+            err = std::string("mtp prefill: ") + strata::rt::error_string(strata::rt::last_error());
             return false;
         }
     }
@@ -2878,7 +2259,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
 namespace {
 struct DraftTiming {
     bool on = false;
-    cudaEvent_t eb[16] = {}, ea[16] = {};
+    strata::rt::Event eb[16] = {}, ea[16] = {};
     double round_ms = 0, step_ms = 0, gap_ms = 0, wall_ms = 0, tail_ms = 0;
     double pre_ms = 0, launch_ms = 0, ple_ms = 0, wait0_ms = 0, waitj_ms = 0;   // host: staging, graph launch calls, PLE prefetch, spins
     int64_t rounds = 0, steps = 0;
@@ -2889,7 +2270,7 @@ struct DraftTiming {
     void init() {
         if (!on || eb[0] != nullptr) return;
         for (int i = 0; i < 16; ++i)
-            if (cudaEventCreate(&eb[i]) != cudaSuccess || cudaEventCreate(&ea[i]) != cudaSuccess) { on = false; (void) cudaGetLastError(); return; }
+            if (strata::rt::event_create(&eb[i]) != strata::rt::Ok || strata::rt::event_create(&ea[i]) != strata::rt::Ok) { on = false; (void) strata::rt::last_error(); return; }
     }
     void report() const {
         if (rounds == 0) return;
@@ -2916,23 +2297,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     if (!decode_ready(err)) return false;   // the steps read the 512 experts (record_rest)
-#if defined(STRATA_GPU_METAL)
-    {
-        if (strata::spec::mtp_conf_tau_env() > 0.0f || strata::spec::mtp_stoch_tau_env() > 0.0f)
-            strata::spec::mtp_round_cum_tau() = 0.0f;
-        if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
-        const int max_steps = (int) std::min<int64_t>(std::min(max_t_ - 1, max_drafts_), (int64_t) 1 << 30);
-        const Clock::time_point t0 = Clock::now();
-        int n = 0;
-        if (!strata::metal_engine::mtp_draft(T, tokens, p, a, max_steps, drafts, probs, min_p, &n, err)) return false;
-        for (int j = n; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
-        if (n_drafts) *n_drafts = n;
-        if (result) *result = {n, max_steps};
-        ms_draft += ms_since(t0);
-        ++rounds;
-        return true;
-    }
-#endif
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
@@ -2982,15 +2346,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         strata::spec::mtp_round_cum_tau() = eff_tau;
     }
 
-    cudaGraphExec_t cond_exec = nullptr;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(CUDART_VERSION)
-#if CUDART_VERSION >= 12040
-    if (mtp_cond_graph_env() && !cond_disabled_ && max_steps >= 2 && !chain_rule_ && !force_on_ &&
-        !g_dt.on && !g_mp.on) {
-        (void) capture_cond_chain(T, max_steps, cp, tier, cond_exec, err);
-    }
-#endif
-#endif
+    strata::rt::GraphExec cond_exec = nullptr;
     if (cond_exec == nullptr) {
         if (!capture_round(T, cp, tier, err)) return false;
         for (int j = 1; j < max_steps; ++j)
@@ -3026,10 +2382,10 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         *h_qsa_floor_ = (int32_t) fl;
         if (qsa_sel_row_ != nullptr && qsa_sel_cap_ > 0) {
             const int cp_n = std::min(qsa_sel_cap_, 2064);
-            cudaMemcpyAsync(d_qsa_sel_, qsa_sel_row_, (size_t) cp_n * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs_);
-            if (cp_n < 2064) cudaMemsetAsync(d_qsa_sel_ + cp_n, 0, (size_t) (2064 - cp_n) * sizeof(int32_t), cs_);
+            strata::rt::memcpy_async(d_qsa_sel_, qsa_sel_row_, (size_t) cp_n * sizeof(int32_t), strata::rt::CopyDeviceToDevice, cs_);
+            if (cp_n < 2064) strata::rt::memset_async(d_qsa_sel_ + cp_n, 0, (size_t) (2064 - cp_n) * sizeof(int32_t), cs_);
         } else {
-            cudaMemsetAsync(d_qsa_sel_, 0, 2064 * sizeof(int32_t), cs_);
+            strata::rt::memset_async(d_qsa_sel_, 0, 2064 * sizeof(int32_t), cs_);
         }
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -3057,21 +2413,19 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                                 min_p > 0.0f && eff_tau <= 0.0f && !cp &&
                                 !chain_rule_ && max_steps > 0 && !g_dt.on && !g_mp.on;
     if (cond_exec != nullptr && max_steps > 0) {
-        if (cudaGraphLaunch(cond_exec, cs_) != cudaSuccess) {
-            err = std::string("mtp draft (cond): ") + cudaGetErrorString(cudaGetLastError());
+        if (strata::rt::graph_launch(cond_exec, cs_) != strata::rt::Ok) {
+            err = std::string("mtp draft (cond): ") + strata::rt::error_string(strata::rt::last_error());
             return false;
         }
-        (void) cudaStreamQuery(cs_);
+        (void) strata::rt::stream_query(cs_);
         prefetch_ple(tokens[a]);
         progress_at("mtp draft: waiting for the GPU");   // #2065
         bool cond_missing = false;
         for (int j = 0; j < max_steps; ++j) {
             uint32_t spins = 0;
             while (((volatile int32_t*) h_out_)[j] == -1) {
-#if defined(_WIN32) || defined(__x86_64__)
                 strata_cpu_pause();
-#endif
-                if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+                if ((++spins & 1023u) == 0 && strata::rt::stream_query(cs_) != strata::rt::ErrorNotReady) break;
             }
             strata_load_fence();
             const int32_t dj = ((volatile int32_t*) h_out_)[j];
@@ -3084,8 +2438,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             prefetch_ple(dj);
         }
         if (cond_missing || top2_env()) {
-            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                err = std::string("mtp draft (cond): ") + cudaGetErrorString(cudaGetLastError());
+            if (strata::rt::stream_sync(cs_) != strata::rt::Ok) {
+                err = std::string("mtp draft (cond): ") + strata::rt::error_string(strata::rt::last_error());
                 return false;
             }
             if (cond_missing) {
@@ -3098,27 +2452,25 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             cs_busy_ = true;
         }
     } else if (((min_p <= 0.0f && eff_tau <= 0.0f) || halo_pipe_minp) && !chain_rule_ && max_steps > 0) {
-        if (cudaGraphLaunch(cp ? round_exec_c_[tier][T] : round_exec_[tier][T], cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        if (strata::rt::graph_launch(cp ? round_exec_c_[tier][T] : round_exec_[tier][T], cs_) != strata::rt::Ok) {
+            err = std::string("mtp draft: ") + strata::rt::error_string(strata::rt::last_error());
             return false;
         }
         for (int j = 1; j < max_steps; ++j) {
-            if (cudaGraphLaunch(cp ? step_exec_c_[tier][j] : step_exec_[tier][j], cs_) != cudaSuccess) {
-                err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+            if (strata::rt::graph_launch(cp ? step_exec_c_[tier][j] : step_exec_[tier][j], cs_) != strata::rt::Ok) {
+                err = std::string("mtp draft step: ") + strata::rt::error_string(strata::rt::last_error());
                 return false;
             }
         }
-        (void) cudaStreamQuery(cs_);
+        (void) strata::rt::stream_query(cs_);
         prefetch_ple(tokens[a]);
         progress_at("mtp draft: waiting for the GPU");   // #2065
         bool stopped = false;
         for (int j = 0; j + 1 < max_steps; ++j) {
             uint32_t spins = 0;
             while (((volatile int32_t*) h_out_)[j] < 0) {
-#if defined(_WIN32) || defined(__x86_64__)
                 strata_cpu_pause();
-#endif
-                if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+                if ((++spins & 1023u) == 0 && strata::rt::stream_query(cs_) != strata::rt::ErrorNotReady) break;
             }
             strata_load_fence();   // the token was seen: its probability is read after it (a no-op on x86)
             const int32_t dj = ((volatile int32_t*) h_out_)[j];
@@ -3132,8 +2484,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 break;
             }
         }
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        if (strata::rt::stream_sync(cs_) != strata::rt::Ok) {
+            err = std::string("mtp draft: ") + strata::rt::error_string(strata::rt::last_error());
             return false;
         }
         if (!stopped) {
@@ -3147,24 +2499,22 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         g_dt.init();
         const bool dt = g_dt.on;
         if (dt) g_dt.pre_ms += hms(t0);
-        if (dt) cudaEventRecord(g_dt.eb[0], cs_);
+        if (dt) strata::rt::event_record(g_dt.eb[0], cs_);
         Clock::time_point tl = Clock::now();
-        if (cudaGraphLaunch(cp ? round_exec_c_[tier][T] : round_exec_[tier][T], cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        if (strata::rt::graph_launch(cp ? round_exec_c_[tier][T] : round_exec_[tier][T], cs_) != strata::rt::Ok) {
+            err = std::string("mtp draft: ") + strata::rt::error_string(strata::rt::last_error());
             return false;
         }
         if (dt) g_dt.launch_ms += hms(tl);
-        if (dt) cudaEventRecord(g_dt.ea[0], cs_);
-        (void) cudaStreamQuery(cs_);
+        if (dt) strata::rt::event_record(g_dt.ea[0], cs_);
+        (void) strata::rt::stream_query(cs_);
         prefetch_ple(tokens[a]);
         progress_at("mtp draft: waiting for the GPU");   // #2065: a stall here read as "decode", the verify window before it
         auto wait_step = [&](int j) {
             uint32_t spins = 0;
             while (((volatile int32_t*) h_out_)[j] < 0) {
-#if defined(_WIN32) || defined(__x86_64__)
                 strata_cpu_pause();
-#endif
-                if ((++spins & 1023u) == 0 && cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+                if ((++spins & 1023u) == 0 && strata::rt::stream_query(cs_) != strata::rt::ErrorNotReady) break;
             }
             strata_load_fence();
         };
@@ -3181,15 +2531,15 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             return strata::spec::mtp_continue_draft(p_prev, min_p, eff_tau, cum_p);
         };
         for (int j = 1; j < max_steps && keep_going(j - 1, pj); ++j) {
-            if (dt) cudaEventRecord(g_dt.eb[j], cs_);
+            if (dt) strata::rt::event_record(g_dt.eb[j], cs_);
             tl = Clock::now();
-            if (cudaGraphLaunch(cp ? step_exec_c_[tier][j] : step_exec_[tier][j], cs_) != cudaSuccess) {
-                err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+            if (strata::rt::graph_launch(cp ? step_exec_c_[tier][j] : step_exec_[tier][j], cs_) != strata::rt::Ok) {
+                err = std::string("mtp draft step: ") + strata::rt::error_string(strata::rt::last_error());
                 return false;
             }
             if (dt) g_dt.launch_ms += hms(tl);
-            if (dt) cudaEventRecord(g_dt.ea[j], cs_);
-            (void) cudaStreamQuery(cs_);
+            if (dt) strata::rt::event_record(g_dt.ea[j], cs_);
+            (void) strata::rt::stream_query(cs_);
             prefetch_ple(drafts[j - 1]);
             tl = Clock::now();
             wait_step(j);
@@ -3202,17 +2552,17 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
         prefetch_ple(drafts[n - 1]);
         const Clock::time_point t_pre_sync = Clock::now();
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+        if (strata::rt::stream_sync(cs_) != strata::rt::Ok) {
+            err = std::string("mtp draft: ") + strata::rt::error_string(strata::rt::last_error());
             return false;
         }
         if (dt) {
             float ms = 0;
             double r = 0, s = 0, gp = 0;
-            if (cudaEventElapsedTime(&ms, g_dt.eb[0], g_dt.ea[0]) == cudaSuccess) r = ms;
+            if (strata::rt::event_elapsed_time(&ms, g_dt.eb[0], g_dt.ea[0]) == strata::rt::Ok) r = ms;
             for (int j = 1; j < n; ++j) {
-                if (cudaEventElapsedTime(&ms, g_dt.eb[j], g_dt.ea[j]) == cudaSuccess) s += ms;
-                if (cudaEventElapsedTime(&ms, g_dt.ea[j - 1], g_dt.eb[j]) == cudaSuccess) gp += ms;
+                if (strata::rt::event_elapsed_time(&ms, g_dt.eb[j], g_dt.ea[j]) == strata::rt::Ok) s += ms;
+                if (strata::rt::event_elapsed_time(&ms, g_dt.ea[j - 1], g_dt.eb[j]) == strata::rt::Ok) gp += ms;
             }
             g_dt.round_ms += r; g_dt.step_ms += s; g_dt.gap_ms += gp;
             g_dt.steps += n - 1; ++g_dt.rounds;
@@ -3263,8 +2613,8 @@ bool MtpDrafter::stage_source_R(int T, std::string& err) {
     if (src_R_ == nullptr || src_R_ == window_R_) return true;
     const Clock::time_point t_src = Clock::now();
     struct SrcTime { MtpDrafter& d; Clock::time_point t; ~SrcTime() { d.ms_src += ms_since(t); ++d.n_src; } } src_time{*this, t_src};
-    if (cudaMemcpyAsync((void*) window_R_, src_R_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
-                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+    if (strata::rt::memcpy_async((void*) window_R_, src_R_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
+                        strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok) {
         err = "mtp: staging the window's residual rows failed";
         return false;
     }
@@ -3286,12 +2636,12 @@ bool MtpDrafter::prepare_chain(std::string& err) {
         for (int j = 1; j <= max_t_ - 2; ++j)
             if (!capture_step(j, false, tr, err)) return false;
     }
-    if (ev_chain_ == nullptr && cudaEventCreateWithFlags(&ev_chain_, cudaEventDisableTiming) != cudaSuccess) {
+    if (ev_chain_ == nullptr && strata::rt::event_create_with_flags(&ev_chain_, strata::rt::EventDisableTiming) != strata::rt::Ok) {
         err = "mtp: event creation failed";
         return false;
     }
-    for (cudaEvent_t& e : ev_step_)
-        if (e == nullptr && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+    for (strata::rt::Event& e : ev_step_)
+        if (e == nullptr && strata::rt::event_create_with_flags(&e, strata::rt::EventDisableTiming) != strata::rt::Ok) {
             err = "mtp: event creation failed";
             return false;
         }
@@ -3345,17 +2695,17 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (!stage_source_R(T, err)) return false;
     chain_tier_ = tier;
     chain_early_ = std::max(0, std::min(n_early, n_out));
-    bool ok = cudaGraphLaunch(round_exec_[tier][T], cs_) == cudaSuccess;
-    if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
+    bool ok = strata::rt::graph_launch(round_exec_[tier][T], cs_) == strata::rt::Ok;
+    if (ok && chain_early_ >= 1) ok = strata::rt::event_record(ev_step_[0], cs_) == strata::rt::Ok;
     for (int j = 1; ok && j < n_out; ++j) {
-        ok = cudaGraphLaunch(step_exec_[tier][j], cs_) == cudaSuccess;
-        if (ok && j < chain_early_) ok = cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
+        ok = strata::rt::graph_launch(step_exec_[tier][j], cs_) == strata::rt::Ok;
+        if (ok && j < chain_early_) ok = strata::rt::event_record(ev_step_[j], cs_) == strata::rt::Ok;
     }
-    if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
-        err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
+    if (!ok || strata::rt::event_record(ev_chain_, cs_) != strata::rt::Ok) {
+        err = std::string("mtp chain: ") + strata::rt::error_string(strata::rt::last_error());
         return false;
     }
-    (void) cudaStreamQuery(cs_);   // WDDM: submit now
+    (void) strata::rt::stream_query(cs_);   // WDDM: submit now
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
@@ -3378,12 +2728,12 @@ bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     if (!chain_live_) steps_seen_ = chain_n_;   // an ended chain's outputs are all in chain_tok_ (chain_poll)
     bool ok = true;
     for (int j = chain_n_; ok && j < n_out; ++j)
-        ok = cudaGraphLaunch(step_exec_[chain_tier_][j], cs_) == cudaSuccess && cudaEventRecord(ev_step_[j], cs_) == cudaSuccess;
-    if (!ok || cudaEventRecord(ev_chain_, cs_) != cudaSuccess) {
-        err = std::string("mtp chain: ") + cudaGetErrorString(cudaGetLastError());
+        ok = strata::rt::graph_launch(step_exec_[chain_tier_][j], cs_) == strata::rt::Ok && strata::rt::event_record(ev_step_[j], cs_) == strata::rt::Ok;
+    if (!ok || strata::rt::event_record(ev_chain_, cs_) != strata::rt::Ok) {
+        err = std::string("mtp chain: ") + strata::rt::error_string(strata::rt::last_error());
         return false;
     }
-    (void) cudaStreamQuery(cs_);   // WDDM: submit now
+    (void) strata::rt::stream_query(cs_);   // WDDM: submit now
     chain_early_ = n_out;
     chain_live_ = true;
     chain_n_ = n_out;
@@ -3395,9 +2745,9 @@ int MtpDrafter::chain_outputs_ready(std::string& err) {
     if (!chain_live_) return chain_n_;
     const OnDevice on_device(device_);
     while (steps_seen_ < chain_early_) {
-        const cudaError_t q = cudaEventQuery(ev_step_[steps_seen_]);
-        if (q == cudaErrorNotReady) break;
-        if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+        const strata::rt::Error q = strata::rt::event_query(ev_step_[steps_seen_]);
+        if (q == strata::rt::ErrorNotReady) break;
+        if (q != strata::rt::Ok) { err = std::string("mtp chain: ") + strata::rt::error_string(q); return -1; }
         chain_tok_[steps_seen_] = ((volatile int32_t*) h_out_)[steps_seen_];
         chain_prob_[steps_seen_] = ((volatile float*) h_prob_)[steps_seen_];
         ++steps_seen_;
@@ -3408,10 +2758,10 @@ int MtpDrafter::chain_outputs_ready(std::string& err) {
 int MtpDrafter::chain_poll(std::string& err) {
     if (!chain_live_) return 1;
     const OnDevice on_device(device_);
-    const cudaError_t q = cudaEventQuery(ev_chain_);
-    if (q == cudaErrorNotReady) return 0;
+    const strata::rt::Error q = strata::rt::event_query(ev_chain_);
+    if (q == strata::rt::ErrorNotReady) return 0;
     chain_live_ = false;
-    if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
+    if (q != strata::rt::Ok) { err = std::string("mtp chain: ") + strata::rt::error_string(q); return -1; }
     for (int j = 0; j < chain_n_; ++j) {
         chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
         chain_prob_[j] = ((volatile float*) h_prob_)[j];
@@ -3425,13 +2775,6 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
     if (result) { *result = {}; if (n_drafts) *n_drafts = 0; }
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     if (!decode_ready(err)) return false;   // the first round's steps read the 512 experts
-#if defined(STRATA_GPU_METAL)
-    {   // the decode window's row 0 is the residual (the window that just ran)
-        (void) R_row;
-        std::vector<int32_t> toks((size_t) T, token);
-        return draft(1, toks.data(), cell, 0, drafts, err, probs, min_p, n_drafts, result);
-    }
-#endif
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
     const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
@@ -3440,8 +2783,8 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
     // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
     const int64_t HCN = g_->hc * g_->n_embd;
     for (int t = 0; t < T; ++t)
-        if (cudaMemcpy((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
-                       cudaMemcpyDeviceToDevice) != cudaSuccess) {
+        if (strata::rt::memcpy((void*) (window_R_ + (size_t) t * HCN), R_row, (size_t) HCN * sizeof(float),
+                       strata::rt::CopyDeviceToDevice) != strata::rt::Ok) {
             err = "mtp: staging the first residual failed";
             return false;
         }
@@ -3452,10 +2795,6 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
 // ---- STRATA_BATCH_MTP_FUSED=1: multi-slot batched MTP drafting (opt-in, default off)
 
 bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items, int n_drafts) const {
-#if defined(STRATA_GPU_METAL)
-    (void) items; (void) n_items; (void) n_drafts;
-    return false;
-#else
     if (items == nullptr || n_items < 1 || n_drafts < 1 || n_drafts > 3 || g_ == nullptr || head_ == nullptr || wt_ == nullptr) return false;
     if (experts_ == nullptr || dense_ == nullptr || ss_ == nullptr || ss_->k < 1) return false;
     if (experts_lent_ || chain_live_ || max_t_ < 2 || cell_floor_enabled() || mtp_catchup_all() || top2_env()) return false;
@@ -3480,9 +2819,6 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items, int n
         if (sl->hnorm_stream_ != hnorm_stream_ || (sl->owns_weights_ && sl->q4_ != q4_) || (sl->owns_draft_head_ && sl->q4_head_ != q4_head_)) return false;
         if (sl->experts_ != experts_ || sl->dense_ != dense_ || sl->ss_ == nullptr || sl->ss_->k != ss_->k) return false;
         if (sl->native_experts_ != native_experts_ || sl->expert_blob_bytes_ != expert_blob_bytes_) return false;
-#if defined(STRATA_HAVE_Q4S)
-        if (sl->q4s_experts_ != q4s_experts_) return false;
-#endif
         if (native_experts_ && (sl->expert_layout_.gu_type != expert_layout_.gu_type ||
                                 sl->expert_layout_.d_type != expert_layout_.d_type ||
                                 sl->expert_layout_.bytes != expert_layout_.bytes))
@@ -3495,7 +2831,6 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items, int n
         if (sl->st_.max_cells - (it.pos0 + a + n_drafts) < 1) return false;
     }
     return true;
-#endif
 }
 
 bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hint) {
@@ -3543,9 +2878,9 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
     const int cascade_slots = want_cascade ? mtp_cascade_scratch_slots(cap_m, sc_floats, want_attn_slots) : 0;
 
     auto cleanup = [&]() {
-        if (bm_arena_) { cudaFree(bm_arena_); bm_arena_ = nullptr; }
+        if (bm_arena_) { strata::rt::free(bm_arena_); bm_arena_ = nullptr; }
         void* hs[] = {h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_pos_kv_, h_bm_floor_, h_bm_out_, h_bm_prob_, h_bm_cascade_, h_bm_pools_, h_bm_R_src_};
-        for (void* h : hs) if (h) cudaFreeHost(h);
+        for (void* h : hs) if (h) strata::rt::free_host(h);
         h_bm_tok_ = m_bm_tok_ = nullptr;
         h_bm_step_ = m_bm_step_ = nullptr;
         h_bm_pos_ = m_bm_pos_ = nullptr;
@@ -3629,13 +2964,13 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
     };
     Bump count;
     carve(count);
-    if (cudaMalloc(&bm_arena_, count.used) != cudaSuccess) {
-        (void) cudaGetLastError();
+    if (strata::rt::malloc(&bm_arena_, count.used) != strata::rt::Ok) {
+        (void) strata::rt::last_error();
         cleanup();
         err = "mtp batch: staging buffers do not fit";
         return false;
     }
-    cudaMemset(bm_arena_, 0, count.used);
+    strata::rt::memset(bm_arena_, 0, count.used);
     Bump real;
     real.base = (uint8_t*) bm_arena_;
     carve(real);
@@ -3653,7 +2988,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
             strata::kernels::fused_gr_quantize_q8_0(bf16("mlp_hyper_connection.block_inject_weight.weight"), bm_q8_minj_, nb_inj, cs_);
         strata::kernels::fused_gr_quantize_q8_0(bf16("hyper_connection_mixer.input_mix_weight_down.weight"), bm_q8_hdown_, nb_down, cs_);
         strata::kernels::fused_gr_quantize_q8_0(bf16("hyper_connection_mixer.input_mix_weight_up.weight"), bm_q8_hup_, nb_up, cs_);
-        cudaStreamSynchronize(cs_);
+        strata::rt::stream_sync(cs_);
     }
     vram_ += count.used;
     bm_max_t_ = cap_m;
@@ -3672,7 +3007,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
 }
 
 bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* step_d, const int32_t* pos_d,
-                                    const float* Rin_d, QsaState* const* states, cudaStream_t cs, std::string& err,
+                                    const float* Rin_d, QsaState* const* states, strata::rt::Stream cs, std::string& err,
                                     const int32_t* pos_kv_d,
                                     const strata::kernels::QsaAttnPools* pools_d) {
     using namespace strata::kernels;
@@ -3789,36 +3124,6 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             }
         } else {
             bool appended_q8_groups = false;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
-            if (T > 1 && T <= kKvAppendMaxGroups && !st_.kv_q4 && st_.kv_int8 && !st_.kv_hybrid) {
-                KvAppendQ8Groups groups{};
-                bool grp_ok = true;
-                for (int t = 0; t < T && grp_ok; ++t) {
-                    const QsaState& st = *states[t];
-                    if (!st.kv_int8 || st.kv_q4 || st.kv_hybrid) { grp_ok = false; break; }
-                    for (int j = 0; j < groups.ng; ++j) {
-                        const auto& prev = groups.group[j];
-                        if (prev.page_table == st.page_table || prev.k_q == st.k_q || prev.v_q == st.v_q ||
-                            prev.k_scale == st.k_scale || prev.v_scale == st.v_scale ||
-                            (st.host.k_q && prev.host.k_q == st.host.k_q) ||
-                            (st.host.v_q && prev.host.v_q == st.host.v_q) ||
-                            (st.host.k_scale && prev.host.k_scale == st.host.k_scale) ||
-                            (st.host.v_scale && prev.host.v_scale == st.host.v_scale)) {
-                            grp_ok = false;
-                            break;
-                        }
-                    }
-                    if (!grp_ok) break;
-                    auto& gr = groups.group[groups.ng++];
-                    gr.k_q = st.k_q; gr.v_q = st.v_q; gr.k_scale = st.k_scale; gr.v_scale = st.v_scale;
-                    gr.page_table = st.page_table; gr.host = st.host; gr.first = t; gr.ntok = 1;
-                }
-                if (grp_ok) {
-                    kv_append_q8_groups(groups, step_d, 4, kcur_, vcur_, (int) (NKV * HD), T, s, cs);
-                    appended_q8_groups = true;
-                }
-            }
-#endif
             if (!appended_q8_groups) {
                 for (int t = 0; t < T; ++t) {
                     QsaState& st = *states[t];
@@ -3842,7 +3147,7 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
 }
 
 bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d, QsaState* const* states,
-                                   cudaStream_t cs, std::string& err, int64_t slot_window, int64_t slot_cap,
+                                   strata::rt::Stream cs, std::string& err, int64_t slot_window, int64_t slot_cap,
                                    int out_step, const int32_t* floor_d,
                                    const strata::kernels::QsaAttnPools* pools_d, int kv_mode, bool kv_fp8) {
     using namespace strata::kernels;
@@ -3866,8 +3171,8 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
                                      (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos_d, cs);
         } else {
-            if (cudaMemcpy2DAsync(qcur_, (size_t) HD * 4, qfull_, (size_t) HD * 2 * 4, (size_t) HD * 4,
-                                  (size_t) (T * NH), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            if (strata::rt::memcpy2d_async(qcur_, (size_t) HD * 4, qfull_, (size_t) HD * 2 * 4, (size_t) HD * 4,
+                                  (size_t) (T * NH), strata::rt::CopyDeviceToDevice, cs) != strata::rt::Ok) {
                 err = "mtp batch: q split failed";
                 return false;
             }
@@ -3910,14 +3215,12 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             QsaAttnSlotPools sp{};
             for (int t = 0; t < T; ++t) sp.p[t] = qsa_attn_pools(*states[t]);
             bool cascade_attn = false;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
             if (!want_split && bm_cascade_scratch_ != nullptr && bm_cascade_slots_ >= 2 &&
                 bm_cascade_ != nullptr && T >= 2 && (bm_attn_scratch_ == nullptr || bm_attn_cap_ >= use_cap)) {
                 cascade_attn = qsa_decode_attn_slots_cascade(qcur_, sp, ident_, step_d, use_cap, s,
                                                              bm_cascade_scratch_, bm_cascade_slots_,
                                                              attn_, T, bm_cascade_, cs);
             }
-#endif
             const bool fused_attn =
                 cascade_attn ||
                 (!want_split && bm_attn_scratch_ != nullptr && bm_attn_cap_ >= use_cap &&
@@ -3975,17 +3278,13 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         const bool fuse_head_gr = mtp_fuse_head_gr_on() && strata::kernels::fused_gr_supported(g_->n_embd, g_->hc, g_->hc_lr);
         const bool head_mix_multi_on = mtp_head_mix_multi_on();
         static const bool branch_on = [] {
-#if defined(STRATA_USE_HIP)
-            return false;
-#else
             const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
             return v == nullptr || std::atoi(v) != 0;
-#endif
         }();
         const bool use_branch = branch_on && side_ != nullptr && sh_fork_ != nullptr && sh_join_ != nullptr;
-        cudaStream_t sh_cs = cs;
+        strata::rt::Stream sh_cs = cs;
         if (use_branch) {
-            if (cudaEventRecord(sh_fork_, cs) != cudaSuccess || cudaStreamWaitEvent(side_, sh_fork_, 0) != cudaSuccess) {
+            if (strata::rt::event_record(sh_fork_, cs) != strata::rt::Ok || strata::rt::stream_wait_event(side_, sh_fork_, 0) != strata::rt::Ok) {
                 err = "mtp batch: shared expert fork failed";
                 return false;
             }
@@ -3999,7 +3298,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
         };
         if (use_branch) {
             shared_rows();
-            if (cudaEventRecord(sh_join_, side_) != cudaSuccess) {
+            if (strata::rt::event_record(sh_join_, side_) != strata::rt::Ok) {
                 err = "mtp batch: shared expert join record failed";
                 return false;
             }
@@ -4008,12 +3307,10 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
         }
-#ifdef STRATA_Q4_OPT   // qwen4-opt: as in record_rest
         else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, K)) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_topk_logits(logits_, ids_, w_, T, cs);
         }
-#endif
         else {
             for (int t = 0; t < T; ++t) {
                 bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
@@ -4023,18 +3320,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                     router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs);
             }
         }
-#if defined(STRATA_HAVE_Q4S)
-        if (q4s_experts_) {
-            moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_blob_bytes_, grp_ptr_,
-                               grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
-            strata::kernels::q4s_fwht128(mixed_, q4s_xr_, T, (int) N, cs);
-            strata::kernels::q4s_expert_grouped(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_,
-                                                (int64_t) T * K, (int64_t) T * K, q4s_xr_, hit_scratch_, parts_,
-                                                (int) N, (int) g.n_ff, cs);
-        } else if (native_experts_) {
-#else
         if (native_experts_) {
-#endif
             moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) expert_layout_.bytes, grp_ptr_,
                                grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);
             native_quantize_q8_1(mixed_, hit_xq_, (int) N, T, cs);
@@ -4048,7 +3334,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
                                   hit_xq_, hit_xs_, hit_scratch_, parts_, cs, T);
         }
         if (use_branch) {
-            if (cudaStreamWaitEvent(cs, sh_join_, 0) != cudaSuccess) {
+            if (strata::rt::stream_wait_event(cs, sh_join_, 0) != strata::rt::Ok) {
                 err = "mtp batch: shared expert join wait failed";
                 return false;
             }
@@ -4153,7 +3439,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
 }
 
 bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu, QsaState* const* states_cu, int n_acc,
-                                     QsaState* const* states_acc, cudaGraphExec_t& out_exec, std::string& err,
+                                     QsaState* const* states_acc, strata::rt::GraphExec& out_exec, std::string& err,
                                      int64_t slot_window, int64_t slot_cap, int n_drafts, bool has_floor,
                                      bool indirect, int kv_mode, bool kv_fp8) {
     auto it = bm_graphs_.find(key);
@@ -4167,10 +3453,10 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
         auto victim = bm_used_.begin();
         for (auto u = bm_used_.begin(); u != bm_used_.end(); ++u)
             if (u->second < victim->second) victim = u;
-        if (cs_) (void) cudaStreamSynchronize(cs_);
+        if (cs_) (void) strata::rt::stream_sync(cs_);
         auto gi = bm_graphs_.find(victim->first);
         if (gi != bm_graphs_.end()) {
-            if (gi->second) cudaGraphExecDestroy(gi->second);
+            if (gi->second) strata::rt::graph_exec_destroy(gi->second);
             bm_graphs_.erase(gi);
         }
         bm_used_.erase(victim);
@@ -4180,7 +3466,7 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
     const int64_t NKV = g_->n_head_kv;
     const int64_t HCN = g_->hc * g_->n_embd;
     const int M = bm_max_t_;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+    if (strata::rt::stream_begin_capture(cs_, strata::rt::CaptureModeThreadLocal) != strata::rt::Ok) {
         err = "mtp batch: begin capture";
         return false;
     }
@@ -4234,11 +3520,11 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
                                 bm_pos_kv_, indirect ? bm_pools_ : nullptr);
     for (int d = 0; ok && d < n_drafts; ++d) {
         if (d > 0) {
-            if (cudaMemcpyAsync(bm_tok_ + M, out_ids_, (size_t) n_acc * sizeof(int32_t),
-                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                cudaMemcpyAsync(bm_Rin_acc_, R_, (size_t) n_acc * (size_t) HCN * sizeof(float),
-                                cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-                err = std::string("mtp batch: capture chain D2D failed: ") + cudaGetErrorString(cudaGetLastError());
+            if (strata::rt::memcpy_async(bm_tok_ + M, out_ids_, (size_t) n_acc * sizeof(int32_t),
+                                strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok ||
+                strata::rt::memcpy_async(bm_Rin_acc_, R_, (size_t) n_acc * (size_t) HCN * sizeof(float),
+                                strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok) {
+                err = std::string("mtp batch: capture chain D2D failed: ") + strata::rt::error_string(strata::rt::last_error());
                 ok = false;
                 break;
             }
@@ -4253,7 +3539,7 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
                                    has_floor ? bm_floor_ : nullptr,
                                    indirect ? (bm_pools_ + M) : nullptr, kv_mode, kv_fp8);
     }
-    cudaGraphExec_t exec = nullptr;
+    strata::rt::GraphExec exec = nullptr;
     if (!finish_capture(cs_, ok, exec, "batch slots", err)) return false;
     bm_graphs_[key] = exec;
     bm_used_[key] = ++bm_tick_;
@@ -4262,11 +3548,6 @@ bool MtpDrafter::capture_batch_slots(const std::vector<uintptr_t>& key, int n_cu
 }
 
 bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::string& err, int n_drafts) {
-#if defined(STRATA_GPU_METAL)
-    (void) items; (void) n_items; (void) n_drafts;
-    err = "mtp batch: unsupported on Metal";
-    return false;
-#else
     if (!decode_ready(err)) return false;
     if (!can_draft_slots(items, n_items, n_drafts)) {
         err = "mtp batch: preconditions not met";
@@ -4367,7 +3648,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         const uint32_t kv_tag = strata::core::mtp_indirect::kv_mode_tag(
             states_acc[0]->kv_q4, states_acc[0]->kv_int8, kv_fp8, states_acc[0]->kv_rot);
 
-        cudaGraphExec_t exec = nullptr;
+        strata::rt::GraphExec exec = nullptr;
         if (use_indirect) {
             const auto karr = strata::core::mtp_indirect::make_graph_key(n_cu, chunk, kv_tag);
             std::vector<uintptr_t> key(karr.begin(), karr.end());
@@ -4413,7 +3694,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
             QsaState& st_i = *states_acc[i];
             if (st_i.shared_kv && !shared_kv_prepare_write(*st_i.shared_kv, it.pos0, it.keep + n_drafts - 1, cs_, err)) {
-                (void) cudaStreamSynchronize(cs_);
+                (void) strata::rt::stream_sync(cs_);
                 return false;
             }
         }
@@ -4469,9 +3750,9 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 for (int c = 0; c < nc; ++c) {
                     const BatchSlotDraft& it = items[cu_items[c]];
-                    if (cudaMemcpyAsync(bm_Rin_cu_ + (size_t) c * HCN, it.R_rows + (size_t) c_pass * HCN,
-                                        (size_t) HCN * sizeof(float), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-                        err = std::string("mtp batch: staging catch-up R failed: ") + cudaGetErrorString(cudaGetLastError());
+                    if (strata::rt::memcpy_async(bm_Rin_cu_ + (size_t) c * HCN, it.R_rows + (size_t) c_pass * HCN,
+                                        (size_t) HCN * sizeof(float), strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok) {
+                        err = std::string("mtp batch: staging catch-up R failed: ") + strata::rt::error_string(strata::rt::last_error());
                         return false;
                     }
                 }
@@ -4485,8 +3766,8 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 if (!record_front_slots(nc, bm_tok_, bm_step_, bm_pos_, bm_Rin_cu_, states_cu, cs_, err, bm_pos_kv_)) return false;
                 if (c_pass + 1 < max_keep - 1) {
                     // Ensure host mapped buffers h_bm_tok_/h_bm_step_/h_bm_pos_[0..M-1] are consumed before overwriting for next catch-up pass.
-                    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-                        err = std::string("mtp batch: catch-up sync: ") + cudaGetErrorString(cudaGetLastError());
+                    if (strata::rt::stream_sync(cs_) != strata::rt::Ok) {
+                        err = std::string("mtp batch: catch-up sync: ") + strata::rt::error_string(strata::rt::last_error());
                         return false;
                     }
                 }
@@ -4495,9 +3776,9 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             for (int i = 0; i < chunk; ++i) {
                 const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
                 const int a = it.keep - 1;
-                if (cudaMemcpyAsync(bm_Rin_acc_ + (size_t) i * HCN, it.R_rows + (size_t) a * HCN,
-                                    (size_t) HCN * sizeof(float), cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-                    err = std::string("mtp batch: staging accepted R failed: ") + cudaGetErrorString(cudaGetLastError());
+                if (strata::rt::memcpy_async(bm_Rin_acc_ + (size_t) i * HCN, it.R_rows + (size_t) a * HCN,
+                                    (size_t) HCN * sizeof(float), strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok) {
+                    err = std::string("mtp batch: staging accepted R failed: ") + strata::rt::error_string(strata::rt::last_error());
                     return false;
                 }
             }
@@ -4517,11 +3798,11 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 gkey.push_back((uintptr_t) n_drafts);
                 gkey.push_back((uintptr_t) ((uint64_t) sl_win ^ ((uint64_t) sl_cap << 20) ^ (has_floor ? 1ull : 0ull)));
                 for (int i = 0; i < chunk; ++i) gkey.push_back((uintptr_t) states_acc[i]);
-                cudaGraphExec_t mexec = nullptr;
+                strata::rt::GraphExec mexec = nullptr;
                 if (!capture_batch_slots(gkey, 0, nullptr, chunk, states_acc, mexec, err, sl_win, sl_cap, n_drafts, has_floor))
                     return false;
-                if (cudaGraphLaunch(mexec, cs_) != cudaSuccess) {
-                    err = std::string("mtp batch multi graph: ") + cudaGetErrorString(cudaGetLastError());
+                if (strata::rt::graph_launch(mexec, cs_) != strata::rt::Ok) {
+                    err = std::string("mtp batch multi graph: ") + strata::rt::error_string(strata::rt::last_error());
                     return false;
                 }
             } else {
@@ -4537,11 +3818,11 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 // Draft step 0 .. n_drafts - 1 (all async on cs_, zero intermediate host sync!)
                 for (int d = 0; d < n_drafts; ++d) {
                     if (d > 0) {
-                        if (cudaMemcpyAsync(bm_tok_ + M, out_ids_, (size_t) chunk * sizeof(int32_t),
-                                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
-                            cudaMemcpyAsync(bm_Rin_acc_, R_, (size_t) chunk * (size_t) HCN * sizeof(float),
-                                            cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-                            err = std::string("mtp batch: chain step D2D failed: ") + cudaGetErrorString(cudaGetLastError());
+                        if (strata::rt::memcpy_async(bm_tok_ + M, out_ids_, (size_t) chunk * sizeof(int32_t),
+                                            strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok ||
+                            strata::rt::memcpy_async(bm_Rin_acc_, R_, (size_t) chunk * (size_t) HCN * sizeof(float),
+                                            strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok) {
+                            err = std::string("mtp batch: chain step D2D failed: ") + strata::rt::error_string(strata::rt::last_error());
                             return false;
                         }
                     }
@@ -4579,18 +3860,18 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             if (!use_indirect) {
                 for (int c = 0; c < n_cu; ++c) {
                     const BatchSlotDraft& it = items[cu_items[c]];
-                    if (cudaMemcpyAsync(bm_Rin_cu_ + (size_t) c * HCN, it.R_rows, (size_t) HCN * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-                        err = std::string("mtp batch: staging catch-up R failed: ") + cudaGetErrorString(cudaGetLastError());
+                    if (strata::rt::memcpy_async(bm_Rin_cu_ + (size_t) c * HCN, it.R_rows, (size_t) HCN * sizeof(float),
+                                        strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok) {
+                        err = std::string("mtp batch: staging catch-up R failed: ") + strata::rt::error_string(strata::rt::last_error());
                         return false;
                     }
                 }
                 for (int i = 0; i < chunk; ++i) {
                     const BatchSlotDraft& it = items[order[(size_t) (base + i)]];
                     const int a = it.keep - 1;
-                    if (cudaMemcpyAsync(bm_Rin_acc_ + (size_t) i * HCN, it.R_rows + (size_t) a * HCN, (size_t) HCN * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-                        err = std::string("mtp batch: staging accepted R failed: ") + cudaGetErrorString(cudaGetLastError());
+                    if (strata::rt::memcpy_async(bm_Rin_acc_ + (size_t) i * HCN, it.R_rows + (size_t) a * HCN, (size_t) HCN * sizeof(float),
+                                        strata::rt::CopyDeviceToDevice, cs_) != strata::rt::Ok) {
+                        err = std::string("mtp batch: staging accepted R failed: ") + strata::rt::error_string(strata::rt::last_error());
                         return false;
                     }
                 }
@@ -4616,13 +3897,13 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 if (!record_front_slots(chunk, bm_tok_ + M, bm_step_ + M * 4, bm_pos_ + M * NH, bm_Rin_acc_, states_acc, cs_, err)) return false;
                 if (!record_rest_slots(chunk, bm_step_ + M * 4, bm_pos_ + M * NH, states_acc, cs_, err, sl_win, sl_cap, 0)) return false;
             } else {
-                if (cudaGraphLaunch(exec, cs_) != cudaSuccess) {
-                    err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
+                if (strata::rt::graph_launch(exec, cs_) != strata::rt::Ok) {
+                    err = std::string("mtp batch: ") + strata::rt::error_string(strata::rt::last_error());
                     return false;
                 }
             }
         }
-        (void) cudaStreamQuery(cs_);
+        (void) strata::rt::stream_query(cs_);
 
         // Overlap per-slot NVMe PLE prefetch with the batched MTP forward on the GPU
         int32_t ple_prev[64][2] = {};
@@ -4648,8 +3929,8 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         }
 
         progress_at("mtp batch draft: waiting for the GPU");
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp batch: ") + cudaGetErrorString(cudaGetLastError());
+        if (strata::rt::stream_sync(cs_) != strata::rt::Ok) {
+            err = std::string("mtp batch: ") + strata::rt::error_string(strata::rt::last_error());
             return false;
         }
         strata_load_fence();
@@ -4669,7 +3950,6 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         }
     }
     return true;
-#endif
 }
 
 }  // namespace strata::core

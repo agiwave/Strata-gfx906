@@ -5,6 +5,7 @@
 // complexes (PHB / SYS / ACS) without NVLink / native hardware P2P atomics.
 #pragma once
 
+#include "strata/platform/runtime.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -15,15 +16,8 @@
 #include <string>
 #include <vector>
 
-#if defined(__linux__)
 #include <sys/stat.h>
 #include <unistd.h>
-#endif
-
-#if !defined(STRATA_P2P_SAFE_NO_GPU) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
-#include <cuda_runtime.h>
-#endif
-
 namespace strata::core {
 
 namespace detail {
@@ -81,7 +75,6 @@ inline bool linux_iommu_is_strict(bool has_iommu_group, bool has_type_file,
     return !cmdline_has_iommu_pt(proc_cmdline);
 }
 
-#if defined(__linux__)
 inline bool linux_bdf_strict_iommu(const std::string& bdf_lower,
                                    const std::string& sysfs_pci_root = "/sys/bus/pci/devices",
                                    const std::string& proc_cmdline_path = "/proc/cmdline") {
@@ -96,11 +89,9 @@ inline bool linux_bdf_strict_iommu(const std::string& bdf_lower,
     if (!has_type) (void) read_small_text_file(proc_cmdline_path, cmdline);
     return linux_iommu_is_strict(has_group, has_type, type_text, cmdline);
 }
-#endif
 
 }  // namespace detail
 
-#if !defined(STRATA_P2P_SAFE_NO_GPU) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 /// Unified safety gate for direct GPU-to-GPU P2P (`cudaDeviceEnablePeerAccess` / `cudaMemcpyPeer*`).
 /// - Honors `STRATA_PEER_NO_P2P`: `!= 0` forces P2P off; `== 0` forces P2P on.
 /// - Allows NVLink / native hardware P2P atomics (`cudaDevP2PAttrNativeAtomicSupported == 1`).
@@ -112,17 +103,10 @@ inline bool p2p_topology_safe(int dev0, int dev1) {
     if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && np[0] != '\0') {
         return std::atoi(np) == 0;
     }
-#if !defined(STRATA_USE_HIP)
-    int atomic_ok = 0;
-    if (cudaDeviceGetP2PAttribute(&atomic_ok, cudaDevP2PAttrNativeAtomicSupported, dev0, dev1) == cudaSuccess && atomic_ok) {
-        return true;   // NVLink or true hardware P2P switch with native atomics
-    }
-    (void) cudaGetLastError();
-#if defined(__linux__)
     auto bdf_of = [](int d) -> std::string {
         char bdf[64] = {};
-        if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), d) != cudaSuccess) {
-            (void) cudaGetLastError();
+        if (strata::rt::device_get_pci_bus_id(d, bdf, (int) sizeof(bdf)) != strata::rt::Ok) {
+            (void) strata::rt::last_error();
             return {};
         }
         for (char* p = bdf; *p; ++p) *p = (char) std::tolower((unsigned char) *p);
@@ -166,42 +150,35 @@ inline bool p2p_topology_safe(int dev0, int dev1) {
         }
         if (common_bridges == 0) return false;   // PHB / NODE / SYS (no shared PCIe switch)
     }
-#endif
-#endif
     return true;
 }
 
 /// Safe synchronous device-to-device copy across GPUs: uses cudaMemcpyPeer when p2p_topology_safe()
 /// allows direct P2P, and falls back to a host-staged copy otherwise (avoiding BAR1 IOMMU write faults).
-inline cudaError_t p2p_safe_memcpy_sync(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
-    if (bytes == 0) return cudaSuccess;
+inline strata::rt::Error p2p_safe_memcpy_sync(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes) {
+    if (bytes == 0) return strata::rt::Ok;
     if (dst_dev == src_dev) {
         int prev = 0;
-        (void) cudaGetDevice(&prev);
-        if (prev != dst_dev) (void) cudaSetDevice(dst_dev);
-        const cudaError_t e = cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToDevice);
-        if (prev != dst_dev) (void) cudaSetDevice(prev);
+        (void) strata::rt::get_device(&prev);
+        if (prev != dst_dev) (void) strata::rt::set_device(dst_dev);
+        const strata::rt::Error e = strata::rt::memcpy(dst, src, bytes, strata::rt::CopyDeviceToDevice);
+        if (prev != dst_dev) (void) strata::rt::set_device(prev);
         return e;
     }
     if (p2p_topology_safe(src_dev, dst_dev)) {
-        return cudaMemcpyPeer(dst, dst_dev, src, src_dev, bytes);
+        return strata::rt::memcpy_peer(dst, dst_dev, src, src_dev, bytes);
     }
     std::vector<uint8_t> stage(bytes);
     int prev = 0;
-    (void) cudaGetDevice(&prev);
-    if (prev != src_dev) (void) cudaSetDevice(src_dev);
-    cudaError_t e = cudaMemcpy(stage.data(), src, bytes, cudaMemcpyDeviceToHost);
-    if (e == cudaSuccess) {
-        if (src_dev != dst_dev) (void) cudaSetDevice(dst_dev);
-        e = cudaMemcpy(dst, stage.data(), bytes, cudaMemcpyHostToDevice);
+    (void) strata::rt::get_device(&prev);
+    if (prev != src_dev) (void) strata::rt::set_device(src_dev);
+    strata::rt::Error e = strata::rt::memcpy(stage.data(), src, bytes, strata::rt::CopyDeviceToHost);
+    if (e == strata::rt::Ok) {
+        if (src_dev != dst_dev) (void) strata::rt::set_device(dst_dev);
+        e = strata::rt::memcpy(dst, stage.data(), bytes, strata::rt::CopyHostToDevice);
     }
-    if (prev != dst_dev) (void) cudaSetDevice(prev);
+    if (prev != dst_dev) (void) strata::rt::set_device(prev);
     return e;
 }
-#else
-inline bool p2p_topology_safe(int dev0, int dev1) {
-    return dev0 < 0 || dev1 < 0 || dev0 == dev1;
-}
-#endif
 
 }  // namespace strata::core

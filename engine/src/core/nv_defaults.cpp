@@ -1,4 +1,7 @@
 // src/core/nv_defaults.cpp - see include/strata/core/nv_defaults.hpp.
+#include "strata/platform/runtime.hpp"
+#include "strata/ace/kernel_refs.hpp"
+#include "strata/quant/host_blocks.hpp"
 #include "strata/core/nv_defaults.hpp"
 
 #include "strata/core/defaults_026.hpp"
@@ -6,9 +9,6 @@
 #include "strata/core/nv_arch_class.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/core/q4_opt.hpp"
-#ifdef STRATA_RTX30_CUDA
-#include "strata/core/rtx30_q4.hpp"
-#endif  // STRATA_RTX30_CUDA
 #include "strata/core/sm120_series.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 
@@ -24,11 +24,7 @@ bool off(const char* name) {
 }
 
 constexpr bool is_hip_build() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     return true;
-#else
-    return false;
-#endif
 }
 
 bool icontains(const char* hay, const char* needle) {
@@ -107,12 +103,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PA_I8_TR", "1"},
             {"STRATA_DQ_FAST", "1"},
         };
-#ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
-#endif
         if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (ac == NvArchClass::Ampere) {
@@ -136,12 +130,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_EXP_MODE", "8"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
         };
-#ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
-#endif
         if (!defaults026) {
             t.push_back({"STRATA_RTX30_Q4", "1"});
             t.push_back({"STRATA_KQP_CUDA", "1"});
@@ -158,16 +150,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         }
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
-#ifdef STRATA_RTX30_CUDA
-        else if (main_vram_bytes > kAdaptFetchMaxVramBytes ||
-                 (!defaults026 && main_vram_bytes > kAdaptFetchLowVramBytes &&
-                  strata::core::rtx30_q4_request().mode == 2 &&
-                  strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_DEVHITS", true))) {
-            t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-        }
-#else  // not STRATA_RTX30_CUDA: the base text
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-#endif  // STRATA_RTX30_CUDA
     } else if (ac == NvArchClass::Ada) {
         // RTX 40 / Ada Lovelace (sm_89: RTX 4090 / 4080 / 4070 / 4060 / L40S / RTX 6000 Ada).
         if (off("STRATA_SM89_PERF") || defaults026) return t;
@@ -200,12 +183,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_AD102_OPT", "1"},
             {"STRATA_NV8211", "1"},
         };
-#ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_QFUSE", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
-#endif
         if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
@@ -229,12 +210,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PA_I8_TR", "1"},
             {"STRATA_DQ_FAST", "1"},
         };
-#ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_Q4_D_PDL", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
-#endif
         if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (ac == NvArchClass::BwDc) {
@@ -259,12 +238,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PA_I8_TR", "1"},
             {"STRATA_DQ_FAST", "1"},
         };
-#ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_Q4_D_PDL", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
-#endif
         if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (ac == NvArchClass::BwBig || ac == NvArchClass::BwSmall) {
@@ -306,7 +283,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_PF_FUSE_COMBINE_WRITE", "1"});
             t.push_back({"STRATA_DF_PDL", "1"});
         }
-#ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_Q4_D_PDL", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
@@ -318,7 +294,6 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
                 t.push_back({"STRATA_BATCH_SLOT_RUNS", "1"});
             }
         }
-#endif
         if (strata::df_ple_default(cudart_version, is_hip_build(), major, minor)) {
             t.push_back({"STRATA_DF_PLE", "1"});
         }
@@ -420,12 +395,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_Q6_PACKED", "1"},
             {"STRATA_Q45_PACKED", "1"},
         };
-#ifdef STRATA_Q4_OPT
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_Q4_D_PDL", "1"});
             t.push_back({"STRATA_SMALL_UNR", "3"});
         }
-#endif
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     }
@@ -438,11 +411,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
     bool fetch_set = false, split_set = false;
     for (const auto& kv : nv_default_env(major, minor, strata::qwen_defaults_026(), main_vram_bytes, cudart_version, sm75_tensor_cores, main_sm_count)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
-#if defined(_WIN32)
-        _putenv_s(kv.first.c_str(), kv.second.c_str());
-#else
         setenv(kv.first.c_str(), kv.second.c_str(), 0);
-#endif
         set.push_back(kv.first);
         if (kv.first == "STRATA_ADAPT_FETCH") fetch_set = true;
         if (kv.first == "STRATA_GDN_SPLIT") split_set = true;
@@ -532,11 +501,7 @@ std::vector<std::string> apply_nv_kq_default(int min_major, int min_minor, bool 
     std::vector<std::string> set;
     for (const auto& kv : nv_kq_default_env(min_major, min_minor)) {
         if (std::getenv(kv.first.c_str()) != nullptr) continue;   // the user's setting wins, whatever it is
-#if defined(_WIN32)
-        _putenv_s(kv.first.c_str(), kv.second.c_str());
-#else
         setenv(kv.first.c_str(), kv.second.c_str(), 0);
-#endif
         set.push_back(kv.first);
     }
     if (say && !set.empty())   // the engine passes say = false and prints the line after the expert layout is loaded, only for a set with K-quant experts (nv_kq_line_wanted)
@@ -558,11 +523,7 @@ void apply_spec_adapt_default(int major, int minor) {
     const std::pair<const char*, const char*> kv[2] = {{"STRATA_SPEC_ADAPT_EVERY", "2"}, {"STRATA_SPEC_ADAPT_WARM", "200"}};
     for (const auto& p : kv) {
         if (std::getenv(p.first) != nullptr) continue;
-#if defined(_WIN32)
-        _putenv_s(p.first, p.second);
-#else
         setenv(p.first, p.second, 0);
-#endif
     }
 }
 

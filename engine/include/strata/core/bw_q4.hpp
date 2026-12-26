@@ -25,9 +25,6 @@
     !defined(STRATA_ENABLE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && \
     (defined(__CUDACC__) || defined(CUDART_VERSION) || defined(CUDA_VERSION))
 #define STRATA_BW_Q4_CUDA_RUNTIME 1
-#if defined(__CUDACC__)
-#include <cuda_runtime.h>
-#endif
 #else
 #define STRATA_BW_Q4_CUDA_RUNTIME 0
 #endif
@@ -238,123 +235,6 @@ constexpr FusedMoeTileChoice choose_qwen4_sm120_tile(int sm_count, double avg_to
     return FusedMoeTileChoice{/*ww=*/4, /*wn=*/1, /*cp_async_weights=*/false};
 }
 
-#if STRATA_BW_Q4_CUDA_RUNTIME
-
-namespace detail {
-
-struct BwQ4DeviceCache {
-    static constexpr int kMaxDevs = 64;
-    std::atomic<int8_t> state[kMaxDevs];   // -1 uninit, 0 refused/off, 1 active
-    Q4Sm120Profile profiles[kMaxDevs];
-
-    BwQ4DeviceCache() {
-        for (int i = 0; i < kMaxDevs; ++i) {
-            state[i].store(-1, std::memory_order_relaxed);
-            profiles[i] = bw_q4_profile_for_sku(BlackwellSku::NONE, 0, 0);
-        }
-    }
-};
-
-inline BwQ4DeviceCache& bw_q4_device_cache() {
-    static BwQ4DeviceCache cache;
-    return cache;
-}
-
-inline bool bw_q4_probe_device(int dev) {
-    if (!bw_q4_env_requested()) return false;
-    if (dev < 0 || dev >= BwQ4DeviceCache::kMaxDevs) return false;
-    auto& cache = bw_q4_device_cache();
-    int8_t st = cache.state[dev].load(std::memory_order_acquire);
-    if (st >= 0) return st == 1;
-
-    cudaDeviceProp props{};
-    if (cudaGetDeviceProperties(&props, dev) != cudaSuccess) {
-        int8_t expected = -1;
-        if (cache.state[dev].compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
-            std::fprintf(stderr, "strata: STRATA_BW_Q4 refused on device %d: cudaGetDeviceProperties failed; running unchanged stock path\n", dev);
-        }
-        return false;
-    }
-
-    const bool allow_unproven = bw_q4_allow_unproven_sm120();
-    const BlackwellSku sku = bw_q4_match_card(
-        props.name, props.major, props.minor, props.multiProcessorCount,
-        static_cast<uint64_t>(props.totalGlobalMem), allow_unproven);
-
-    if (sku == BlackwellSku::NONE) {
-        int8_t expected = -1;
-        if (cache.state[dev].compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
-            std::fprintf(stderr,
-                "strata: STRATA_BW_Q4 refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB): "
-                "requires proven Blackwell sm_120 SKU (RTX PRO 6000 / RTX 5090 / RTX 5080 / RTX 5070 Ti); running unchanged stock path\n",
-                dev, props.name, props.major, props.minor, props.multiProcessorCount,
-                static_cast<double>(props.totalGlobalMem) / static_cast<double>(kBwGiB));
-        }
-        return false;
-    }
-
-    Q4Sm120Profile prof = bw_q4_profile_for_sku(sku, props.multiProcessorCount, static_cast<uint64_t>(props.totalGlobalMem));
-    if (props.l2CacheSize > 0) {
-        prof.l2_bytes = static_cast<uint32_t>(props.l2CacheSize);
-        const uint32_t safe_pin = static_cast<uint32_t>((static_cast<uint64_t>(props.l2CacheSize) * 3ULL) / 4ULL);
-        if (prof.l2_persist_pin_bytes > safe_pin) prof.l2_persist_pin_bytes = safe_pin;
-    }
-    cache.profiles[dev] = prof;
-    int8_t expected = -1;
-    if (cache.state[dev].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
-        std::fprintf(stderr,
-            "strata: STRATA_BW_Q4 active on device %d (%s, sm_%d%d, %d SMs, %.1f GiB, mode=%s%s)\n",
-            dev, props.name, props.major, props.minor, props.multiProcessorCount,
-            static_cast<double>(props.totalGlobalMem) / static_cast<double>(kBwGiB),
-            bw_q4_exact_env() ? "exact" : "fast",
-            sku == BlackwellSku::UNPROVEN_SM120 ? ", unproven-sm120-override" : "");
-    }
-    return true;
-}
-
-}  // namespace detail
-
-/// True iff STRATA_BW_Q4 is enabled AND CUDA device `dev` matches a proven Blackwell sm_120 SKU.
-inline bool bw_q4_active_for_device(int dev) {
-    return detail::bw_q4_probe_device(dev);
-}
-
-/// Alias for bw_q4_active_for_device(dev).
-inline bool bw_q4_device_ok(int dev) { return bw_q4_active_for_device(dev); }
-
-/// True iff STRATA_BW_Q4 is enabled AND the current CUDA device matches a proven Blackwell sm_120 SKU.
-inline bool bw_q4_active() {
-    if (!bw_q4_env_requested()) return false;
-    int dev = -1;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
-    return detail::bw_q4_probe_device(dev);
-}
-
-/// True iff STRATA_BW_Q4 is active on the current CUDA device in bit-exact lossless mode (STRATA_BW_Q4_EXACT=1).
-inline bool bw_q4_exact() { return bw_q4_active() && bw_q4_exact_env(); }
-
-/// True iff STRATA_BW_Q4 is active on the current CUDA device in fast mode (STRATA_BW_Q4_EXACT unset/0).
-inline bool bw_q4_fast() { return bw_q4_active() && !bw_q4_exact_env(); }
-
-/// Per-device Blackwell profile (valid when bw_q4_active_for_device(dev) is true).
-inline Q4Sm120Profile bw_q4_device_profile(int dev) {
-    if (!detail::bw_q4_probe_device(dev)) return bw_q4_profile_for_sku(BlackwellSku::NONE, 0, 0);
-    return detail::bw_q4_device_cache().profiles[dev];
-}
-
-/// Alias for bw_q4_device_profile(dev).
-inline Q4Sm120Profile bw_q4_profile(int dev) { return bw_q4_device_profile(dev); }
-
-/// Current CUDA device Blackwell profile.
-inline Q4Sm120Profile bw_q4_current_profile() {
-    int dev = -1;
-    if (!bw_q4_env_requested() || cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
-        return bw_q4_profile_for_sku(BlackwellSku::NONE, 0, 0);
-    }
-    return bw_q4_device_profile(dev);
-}
-
-#else
 
 inline bool bw_q4_active_for_device(int) { return false; }
 inline bool bw_q4_device_ok(int) { return false; }
@@ -365,6 +245,5 @@ inline Q4Sm120Profile bw_q4_device_profile(int) { return bw_q4_profile_for_sku(B
 inline Q4Sm120Profile bw_q4_profile(int) { return bw_q4_profile_for_sku(BlackwellSku::NONE, 0, 0); }
 inline Q4Sm120Profile bw_q4_current_profile() { return bw_q4_profile_for_sku(BlackwellSku::NONE, 0, 0); }
 
-#endif  // STRATA_BW_Q4_CUDA_RUNTIME
 
 }  // namespace strata::core
