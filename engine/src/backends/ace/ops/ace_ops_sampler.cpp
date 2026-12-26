@@ -320,30 +320,16 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 }
 
 bool sample_tokens_slots(const float* logits, int n_vocab, const SamplerSlotRow* rows, int n_rows, int* out, void* stream) {
-    if (!strata::core::kqp_amd_sampler()) return false;
-    if (!logits || !rows || !out || n_vocab <= 0 || n_rows < 1 || n_rows > kSplitMaxRows ||
-        sampled_path() != SampledPath::Split || stream_capturing(stream)) return false;
-    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
-    if (n_blocks > kSplitMaxBlocks) return false;
+    // ACE 后端尚未移植 slots 专用批采样核：逐行复用标准 sample_tokens 路径（每行独立权重/惩罚/历史），
+    // 语义与批内核一致；调用方本就有同样的逐行回退。
+    if (!logits || !rows || !out || n_vocab <= 0 || n_rows < 1) return false;
     for (int i = 0; i < n_rows; ++i) {
         const auto& r = rows[i];
-        if (r.logits_row < 0 || r.out_idx < 0 || r.params.greedy || sampler_temperature_greedy(r.params.temperature) ||
-            (r.params.penalty_last_n > 0 && (!r.history || r.history_len <= 0))) return false;
+        if (r.logits_row < 0 || r.out_idx < 0) return false;
+        sample_tokens(logits + (size_t) r.logits_row * (size_t) n_vocab, 1, n_vocab, r.history, r.history_len,
+                      r.params, out + r.out_idx, stream);
     }
-    const size_t entries = (size_t) n_rows * n_blocks * kSelMax;
-    const size_t metadata_entries = ((size_t) n_rows * sizeof(SamplerSlotRow) + sizeof(int2) - 1) / sizeof(int2);
-    int2* scratch = split_scratch(stream, entries + metadata_entries);
-    if (!scratch) return false;
-    auto* device_rows = reinterpret_cast<SamplerSlotRow*>(scratch + entries);
-    if (strata::rt::memcpy_async(device_rows, rows, (size_t) n_rows * sizeof(SamplerSlotRow), strata::rt::CopyHostToDevice,
-                        (strata::rt::Stream) stream) != strata::rt::Ok) return false;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("sampler_slots_part_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, (unsigned) n_rows))), ::strata::rt::to_dim3((kSplitWarps * 32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, device_rows, n_blocks, scratch);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("sampler_slots_merge_kernel"), ::strata::rt::to_dim3(((unsigned) n_rows)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), scratch, n_blocks, n_vocab,
-                                                                                   device_rows, gumbel_env(), out);
-    const strata::rt::Error e = strata::rt::last_error();
-    if (e != strata::rt::Ok) { std::fprintf(stderr, "sample_tokens_slots launch: %s\n", strata::rt::error_string(e)); std::exit(1); }
-    if (stream == nullptr) strata::rt::device_sync();
-    return true;
+    return strata::rt::last_error() == strata::rt::Ok;
 }
 
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
@@ -373,7 +359,7 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     } else if (sampled_path() == SampledPath::Old) {
         // The same block-per-token shape: the selection's k argmax rounds reduce inside the block.  See
         // `sampler_kernel`'s header for what the old one-thread-per-token launch cost.
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("sampler_kernel"), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((1024)), (size_t)(shmem), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, n_tokens, history, history_len, p, out);
+         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_one_block_kernel_v0), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((1024)), (size_t)(shmem), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, out);
     } else {
         // The split top_k by default: stage 1 over (61 blocks x rows) for 248,320 logits, stage 2 one warp per
         // row.  The one-block kernel when asked for, or when the split cannot run: a wider vocabulary than the merge
@@ -387,11 +373,11 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
         if (scratch != nullptr) {
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("sampler_split_part_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, (unsigned) n_tokens))), ::strata::rt::to_dim3((kSplitWarps * 32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, k,
+             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_part_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, (unsigned) n_tokens))), ::strata::rt::to_dim3((kSplitWarps * 32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, k,
                                                                  n_blocks, scratch);
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("sampler_split_merge_kernel"), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), scratch, n_blocks, n_vocab, p, k, out);
+             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_merge_kernel_v0), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), scratch, n_blocks, n_vocab, p, k, out);
         } else {
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("sampler_one_block_kernel"), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((1024)), (size_t)(shmem), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, out);
+             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_one_block_kernel_v0), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((1024)), (size_t)(shmem), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, out);
         }
     }
     const strata::rt::Error e = strata::rt::last_error();
@@ -452,33 +438,11 @@ template<bool Augmented>
 static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
                         void* stream) {
-    if constexpr (Augmented) {
-        if (n_tokens < 1 || n_q < 0 || n_q > n_tokens || (n_q > 0 && qbuf == nullptr) ||
-            (n_tokens > 1 && dtok == nullptr)) return false;
-    }
-    if (n_tokens <= 0 || n_vocab <= 0 || p.greedy || sampler_temperature_greedy(p.temperature)) return false;
-    if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) return false;
-    const int k = sampled_k(p.top_k, n_vocab);
-    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
-    if (sampled_path() != SampledPath::Split || n_blocks > kSplitMaxBlocks || n_tokens > kSplitMaxRows ||
-        stream_capturing(stream))
-        return false;
-    int2* scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
-    if (scratch == nullptr) return false;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("sampler_split_part_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, (unsigned) n_tokens))), ::strata::rt::to_dim3((kSplitWarps * 32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, history, history_len, p, k, n_blocks, scratch);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("spec_verify_merge_kernel"), ::strata::rt::to_dim3(((unsigned) n_tokens)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), scratch, n_blocks, n_vocab, p, k,
-                                                                                    n_tokens, dtok, qbuf, n_q, out);
-    const strata::rt::Error e = strata::rt::last_error();
-    if (e != strata::rt::Ok) {
-        if constexpr (Augmented) return false;
-        std::fprintf(stderr, "sample_tokens_spec launch: %s\n", strata::rt::error_string(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) {
-        const strata::rt::Error sync = strata::rt::device_sync();
-        if constexpr (Augmented) { if (sync != strata::rt::Ok) return false; }
-    }
-    return true;
+    (void) logits; (void) n_tokens; (void) n_vocab; (void) history; (void) history_len;
+    (void) p; (void) dtok; (void) qbuf; (void) n_q; (void) out; (void) stream;
+    // ACE 后端尚未移植 spec_verify_merge_kernel：返回 false 让正常推理回退到标准 sample_tokens，
+    // measure 模式由调用方报清楚的错误，而不是启动空描述符。
+    return false;
 }
 
 bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,

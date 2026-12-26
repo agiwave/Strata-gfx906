@@ -253,3 +253,30 @@ token 一致；prefill/decode 基准按格式记录有效带宽/GFLOPS。
 | P2 | Prefill GEMM tile/打包/int8 优化 | 非专家 prefill 路径 | 形状矩阵正确性 + GFLOPS |
 | P2 | GR/PLE 融合收尾与启动数压缩 | 每层固定开销、graph 节点数 | stage 级计时 |
 | P2 | 占位核清理、几何泛化、公共原语库 | 稳定性与后续优化效率 | 描述符覆盖测试 + 新模型构建 |
+
+## 11. 采样器路径（本轮运行时审计修复）
+
+**根因**：Web/API 请求默认走模型卡的非贪心采样（例如 instruct：temperature=0.7、top_p=0.8、
+top_k=20、presence_penalty=1.5；thinking：1.0/0.95/20）。`ace_ops_sampler.cpp` 中非贪心路径的
+`sampler_split_part_kernel`、`sampler_split_merge_kernel`、`sampler_one_block_kernel` 仍是
+`unsupported_kernel` 占位，ACE 启动空描述符返回 `Invalid argument`，引擎以退出码 1 结束，表现为
+“the engine stopped unexpectedly … sample_tokens launch: Invalid argument”。此前只测贪心（temperature=0）
+掩盖了该问题。
+
+**已修复**：
+
+- 新增 `ace_kernels_sampler.c`：移植 `ace_sampler_split_part`、`ace_sampler_split_merge`、
+  `ace_sampler_one_block`，覆盖 penalties（bitmap+history）→ logits top-k（稳定平局）→ top_p →
+  min_p → temperature → Philox/gumbel pick；warp 归约统一使用固定 32-lane
+  `k_shuffle_xor_w/k_shuffle_down_w`，兼容 wave64；共享候选用分离的 id/value 数组，不依赖 `int2` 设备
+  类型；公共 helper（history_count/Philox/gumbel）放入 `strata_ace_sampler` 设备库。
+- 注册三个内核描述符与 `kernel_refs`；sampler 内核改为静态共享内存并设置 `drop_shared=true`，
+  避免与宿主传入的动态 `shmem` 重复占用 LDS（贪心内核同步修改）。
+- `sample_tokens_slots` 在 ACE 后端按行回退到标准 `sample_tokens`（多请求批路径不再启动空描述符）。
+- `sample_tokens_spec_impl` 未移植 `spec_verify_merge_kernel` 时返回 false，让普通推理回退标准采样，
+  measure 模式由调用方报明确错误（不再退出码 1）。`coupled_*`/`spec_draft_*` 等 opt-in 实验路径仍未移植，
+  不应在默认配置启用。
+
+**验证**：400 token 流式短篇小说生成成功（content 624 字，DFlash2 drafts accepted 132/368，
+KV streaming 99.71% VRAM 命中）；非贪心 160 token 流式、并发请求、带 presence_penalty 的贪心请求
+均成功；贪心基线仍为 `2 + 2 = **4**`；此后 `logs/engine.log` 无新的 `launch: Invalid argument`。

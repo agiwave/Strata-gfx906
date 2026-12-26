@@ -1297,6 +1297,33 @@ struct ace_kernref_sampler_greedy_kernel_v0 {
 };
 inline constexpr ace_kernref_sampler_greedy_kernel_v0 ace_kref_sampler_greedy_kernel_v0{};
 
+struct ace_kernref_sampler_split_part_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("sampler_split_part_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_sampler_split_part_kernel_v0 ace_kref_sampler_split_part_kernel_v0{};
+
+struct ace_kernref_sampler_split_merge_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("sampler_split_merge_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_sampler_split_merge_kernel_v0 ace_kref_sampler_split_merge_kernel_v0{};
+
+struct ace_kernref_sampler_one_block_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("sampler_one_block_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_sampler_one_block_kernel_v0 ace_kref_sampler_one_block_kernel_v0{};
+
 template <bool Q4>
 struct ace_kernref_select_pair_kernel_v0 {
     operator const void*() const {

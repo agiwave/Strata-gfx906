@@ -56,6 +56,7 @@ set(STRATA_ACE_KERNEL_SOURCES
     src/backends/ace/ace_kernels_quant.c
     src/backends/ace/ace_kernels_gemm.c
     src/backends/ace/ace_kernels_router.c
+    src/backends/ace/ace_kernels_sampler.c
     src/backends/ace/ace_kernels_tq.c
 )
 
