@@ -408,6 +408,68 @@ ACE_KERNEL(ace_bf16_mmvf_multi256_nt2,
     }
 )
 
+/* bf16_f32_mmvf_multi_kernel<256,NT,true,false> 的 NT=3..6 实例（逐位镜像
+ * nt2 的通用展开：每块一行输出、256 线程，权重读一次服务 NT 个 token）。 */
+#define DEF_BF16_MMVF_MULTI(NT) \
+ACE_KERNEL(ace_bf16_mmvf_multi256_nt##NT, \
+    void ace_bf16_mmvf_multi256_nt##NT(const float* x, long long ldx, \
+                                     const unsigned short* w, float* y, \
+                                     long long ldy, int n_in, int n_tok, int fast) { \
+        (void)n_tok; \
+        const int t = LID_X; \
+        const unsigned int* weights2 = (const unsigned int*)(w + (long long)BID_X * n_in); \
+        ACE_SHARED(float, partials, 256); \
+        if (t < 32) { for (int k = 0; k < NT; ++k) partials[k * 32 + t] = 0.0f; } \
+        BARRIER(); \
+        float acc[NT]; \
+        for (int k = 0; k < NT; ++k) acc[k] = 0.0f; \
+        if ((fast & 4) != 0 && n_in == 2048) { \
+            for (int qq = 0; qq < 4; ++qq) { \
+                const unsigned int weight = weights2[t + qq * 256]; \
+                const float w0 = strata_ace_u32_as_f32((weight & 0xffffu) << 16); \
+                const float w1 = strata_ace_u32_as_f32(weight & 0xffff0000u); \
+                for (int k = 0; k < NT; ++k) { \
+                    const float* xk = x + (size_t)k * (size_t)ldx; \
+                    acc[k] = k_fma(w0, xk[(t + qq * 256) * 2], acc[k]); \
+                    acc[k] = k_fma(w1, xk[(t + qq * 256) * 2 + 1], acc[k]); \
+                } \
+            } \
+        } else if (fast != 0 && n_in == 2560) { \
+            for (int qq = 0; qq < 5; ++qq) { \
+                const unsigned int weight = weights2[t + qq * 256]; \
+                const float w0 = strata_ace_u32_as_f32((weight & 0xffffu) << 16); \
+                const float w1 = strata_ace_u32_as_f32(weight & 0xffff0000u); \
+                for (int k = 0; k < NT; ++k) { \
+                    const float* xk = x + (size_t)k * (size_t)ldx; \
+                    acc[k] = k_fma(w0, xk[(t + qq * 256) * 2], acc[k]); \
+                    acc[k] = k_fma(w1, xk[(t + qq * 256) * 2 + 1], acc[k]); \
+                } \
+            } \
+        } else { \
+            for (int pair = t; pair < n_in / 2; pair += 256) { \
+                const unsigned int weight = weights2[pair]; \
+                const float w0 = strata_ace_u32_as_f32((weight & 0xffffu) << 16); \
+                const float w1 = strata_ace_u32_as_f32(weight & 0xffff0000u); \
+                for (int k = 0; k < NT; ++k) { \
+                    const float* xk = x + (size_t)k * (size_t)ldx; \
+                    acc[k] = k_fma(w0, xk[pair * 2], acc[k]); \
+                    acc[k] = k_fma(w1, xk[pair * 2 + 1], acc[k]); \
+                } \
+            } \
+        } \
+        for (int k = 0; k < NT; ++k) acc[k] = strata_ace_warp_sum_xor(acc[k]); \
+        if ((t & 31) == 0) { for (int k = 0; k < NT; ++k) partials[k * 32 + t / 32] = acc[k]; } \
+        BARRIER(); \
+        if (t < 32) { for (int k = 0; k < NT; ++k) acc[k] = strata_ace_warp_sum_xor(partials[k * 32 + t]); } \
+        if (t == 0) { for (int k = 0; k < NT; ++k) y[(size_t)k * (size_t)ldy + BID_X] = acc[k]; } \
+    } \
+)
+DEF_BF16_MMVF_MULTI(3)
+DEF_BF16_MMVF_MULTI(4)
+DEF_BF16_MMVF_MULTI(5)
+DEF_BF16_MMVF_MULTI(6)
+#undef DEF_BF16_MMVF_MULTI
+
 /* block_scores_kernel（qsa_select.cu:74）：QSA 块评分。每 warp 处理一个 block b，
  * grid=(ceil(reach/8), nq)、block=256（8 warp）。IDX_DIM=128、IDX_HEADS=4、R=4、
  * SCORE_WARPS=8、kStepCount=4（steps[qi*4+1]=n_kv、steps[qi*4+2]=n_bid）。
@@ -796,6 +858,141 @@ ACE_KERNEL(ace_block_topk,
     }
 )
 
+/* block_topk_wide_kernel<false,false>（qsa_select.cu:2473）：1024 线程 radix 选 top-k。
+ * 逐行镜像原生：每 warp 局部 256 桶直方图、位段 24/16/8/0 定位阈值、
+ * 32-lane 前缀和与 ballot 压缩写出选中块。 */
+ACE_KERNEL(ace_block_topk_wide,
+    unsigned int strata_ace_topk_wide_order_key(float s) {
+        const unsigned int b = strata_ace_f32_bits(s);
+        return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+    }
+    void ace_block_topk_wide(const float* scores, const int* steps, long long max_blocks,
+                             long long cap, int* ids) {
+        const int TK_T = 1024;
+        const int R = 4;
+        ACE_SHARED(int, hist, 32 * 256);
+        ACE_SHARED(int, s_gt, 32);
+        ACE_SHARED(int, s_eq, 32);
+        ACE_SHARED(int, s_digit, 1);
+        ACE_SHARED(int, s_above, 1);
+        const long long qi = BID_X;
+        const int* st = steps + qi * 4;
+        const long long n_kv = (long long)st[1];
+        const long long n_bid = (long long)st[2];
+        const long long width = (long long)st[3];
+        int* out = ids + qi * cap;
+        const int t = LID_X;
+        const int lane = t & 31;
+        const int warp = t >> 5;
+        if (n_kv <= width) {
+            for (long long j = t; j < n_kv; j += TK_T) out[j] = (int)j;
+            return;
+        }
+        const float* sc = scores + qi * max_blocks;
+        const long long nb = n_bid + 1;
+        const long long per = (nb + TK_T - 1) / TK_T;
+        unsigned int prefix = 0;
+        int above = 0;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            for (int i = lane; i < 256; i += 32) hist[warp * 256 + i] = 0;
+            k_syncwarp();
+            const unsigned int hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+            for (long long b = t; b < nb; b += TK_T) {
+                const int w = b < n_bid ? R : (int)(n_kv - n_bid * R);
+                if (w == 0) continue;
+                const unsigned int k = strata_ace_topk_wide_order_key(sc[b]);
+                if ((k & hi_mask) == (prefix & hi_mask))
+                    atomic_add(&hist[warp * 256 + ((k >> shift) & 255)], w);
+            }
+            BARRIER();
+            if (t < 256) {
+                int sum = 0;
+                for (int w2 = 0; w2 < 32; ++w2) sum += hist[w2 * 256 + t];
+                hist[t] = sum;
+            }
+            BARRIER();
+            if (t == 0) {
+                int cum = above;
+                int d = 255;
+                for (; d > 0; --d) {
+                    if (cum + hist[d] >= (int)width) break;
+                    cum += hist[d];
+                }
+                s_digit[0] = d;
+                s_above[0] = cum;
+            }
+            BARRIER();
+            prefix |= (unsigned int)s_digit[0] << shift;
+            above = s_above[0];
+            BARRIER();
+        }
+        const unsigned int thr = prefix;
+        const int eq_budget = (int)(width - above);
+        const long long w0 = (long long)warp * 32 * per;
+        int gt = 0;
+        int eq = 0;
+        for (long long b = w0 + lane; b < nb && b < w0 + 32 * per; b += 32) {
+            const int w = b < n_bid ? R : (int)(n_kv - n_bid * R);
+            if (w == 0) continue;
+            const unsigned int k = strata_ace_topk_wide_order_key(sc[b]);
+            if (k > thr) gt += w;
+            else if (k == thr) eq += w;
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            gt += (int)k_shuffle_xor_w(gt, o, 32);
+            eq += (int)k_shuffle_xor_w(eq, o, 32);
+        }
+        if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
+        BARRIER();
+        if (t == 0) {
+            int eb = 0;
+            int sb = 0;
+            for (int w2 = 0; w2 < 32; ++w2) {
+                const int g2 = s_gt[w2];
+                const int e2 = s_eq[w2];
+                int take = eq_budget - eb;
+                if (take < 0) take = 0;
+                if (take > e2) take = e2;
+                s_gt[w2] = sb;
+                s_eq[w2] = eb;
+                sb += g2 + take;
+                eb += e2;
+            }
+        }
+        BARRIER();
+        int run_sel = s_gt[warp];
+        int run_eq = s_eq[warp];
+        for (long long r0 = w0; r0 < nb && r0 < w0 + 32 * per; r0 += 32) {
+            const long long b = r0 + lane;
+            const int w = b < nb ? (b < n_bid ? R : (int)(n_kv - n_bid * R)) : 0;
+            const unsigned int k = w ? strata_ace_topk_wide_order_key(sc[b]) : 0u;
+            const int my_gt = (w && k > thr) ? w : 0;
+            const int my_eq = (w && k == thr) ? w : 0;
+            int _any = ((my_gt | my_eq) != 0) ? 1 : 0;
+            for (int _o = 16; _o > 0; _o >>= 1) _any |= (int)k_shuffle_xor_w(_any, _o, 32);
+            if (!_any) continue;
+            int pe = my_eq;
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = (int)k_shuffle_up_w(pe, o, 32);
+                if (lane >= o) pe += y;
+            }
+            int left = eq_budget - (run_eq + pe - my_eq);
+            if (left < 0) left = 0;
+            const int take = (left > my_eq ? my_eq : left);
+            const int my_sel = my_gt + take;
+            int ps = my_sel;
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = (int)k_shuffle_up_w(ps, o, 32);
+                if (lane >= o) ps += y;
+            }
+            int* dst = out + run_sel + ps - my_sel;
+            for (int c = 0; c < my_sel; ++c) dst[c] = (int)(b * R + c);
+            run_eq += (int)k_shuffle_w(pe, 31, 32);
+            run_sel += (int)k_shuffle_w(ps, 31, 32);
+        }
+    }
+)
+
 /* kv_append_q8_kernel<false/true>（kv_q8.cu:164）：--kv int8 生产路径的 KV 追加量化。
  * 一线程一个 64 值组的元素（block=64，grid=(kv_heads, head_dim/64, 2*N)），
  * 组内 warp XOR 归约 2 次 + shared 合并求 amax，软件 RNE f32→f16 存 scale，
@@ -805,7 +1002,12 @@ ACE_KERNEL(ace_block_topk,
 ace_kernel_t strata_ace_get_native_down_multi_tq(void) { return _ace_get_ace_native_down_multi_tq(); }
 ace_kernel_t strata_ace_get_i8_put_record(void) { return _ace_get_ace_i8_put_record(); }
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void) { return _ace_get_ace_bf16_mmvf_multi256_nt2(); }
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt3(void) { return _ace_get_ace_bf16_mmvf_multi256_nt3(); }
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt4(void) { return _ace_get_ace_bf16_mmvf_multi256_nt4(); }
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt5(void) { return _ace_get_ace_bf16_mmvf_multi256_nt5(); }
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt6(void) { return _ace_get_ace_bf16_mmvf_multi256_nt6(); }
 ace_kernel_t strata_ace_get_block_scores(void) { return _ace_get_ace_block_scores(); }
 ace_kernel_t strata_ace_get_block_scores_multi(void) { return _ace_get_ace_block_scores_multi(); }
 ace_kernel_t strata_ace_get_block_topk_reg33(void) { return _ace_get_ace_block_topk_reg33(); }
 ace_kernel_t strata_ace_get_block_topk(void) { return _ace_get_ace_block_topk(); }
+ace_kernel_t strata_ace_get_block_topk_wide(void) { return _ace_get_ace_block_topk_wide(); }

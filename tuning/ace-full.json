@@ -1,0 +1,10 @@
+{
+  "env": {
+    "STRATA_ACE": "1",
+    "STRATA_ACE_OPS": "all",
+    "STRATA_ACE_KERNELS_ONLY": "1",
+    "STRATA_ACE_GATEWAY_PROFILE": "1",
+    "STRATA_ACE_GATEWAY_STATS": "1",
+    "STRATA_ACE_GATEWAY_DEBUG": "1"
+  }
+}

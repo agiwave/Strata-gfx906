@@ -245,9 +245,25 @@ ACE_DEVICE_LIB(strata_ace_common,
         v += k_shuffle_xor_w(v, 1, 8);
         return v;
     }
+    /* 与 Strata 原生 AMD 内核一致的 2 字节对齐 32 位读：AMD GCN 允许未对齐 dword
+     * global load，单条 load_dword 取代 4 次字节拼装；其他后端保持逐字节安全读。 */
     unsigned int strata_ace_ld_u32(const unsigned char* p) {
+#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+        typedef unsigned int strata_ace_u32a __attribute__((aligned(2)));
+        return *(const strata_ace_u32a*)p;
+#elif defined(__CUDACC__)
+        unsigned int v;
+        __builtin_memcpy(&v, p, 4);
+        return v;
+#else
         return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
                ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+#endif
+    }
+    unsigned int strata_ace_f32_bits(float x) {
+        union { float f; unsigned int u; } v;
+        v.f = x;
+        return v.u;
     }
     float strata_ace_exp_fast(float x) {
 #if defined(__HIPCC__) || defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__)
@@ -435,7 +451,16 @@ ACE_DEVICE_LIB(strata_ace_common,
         return strata_ace_dp4a(0x01010101, a, strata_ace_dp4a(0x01010101, b, 0));
     }
     unsigned short strata_ace_ld_u16(const unsigned char* p) {
+#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+        typedef unsigned short strata_ace_u16a __attribute__((aligned(2)));
+        return *(const strata_ace_u16a*)p;
+#elif defined(__CUDACC__)
+        unsigned short v;
+        __builtin_memcpy(&v, p, 2);
+        return v;
+#else
         return (unsigned short)((unsigned int)p[0] | ((unsigned int)p[1] << 8));
+#endif
     }
     int strata_ace_vsubss4(int a, int b) {
         unsigned int r = 0;

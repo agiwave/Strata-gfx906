@@ -1,0 +1,6 @@
+{
+  "env": {
+    "STRATA_ACE": "0",
+    "STRATA_ACE_HOT": "none"
+  }
+}

@@ -1052,6 +1052,160 @@ ACE_KERNEL(ace_qsa_attn_chunk_f16,
     }
 )
 
+/* attn_chunk_kernel<1,false,true,true>：INT8 KV + QUERY_SWIZZLE + REDUCE12（gfx906）。
+ * 逐行镜像原生 attn_chunk_body<1,false,true,true>（G=8、HD=256、CHUNK=64）。 */
+ACE_KERNEL(ace_qsa_attn_chunk_q8,
+    typedef struct {
+        const float* q;
+        const int* page_table;
+        const signed char* k_q;
+        const signed char* v_q;
+        const unsigned short* k_scale;
+        const unsigned short* v_scale;
+        const int* ids;
+        const int* step;
+        int n_kv_heads;
+        int page_size;
+        float scale;
+        float* part_acc;
+        float* part_m;
+        float* part_l;
+        int n_chunks;
+        int cap;
+        long long scratch_stride;
+    } strata_ace_qsa_attn_chunk_q8_t;
+    float strata_ace_reduce12(const float* part, int lane) {
+        float r8[8];
+        for (int i = 0; i < 8; ++i) {
+            const int hi = (lane & 16) != 0;
+            r8[i] = (hi ? part[i + 8] : part[i]) + strata_ace_shfl_xor(hi ? part[i] : part[i + 8], 16);
+        }
+        float r4[4];
+        for (int i = 0; i < 4; ++i) {
+            const int hi = (lane & 8) != 0;
+            r4[i] = (hi ? r8[i + 4] : r8[i]) + strata_ace_shfl_xor(hi ? r8[i] : r8[i + 4], 8);
+        }
+        float r2[2];
+        for (int i = 0; i < 2; ++i) {
+            const int hi = (lane & 4) != 0;
+            r2[i] = (hi ? r4[i + 2] : r4[i]) + strata_ace_shfl_xor(hi ? r4[i] : r4[i + 2], 4);
+        }
+        const int hi2 = (lane & 2) != 0;
+        const float r1 = (hi2 ? r2[1] : r2[0]) + strata_ace_shfl_xor(hi2 ? r2[0] : r2[1], 2);
+        return r1 + strata_ace_shfl_xor(r1, 1);
+    }
+    void ace_qsa_attn_chunk_q8(strata_ace_qsa_attn_chunk_q8_t a) {
+        const float* q = a.q;
+        const int* ids = a.ids;
+        const int* step = a.step;
+        float* part_acc = a.part_acc;
+        float* part_m = a.part_m;
+        float* part_l = a.part_l;
+        q += (size_t)BID_Z * (size_t)(a.n_kv_heads * 8) * 256;
+        ids += (size_t)BID_Z * (size_t)a.cap;
+        step += (size_t)BID_Z * 4;
+        part_acc += (size_t)BID_Z * (size_t)a.scratch_stride;
+        part_m += (size_t)BID_Z * (size_t)a.scratch_stride;
+        part_l += (size_t)BID_Z * (size_t)a.scratch_stride;
+        ACE_SHARED(float, sq, 8 * 256);
+        ACE_SHARED(float, sp, 8 * 64);
+        ACE_SHARED(long long, srow, 64);
+        const int n_ids = step[3];
+        const int chunk = BID_X;
+        const int kvh = BID_Y;
+        const int t = LID_X;
+        const int lane = t & 31;
+        const int warp = t >> 5;
+        const int c0 = chunk * 64;
+        const int n_here = (64 < n_ids - c0) ? 64 : (n_ids - c0);
+        const int slot = kvh * a.n_chunks + chunk;
+        if (n_here <= 0) {
+            if (t < 8) {
+                part_m[slot * 8 + t] = strata_ace_u32_as_f32(0xff7fffffu);
+                part_l[slot * 8 + t] = 0.0f;
+            }
+            return;
+        }
+        for (int i = t; i < 8 * 256; i += 256) {
+            const int d = i % 256;
+            const int sd = d ^ ((d >> 3) & 4);
+            sq[(i / 256) * 256 + sd] = q[(size_t)(kvh * 8) * 256 + i];
+        }
+        if (t < 64) {
+            long long r = -1;
+            if (t < n_here) {
+                const int cell = ids[c0 + t];
+                const long long page = (long long)a.page_table[cell / a.page_size];
+                if (page >= 0)
+                    r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
+            }
+            srow[t] = r;
+        }
+        BARRIER();
+        for (int c = warp; c < 64; c += 8) {
+            if (c >= n_here || srow[c] < 0) {
+                if (lane < 8) sp[lane * 64 + c] = strata_ace_u32_as_f32(0xff7fffffu);
+                continue;
+            }
+            float k8[8];
+            {
+                const signed char* codes = a.k_q + srow[c] * 256 + lane * 8;
+                const unsigned short sbits = a.k_scale[srow[c] * 4 + (lane * 8) / 64];
+                const float sc = k_f16_to_f32(sbits);
+                for (int j = 0; j < 8; ++j) k8[j] = (float)((int)codes[j]) * sc;
+            }
+            float part[16];
+            const int qflip = lane & 4;
+            for (int h = 0; h < 8; ++h) {
+                const float* qp = &sq[h * 256 + lane * 8];
+                const float q0 = qp[qflip];
+                const float q1 = qp[qflip + 1];
+                const float q2 = qp[qflip + 2];
+                const float q3 = qp[qflip + 3];
+                const float q4 = qp[qflip ^ 4];
+                const float q5 = qp[(qflip ^ 4) + 1];
+                const float q6 = qp[(qflip ^ 4) + 2];
+                const float q7 = qp[(qflip ^ 4) + 3];
+                part[h] = k8[0] * q0 + k8[1] * q1 + k8[2] * q2 + k8[3] * q3 +
+                          k8[4] * q4 + k8[5] * q5 + k8[6] * q6 + k8[7] * q7;
+            }
+            for (int h = 8; h < 16; ++h) part[h] = 0.0f;
+            const float score = strata_ace_reduce12(part, lane);
+            const int head = ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
+            if ((lane & 1) == 0 && head < 8) sp[head * 64 + c] = score * a.scale;
+        }
+        BARRIER();
+        for (int h = warp; h < 8; h += 8) {
+            const float va = sp[h * 64 + lane];
+            const float vb = sp[h * 64 + lane + 32];
+            float vmax = fmaxf(va, vb);
+            for (int o = 16; o > 0; o >>= 1)
+                vmax = fmaxf(vmax, strata_ace_shfl_xor(vmax, o));
+            const float ea = (lane < n_here && srow[lane] >= 0) ? strata_ace_exp_fast(va - vmax) : 0.0f;
+            const float eb = (lane + 32 < n_here && srow[lane + 32] >= 0) ? strata_ace_exp_fast(vb - vmax) : 0.0f;
+            sp[h * 64 + lane] = ea;
+            sp[h * 64 + lane + 32] = eb;
+            const float l = strata_ace_warp_sum_xor(ea + eb);
+            if (lane == 0) {
+                part_m[slot * 8 + h] = vmax;
+                part_l[slot * 8 + h] = l;
+            }
+        }
+        BARRIER();
+        float acc[8];
+        for (int h = 0; h < 8; ++h) acc[h] = 0.0f;
+        for (int c = 0; c < n_here; ++c) {
+            if (srow[c] < 0) continue;
+            const float sc = k_f16_to_f32(a.v_scale[srow[c] * 4 + t / 64]);
+            const float v = (float)((int)a.v_q[srow[c] * 256 + t]) * sc;
+            for (int h = 0; h < 8; ++h)
+                acc[h] = k_fma(sp[h * 64 + c], v, acc[h]);
+        }
+        for (int h = 0; h < 8; ++h)
+            part_acc[((size_t)slot * 8 + h) * 256 + t] = acc[h];
+    }
+)
+
 ACE_KERNEL(ace_qsa_attn_merge,
     void ace_qsa_attn_merge(const float* part_acc_, const float* part_m_, const float* part_l_,
                             int n_chunks, float* attn_, long long scratch_stride) {
@@ -1086,10 +1240,278 @@ ACE_KERNEL(ace_qsa_attn_merge,
     }
 )
 
+/* KvStreamMap resolve/copy/reset（kv_stream.cu:92-260）：KV 流式驻留页表管理。
+ * resolve 1024 线程单块；copy grid=96/block=128；reset grid=128/block=256。 */
+ACE_KERNEL(ace_kv_resolve,
+    typedef struct {
+        int* page_table;
+        int* slot_block;
+        int* slot_stamp;
+        int* slot_ref;
+        int* ctl;
+        int* miss_block;
+        int* miss_slot;
+        long long n_blocks;
+        long long n_slots;
+        const int* ids;
+        const int* steps;
+        int n_q;
+        int cap;
+        int page_size;
+    } strata_ace_kv_resolve_t;
+    int strata_ace_kv_block_scan(int v, int* warp_sums, int* total) {
+        const int lane = LID_X & 31;
+        const int w = LID_X >> 5;
+        int x = v;
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = (int)k_shuffle_up_w(x, o, 32);
+            if (lane >= o) x += y;
+        }
+        if (lane == 31) warp_sums[w] = x;
+        BARRIER();
+        if (w == 0) {
+            int t = warp_sums[lane];
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = (int)k_shuffle_up_w(t, o, 32);
+                if (lane >= o) t += y;
+            }
+            warp_sums[lane] = t;
+        }
+        BARRIER();
+        *total = warp_sums[31];
+        const int excl = x - v + (w > 0 ? warp_sums[w - 1] : 0);
+        BARRIER();
+        return excl;
+    }
+    void ace_kv_resolve(strata_ace_kv_resolve_t m) {
+        ACE_SHARED(int, s_nmiss, 1);
+        ACE_SHARED(int, s_lookups, 1);
+        ACE_SHARED(int, s_cut, 1);
+        ACE_SHARED(int, warp_sums, 32);
+        const int epoch = m.ctl[0] + 1;
+        if (LID_X == 0) { s_nmiss[0] = 0; s_lookups[0] = 0; }
+        BARRIER();
+        int lookups = 0;
+        for (int q = 0; q < m.n_q; ++q) {
+            const int width = m.steps[q * 4 + 3];
+            const int* qi = m.ids + (long long)q * m.cap;
+            for (int i = LID_X; i < width; i += 1024) {
+                const int b = qi[i] / m.page_size;
+                if (b < 0 || b >= (int)m.n_blocks) continue;
+                if (i > 0 && qi[i - 1] / m.page_size == b) continue;
+                ++lookups;
+                const int sl = m.page_table[b];
+                if (sl >= 0) {
+                    m.slot_stamp[sl] = epoch;
+                    m.slot_ref[sl] = 1;
+                } else if (sl == -1 && atomic_cas(&m.page_table[b], -1, -2) == -1) {
+                    const int idx = atomic_add(&s_nmiss[0], 1);
+                    if (idx < (int)m.n_slots) m.miss_block[idx] = b;
+                    else m.page_table[b] = -1;
+                }
+            }
+        }
+        if (lookups > 0) atomic_add(&s_lookups[0], lookups);
+        BARRIER();
+        const int need = s_nmiss[0];
+        const int n = (int)m.n_slots;
+        const int cap_need = need < n ? need : n;
+        int hand = m.ctl[1];
+        int got = 0;
+        for (int scanned = 0; got < cap_need && scanned < 3 * n; scanned += 1024) {
+            const int j = (int)(((long long)hand + LID_X) % n);
+            const int mine = m.slot_stamp[j] == epoch;
+            const int cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
+            int total = 0;
+            const int rank = strata_ace_kv_block_scan(cand ? 1 : 0, warp_sums, &total);
+            const int want = cap_need - got;
+            if (LID_X == 0) s_cut[0] = 1024;
+            BARRIER();
+            if (cand && rank == want - 1) s_cut[0] = LID_X + 1;
+            BARRIER();
+            const int cut = s_cut[0];
+            if (cand && rank < want) {
+                m.miss_slot[got + rank] = j;
+                m.slot_stamp[j] = epoch;
+            } else if (LID_X < cut && !mine) {
+                m.slot_ref[j] = 0;
+            }
+            got += total < want ? total : want;
+            hand = (int)(((long long)hand + cut) % n);
+            BARRIER();
+        }
+        const int placed = got < cap_need ? got : cap_need;
+        for (int k = LID_X; k < cap_need; k += 1024) {
+            const int b = m.miss_block[k];
+            if (k >= placed) { m.page_table[b] = -1; continue; }
+            const int sl = m.miss_slot[k];
+            const int old = m.slot_block[sl];
+            if (old >= 0) m.page_table[old] = -1;
+            m.slot_block[sl] = b;
+            m.slot_stamp[sl] = epoch;
+            m.slot_ref[sl] = 1;
+            m.page_table[b] = sl;
+        }
+        if (LID_X == 0) {
+            m.ctl[0] = epoch;
+            m.ctl[1] = hand;
+            m.ctl[2] = placed;
+            if (placed < need) m.ctl[3] += 1;
+            unsigned long long* c = (unsigned long long*)(m.ctl + 4);
+            c[0] += (unsigned long long)placed;
+            c[1] += (unsigned long long)s_lookups[0];
+            c[2] += 1ull;
+        }
+    }
+)
+
+ACE_KERNEL(ace_kv_copy,
+    typedef struct {
+        int* ctl;
+        int* miss_block;
+        int* miss_slot;
+        const unsigned char* src[4];
+        unsigned char* dst[4];
+        int len[4];
+        int n;
+    } strata_ace_kv_copy_t;
+    void ace_kv_copy(strata_ace_kv_copy_t a) {
+        const int need = a.ctl[2];
+        for (int k = BID_X; k < need; k += 96) {
+            const long long b = a.miss_block[k];
+            const long long sl = a.miss_slot[k];
+            for (int r = 0; r < a.n; ++r) {
+                const unsigned long long* src = (const unsigned long long*)(a.src[r] + b * a.len[r]);
+                unsigned long long* dst = (unsigned long long*)(a.dst[r] + sl * a.len[r]);
+                const int cnt = (a.len[r] / 16) * 2;
+                for (int i = LID_X; i < cnt; i += 128) dst[i] = src[i];
+            }
+        }
+    }
+)
+
+ACE_KERNEL(ace_kv_reset,
+    typedef struct {
+        int* page_table;
+        int* slot_block;
+        int* slot_stamp;
+        int* slot_ref;
+        int* ctl;
+        long long n_blocks;
+        long long n_slots;
+    } strata_ace_kv_reset_t;
+    void ace_kv_reset(strata_ace_kv_reset_t a) {
+        const long long i0 = (long long)BID_X * 256 + LID_X;
+        const long long st = (long long)128 * 256;
+        for (long long i = i0; i < a.n_blocks; i += st) a.page_table[i] = -1;
+        for (long long i = i0; i < a.n_slots; i += st) {
+            a.slot_block[i] = -1;
+            a.slot_stamp[i] = -1;
+            a.slot_ref[i] = 0;
+        }
+        if (i0 < 16) a.ctl[i0] = 0;
+    }
+)
+
+/* prefill GDN conv 两内核（prefill/kernels.cu:1421/1616）与 dflash2 iota_pos。 */
+ACE_KERNEL(ace_prefill_gdn_conv_hist,
+    typedef struct {
+        float* hist;
+        const float* qkv;
+        long long nT;
+        long long qkv_ld;
+        int C;
+    } strata_ace_pconv_hist_t;
+    void ace_prefill_gdn_conv_hist(strata_ace_pconv_hist_t a) {
+        const int c = BID_X * 128 + LID_X;
+        if (c >= a.C) return;
+        long long t0 = a.nT - 3;
+        long long t1 = a.nT - 2;
+        long long t2 = a.nT - 1;
+        const float v0 = t0 >= 0 ? a.qkv[t0 * a.qkv_ld + c] : a.hist[c * 3 + (int)(t0 + 3)];
+        const float v1 = t1 >= 0 ? a.qkv[t1 * a.qkv_ld + c] : a.hist[c * 3 + (int)(t1 + 3)];
+        const float v2 = t2 >= 0 ? a.qkv[t2 * a.qkv_ld + c] : a.hist[c * 3 + (int)(t2 + 3)];
+        a.hist[c * 3] = v0;
+        a.hist[c * 3 + 1] = v1;
+        a.hist[c * 3 + 2] = v2;
+    }
+)
+
+ACE_KERNEL(ace_prefill_gdn_conv_l2,
+    typedef struct {
+        const float* hist;
+        const float* qkv;
+        const float* w;
+        float* h;
+        long long nT;
+        float eps;
+        int C;
+        int HK;
+    } strata_ace_pconv_l2_t;
+    void ace_prefill_gdn_conv_l2(strata_ace_pconv_l2_t a) {
+        ACE_SHARED(float, part, 16 * 4);
+        const int c = BID_X * 128 + LID_X;
+        if (c >= a.C) return;
+        const long long t0 = (long long)BID_Y * 64;
+        if (t0 >= a.nT) return;
+        const long long t1 = (t0 + 64 < a.nT) ? t0 + 64 : a.nT;
+        const float w0 = a.w[c * 4];
+        const float w1 = a.w[c * 4 + 1];
+        const float w2 = a.w[c * 4 + 2];
+        const float w3 = a.w[c * 4 + 3];
+        float v0 = (t0 - 3 >= 0) ? a.qkv[(t0 - 3) * a.C + c] : a.hist[c * 3 + (int)(t0)];
+        float v1 = (t0 - 2 >= 0) ? a.qkv[(t0 - 2) * a.C + c] : a.hist[c * 3 + (int)(t0 + 1)];
+        float v2 = (t0 - 1 >= 0) ? a.qkv[(t0 - 1) * a.C + c] : a.hist[c * 3 + (int)(t0 + 2)];
+        for (long long t = t0; t < t1; ++t) {
+            const float x = a.qkv[t * a.C + c];
+            const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+            a.h[t * a.C + c] = s / (1.0f + strata_ace_exp_fast(-s));
+            v0 = v1;
+            v1 = v2;
+            v2 = x;
+        }
+        if (BID_X >= 2 * a.HK) return;
+        const int lane = LID_X & 31;
+        const int warp = LID_X >> 5;
+        for (long long tb = t0; tb < t1; tb += 16) {
+            const int n = (int)((t1 - tb < 16) ? (t1 - tb) : 16);
+            for (int j = 0; j < n; ++j) {
+                const float v = a.h[(tb + j) * a.C + c];
+                const float vv = strata_ace_fmul_rn(v, v);
+                const float vp = strata_ace_shfl_xor(vv, 16);
+                float sq = strata_ace_fmadd_rn(v, v, vp);
+                for (int o = 8; o > 0; o >>= 1)
+                    sq = strata_ace_fadd_rn(sq, strata_ace_shfl_xor(sq, o));
+                if (lane == 0) part[j * 4 + warp] = sq;
+            }
+            BARRIER();
+            for (int j = 0; j < n; ++j) {
+                const float ss = part[j * 4] + part[j * 4 + 1] + part[j * 4 + 2] + part[j * 4 + 3];
+                a.h[(tb + j) * a.C + c] = a.h[(tb + j) * a.C + c] * krsqrt(ss + a.eps);
+            }
+            BARRIER();
+        }
+    }
+)
+
+ACE_KERNEL(ace_iota_pos,
+    void ace_iota_pos(int* pos, int pos0, int rows) {
+        const int i = BID_X * 256 + LID_X;
+        if (i < rows) pos[i] = pos0 + i;
+    }
+)
+
 ace_kernel_t strata_ace_get_qsa_kv_append16(void) { return _ace_get_ace_qsa_kv_append16(); }
 ace_kernel_t strata_ace_get_qsa_kv_append_steps16(void) { return _ace_get_ace_qsa_kv_append_steps16(); }
 ace_kernel_t strata_ace_get_qsa_attn_chunk_f16(void) { return _ace_get_ace_qsa_attn_chunk_f16(); }
+ace_kernel_t strata_ace_get_qsa_attn_chunk_q8(void) { return _ace_get_ace_qsa_attn_chunk_q8(); }
 ace_kernel_t strata_ace_get_qsa_attn_merge(void) { return _ace_get_ace_qsa_attn_merge(); }
+ace_kernel_t strata_ace_get_kv_resolve(void) { return _ace_get_ace_kv_resolve(); }
+ace_kernel_t strata_ace_get_kv_copy(void) { return _ace_get_ace_kv_copy(); }
+ace_kernel_t strata_ace_get_kv_reset(void) { return _ace_get_ace_kv_reset(); }
+ace_kernel_t strata_ace_get_prefill_gdn_conv_hist(void) { return _ace_get_ace_prefill_gdn_conv_hist(); }
+ace_kernel_t strata_ace_get_prefill_gdn_conv_l2(void) { return _ace_get_ace_prefill_gdn_conv_l2(); }
+ace_kernel_t strata_ace_get_iota_pos(void) { return _ace_get_ace_iota_pos(); }
 
 /* append (native_qsa_indexer.cu) 默认 TAB=false 路径：单 block 256 线程 */
 ACE_KERNEL(ace_append,

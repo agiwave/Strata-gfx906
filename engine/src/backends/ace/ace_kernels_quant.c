@@ -510,6 +510,886 @@ ACE_KERNEL(ace_i8_quantize,
     }
 )
 
+/* i8_expert 预填充专家内核（i8_expert.cuh:566 i8_kernel / :940 i8b_kernel）。
+ * 覆盖 Qwen4 UD-Q4_K_XL 实际使用的格式 T=12(Q4_K)/13(Q5_K)/14(Q6_K)/23(IQ4_XS)，
+ * GU 与 TM 来自适配器。NR 变体与常规 TM=2 输出逐位一致，直接复用常规路径。 */
+/* prefill i8 专家内核：按 (FT, GU, TM, NR) 编译期特化。
+ * 与原生 i8_kernel<T, GU, TM, NR> 的线程映射、展开、LDS 向量访存逐位一致；
+ * 编译期常量消除所有格式/几何运行期分支，数组全驻留寄存器。 */
+#define STRATA_ACE_I8_DEFINE(NAME, FT_C, GU_C, TM_C, NR_C) \
+ACE_KERNEL(NAME, \
+    typedef struct { \
+        const unsigned long long* grp_ptr; \
+        const int* grp_start; \
+        const int* n_groups; \
+        const int* tile_off; \
+        const int* ent_idx; \
+        const unsigned char* A; \
+        unsigned char* hq; \
+        float* out; \
+        long long n_embd; \
+        long long n_ff; \
+        unsigned long long gu_row; \
+        unsigned long long d_row; \
+        unsigned long long up_off; \
+        unsigned long long down_off; \
+        int bisect; \
+        int ft; \
+        int gu; \
+        int tm; \
+    } strata_ace_i8_t; \
+    void NAME(strata_ace_i8_t a) { \
+        ACE_SHARED(unsigned int, s_w, 2 * 64 * 36); \
+        ACE_SHARED(unsigned int, s_a, 2 * 64 * 36); \
+        ACE_SHARED(unsigned int, s_r, 2 * 64 * 20); \
+        ACE_SHARED(float, s_ad, 2 * 64 * 4); \
+        ACE_SHARED(float, s_as, 2 * 64 * 4); \
+        ACE_SHARED(int, s_src, 64); \
+        const int FT = FT_C; \
+        const int GU = GU_C; \
+        const int TM = TM_C; \
+        const int NR = NR_C; \
+        const int BM = 16 * TM; \
+        const int SZW = 64 * 36; \
+        const int SZA = BM * 36; \
+        const int SZR = 64 * 20; \
+        const int SZD = BM * 4; \
+        const int tid = LID_X; \
+        const int tx = tid & 15; \
+        const int ty = tid >> 4; \
+        const int ng = a.n_groups[0]; \
+        const int ti = BID_X; \
+        if (ti >= a.tile_off[ng]) return; \
+        int lo = 0; \
+        int hi = ng - 1; \
+        while (lo < hi) { \
+            const int mid = (lo + hi + 1) >> 1; \
+            if (a.tile_off[mid] <= ti) lo = mid; \
+            else hi = mid - 1; \
+        } \
+        const int g = lo; \
+        const int e_lo = a.grp_start[g] + (ti - a.tile_off[g]) * BM; \
+        const int e_hi = (a.grp_start[g + 1] < e_lo + BM) ? a.grp_start[g + 1] : (e_lo + BM); \
+        const int nv = e_hi - e_lo; \
+        const unsigned char* blob = (const unsigned char*)(size_t)a.grp_ptr[g]; \
+        const int K = (GU != 0) ? (int)a.n_embd : (int)a.n_ff; \
+        const int ns = K / 128; \
+        const unsigned long long wrb = (GU != 0) ? a.gu_row : a.d_row; \
+        if (tid < BM) \
+            s_src[tid] = (e_lo + tid < e_hi) ? ((GU != 0) ? a.ent_idx[e_lo + tid] : e_lo + tid) : -1; \
+        BARRIER(); \
+        const int wr = tid >> 2; \
+        const int wp = tid & 3; \
+        unsigned long long row_off; \
+        if (GU != 0) \
+            row_off = (wr >= 32 ? a.up_off : 0ull) + (unsigned long long)(BID_Y * 32 + (wr & 31)) * wrb; \
+        else \
+            row_off = a.down_off + (unsigned long long)(BID_Y * 64 + wr) * wrb; \
+        const unsigned char* abase = a.A; \
+        const int a_thr = (tid < 4 * BM) ? 1 : 0; \
+        unsigned long long a_vo = 0; \
+        if (a_thr) { \
+            const int src = s_src[tid >> 2]; \
+            a_vo = (unsigned long long)(src >= 0 ? src : 0) * (unsigned long long)((K / 32) * 36) + \
+                   (unsigned long long)(tid & 3) * 36ull; \
+        } \
+        auto sb_of = [&](const unsigned int (&r)[20], int j) -> unsigned int { \
+            const int jw = j >> 2; \
+            const unsigned int ww = (jw == 0) ? r[9] : ((jw == 1) ? r[10] : r[11]); \
+            return (ww >> (8 * (j & 3))) & 255u; \
+        }; \
+        auto load_w = [&](int st, unsigned int (&r)[20]) { \
+            const int bi = st >> 1; \
+            const int par = st & 1; \
+            const int ib = 4 * par + wp; \
+            if (FT == 12 || FT == 13) { \
+                const unsigned int BB = (FT == 12) ? 144u : 176u; \
+                const unsigned int QS = (FT == 12) ? 16u : 48u; \
+                const unsigned char* b = blob + (unsigned long long)bi * BB + row_off; \
+                const unsigned char* q = b + QS + 32 * (ib >> 1); \
+                _Pragma("unroll") \
+                for (int k = 0; k < 8; ++k) r[k] = strata_ace_ld_u32(q + 4 * k); \
+                r[8] = strata_ace_ld_u32(b); \
+                r[9] = strata_ace_ld_u32(b + 4); \
+                r[10] = strata_ace_ld_u32(b + 8); \
+                r[11] = strata_ace_ld_u32(b + 12); \
+                if (FT == 13) { \
+                    _Pragma("unroll") \
+                    for (int k = 0; k < 8; ++k) r[12 + k] = strata_ace_ld_u32(b + 16 + 4 * k); \
+                } \
+            } else if (FT == 14) { \
+                const unsigned char* b = blob + (unsigned long long)bi * 210u + row_off; \
+                const int h = ib >> 2; \
+                const int k4 = ib & 3; \
+                const unsigned char* ql = b + 64 * h + 32 * (k4 & 1); \
+                const unsigned char* qh = b + 128 + 32 * h; \
+                _Pragma("unroll") \
+                for (int k = 0; k < 8; ++k) { \
+                    r[k] = strata_ace_ld_u32(ql + 4 * k); \
+                    r[8 + k] = strata_ace_ld_u32(qh + 4 * k); \
+                } \
+                r[16] = (unsigned int)strata_ace_ld_u16(b + 192 + 2 * ib); \
+                r[17] = (unsigned int)strata_ace_ld_u16(b + 208); \
+            } else { \
+                const unsigned char* p = blob + \
+                    (unsigned long long)(bi * 136u + 8u + 64u * (unsigned int)par) + row_off + 16 * wp; \
+                r[0] = strata_ace_ld_u32(p); \
+                r[1] = strata_ace_ld_u32(p + 4); \
+                r[2] = strata_ace_ld_u32(p + 8); \
+                r[3] = strata_ace_ld_u32(p + 12); \
+                r[4] = strata_ace_ld_u32(blob + (unsigned long long)bi * 136u + row_off); \
+                r[5] = strata_ace_ld_u32(blob + (unsigned long long)bi * 136u + 4u + row_off); \
+            } \
+        }; \
+        auto load_a = [&](int st, unsigned int (&ar)[9]) { \
+            if (a_thr) { \
+                const unsigned char* p = abase + (unsigned long long)st * 144ull + a_vo; \
+                _Pragma("unroll") \
+                for (int k = 0; k < 9; ++k) ar[k] = strata_ace_ld_u32(p + 4 * k); \
+            } \
+        }; \
+        auto store_w = [&](int b, int st, const unsigned int (&r)[20]) { \
+            unsigned int w[20]; \
+            unsigned int q[8]; \
+            int m0 = 0; \
+            int m1 = 0; \
+            float base = 0.0f; \
+            float minv = 0.0f; \
+            const int ib = (st * 4 + wp) & 7; \
+            if (FT == 12 || FT == 13) { \
+                unsigned int sc; \
+                unsigned int m; \
+                if (ib < 4) { \
+                    sc = sb_of(r, ib) & 63u; \
+                    m = sb_of(r, ib + 4) & 63u; \
+                } else { \
+                    sc = (sb_of(r, ib + 4) & 15u) | ((sb_of(r, ib - 4) >> 6) << 4); \
+                    m = (sb_of(r, ib + 4) >> 4) | ((sb_of(r, ib) >> 6) << 4); \
+                } \
+                _Pragma("unroll") \
+                for (int k = 0; k < 8; ++k) w[k] = r[k]; \
+                if (FT == 12) { \
+                    w[8] = r[8]; \
+                    w[9] = sc | (m << 8); \
+                } else { \
+                    _Pragma("unroll") \
+                    for (int k = 0; k < 8; ++k) w[8 + k] = r[12 + k]; \
+                    w[16] = r[8]; \
+                    w[17] = sc | (m << 8); \
+                } \
+                _Pragma("unroll") \
+                for (int k = 0; k < 8; ++k) { \
+                    unsigned int v = (w[k] >> (4 * (ib & 1))) & 0x0f0f0f0fu; \
+                    if (FT == 13) v |= ((w[8 + k] >> ib) & 0x01010101u) << 4; \
+                    q[k] = v; \
+                } \
+                const int D = (FT == 12) ? 8 : 16; \
+                m0 = (int)(w[D + 1] & 255u); \
+                m1 = m0; \
+                base = k_f16_to_f32((unsigned short)(w[D] & 0xffffu)); \
+                minv = -k_f16_to_f32((unsigned short)(w[D] >> 16)) * (float)(w[D + 1] >> 8); \
+            } else if (FT == 14) { \
+                _Pragma("unroll") \
+                for (int k = 0; k < 16; ++k) w[k] = r[k]; \
+                w[16] = r[16]; \
+                w[17] = r[17]; \
+                const int k4 = ib & 3; \
+                _Pragma("unroll") \
+                for (int k = 0; k < 8; ++k) { \
+                    const unsigned int lo = (w[k] >> (4 * (k4 >> 1))) & 0x0f0f0f0fu; \
+                    const unsigned int hi = ((w[8 + k] >> (2 * k4)) & 0x03030303u) << 4; \
+                    q[k] = ((((lo | hi) | 0x80808080u) - 0x20202020u) ^ 0x80808080u); \
+                } \
+                m0 = (int)(signed char)(w[16] & 255u); \
+                m1 = (int)(signed char)((w[16] >> 8) & 255u); \
+                base = k_f16_to_f32((unsigned short)(w[17] & 0xffffu)); \
+                minv = 0.0f; \
+            } else { \
+                const int sh = 4 * (ib & 1) + 8 * (ib >> 1); \
+                const unsigned int ls = ((r[5] >> sh) & 15u) | (((r[4] >> (16 + 2 * ib)) & 3u) << 4); \
+                w[0] = r[0]; \
+                w[1] = r[1]; \
+                w[2] = r[2]; \
+                w[3] = r[3]; \
+                w[4] = (r[4] & 0xffffu) | (ls << 16); \
+                _Pragma("unroll") \
+                for (int k = 0; k < 4; ++k) { \
+                    q[k] = (unsigned int)strata_ace_iq4xs_pack(w[k], 0); \
+                    q[4 + k] = (unsigned int)strata_ace_iq4xs_pack(w[k], 1); \
+                } \
+                m0 = (int)(w[4] >> 16) - 32; \
+                m1 = m0; \
+                base = k_f16_to_f32((unsigned short)(w[4] & 0xffffu)); \
+                minv = 0.0f; \
+            } \
+            unsigned int* dst = s_w + b * SZW + wr * 36 + wp * 8; \
+            k_vstore4u(dst, 0, q[0], q[1], q[2], q[3]); \
+            k_vstore4u(dst, 1, q[4], q[5], q[6], q[7]); \
+            unsigned int* rr = s_r + b * SZR + wr * 20 + wp * 4; \
+            k_vstore4u(rr, 0, (unsigned int)m0, (unsigned int)m1, \
+                       strata_ace_f32_bits(base), strata_ace_f32_bits(minv)); \
+        }; \
+        auto store_a = [&](int b, const unsigned int (&ar)[9]) { \
+            if (a_thr) { \
+                const int row = tid >> 2; \
+                const int blk = tid & 3; \
+                const int base = b * SZA + row * 36 + blk * 8; \
+                k_vstore4u(s_a + base, 0, ar[1], ar[2], ar[3], ar[4]); \
+                k_vstore4u(s_a + base, 1, ar[5], ar[6], ar[7], ar[8]); \
+                s_ad[b * SZD + tid] = strata_ace_u32_as_f32(ar[0]); \
+                if (FT == 12 || FT == 13) { \
+                    int sum = k_dot4_i8((int)ar[1], 0x01010101, 0); \
+                    _Pragma("unroll") \
+                    for (int k = 2; k < 9; ++k) sum = k_dot4_i8((int)ar[k], 0x01010101, sum); \
+                    s_as[b * SZD + tid] = strata_ace_u32_as_f32(ar[0]) * (float)sum; \
+                } \
+            } \
+        }; \
+        const int NJ = (NR != 0) ? 2 * TM : TM; \
+        const int NI = (NR != 0) ? 2 : 4; \
+        const int half = ty >> 3; \
+        const int ey = ty & 7; \
+        float acc[8][4]; \
+        _Pragma("unroll") \
+        for (int j = 0; j < 8; ++j) { \
+            _Pragma("unroll") \
+            for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f; \
+        } \
+        unsigned int wraw[20]; \
+        unsigned int ar[9]; \
+        _Pragma("unroll") \
+        for (int k = 0; k < 9; ++k) ar[k] = 0; \
+        load_w(0, wraw); \
+        load_a(0, ar); \
+        store_w(0, 0, wraw); \
+        store_a(0, ar); \
+        BARRIER(); \
+        for (int st = 0; st < ns; ++st) { \
+            const int b = st & 1; \
+            if (st + 1 < ns) { \
+                load_w(st + 1, wraw); \
+                load_a(st + 1, ar); \
+            } \
+            const unsigned int* W = s_w + b * SZW; \
+            const unsigned int* Ab = s_a + b * SZA; \
+            const unsigned int* Rb = s_r + b * SZR; \
+            const float* Db = s_ad + b * SZD; \
+            const float* Sb = s_as + b * SZD; \
+            if (NR != 0) { \
+                _Pragma("unroll 1") \
+                for (int blk = 0; blk < 4; ++blk) { \
+                    unsigned int rc[2][4]; \
+                    unsigned int wv0[2][4]; \
+                    unsigned int wv1[2][4]; \
+                    _Pragma("unroll") \
+                    for (int i = 0; i < 2; ++i) { \
+                        const int row = tx + 16 * (2 * half + i); \
+                        k_vload4u(Rb, row * 5 + blk, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
+                        k_vload4u(W, row * 9 + blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
+                        k_vload4u(W, row * 9 + blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
+                    } \
+                    _Pragma("unroll") \
+                    for (int j = 0; j < 8; ++j) { \
+                        if (j < NJ && 8 * j < nv) { \
+                            const int arow = ey + 8 * j; \
+                            const float ax = Db[arow * 4 + blk]; \
+                            unsigned int a0[4]; \
+                            unsigned int a1[4]; \
+                            k_vload4u(Ab, arow * 9 + blk * 2, a0[0], a0[1], a0[2], a0[3]); \
+                            k_vload4u(Ab, arow * 9 + blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
+                            _Pragma("unroll") \
+                            for (int i = 0; i < 2; ++i) { \
+                                int s0 = k_dot4_i8((int)wv0[i][0], (int)a0[0], 0); \
+                                s0 = k_dot4_i8((int)wv0[i][1], (int)a0[1], s0); \
+                                s0 = k_dot4_i8((int)wv0[i][2], (int)a0[2], s0); \
+                                s0 = k_dot4_i8((int)wv0[i][3], (int)a0[3], s0); \
+                                int t; \
+                                if (FT == 14) { \
+                                    int s1 = k_dot4_i8((int)wv1[i][0], (int)a1[0], 0); \
+                                    s1 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s1); \
+                                    s1 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s1); \
+                                    s1 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s1); \
+                                    t = s1 * (int)rc[i][1] + s0 * (int)rc[i][0]; \
+                                } else { \
+                                    s0 = k_dot4_i8((int)wv1[i][0], (int)a1[0], s0); \
+                                    s0 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s0); \
+                                    s0 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s0); \
+                                    s0 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s0); \
+                                    t = s0 * (int)rc[i][0]; \
+                                } \
+                                const float scale = strata_ace_fmul_rn(strata_ace_u32_as_f32(rc[i][2]), ax); \
+                                acc[j][i] = k_fma((float)t, scale, acc[j][i]); \
+                                if (FT == 12 || FT == 13) \
+                                    acc[j][i] = k_fma(strata_ace_u32_as_f32(rc[i][3]), Sb[arow * 4 + blk], acc[j][i]); \
+                            } \
+                        } \
+                    } \
+                } \
+            } else { \
+                _Pragma("unroll 1") \
+                for (int blk = 0; blk < 4; ++blk) { \
+                    unsigned int rc[4][4]; \
+                    unsigned int wv0[4][4]; \
+                    unsigned int wv1[4][4]; \
+                    _Pragma("unroll") \
+                    for (int i = 0; i < 4; ++i) { \
+                        const int row = tx + 16 * i; \
+                        k_vload4u(Rb, row * 5 + blk, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
+                        k_vload4u(W, row * 9 + blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
+                        k_vload4u(W, row * 9 + blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
+                    } \
+                    _Pragma("unroll") \
+                    for (int j = 0; j < 4; ++j) { \
+                        if (j < TM && 16 * j < nv) { \
+                            const int arow = ty + 16 * j; \
+                            const float ax = Db[arow * 4 + blk]; \
+                            unsigned int a0[4]; \
+                            unsigned int a1[4]; \
+                            k_vload4u(Ab, arow * 9 + blk * 2, a0[0], a0[1], a0[2], a0[3]); \
+                            k_vload4u(Ab, arow * 9 + blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
+                            _Pragma("unroll") \
+                            for (int i = 0; i < 4; ++i) { \
+                                int s0 = k_dot4_i8((int)wv0[i][0], (int)a0[0], 0); \
+                                s0 = k_dot4_i8((int)wv0[i][1], (int)a0[1], s0); \
+                                s0 = k_dot4_i8((int)wv0[i][2], (int)a0[2], s0); \
+                                s0 = k_dot4_i8((int)wv0[i][3], (int)a0[3], s0); \
+                                int t; \
+                                if (FT == 14) { \
+                                    int s1 = k_dot4_i8((int)wv1[i][0], (int)a1[0], 0); \
+                                    s1 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s1); \
+                                    s1 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s1); \
+                                    s1 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s1); \
+                                    t = s1 * (int)rc[i][1] + s0 * (int)rc[i][0]; \
+                                } else { \
+                                    s0 = k_dot4_i8((int)wv1[i][0], (int)a1[0], s0); \
+                                    s0 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s0); \
+                                    s0 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s0); \
+                                    s0 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s0); \
+                                    t = s0 * (int)rc[i][0]; \
+                                } \
+                                const float scale = strata_ace_fmul_rn(strata_ace_u32_as_f32(rc[i][2]), ax); \
+                                acc[j][i] = k_fma((float)t, scale, acc[j][i]); \
+                                if (FT == 12 || FT == 13) \
+                                    acc[j][i] = k_fma(strata_ace_u32_as_f32(rc[i][3]), Sb[arow * 4 + blk], acc[j][i]); \
+                            } \
+                        } \
+                    } \
+                } \
+            } \
+            if (st + 1 < ns) { \
+                store_w(b ^ 1, st + 1, wraw); \
+                store_a(b ^ 1, ar); \
+            } \
+            BARRIER(); \
+        } \
+        if (NR != 0) { \
+            if (GU != 0) { \
+                float* ex = (float*)s_w; \
+                _Pragma("unroll") \
+                for (int j = 0; j < 8; ++j) { \
+                    if (j < NJ && 8 * j < nv && half == 1) { \
+                        const int idx = ((j * 8 + ey) * 16 + tx) * 2; \
+                        ex[idx] = acc[j][0]; \
+                        ex[idx + 1] = acc[j][1]; \
+                    } \
+                } \
+                BARRIER(); \
+                if (half == 0) { \
+                    const int nb = (int)(a.n_ff / 32); \
+                    _Pragma("unroll") \
+                    for (int j = 0; j < 8; ++j) { \
+                        if (j < NJ && 8 * j < nv) { \
+                            const int e = e_lo + ey + 8 * j; \
+                            const int idx = ((j * 8 + ey) * 16 + tx) * 2; \
+                            const float u0 = ex[idx]; \
+                            const float u1 = ex[idx + 1]; \
+                            const float g0 = acc[j][0]; \
+                            const float g1 = acc[j][1]; \
+                            const float h0 = (g0 / (1.0f + strata_ace_exp_fast(-g0))) * u0; \
+                            const float h1 = (g1 / (1.0f + strata_ace_exp_fast(-g1))) * u1; \
+                            float amax = fmaxf(fabsf(h0), fabsf(h1)); \
+                            _Pragma("unroll") \
+                            for (int o = 8; o > 0; o >>= 1) \
+                                amax = fmaxf(amax, strata_ace_shfl_xor(amax, o)); \
+                            if (e < e_hi) { \
+                                const float d_inv = 127.0f / amax; \
+                                const int c0 = (amax == 0.0f) ? 0 : (int)roundf(h0 * d_inv); \
+                                const int c1 = (amax == 0.0f) ? 0 : (int)roundf(h1 * d_inv); \
+                                unsigned char* hb = a.hq + ((size_t)e * nb + BID_Y) * 36; \
+                                hb[4 + tx] = (unsigned char)c0; \
+                                hb[4 + tx + 16] = (unsigned char)c1; \
+                                if (tx == 0) { \
+                                    const unsigned int bits = (amax == 0.0f) ? 0u : strata_ace_f32_bits(1.0f / d_inv); \
+                                    hb[0] = (unsigned char)(bits & 0xffu); \
+                                    hb[1] = (unsigned char)((bits >> 8) & 0xffu); \
+                                    hb[2] = (unsigned char)((bits >> 16) & 0xffu); \
+                                    hb[3] = (unsigned char)((bits >> 24) & 0xffu); \
+                                } \
+                            } \
+                        } \
+                    } \
+                } \
+            } else { \
+                _Pragma("unroll") \
+                for (int j = 0; j < 8; ++j) { \
+                    if (j < NJ) { \
+                        const int e = e_lo + ey + 8 * j; \
+                        if (e < e_hi) { \
+                            float* o = a.out + (size_t)a.ent_idx[e] * (size_t)a.n_embd + \
+                                       (size_t)BID_Y * 64 + tx + 32 * half; \
+                            o[0] = acc[j][0]; \
+                            o[16] = acc[j][1]; \
+                        } \
+                    } \
+                } \
+            } \
+        } else { \
+            if (GU != 0) { \
+                const int nb = (int)(a.n_ff / 32); \
+                _Pragma("unroll") \
+                for (int j = 0; j < 4; ++j) { \
+                    if (j < TM && 16 * j < nv) { \
+                        const int e = e_lo + ty + 16 * j; \
+                        const float g0 = acc[j][0]; \
+                        const float g1 = acc[j][1]; \
+                        const float h0 = (g0 / (1.0f + strata_ace_exp_fast(-g0))) * acc[j][2]; \
+                        const float h1 = (g1 / (1.0f + strata_ace_exp_fast(-g1))) * acc[j][3]; \
+                        float amax = fmaxf(fabsf(h0), fabsf(h1)); \
+                        _Pragma("unroll") \
+                        for (int o = 8; o > 0; o >>= 1) \
+                            amax = fmaxf(amax, strata_ace_shfl_xor(amax, o)); \
+                        if (e < e_hi) { \
+                            const float d_inv = 127.0f / amax; \
+                            const int c0 = (amax == 0.0f) ? 0 : (int)roundf(h0 * d_inv); \
+                            const int c1 = (amax == 0.0f) ? 0 : (int)roundf(h1 * d_inv); \
+                            unsigned char* hb = a.hq + ((size_t)e * nb + BID_Y) * 36; \
+                            hb[4 + tx] = (unsigned char)c0; \
+                            hb[4 + tx + 16] = (unsigned char)c1; \
+                            if (tx == 0) { \
+                                const unsigned int bits = (amax == 0.0f) ? 0u : strata_ace_f32_bits(1.0f / d_inv); \
+                                hb[0] = (unsigned char)(bits & 0xffu); \
+                                hb[1] = (unsigned char)((bits >> 8) & 0xffu); \
+                                hb[2] = (unsigned char)((bits >> 16) & 0xffu); \
+                                hb[3] = (unsigned char)((bits >> 24) & 0xffu); \
+                            } \
+                        } \
+                    } \
+                } \
+            } else { \
+                _Pragma("unroll") \
+                for (int j = 0; j < 4; ++j) { \
+                    if (j < TM) { \
+                        const int e = e_lo + ty + 16 * j; \
+                        if (e < e_hi) { \
+                            float* o = a.out + (size_t)a.ent_idx[e] * (size_t)a.n_embd + \
+                                       (size_t)BID_Y * 64 + tx; \
+                            o[0] = acc[j][0]; \
+                            o[16] = acc[j][1]; \
+                            o[32] = acc[j][2]; \
+                            o[48] = acc[j][3]; \
+                        } \
+                    } \
+                } \
+            } \
+        } \
+    } \
+)
+
+#define STRATA_ACE_I8_DEF_NR(T, GU, TM) \
+STRATA_ACE_I8_DEFINE(ace_i8_t##T##_gu##GU##_tm##TM##_nr0, T, GU, TM, 0) \
+STRATA_ACE_I8_DEFINE(ace_i8_t##T##_gu##GU##_tm##TM##_nr1, T, GU, TM, 1)
+#define STRATA_ACE_I8_DEF_TM(T, GU) \
+STRATA_ACE_I8_DEF_NR(T, GU, 2) \
+STRATA_ACE_I8_DEF_NR(T, GU, 3) \
+STRATA_ACE_I8_DEF_NR(T, GU, 4)
+#define STRATA_ACE_I8_DEF_GU(T) \
+STRATA_ACE_I8_DEF_TM(T, 0) \
+STRATA_ACE_I8_DEF_TM(T, 1)
+STRATA_ACE_I8_DEF_GU(12)
+STRATA_ACE_I8_DEF_GU(13)
+STRATA_ACE_I8_DEF_GU(14)
+STRATA_ACE_I8_DEF_GU(23)
+
+#define STRATA_ACE_I8_GETTER(NAME) \
+ace_kernel_t strata_ace_get_##NAME(void) { return _ace_get_ace_##NAME(); }
+#define STRATA_ACE_I8_GET_NR(T, GU, TM) \
+STRATA_ACE_I8_GETTER(i8_t##T##_gu##GU##_tm##TM##_nr0) \
+STRATA_ACE_I8_GETTER(i8_t##T##_gu##GU##_tm##TM##_nr1)
+#define STRATA_ACE_I8_GET_TM(T, GU) \
+STRATA_ACE_I8_GET_NR(T, GU, 2) \
+STRATA_ACE_I8_GET_NR(T, GU, 3) \
+STRATA_ACE_I8_GET_NR(T, GU, 4)
+#define STRATA_ACE_I8_GET_GU(T) \
+STRATA_ACE_I8_GET_TM(T, 0) \
+STRATA_ACE_I8_GET_TM(T, 1)
+STRATA_ACE_I8_GET_GU(12)
+STRATA_ACE_I8_GET_GU(13)
+STRATA_ACE_I8_GET_GU(14)
+STRATA_ACE_I8_GET_GU(23)
+
+/* i8b 预填充专家内核：按 (FT, GU) 编译期特化生成 8 个版本。
+ * 原生 i8b_kernel<T, GU> 的模板常量改为字面量生成进 ACE 内核源码，
+ * 配合循环展开与数组引用（寄存器驻留）避免局部内存溢出，与原生逐位一致。 */
+#define STRATA_ACE_I8B_DEFINE(NAME, FT_C, GU_C) \
+ACE_KERNEL(NAME, \
+    typedef struct { \
+        const unsigned long long* grp_ptr; \
+        const int* grp_start; \
+        const int* n_groups; \
+        const int* tile_off; \
+        const int* ent_idx; \
+        const unsigned char* A; \
+        unsigned char* hq; \
+        float* out; \
+        long long n_embd; \
+        long long n_ff; \
+        unsigned long long gu_row; \
+        unsigned long long d_row; \
+        unsigned long long up_off; \
+        unsigned long long down_off; \
+        int bisect; \
+        int ft; \
+        int gu; \
+        int tm; \
+    } strata_ace_i8b_t; \
+    void NAME(strata_ace_i8b_t a) { \
+        ACE_SHARED(unsigned int, s_w, 2 * 128 * 20); \
+        ACE_SHARED(unsigned int, s_a, 2 * 128 * 20); \
+        ACE_SHARED(unsigned int, s_r, 2 * 2 * 128 * 4); \
+        ACE_SHARED(float, s_ad, 2 * 2 * 128); \
+        ACE_SHARED(float, s_as, 2 * 2 * 128); \
+        ACE_SHARED(int, s_src, 128); \
+        const int FT = FT_C; \
+        const int GU = GU_C; \
+        const int tid = LID_X; \
+        const int lane = tid & 31; \
+        const int wave = tid >> 5; \
+        const int ng = a.n_groups[0]; \
+        const int ti = BID_X; \
+        if (ti >= a.tile_off[ng]) return; \
+        int lo = 0; \
+        int hi = ng - 1; \
+        while (lo < hi) { \
+            const int mid = (lo + hi + 1) >> 1; \
+            if (a.tile_off[mid] <= ti) lo = mid; \
+            else hi = mid - 1; \
+        } \
+        const int g = lo; \
+        const int e_lo = a.grp_start[g] + (ti - a.tile_off[g]) * 128; \
+        const int e_hi = (a.grp_start[g + 1] < e_lo + 128) ? a.grp_start[g + 1] : (e_lo + 128); \
+        const int nv = e_hi - e_lo; \
+        const unsigned char* blob = (const unsigned char*)(size_t)a.grp_ptr[g]; \
+        const int K = (GU != 0) ? (int)a.n_embd : (int)a.n_ff; \
+        const int ns = K / 64; \
+        const unsigned long long wrb = (GU != 0) ? a.gu_row : a.d_row; \
+        if (tid < 128) \
+            s_src[tid] = (e_lo + tid < e_hi) ? ((GU != 0) ? a.ent_idx[e_lo + tid] : e_lo + tid) : -1; \
+        BARRIER(); \
+        const int wr = tid >> 1; \
+        const int wp = tid & 1; \
+        unsigned long long row_off; \
+        if (GU != 0) \
+            row_off = (wr >= 64 ? a.up_off : 0ull) + (unsigned long long)(BID_Y * 64 + (wr & 63)) * wrb; \
+        else \
+            row_off = a.down_off + (unsigned long long)(BID_Y * 128 + wr) * wrb; \
+        const unsigned char* wrowb = blob + row_off; \
+        const int ea = tid >> 1; \
+        const int ba = tid & 1; \
+        const unsigned char* abase = a.A; \
+        unsigned long long a_vo; \
+        { \
+            const int src = s_src[ea]; \
+            a_vo = (unsigned long long)(src >= 0 ? src : 0) * (unsigned long long)((K / 32) * 36) + \
+                   (unsigned long long)ba * 36ull; \
+        } \
+        auto sb_of = [&](const unsigned int (&r)[20], int j) -> unsigned int { \
+            const int jw = j >> 2; \
+            const unsigned int ww = (jw == 0) ? r[9] : ((jw == 1) ? r[10] : r[11]); \
+            return (ww >> (8 * (j & 3))) & 255u; \
+        }; \
+        auto load_w = [&](int st, unsigned int (&r)[20]) { \
+            const int sb = 2 * st + wp; \
+            const int bi = sb >> 3; \
+            const int ib = sb & 7; \
+            if (FT == 12 || FT == 13) { \
+                const unsigned int BB = (FT == 12) ? 144u : 176u; \
+                const unsigned int QS = (FT == 12) ? 16u : 48u; \
+                const unsigned char* b = wrowb + (unsigned long long)bi * BB; \
+                const unsigned char* q = b + QS + 32 * (ib >> 1); \
+                _Pragma("unroll") \
+                for (int k = 0; k < 8; ++k) r[k] = strata_ace_ld_u32(q + 4 * k); \
+                r[8] = strata_ace_ld_u32(b); \
+                r[9] = strata_ace_ld_u32(b + 4); \
+                r[10] = strata_ace_ld_u32(b + 8); \
+                r[11] = strata_ace_ld_u32(b + 12); \
+                if (FT == 13) { \
+                    _Pragma("unroll") \
+                    for (int k = 0; k < 8; ++k) r[12 + k] = strata_ace_ld_u32(b + 16 + 4 * k); \
+                } \
+            } else if (FT == 14) { \
+                const unsigned char* b = wrowb + (unsigned long long)bi * 210u; \
+                const int h = ib >> 2; \
+                const int k4 = ib & 3; \
+                const unsigned char* ql = b + 64 * h + 32 * (k4 & 1); \
+                const unsigned char* qh = b + 128 + 32 * h; \
+                _Pragma("unroll") \
+                for (int k = 0; k < 8; ++k) { \
+                    r[k] = strata_ace_ld_u32(ql + 4 * k); \
+                    r[8 + k] = strata_ace_ld_u32(qh + 4 * k); \
+                } \
+                r[16] = (unsigned int)strata_ace_ld_u16(b + 192 + 2 * ib); \
+                r[17] = (unsigned int)strata_ace_ld_u16(b + 208); \
+            } else { \
+                const unsigned char* b = wrowb + (unsigned long long)bi * 136u; \
+                r[0] = strata_ace_ld_u32(b + 8 + 16 * ib); \
+                r[1] = strata_ace_ld_u32(b + 12 + 16 * ib); \
+                r[2] = strata_ace_ld_u32(b + 16 + 16 * ib); \
+                r[3] = strata_ace_ld_u32(b + 20 + 16 * ib); \
+                r[4] = strata_ace_ld_u32(b); \
+                r[5] = strata_ace_ld_u32(b + 4); \
+            } \
+        }; \
+        auto load_a = [&](int st, unsigned int (&ar)[9]) { \
+            const unsigned char* p = abase + (unsigned long long)st * 72ull + a_vo; \
+            _Pragma("unroll") \
+            for (int k = 0; k < 9; ++k) ar[k] = strata_ace_ld_u32(p + 4 * k); \
+        }; \
+        auto store_w = [&](int b, int st, const unsigned int (&r)[20]) { \
+            unsigned int w[20]; \
+            unsigned int q[8]; \
+            int m0 = 0; \
+            int m1 = 0; \
+            float base = 0.0f; \
+            float minv = 0.0f; \
+            const int ib = (2 * st + wp) & 7; \
+            if (FT == 12 || FT == 13) { \
+                unsigned int sc; \
+                unsigned int m; \
+                if (ib < 4) { \
+                    sc = sb_of(r, ib) & 63u; \
+                    m = sb_of(r, ib + 4) & 63u; \
+                } else { \
+                    sc = (sb_of(r, ib + 4) & 15u) | ((sb_of(r, ib - 4) >> 6) << 4); \
+                    m = (sb_of(r, ib + 4) >> 4) | ((sb_of(r, ib) >> 6) << 4); \
+                } \
+                _Pragma("unroll") \
+                for (int k = 0; k < 8; ++k) w[k] = r[k]; \
+                if (FT == 12) { \
+                    w[8] = r[8]; \
+                    w[9] = sc | (m << 8); \
+                } else { \
+                    _Pragma("unroll") \
+                    for (int k = 0; k < 8; ++k) w[8 + k] = r[12 + k]; \
+                    w[16] = r[8]; \
+                    w[17] = sc | (m << 8); \
+                } \
+                _Pragma("unroll") \
+                for (int k = 0; k < 8; ++k) { \
+                    unsigned int v = (w[k] >> (4 * (ib & 1))) & 0x0f0f0f0fu; \
+                    if (FT == 13) v |= ((w[8 + k] >> ib) & 0x01010101u) << 4; \
+                    q[k] = v; \
+                } \
+                const int D = (FT == 12) ? 8 : 16; \
+                m0 = (int)(w[D + 1] & 255u); \
+                m1 = m0; \
+                base = k_f16_to_f32((unsigned short)(w[D] & 0xffffu)); \
+                minv = -k_f16_to_f32((unsigned short)(w[D] >> 16)) * (float)(w[D + 1] >> 8); \
+            } else if (FT == 14) { \
+                _Pragma("unroll") \
+                for (int k = 0; k < 16; ++k) w[k] = r[k]; \
+                w[16] = r[16]; \
+                w[17] = r[17]; \
+                const int k4 = ib & 3; \
+                _Pragma("unroll") \
+                for (int k = 0; k < 8; ++k) { \
+                    const unsigned int lo = (w[k] >> (4 * (k4 >> 1))) & 0x0f0f0f0fu; \
+                    const unsigned int hi = ((w[8 + k] >> (2 * k4)) & 0x03030303u) << 4; \
+                    q[k] = ((((lo | hi) | 0x80808080u) - 0x20202020u) ^ 0x80808080u); \
+                } \
+                m0 = (int)(signed char)(w[16] & 255u); \
+                m1 = (int)(signed char)((w[16] >> 8) & 255u); \
+                base = k_f16_to_f32((unsigned short)(w[17] & 0xffffu)); \
+                minv = 0.0f; \
+            } else { \
+                const int sh = 4 * (ib & 1) + 8 * (ib >> 1); \
+                const unsigned int ls = ((r[5] >> sh) & 15u) | (((r[4] >> (16 + 2 * ib)) & 3u) << 4); \
+                w[0] = r[0]; \
+                w[1] = r[1]; \
+                w[2] = r[2]; \
+                w[3] = r[3]; \
+                w[4] = (r[4] & 0xffffu) | (ls << 16); \
+                _Pragma("unroll") \
+                for (int k = 0; k < 4; ++k) { \
+                    q[k] = (unsigned int)strata_ace_iq4xs_pack(w[k], 0); \
+                    q[4 + k] = (unsigned int)strata_ace_iq4xs_pack(w[k], 1); \
+                } \
+                m0 = (int)(w[4] >> 16) - 32; \
+                m1 = m0; \
+                base = k_f16_to_f32((unsigned short)(w[4] & 0xffffu)); \
+                minv = 0.0f; \
+            } \
+            unsigned int* dst = s_w + b * 2560 + wr * 20 + wp * 8; \
+            k_vstore4u(dst, 0, q[0], q[1], q[2], q[3]); \
+            k_vstore4u(dst, 1, q[4], q[5], q[6], q[7]); \
+            unsigned int* rr = s_r + b * 1024 + (wp * 128 + wr) * 4; \
+            k_vstore4u(rr, 0, (unsigned int)m0, (unsigned int)m1, \
+                       strata_ace_f32_bits(base), strata_ace_f32_bits(minv)); \
+        }; \
+        auto store_a = [&](int b, const unsigned int (&ar)[9]) { \
+            const int base = b * 2560 + ea * 20 + ba * 8; \
+            k_vstore4u(s_a + base, 0, ar[1], ar[2], ar[3], ar[4]); \
+            k_vstore4u(s_a + base, 1, ar[5], ar[6], ar[7], ar[8]); \
+            const int idx = b * 256 + ba * 128 + ea; \
+            s_ad[idx] = strata_ace_u32_as_f32(ar[0]); \
+            if (FT == 12 || FT == 13) { \
+                int sum = k_dot4_i8((int)ar[1], 0x01010101, 0); \
+                _Pragma("unroll") \
+                for (int k = 2; k < 9; ++k) sum = k_dot4_i8((int)ar[k], 0x01010101, sum); \
+                s_as[idx] = strata_ace_u32_as_f32(ar[0]) * (float)sum; \
+            } \
+        }; \
+        float acc[16][4]; \
+        _Pragma("unroll") \
+        for (int j = 0; j < 16; ++j) { \
+            _Pragma("unroll") \
+            for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f; \
+        } \
+        unsigned int wraw[20]; \
+        unsigned int ar[9]; \
+        load_w(0, wraw); \
+        load_a(0, ar); \
+        store_w(0, 0, wraw); \
+        store_a(0, ar); \
+        BARRIER(); \
+        const int ebase = 16 * wave; \
+        for (int st = 0; st < ns; ++st) { \
+            const int b = st & 1; \
+            if (st + 1 < ns) { \
+                load_w(st + 1, wraw); \
+                load_a(st + 1, ar); \
+            } \
+            const unsigned int* W = s_w + b * 2560; \
+            const unsigned int* Ab = s_a + b * 2560; \
+            const unsigned int* Rb = s_r + b * 1024; \
+            const float* Db = s_ad + b * 256; \
+            const float* Sb = s_as + b * 256; \
+            _Pragma("unroll 1") \
+            for (int blk = 0; blk < 2; ++blk) { \
+                unsigned int rc[4][4]; \
+                unsigned int wv0[4][4]; \
+                unsigned int wv1[4][4]; \
+                _Pragma("unroll") \
+                for (int i = 0; i < 4; ++i) { \
+                    const int row = lane + 32 * i; \
+                    k_vload4u(Rb, blk * 128 + row, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
+                    k_vload4u(W + row * 20, blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
+                    k_vload4u(W + row * 20, blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
+                } \
+                _Pragma("unroll") \
+                for (int j = 0; j < 16; ++j) { \
+                    if (ebase + j < nv) { \
+                        const int e = ebase + j; \
+                        const float ax = Db[blk * 128 + e]; \
+                        unsigned int a0[4]; \
+                        unsigned int a1[4]; \
+                        k_vload4u(Ab + e * 20, blk * 2, a0[0], a0[1], a0[2], a0[3]); \
+                        k_vload4u(Ab + e * 20, blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
+                        _Pragma("unroll") \
+                        for (int i = 0; i < 4; ++i) { \
+                            int s0 = k_dot4_i8((int)wv0[i][0], (int)a0[0], 0); \
+                            s0 = k_dot4_i8((int)wv0[i][1], (int)a0[1], s0); \
+                            s0 = k_dot4_i8((int)wv0[i][2], (int)a0[2], s0); \
+                            s0 = k_dot4_i8((int)wv0[i][3], (int)a0[3], s0); \
+                            int t; \
+                            if (FT == 14) { \
+                                int s1 = k_dot4_i8((int)wv1[i][0], (int)a1[0], 0); \
+                                s1 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s1); \
+                                s1 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s1); \
+                                s1 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s1); \
+                                t = s1 * (int)rc[i][1] + s0 * (int)rc[i][0]; \
+                            } else { \
+                                s0 = k_dot4_i8((int)wv1[i][0], (int)a1[0], s0); \
+                                s0 = k_dot4_i8((int)wv1[i][1], (int)a1[1], s0); \
+                                s0 = k_dot4_i8((int)wv1[i][2], (int)a1[2], s0); \
+                                s0 = k_dot4_i8((int)wv1[i][3], (int)a1[3], s0); \
+                                t = s0 * (int)rc[i][0]; \
+                            } \
+                            const float scale = strata_ace_fmul_rn(strata_ace_u32_as_f32(rc[i][2]), ax); \
+                            acc[j][i] = k_fma((float)t, scale, acc[j][i]); \
+                            if (FT == 12 || FT == 13) \
+                                acc[j][i] = k_fma(strata_ace_u32_as_f32(rc[i][3]), Sb[blk * 128 + e], acc[j][i]); \
+                        } \
+                    } \
+                } \
+            } \
+            if (st + 1 < ns) { \
+                store_w(b ^ 1, st + 1, wraw); \
+                store_a(b ^ 1, ar); \
+            } \
+            BARRIER(); \
+        } \
+        if (GU != 0) { \
+            const int nb = (int)(a.n_ff / 32); \
+            _Pragma("unroll") \
+            for (int j = 0; j < 16; ++j) { \
+                if (ebase + j < nv) { \
+                    const int e = e_lo + ebase + j; \
+                    _Pragma("unroll") \
+                    for (int half = 0; half < 2; ++half) { \
+                        const float g0 = acc[j][half]; \
+                        const float u0 = acc[j][2 + half]; \
+                        const float h0 = (g0 / (1.0f + strata_ace_exp_fast(-g0))) * u0; \
+                        float amax = fabsf(h0); \
+                        _Pragma("unroll") \
+                        for (int o = 16; o > 0; o >>= 1) \
+                            amax = fmaxf(amax, strata_ace_shfl_xor(amax, o)); \
+                        const float d_inv = 127.0f / amax; \
+                        const int code = (amax == 0.0f) ? 0 : (int)roundf(h0 * d_inv); \
+                        unsigned char* hb = a.hq + ((size_t)e * nb + 2 * BID_Y + half) * 36; \
+                        hb[4 + lane] = (unsigned char)code; \
+                        if (lane == 0) { \
+                            const unsigned int bits = (amax == 0.0f) ? 0u : strata_ace_f32_bits(1.0f / d_inv); \
+                            hb[0] = (unsigned char)(bits & 0xffu); \
+                            hb[1] = (unsigned char)((bits >> 8) & 0xffu); \
+                            hb[2] = (unsigned char)((bits >> 16) & 0xffu); \
+                            hb[3] = (unsigned char)((bits >> 24) & 0xffu); \
+                        } \
+                    } \
+                } \
+            } \
+        } else { \
+            _Pragma("unroll") \
+            for (int j = 0; j < 16; ++j) { \
+                if (ebase + j < nv) { \
+                    const int e = e_lo + ebase + j; \
+                    float* o = a.out + (size_t)a.ent_idx[e] * (size_t)a.n_embd + (size_t)BID_Y * 128 + lane; \
+                    o[0] = acc[j][0]; \
+                    o[32] = acc[j][1]; \
+                    o[64] = acc[j][2]; \
+                    o[96] = acc[j][3]; \
+                } \
+            } \
+        } \
+    } \
+)
+
+STRATA_ACE_I8B_DEFINE(ace_i8b_t12_gu0, 12, 0)
+STRATA_ACE_I8B_DEFINE(ace_i8b_t12_gu1, 12, 1)
+STRATA_ACE_I8B_DEFINE(ace_i8b_t13_gu0, 13, 0)
+STRATA_ACE_I8B_DEFINE(ace_i8b_t13_gu1, 13, 1)
+STRATA_ACE_I8B_DEFINE(ace_i8b_t14_gu0, 14, 0)
+STRATA_ACE_I8B_DEFINE(ace_i8b_t14_gu1, 14, 1)
+STRATA_ACE_I8B_DEFINE(ace_i8b_t23_gu0, 23, 0)
+STRATA_ACE_I8B_DEFINE(ace_i8b_t23_gu1, 23, 1)
+
+ace_kernel_t strata_ace_get_i8b_t12_gu0(void) { return _ace_get_ace_i8b_t12_gu0(); }
+ace_kernel_t strata_ace_get_i8b_t12_gu1(void) { return _ace_get_ace_i8b_t12_gu1(); }
+ace_kernel_t strata_ace_get_i8b_t13_gu0(void) { return _ace_get_ace_i8b_t13_gu0(); }
+ace_kernel_t strata_ace_get_i8b_t13_gu1(void) { return _ace_get_ace_i8b_t13_gu1(); }
+ace_kernel_t strata_ace_get_i8b_t14_gu0(void) { return _ace_get_ace_i8b_t14_gu0(); }
+ace_kernel_t strata_ace_get_i8b_t14_gu1(void) { return _ace_get_ace_i8b_t14_gu1(); }
+ace_kernel_t strata_ace_get_i8b_t23_gu0(void) { return _ace_get_ace_i8b_t23_gu0(); }
+ace_kernel_t strata_ace_get_i8b_t23_gu1(void) { return _ace_get_ace_i8b_t23_gu1(); }
 ace_kernel_t strata_ace_get_i8_tiles(void) { return _ace_get_ace_i8_tiles(); }
 ace_kernel_t strata_ace_get_i8_quantize(void) { return _ace_get_ace_i8_quantize(); }
 ACE_KERNEL(ace_dequant_flat_h16,
@@ -629,3 +1509,61 @@ ACE_KERNEL(ace_mmvq_wave_q80_nc7_r1,
     }
 )
 ace_kernel_t strata_ace_get_mmvq_wave_q80_nc7_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc7_r1(); }
+
+/* native_mmvq_wave_kernel<SmallTraits<Q80Block,8>, NCOLS, 1> 的其余列宽实例。 */
+#define DEF_MMVQ_WAVE_Q80_R1(NC) \
+ACE_KERNEL(ace_mmvq_wave_q80_nc##NC##_r1, \
+    void ace_mmvq_wave_q80_nc##NC##_r1(const unsigned char* w, const unsigned char* x, \
+                                       float* y, int n_in, int n_out) { \
+        const int lane = (int)(LID_X & 63); \
+        const int row0 = (int)(BID_X * 4 + (LID_X >> 6)); \
+        if (row0 >= n_out) return; \
+        const int blocks_per_row = n_in / 32; \
+        const int x_stride = n_in / 32; \
+        const int kqs = 2 * (lane % 4); \
+        float tmp[NC]; \
+        for (int j = 0; j < NC; ++j) tmp[j] = 0.0f; \
+        for (int kbx = lane / 4; kbx < blocks_per_row; kbx += 16) { \
+            const int kby = kbx; \
+            const unsigned char* wb = w + ((long long)row0 * blocks_per_row + kbx) * 34; \
+            int v0 = (int)strata_ace_ld_u32(wb + 2 + 4 * (kqs + 0)); \
+            int v1 = (int)strata_ace_ld_u32(wb + 2 + 4 * (kqs + 1)); \
+            const float d0 = k_f16_to_f32(strata_ace_ld_u16(wb)); \
+            for (int j = 0; j < NC; ++j) { \
+                const unsigned char* xb = x + ((long long)j * x_stride + kby) * 36; \
+                int sumi = 0; \
+                const int u0 = (int)strata_ace_ld_u32(xb + 4 + 4 * (kqs + 0)); \
+                const int u1 = (int)strata_ace_ld_u32(xb + 4 + 4 * (kqs + 1)); \
+                sumi = k_dot4_i8(v0, u0, sumi); \
+                sumi = k_dot4_i8(v1, u1, sumi); \
+                const float d1 = k_f16_to_f32(strata_ace_ld_u16(xb)); \
+                tmp[j] += d0 * d1 * (float)sumi; \
+            } \
+        } \
+        for (int j = 0; j < NC; ++j) { \
+            float v = tmp[j]; \
+            if (k_wave_size() >= 64) { \
+                for (int off = 32; off > 0; off >>= 1) \
+                    v += k_shuffle_xor_w(v, off, 64); \
+            } else { \
+                v = k_subgroup_reduce_sum(v, 32); \
+            } \
+            if (lane == 0) y[(long long)j * n_out + row0] = v; \
+        } \
+    } \
+)
+DEF_MMVQ_WAVE_Q80_R1(1)
+DEF_MMVQ_WAVE_Q80_R1(2)
+DEF_MMVQ_WAVE_Q80_R1(3)
+DEF_MMVQ_WAVE_Q80_R1(4)
+DEF_MMVQ_WAVE_Q80_R1(5)
+DEF_MMVQ_WAVE_Q80_R1(6)
+DEF_MMVQ_WAVE_Q80_R1(8)
+#undef DEF_MMVQ_WAVE_Q80_R1
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc1_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc1_r1(); }
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc2_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc2_r1(); }
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc3_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc3_r1(); }
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc4_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc4_r1(); }
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc5_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc5_r1(); }
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc6_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc6_r1(); }
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc8_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc8_r1(); }

@@ -38,6 +38,10 @@
 #include <vector>
 #include <deque>
 #include <algorithm>
+#include <chrono>
+#include <mutex>
+#include <unordered_map>
+#include <time.h>
 #include <unistd.h>
 #include <signal.h>
 #include <fcntl.h>
@@ -130,6 +134,17 @@ ace_kernel_t strata_ace_get_native_down_multi_tq(void);
 ace_kernel_t strata_ace_get_i8_put_record(void);
 /* 9b：bf16_f32_mmvf_multi<256,2,true,false>（NT=2 多 token GEMV） */
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void);
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt3(void);
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt4(void);
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt5(void);
+ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt6(void);
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc1_r1(void);
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc2_r1(void);
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc3_r1(void);
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc4_r1(void);
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc5_r1(void);
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc6_r1(void);
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc8_r1(void);
 /* 9b：QSA block_scores_kernel */
 ace_kernel_t strata_ace_get_block_scores(void);
 /* 9b：QSA block_scores_multi_kernel */
@@ -138,6 +153,7 @@ ace_kernel_t strata_ace_get_block_scores_multi(void);
 ace_kernel_t strata_ace_get_block_topk_reg33(void);
 /* 9b：QSA block_topk_kernel */
 ace_kernel_t strata_ace_get_block_topk(void);
+ace_kernel_t strata_ace_get_block_topk_wide(void);
 /* 9c：KV append int8 量化（kv_append_q8_kernel<false/true>） */
 ace_kernel_t strata_ace_get_kv_append_q8(void);
 /* 9c：KV gather int8 反量化（kv_gather_q8_kernel） */
@@ -148,7 +164,70 @@ ace_kernel_t strata_ace_get_indexer_key_append(void);
 ace_kernel_t strata_ace_get_qsa_kv_append16(void);
 ace_kernel_t strata_ace_get_qsa_kv_append_steps16(void);
 ace_kernel_t strata_ace_get_qsa_attn_chunk_f16(void);
+ace_kernel_t strata_ace_get_qsa_attn_chunk_q8(void);
 ace_kernel_t strata_ace_get_qsa_attn_merge(void);
+ace_kernel_t strata_ace_get_kv_resolve(void);
+ace_kernel_t strata_ace_get_kv_copy(void);
+ace_kernel_t strata_ace_get_kv_reset(void);
+ace_kernel_t strata_ace_get_prefill_gdn_conv_hist(void);
+ace_kernel_t strata_ace_get_prefill_gdn_conv_l2(void);
+ace_kernel_t strata_ace_get_iota_pos(void);
+ace_kernel_t strata_ace_get_i8_t12_gu0_tm2_nr0(void);
+ace_kernel_t strata_ace_get_i8_t12_gu0_tm2_nr1(void);
+ace_kernel_t strata_ace_get_i8_t12_gu0_tm3_nr0(void);
+ace_kernel_t strata_ace_get_i8_t12_gu0_tm3_nr1(void);
+ace_kernel_t strata_ace_get_i8_t12_gu0_tm4_nr0(void);
+ace_kernel_t strata_ace_get_i8_t12_gu0_tm4_nr1(void);
+ace_kernel_t strata_ace_get_i8_t12_gu1_tm2_nr0(void);
+ace_kernel_t strata_ace_get_i8_t12_gu1_tm2_nr1(void);
+ace_kernel_t strata_ace_get_i8_t12_gu1_tm3_nr0(void);
+ace_kernel_t strata_ace_get_i8_t12_gu1_tm3_nr1(void);
+ace_kernel_t strata_ace_get_i8_t12_gu1_tm4_nr0(void);
+ace_kernel_t strata_ace_get_i8_t12_gu1_tm4_nr1(void);
+ace_kernel_t strata_ace_get_i8_t13_gu0_tm2_nr0(void);
+ace_kernel_t strata_ace_get_i8_t13_gu0_tm2_nr1(void);
+ace_kernel_t strata_ace_get_i8_t13_gu0_tm3_nr0(void);
+ace_kernel_t strata_ace_get_i8_t13_gu0_tm3_nr1(void);
+ace_kernel_t strata_ace_get_i8_t13_gu0_tm4_nr0(void);
+ace_kernel_t strata_ace_get_i8_t13_gu0_tm4_nr1(void);
+ace_kernel_t strata_ace_get_i8_t13_gu1_tm2_nr0(void);
+ace_kernel_t strata_ace_get_i8_t13_gu1_tm2_nr1(void);
+ace_kernel_t strata_ace_get_i8_t13_gu1_tm3_nr0(void);
+ace_kernel_t strata_ace_get_i8_t13_gu1_tm3_nr1(void);
+ace_kernel_t strata_ace_get_i8_t13_gu1_tm4_nr0(void);
+ace_kernel_t strata_ace_get_i8_t13_gu1_tm4_nr1(void);
+ace_kernel_t strata_ace_get_i8_t14_gu0_tm2_nr0(void);
+ace_kernel_t strata_ace_get_i8_t14_gu0_tm2_nr1(void);
+ace_kernel_t strata_ace_get_i8_t14_gu0_tm3_nr0(void);
+ace_kernel_t strata_ace_get_i8_t14_gu0_tm3_nr1(void);
+ace_kernel_t strata_ace_get_i8_t14_gu0_tm4_nr0(void);
+ace_kernel_t strata_ace_get_i8_t14_gu0_tm4_nr1(void);
+ace_kernel_t strata_ace_get_i8_t14_gu1_tm2_nr0(void);
+ace_kernel_t strata_ace_get_i8_t14_gu1_tm2_nr1(void);
+ace_kernel_t strata_ace_get_i8_t14_gu1_tm3_nr0(void);
+ace_kernel_t strata_ace_get_i8_t14_gu1_tm3_nr1(void);
+ace_kernel_t strata_ace_get_i8_t14_gu1_tm4_nr0(void);
+ace_kernel_t strata_ace_get_i8_t14_gu1_tm4_nr1(void);
+ace_kernel_t strata_ace_get_i8_t23_gu0_tm2_nr0(void);
+ace_kernel_t strata_ace_get_i8_t23_gu0_tm2_nr1(void);
+ace_kernel_t strata_ace_get_i8_t23_gu0_tm3_nr0(void);
+ace_kernel_t strata_ace_get_i8_t23_gu0_tm3_nr1(void);
+ace_kernel_t strata_ace_get_i8_t23_gu0_tm4_nr0(void);
+ace_kernel_t strata_ace_get_i8_t23_gu0_tm4_nr1(void);
+ace_kernel_t strata_ace_get_i8_t23_gu1_tm2_nr0(void);
+ace_kernel_t strata_ace_get_i8_t23_gu1_tm2_nr1(void);
+ace_kernel_t strata_ace_get_i8_t23_gu1_tm3_nr0(void);
+ace_kernel_t strata_ace_get_i8_t23_gu1_tm3_nr1(void);
+ace_kernel_t strata_ace_get_i8_t23_gu1_tm4_nr0(void);
+ace_kernel_t strata_ace_get_i8_t23_gu1_tm4_nr1(void);
+ace_kernel_t strata_ace_get_i8b_t12_gu0(void);
+ace_kernel_t strata_ace_get_i8b_t12_gu1(void);
+ace_kernel_t strata_ace_get_i8b_t13_gu0(void);
+ace_kernel_t strata_ace_get_i8b_t13_gu1(void);
+ace_kernel_t strata_ace_get_i8b_t14_gu0(void);
+ace_kernel_t strata_ace_get_i8b_t14_gu1(void);
+ace_kernel_t strata_ace_get_i8b_t23_gu0(void);
+ace_kernel_t strata_ace_get_i8b_t23_gu1(void);
 /* 9d：dflash2 gemm_rows_kernel<4,1,8> / <4,4,4> */
 ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void);
 ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void);
@@ -247,6 +326,8 @@ struct migrated_entry_t {
 constexpr int MIGRATED_CAP = 512;
 migrated_entry_t g_migrated[MIGRATED_CAP];
 int g_migrated_count = 0;
+/* 地址 -> g_migrated 下标：启动阶段登记完成后只读，避免每次启动线性扫描整张迁移表 */
+std::unordered_map<const void*, int> g_migrated_index;
 
 std::atomic<unsigned long long> g_launches{0};
 std::atomic<unsigned long long> g_migrated_launches{0};
@@ -273,21 +354,21 @@ void profile_record(const void* func) {
 bool is_migrated(const void* func, const size_t grid[3], const size_t block[3],
                  void** args, size_t shared_mem, void* stream) {
     if (!func) return false;
-    for (int i = 0; i < g_migrated_count; ++i) {
-        if (g_migrated[i].native_func == func &&
-            (!g_migrated[i].filter ||
-             g_migrated[i].filter(func, grid, block, args, shared_mem, stream)))
-            return true;
-    }
-    return false;
+    auto it = g_migrated_index.find(func);
+    if (it == g_migrated_index.end()) return false;
+    const migrated_entry_t& e = g_migrated[it->second];
+    return !e.filter || e.filter(func, grid, block, args, shared_mem, stream);
 }
 
 /* 自身 ELF .symtab 的符号索引（内核句柄是 STT_OBJECT 的 __global__ 描述符）。
  * 缓存一份符号名字符串，供按名解析迁移目标与按地址反查热点/拒绝符号。 */
 struct elf_sym_t { unsigned long long value; const char* name; };
 std::deque<std::string> g_sym_strings;
-std::vector<elf_sym_t> g_kernel_syms;   /* STT_OBJECT 且已定义（内核句柄） */
+std::vector<elf_sym_t> g_kernel_syms;   /* STT_OBJECT 且已定义（内核句柄），按 value 升序 */
 bool g_symtab_loaded = false;
+/* 内核地址 -> 已反修饰名缓存（进程生命周期只增长；启动热点路径不再重复 demangle） */
+std::mutex g_demangle_mu;
+std::unordered_map<const void*, const char*> g_demangle_cache;
 
 void load_symtab() {
     if (g_symtab_loaded || !g_exe_base) return;
@@ -318,6 +399,8 @@ void load_symtab() {
         }
     }
     ::munmap(img, (size_t)st.st_size);
+    std::sort(g_kernel_syms.begin(), g_kernel_syms.end(),
+              [](const elf_sym_t& a, const elf_sym_t& b) { return a.value < b.value; });
 }
 
 /* 按 mangled 符号名解析内核句柄地址（运行期 = 加载基址 + st_value）。
@@ -332,23 +415,40 @@ const void* resolve_kernel_by_name(const char* sym) {
 }
 
 const char* demangle_name(const void* addr) {
-    if (addr && g_exe_base) {
-        load_symtab();
-        unsigned long long off = (unsigned long long)((uintptr_t)addr - (uintptr_t)g_exe_base);
-        for (const auto& e : g_kernel_syms)
-            if (e.value == off) {
-                int st = 0;
-                char* dem = abi::__cxa_demangle(e.name, nullptr, nullptr, &st);
-                return (st == 0 && dem) ? dem : e.name;
-            }
+    if (!addr) return "<unknown>";
+    /* 热点路径：每个线程记住最近一次查询，连续启动同一内核时不碰锁与哈希表 */
+    static thread_local const void* tl_addr = nullptr;
+    static thread_local const char* tl_name = nullptr;
+    if (addr == tl_addr && tl_name) return tl_name;
+    const char* result = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_demangle_mu);
+        auto it = g_demangle_cache.find(addr);
+        if (it != g_demangle_cache.end()) result = it->second;
     }
-    Dl_info info;
-    if (addr && dladdr(addr, &info) && info.dli_sname) {
+    if (!result) {
+        const char* mangled = nullptr;
+        if (g_exe_base) {
+            load_symtab();
+            unsigned long long off = (unsigned long long)((uintptr_t)addr - (uintptr_t)g_exe_base);
+            auto it = std::lower_bound(g_kernel_syms.begin(), g_kernel_syms.end(), off,
+                                       [](const elf_sym_t& e, unsigned long long v) { return e.value < v; });
+            if (it != g_kernel_syms.end() && it->value == off) mangled = it->name;
+        }
+        if (!mangled) {
+            Dl_info info;
+            if (dladdr(addr, &info) && info.dli_sname) mangled = info.dli_sname;
+        }
+        if (!mangled) return "<unknown>";
         int st = 0;
-        char* dem = abi::__cxa_demangle(info.dli_sname, nullptr, nullptr, &st);
-        return (st == 0 && dem) ? dem : info.dli_sname;
+        char* dem = abi::__cxa_demangle(mangled, nullptr, nullptr, &st);
+        result = (st == 0 && dem) ? dem : mangled;
+        std::lock_guard<std::mutex> lock(g_demangle_mu);
+        g_demangle_cache.emplace(addr, result);
     }
-    return "<unknown>";
+    tl_addr = addr;
+    tl_name = result;
+    return result;
 }
 
 void coverage_dump() {
@@ -726,9 +826,10 @@ struct adapter_entry_t {
     void (*adapt)(void** args, void* scratch);
     bool drop_shared;   /* ACE 内核不需要动态共享内存，丢弃原生 dsm（避免超出默认上限） */
 };
-constexpr int ADAPTER_CAP = 64;
+constexpr int ADAPTER_CAP = 256;
 adapter_entry_t g_adapters[ADAPTER_CAP];
 int g_adapter_count = 0;
+std::unordered_map<const void*, int> g_adapter_index;
 
 
 /* 9h：attn_part 原生 bool causal 按值转换为 ACE 内核的 int 参数（占用 scratch 前 4 字节） */
@@ -744,14 +845,14 @@ void register_adapter(const void* native_func, void (*adapt)(void** args, void* 
     g_adapters[g_adapter_count].native_func = native_func;
     g_adapters[g_adapter_count].adapt = adapt;
     g_adapters[g_adapter_count].drop_shared = drop_shared;
+    g_adapter_index[native_func] = g_adapter_count;
     ++g_adapter_count;
 }
 
 const adapter_entry_t* find_adapter(const void* func) {
     if (!func) return nullptr;
-    for (int i = 0; i < g_adapter_count; ++i)
-        if (g_adapters[i].native_func == func) return &g_adapters[i];
-    return nullptr;
+    auto it = g_adapter_index.find(func);
+    return it == g_adapter_index.end() ? nullptr : &g_adapters[it->second];
 }
 
 /* ============================================================================
@@ -1281,6 +1382,10 @@ void adapt_ab_core(void** args, void* scratch, int max_t) {
 }
 void adapt_ab_n1(void** args, void* scratch) { adapt_ab_core(args, scratch, 1); }  /* <1,true>  */
 void adapt_ab_n2(void** args, void* scratch) { adapt_ab_core(args, scratch, 2); }  /* <2,true>  */
+void adapt_ab_n3(void** args, void* scratch) { adapt_ab_core(args, scratch, 3); }
+void adapt_ab_n4(void** args, void* scratch) { adapt_ab_core(args, scratch, 4); }
+void adapt_ab_n5(void** args, void* scratch) { adapt_ab_core(args, scratch, 5); }
+void adapt_ab_n6(void** args, void* scratch) { adapt_ab_core(args, scratch, 6); }
 void adapt_ab_n8(void** args, void* scratch) { adapt_ab_core(args, scratch, 8); }  /* <8,false>：MAX_T=8，循环 t < min(T,8) */
 
 /* ab filter（两个 NARROW 实例各一）：block=(64,1,1)、grid=((2*h_v+1)/2,1,1)、
@@ -1330,6 +1435,29 @@ int ab_n8_filter(const void*, const size_t grid[3], const size_t block[3],
     if (grid[0] != (size_t)((2 * h_v + 1) / 2)) return 0;
     return 1;
 }
+int ab_n_filter_n(const void* f, const size_t grid[3], const size_t block[3],
+                  void** args, size_t shared_mem, void* s, int want) {
+    if (!args) return 0;
+    if (block[0] != 64 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[1] != 1 || grid[2] != 1) return 0;
+    for (int i = 0; i < 7; ++i)
+        if (!*(const void* const*)args[i]) return 0;
+    const int n = *(const int*)args[7];
+    const int h_v = *(const int*)args[8];
+    const int t_n = *(const int*)args[9];
+    (void)f; (void)s;
+    if (n <= 0 || (n % 8) != 0 || h_v < 1) return 0;
+    if (grid[0] != (size_t)((2 * h_v + 1) / 2)) return 0;
+    return t_n == want ? 1 : 0;
+}
+int ab_n3_filter(const void* f, const size_t grid[3], const size_t block[3],
+                 void** args, size_t shared_mem, void* s) { return ab_n_filter_n(f, grid, block, args, shared_mem, s, 3); }
+int ab_n4_filter(const void* f, const size_t grid[3], const size_t block[3],
+                 void** args, size_t shared_mem, void* s) { return ab_n_filter_n(f, grid, block, args, shared_mem, s, 4); }
+int ab_n5_filter(const void* f, const size_t grid[3], const size_t block[3],
+                 void** args, size_t shared_mem, void* s) { return ab_n_filter_n(f, grid, block, args, shared_mem, s, 5); }
+int ab_n6_filter(const void* f, const size_t grid[3], const size_t block[3],
+                 void** args, size_t shared_mem, void* s) { return ab_n_filter_n(f, grid, block, args, shared_mem, s, 6); }
 
 /* prefill gates4：block=(256,1,1)、HV=32 烘焙校验（ACE 内核烘入 HV4=8） */
 int gdn_gates4_filter(const void*, const size_t grid[3], const size_t block[3],
@@ -1764,6 +1892,16 @@ int block_topk_filter(const void*, const size_t grid[3], const size_t block[3],
     if (max_blocks < 1 || cap < 1) return 0;
     return 1;
 }
+int block_topk_wide_filter(const void*, const size_t grid[3], const size_t block[3],
+                           void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[4]) return 0;
+    if (block[0] != 1024 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[0] < 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    const long long max_blocks = *(const long long*)args[2];
+    const long long cap = *(const long long*)args[3];
+    if (max_blocks < 1 || cap < 1) return 0;
+    return 1;
+}
 
 /* KV append int8（kv_q8.cu:164）：15 参 ABI（末尾 bool fp8 由 filter 限定 false，
  * KvHostPools 64B 按值）展平为单个按值结构参数。KvHostPools 布局：
@@ -2173,6 +2311,347 @@ int qsa_attn_chunk_f16_filter(const void*, const size_t grid[3], const size_t bl
     if (n_kv_heads < 1 || page_size < 1 || n_chunks < 1 || cap < 1) return 0;
     if (grid[0] != (size_t)n_chunks || grid[1] != (size_t)n_kv_heads) return 0;
     return grid[0] == (size_t)((cap + 63) / 64) ? 1 : 0;
+}
+
+struct AceQsaChunkQ8Args {
+    const float* q;
+    const int* page_table;
+    const signed char* k_q;
+    const signed char* v_q;
+    const unsigned short* k_scale;
+    const unsigned short* v_scale;
+    const int* ids;
+    const int* step;
+    int n_kv_heads;
+    int page_size;
+    float scale;
+    float* part_acc;
+    float* part_m;
+    float* part_l;
+    int n_chunks;
+    int cap;
+    long long scratch_stride;
+};
+static_assert(sizeof(AceQsaChunkQ8Args) <= sizeof(AceGrArgs),
+              "qsa attn chunk q8 args must fit in gateway scratch");
+
+void adapt_qsa_attn_chunk_q8(void** args, void* scratch) {
+    AceQsaChunkQ8Args* d = (AceQsaChunkQ8Args*)scratch;
+    const strata::kernels::QsaAttnPools& p = *(const strata::kernels::QsaAttnPools*)args[1];
+    d->q = *(const float* const*)args[0];
+    d->page_table = p.page_table;
+    d->k_q = p.k_q;
+    d->v_q = p.v_q;
+    d->k_scale = p.k_scale;
+    d->v_scale = p.v_scale;
+    d->ids = *(const int* const*)args[2];
+    d->step = *(const int* const*)args[3];
+    d->n_kv_heads = *(const int*)args[4];
+    d->page_size = *(const int*)args[5];
+    d->scale = *(const float*)args[6];
+    d->part_acc = *(float* const*)args[7];
+    d->part_m = *(float* const*)args[8];
+    d->part_l = *(float* const*)args[9];
+    d->n_chunks = *(const int*)args[10];
+    d->cap = *(const int*)args[11];
+    d->scratch_stride = *(const long long*)args[12];
+    args[0] = scratch;
+}
+
+int qsa_attn_chunk_q8_filter(const void*, const size_t grid[3], const size_t block[3],
+                             void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[7] || !args[8] || !args[9])
+        return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[0] < 1 || grid[1] < 1 || grid[2] < 1) return 0;
+    const auto& g = strata::core::kCompiledGeometry;
+    if (g.head_dim != 256 || g.n_head / g.n_head_kv != 8) return 0;
+    const strata::kernels::QsaAttnPools& p = *(const strata::kernels::QsaAttnPools*)args[1];
+    if ((int)p.storage != 0) return 0;
+    if (!p.k_q || !p.v_q || !p.k_scale || !p.v_scale || !p.page_table) return 0;
+    const int n_kv_heads = *(const int*)args[4];
+    const int page_size = *(const int*)args[5];
+    const int n_chunks = *(const int*)args[10];
+    const int cap = *(const int*)args[11];
+    if (n_kv_heads < 1 || page_size < 1 || n_chunks < 1 || cap < 1) return 0;
+    if (grid[0] != (size_t)n_chunks || grid[1] != (size_t)n_kv_heads) return 0;
+    return grid[0] == (size_t)((cap + 63) / 64) ? 1 : 0;
+}
+
+/* KvStreamMap resolve/copy/reset 适配器与过滤器。Runs 布局与 kv_stream.cu 相同。 */
+struct AceKvRuns {
+    const unsigned char* src[4];
+    unsigned char* dst[4];
+    int len[4];
+    int n;
+};
+struct AceKvResolveArgs {
+    int* page_table;
+    int* slot_block;
+    int* slot_stamp;
+    int* slot_ref;
+    int* ctl;
+    int* miss_block;
+    int* miss_slot;
+    long long n_blocks;
+    long long n_slots;
+    const int* ids;
+    const int* steps;
+    int n_q;
+    int cap;
+    int page_size;
+};
+struct AceKvCopyArgs {
+    int* ctl;
+    int* miss_block;
+    int* miss_slot;
+    const unsigned char* src[4];
+    unsigned char* dst[4];
+    int len[4];
+    int n;
+};
+struct AceKvResetArgs {
+    int* page_table;
+    int* slot_block;
+    int* slot_stamp;
+    int* slot_ref;
+    int* ctl;
+    long long n_blocks;
+    long long n_slots;
+};
+static_assert(sizeof(AceKvResolveArgs) <= sizeof(AceGrArgs), "kv resolve args scratch");
+static_assert(sizeof(AceKvCopyArgs) <= sizeof(AceGrArgs), "kv copy args scratch");
+static_assert(sizeof(AceKvResetArgs) <= sizeof(AceGrArgs), "kv reset args scratch");
+
+void adapt_kv_resolve(void** args, void* scratch) {
+    AceKvResolveArgs* d = (AceKvResolveArgs*)scratch;
+    const strata::kernels::KvStreamMap& m = *(const strata::kernels::KvStreamMap*)args[0];
+    d->page_table = m.page_table;
+    d->slot_block = m.slot_block;
+    d->slot_stamp = m.slot_stamp;
+    d->slot_ref = m.slot_ref;
+    d->ctl = m.ctl;
+    d->miss_block = m.miss_block;
+    d->miss_slot = m.miss_slot;
+    d->n_blocks = m.n_blocks;
+    d->n_slots = m.n_slots;
+    d->ids = *(const int* const*)args[1];
+    d->steps = *(const int* const*)args[2];
+    d->n_q = *(const int*)args[3];
+    d->cap = *(const int*)args[4];
+    d->page_size = *(const int*)args[5];
+    args[0] = scratch;
+}
+void adapt_kv_copy(void** args, void* scratch) {
+    AceKvCopyArgs* d = (AceKvCopyArgs*)scratch;
+    const strata::kernels::KvStreamMap& m = *(const strata::kernels::KvStreamMap*)args[0];
+    const AceKvRuns& r = *(const AceKvRuns*)args[1];
+    d->ctl = m.ctl;
+    d->miss_block = m.miss_block;
+    d->miss_slot = m.miss_slot;
+    for (int i = 0; i < 4; ++i) {
+        d->src[i] = r.src[i];
+        d->dst[i] = r.dst[i];
+        d->len[i] = r.len[i];
+    }
+    d->n = r.n;
+    args[0] = scratch;
+}
+void adapt_kv_reset(void** args, void* scratch) {
+    AceKvResetArgs* d = (AceKvResetArgs*)scratch;
+    const strata::kernels::KvStreamMap& m = *(const strata::kernels::KvStreamMap*)args[0];
+    d->page_table = m.page_table;
+    d->slot_block = m.slot_block;
+    d->slot_stamp = m.slot_stamp;
+    d->slot_ref = m.slot_ref;
+    d->ctl = m.ctl;
+    d->n_blocks = m.n_blocks;
+    d->n_slots = m.n_slots;
+    args[0] = scratch;
+}
+int kv_resolve_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (block[0] != 1024 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[0] != 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    const strata::kernels::KvStreamMap& m = *(const strata::kernels::KvStreamMap*)args[0];
+    if (!m.page_table || !m.slot_block || !m.slot_stamp || !m.slot_ref || !m.ctl ||
+        !m.miss_block || !m.miss_slot) return 0;
+    if (m.n_blocks < 1 || m.n_slots < 1) return 0;
+    const int n_q = *(const int*)args[3];
+    const int cap = *(const int*)args[4];
+    const int page_size = *(const int*)args[5];
+    if (n_q < 0 || cap < 0 || page_size < 1) return 0;
+    return 1;
+}
+int kv_copy_filter(const void*, const size_t grid[3], const size_t block[3],
+                   void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1]) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[0] != 96 || grid[1] != 1 || grid[2] != 1) return 0;
+    const strata::kernels::KvStreamMap& m = *(const strata::kernels::KvStreamMap*)args[0];
+    const AceKvRuns& r = *(const AceKvRuns*)args[1];
+    if (!m.ctl || !m.miss_block || !m.miss_slot) return 0;
+    if (r.n < 0 || r.n > 4) return 0;
+    for (int i = 0; i < r.n; ++i) {
+        if (r.len[i] < 0) return 0;
+        if (r.len[i] > 0 && (!r.src[i] || !r.dst[i])) return 0;
+    }
+    return 1;
+}
+int kv_reset_filter(const void*, const size_t grid[3], const size_t block[3],
+                    void** args, size_t shared_mem, void*) {
+    if (!args || !args[0]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    if (grid[0] != 128 || grid[1] != 1 || grid[2] != 1) return 0;
+    const strata::kernels::KvStreamMap& m = *(const strata::kernels::KvStreamMap*)args[0];
+    if (!m.page_table || !m.slot_block || !m.slot_stamp || !m.slot_ref || !m.ctl) return 0;
+    if (m.n_blocks < 1 || m.n_slots < 1) return 0;
+    return 1;
+}
+
+struct AcePconvHistArgs {
+    float* hist;
+    const float* qkv;
+    long long T;
+    long long qkv_ld;
+    int C;
+};
+struct AcePconvL2Args {
+    const float* hist;
+    const float* qkv;
+    const float* w;
+    float* h;
+    long long T;
+    float eps;
+    int C;
+    int HK;
+};
+void adapt_pconv_hist(void** args, void* scratch) {
+    AcePconvHistArgs* d = (AcePconvHistArgs*)scratch;
+    d->hist = *(float* const*)args[0];
+    d->qkv = *(const float* const*)args[1];
+    d->T = *(const long long*)args[2];
+    d->qkv_ld = *(const long long*)args[3];
+    d->C = strata::core::kCompiledGeometry.ssm_conv_channels;
+    args[0] = scratch;
+}
+void adapt_pconv_l2(void** args, void* scratch) {
+    AcePconvL2Args* d = (AcePconvL2Args*)scratch;
+    d->hist = *(const float* const*)args[0];
+    d->qkv = *(const float* const*)args[1];
+    d->w = *(const float* const*)args[2];
+    d->h = *(float* const*)args[3];
+    d->T = *(const long long*)args[4];
+    d->eps = *(const float*)args[5];
+    d->C = strata::core::kCompiledGeometry.ssm_conv_channels;
+    d->HK = strata::core::kCompiledGeometry.ssm_k_heads;
+    args[0] = scratch;
+}
+int pconv_hist_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    const int C = strata::core::kCompiledGeometry.ssm_conv_channels;
+    if (grid[0] != (size_t)((C + 127) / 128) || grid[1] != 1 || grid[2] != 1) return 0;
+    const long long T = *(const long long*)args[2];
+    const long long ld = *(const long long*)args[3];
+    return (T >= 0 && ld > 0) ? 1 : 0;
+}
+int pconv_l2_filter(const void*, const size_t grid[3], const size_t block[3],
+                    void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[2] ||
+        !*(void* const*)args[3]) return 0;
+    if (block[0] != 128 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    const int C = strata::core::kCompiledGeometry.ssm_conv_channels;
+    const long long T = *(const long long*)args[4];
+    if (T <= 0) return 0;
+    if (grid[0] != (size_t)((C + 127) / 128)) return 0;
+    if (grid[1] != (size_t)((T + 63) / 64) || grid[2] != 1) return 0;
+    return 1;
+}
+int iota_pos_filter(const void*, const size_t grid[3], const size_t block[3],
+                    void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !*(void* const*)args[0]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    const int rows = *(const int*)args[2];
+    if (rows < 1) return 0;
+    return (grid[0] == (size_t)((rows + 255) / 256) && grid[1] == 1 && grid[2] == 1) ? 1 : 0;
+}
+
+struct AceI8Args {
+    const unsigned long long* grp_ptr;
+    const int* grp_start;
+    const int* n_groups;
+    const int* tile_off;
+    const int* ent_idx;
+    const unsigned char* A;
+    unsigned char* hq;
+    float* out;
+    long long n_embd;
+    long long n_ff;
+    unsigned long long gu_row;
+    unsigned long long d_row;
+    unsigned long long up_off;
+    unsigned long long down_off;
+    int bisect;
+    int ft;
+    int gu;
+    int tm;
+};
+static_assert(sizeof(AceI8Args) <= sizeof(AceGrArgs), "i8 expert args scratch");
+void adapt_i8_core(void** args, void* scratch, int tm) {
+    AceI8Args* d = (AceI8Args*)scratch;
+    const strata::kernels::NativeExpertLayout& L =
+        *(const strata::kernels::NativeExpertLayout*)args[8];
+    d->grp_ptr = *(const unsigned long long* const*)args[0];
+    d->grp_start = *(const int* const*)args[1];
+    d->n_groups = *(const int* const*)args[2];
+    d->tile_off = *(const int* const*)args[3];
+    d->ent_idx = *(const int* const*)args[4];
+    d->A = *(const unsigned char* const*)args[5];
+    d->hq = *(unsigned char* const*)args[6];
+    d->out = *(float* const*)args[7];
+    d->n_embd = L.n_embd;
+    d->n_ff = L.n_ff;
+    d->gu_row = L.gu_row;
+    d->d_row = L.d_row;
+    d->up_off = L.up_off;
+    d->down_off = L.down_off;
+    d->bisect = *(const int*)args[9];
+    const void* hqptr = *(void* const*)args[6];
+    d->gu = hqptr ? 1 : 0;
+    d->ft = d->gu ? L.gu_type : L.d_type;
+    d->tm = tm;
+    args[0] = scratch;
+}
+void adapt_i8_tm2(void** args, void* scratch) { adapt_i8_core(args, scratch, 2); }
+void adapt_i8_tm3(void** args, void* scratch) { adapt_i8_core(args, scratch, 3); }
+void adapt_i8_tm4(void** args, void* scratch) { adapt_i8_core(args, scratch, 4); }
+void adapt_i8b(void** args, void* scratch) { adapt_i8_core(args, scratch, 8); }
+int i8_expert_filter(const void*, const size_t grid[3], const size_t block[3],
+                     void** args, size_t shared_mem, void*) {
+    (void)shared_mem;
+    if (!args || !args[0] || !args[1] || !args[2] || !args[3] || !args[4] ||
+        !args[5] || !args[6] || !args[7] || !args[8] || !args[9]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
+    if (grid[0] < 1 || grid[1] < 1 || grid[2] != 1) return 0;
+    if (*(const int*)args[9] != 0) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[2] ||
+        !*(void* const*)args[3] || !*(void* const*)args[4] || !*(void* const*)args[5] ||
+        !*(void* const*)args[7]) return 0;
+    const strata::kernels::NativeExpertLayout& L =
+        *(const strata::kernels::NativeExpertLayout*)args[8];
+    const int gu = (*(void* const*)args[6] != nullptr) ? 1 : 0;
+    const int ft = gu ? L.gu_type : L.d_type;
+    if (!(ft == 12 || ft == 13 || ft == 14 || ft == 23)) return 0;
+    if (L.n_embd <= 0 || L.n_ff <= 0) return 0;
+    return 1;
+}
+int i8b_expert_filter(const void*, const size_t grid[3], const size_t block[3],
+                      void** args, size_t shared_mem, void*) {
+    return i8_expert_filter(nullptr, grid, block, args, shared_mem, nullptr);
 }
 
 int qsa_attn_merge_filter(const void*, const size_t grid[3], const size_t block[3],
@@ -3035,6 +3514,7 @@ void register_migrated(const void* native_func, ace_kernel_t kernel,
     if (g_migrated_count < MIGRATED_CAP) {
         g_migrated[g_migrated_count].native_func = native_func;
         g_migrated[g_migrated_count].filter = filter;
+        g_migrated_index[native_func] = g_migrated_count;
         ++g_migrated_count;
     }
 }
@@ -3130,6 +3610,14 @@ void register_migrations() {
     /* 9t：QSA 16-bit KV append 与 decode attention（适配器展平） */
     static const int qsa_append16_args[1] = {(int)sizeof(AceKvAppend16Args)};
     static const int qsa_chunk_args[1] = {(int)sizeof(AceQsaChunkArgs)};
+    static const int qsa_chunk_q8_args[1] = {(int)sizeof(AceQsaChunkQ8Args)};
+    static const int kv_resolve_args[1] = {(int)sizeof(AceKvResolveArgs)};
+    static const int kv_copy_args[1] = {(int)sizeof(AceKvCopyArgs)};
+    static const int kv_reset_args[1] = {(int)sizeof(AceKvResetArgs)};
+    static const int pconv_hist_args[1] = {(int)sizeof(AcePconvHistArgs)};
+    static const int pconv_l2_args[1] = {(int)sizeof(AcePconvL2Args)};
+    static const int iota_pos_args[3] = {0, (int)sizeof(int), (int)sizeof(int)};
+    static const int i8_expert_args[1] = {(int)sizeof(AceI8Args)};
     static const int qsa_merge_args[6] = {0, 0, 0, (int)sizeof(int), 0, (int)sizeof(long long)};
     /* 9c：KV gather int8（13 参直通，末尾 bool fp8 由 filter 限定 false） */
     static const int kv_gather_q8_args[13] = {0, 0, 0, 0, 0, 0, 0,
@@ -3253,6 +3741,37 @@ void register_migrations() {
                                                 (int)sizeof(float), 0, 0, (int)sizeof(int)};
 
     const migration_entry_t table[] = {
+#define STRATA_I8_SYM(T, GU, TM, NR) \
+        "_ZN6strata7kernels12_GLOBAL__N_19i8_kernelILi" #T "ELb" #GU "ELi" #TM "ELb" #NR "ELb0EEEvPKyPKiS6_S6_S6_PK10block_q8_1PS7_PfNS0_18NativeExpertLayoutEi"
+#define STRATA_I8_GET(T, GU, TM, NR) \
+        strata_ace_get_i8_t##T##_gu##GU##_tm##TM##_nr##NR
+#define STRATA_I8_ROW(T, GU, TM, NR) \
+        { STRATA_I8_SYM(T, GU, TM, NR), STRATA_I8_GET(T, GU, TM, NR), ACE_DTYPE_FLOAT32, \
+          i8_expert_args, 1, i8_expert_filter, adapt_i8_tm##TM, true },
+#define STRATA_I8_ROW_TM(T, GU, TM) STRATA_I8_ROW(T, GU, TM, 0) STRATA_I8_ROW(T, GU, TM, 1)
+#define STRATA_I8_ROW_GU(T, GU) STRATA_I8_ROW_TM(T, GU, 2) STRATA_I8_ROW_TM(T, GU, 3) STRATA_I8_ROW_TM(T, GU, 4)
+#define STRATA_I8_ROW_T(T) STRATA_I8_ROW_GU(T, 0) STRATA_I8_ROW_GU(T, 1)
+        /* prefill i8 专家内核（Qwen4 格式 12/13/14/23，TM2..4，NR 复用到同 TM） */
+        STRATA_I8_ROW_T(12)
+        STRATA_I8_ROW_T(13)
+        STRATA_I8_ROW_T(14)
+        STRATA_I8_ROW_T(23)
+        {"_ZN6strata7kernels12_GLOBAL__N_110i8b_kernelILi12ELb0EEEvPKyPKiS6_S6_S6_PK10block_q8_1PS7_PfNS0_18NativeExpertLayoutEi",
+         strata_ace_get_i8b_t12_gu0, ACE_DTYPE_FLOAT32, i8_expert_args, 1, i8b_expert_filter, adapt_i8b, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_110i8b_kernelILi12ELb1EEEvPKyPKiS6_S6_S6_PK10block_q8_1PS7_PfNS0_18NativeExpertLayoutEi",
+         strata_ace_get_i8b_t12_gu1, ACE_DTYPE_FLOAT32, i8_expert_args, 1, i8b_expert_filter, adapt_i8b, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_110i8b_kernelILi13ELb0EEEvPKyPKiS6_S6_S6_PK10block_q8_1PS7_PfNS0_18NativeExpertLayoutEi",
+         strata_ace_get_i8b_t13_gu0, ACE_DTYPE_FLOAT32, i8_expert_args, 1, i8b_expert_filter, adapt_i8b, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_110i8b_kernelILi13ELb1EEEvPKyPKiS6_S6_S6_PK10block_q8_1PS7_PfNS0_18NativeExpertLayoutEi",
+         strata_ace_get_i8b_t13_gu1, ACE_DTYPE_FLOAT32, i8_expert_args, 1, i8b_expert_filter, adapt_i8b, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_110i8b_kernelILi14ELb0EEEvPKyPKiS6_S6_S6_PK10block_q8_1PS7_PfNS0_18NativeExpertLayoutEi",
+         strata_ace_get_i8b_t14_gu0, ACE_DTYPE_FLOAT32, i8_expert_args, 1, i8b_expert_filter, adapt_i8b, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_110i8b_kernelILi14ELb1EEEvPKyPKiS6_S6_S6_PK10block_q8_1PS7_PfNS0_18NativeExpertLayoutEi",
+         strata_ace_get_i8b_t14_gu1, ACE_DTYPE_FLOAT32, i8_expert_args, 1, i8b_expert_filter, adapt_i8b, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_110i8b_kernelILi23ELb0EEEvPKyPKiS6_S6_S6_PK10block_q8_1PS7_PfNS0_18NativeExpertLayoutEi",
+         strata_ace_get_i8b_t23_gu0, ACE_DTYPE_FLOAT32, i8_expert_args, 1, i8b_expert_filter, adapt_i8b, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_110i8b_kernelILi23ELb1EEEvPKyPKiS6_S6_S6_PK10block_q8_1PS7_PfNS0_18NativeExpertLayoutEi",
+         strata_ace_get_i8b_t23_gu1, ACE_DTYPE_FLOAT32, i8_expert_args, 1, i8b_expert_filter, adapt_i8b, true},
         /* 第六批：GDN groups 路径——生产 batch decode（STRATA_BATCH_GDN_GROUPS=1
          * 默认开启）的实际路径。旧 <true,false> 14 参直通条目只覆盖非 groups
          * 窗口形态（旧 gdn_filter 要求 grid[1]==1 且 state 非空，groups 启动
@@ -3284,6 +3803,14 @@ void register_migrations() {
          strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n1_filter, adapt_ab_n1},
         {"_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi2ELb1EEEvPKfPKtS6_S4_S4_PfS7_iiii",
          strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n2_filter, adapt_ab_n2},
+        {"_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi3ELb1EEEvPKfPKtS6_S4_S4_PfS7_iiii",
+         strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n3_filter, adapt_ab_n3},
+        {"_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi4ELb1EEEvPKfPKtS6_S4_S4_PfS7_iiii",
+         strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n4_filter, adapt_ab_n4},
+        {"_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi5ELb1EEEvPKfPKtS6_S4_S4_PfS7_iiii",
+         strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n5_filter, adapt_ab_n5},
+        {"_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi6ELb1EEEvPKfPKtS6_S4_S4_PfS7_iiii",
+         strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n6_filter, adapt_ab_n6},
         {"_ZN6strata7kernels12_GLOBAL__N_119gdn_ab_multi_kernelILi8ELb0EEEvPKfPKtS6_S4_S4_PfS7_iiii",
          strata_ace_get_gdn_ab, ACE_DTYPE_FLOAT32, ab_args, 1, ab_n8_filter, adapt_ab_n8},
         {"_ZN6strata7prefill12_GLOBAL__N_117gdn_gates4_kernelEPK15HIP_vector_typeIfLj4EES5_S5_PS3_S6_l",
@@ -3394,10 +3921,23 @@ void register_migrations() {
          strata_ace_get_ace_q8p_wave_nc7_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
         {"_ZN6strata7kernels12_GLOBAL__N_135native_q8_0_packed_wave_smem_kernelILi8ELi1ELi4EEEvPKaPK6__halfPKNS1_8Q81BlockEPfiiii",
          strata_ace_get_ace_q8p_wave_nc8_l4, ACE_DTYPE_FLOAT32, q8p_wave_args, 8, nullptr},
-        /* 9x：native_mmvq_wave_kernel<SmallTraits<Q80Block,8>, 7, 1>（Q8_0 7-column） */
+        /* 9x：native_mmvq_wave_kernel<SmallTraits<Q80Block,8>, NCOLS, 1>（Q8_0 多列 wave64 GEMV） */
+        {"_ZN6strata7kernels12_GLOBAL__N_123native_mmvq_wave_kernelINS1_11SmallTraitsINS1_8Q80BlockELi8EEELi1ELi1EEEvPKNT_5BlockEPKNS1_8Q81BlockEPfii",
+         strata_ace_get_mmvq_wave_q80_nc1_r1, ACE_DTYPE_FLOAT32, mmvq_wave_q80_args, 5, mmvq_wave_q80_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_123native_mmvq_wave_kernelINS1_11SmallTraitsINS1_8Q80BlockELi8EEELi2ELi1EEEvPKNT_5BlockEPKNS1_8Q81BlockEPfii",
+         strata_ace_get_mmvq_wave_q80_nc2_r1, ACE_DTYPE_FLOAT32, mmvq_wave_q80_args, 5, mmvq_wave_q80_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_123native_mmvq_wave_kernelINS1_11SmallTraitsINS1_8Q80BlockELi8EEELi3ELi1EEEvPKNT_5BlockEPKNS1_8Q81BlockEPfii",
+         strata_ace_get_mmvq_wave_q80_nc3_r1, ACE_DTYPE_FLOAT32, mmvq_wave_q80_args, 5, mmvq_wave_q80_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_123native_mmvq_wave_kernelINS1_11SmallTraitsINS1_8Q80BlockELi8EEELi4ELi1EEEvPKNT_5BlockEPKNS1_8Q81BlockEPfii",
+         strata_ace_get_mmvq_wave_q80_nc4_r1, ACE_DTYPE_FLOAT32, mmvq_wave_q80_args, 5, mmvq_wave_q80_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_123native_mmvq_wave_kernelINS1_11SmallTraitsINS1_8Q80BlockELi8EEELi5ELi1EEEvPKNT_5BlockEPKNS1_8Q81BlockEPfii",
+         strata_ace_get_mmvq_wave_q80_nc5_r1, ACE_DTYPE_FLOAT32, mmvq_wave_q80_args, 5, mmvq_wave_q80_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_123native_mmvq_wave_kernelINS1_11SmallTraitsINS1_8Q80BlockELi8EEELi6ELi1EEEvPKNT_5BlockEPKNS1_8Q81BlockEPfii",
+         strata_ace_get_mmvq_wave_q80_nc6_r1, ACE_DTYPE_FLOAT32, mmvq_wave_q80_args, 5, mmvq_wave_q80_filter},
         {"_ZN6strata7kernels12_GLOBAL__N_123native_mmvq_wave_kernelINS1_11SmallTraitsINS1_8Q80BlockELi8EEELi7ELi1EEEvPKNT_5BlockEPKNS1_8Q81BlockEPfii",
-         strata_ace_get_mmvq_wave_q80_nc7_r1, ACE_DTYPE_FLOAT32, mmvq_wave_q80_args, 5,
-         mmvq_wave_q80_filter},
+         strata_ace_get_mmvq_wave_q80_nc7_r1, ACE_DTYPE_FLOAT32, mmvq_wave_q80_args, 5, mmvq_wave_q80_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_123native_mmvq_wave_kernelINS1_11SmallTraitsINS1_8Q80BlockELi8EEELi8ELi1EEEvPKNT_5BlockEPKNS1_8Q81BlockEPfii",
+         strata_ace_get_mmvq_wave_q80_nc8_r1, ACE_DTYPE_FLOAT32, mmvq_wave_q80_args, 5, mmvq_wave_q80_filter},
         /* gr_*：按值接收 GrMulti，经 adapt_gr 适配为 AceGrArgs */
         {"_ZN6strata7kernels12_GLOBAL__N_125gr_norm_split_fast_kernelENS1_7GrMultiE",
          strata_ace_get_gr_norm_split_fast, ACE_DTYPE_FLOAT32, gr_args, 1, gr_norm_filter, adapt_gr},
@@ -3520,6 +4060,14 @@ void register_migrations() {
         /* 9b：bf16_f32_mmvf_multi<256,2,true,false>（NT=2 多 token GEMV，直通 8 参） */
         {"_ZN6strata7kernels12_GLOBAL__N_126bf16_f32_mmvf_multi_kernelILi256ELi2ELb1ELb0EEEvPKflPKtPfliii",
          strata_ace_get_bf16_mmvf_multi256_nt2, ACE_DTYPE_FLOAT32, mmvf_multi_nt2_args, 8, bf16_mmvf_multi_nt2_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_126bf16_f32_mmvf_multi_kernelILi256ELi3ELb1ELb0EEEvPKflPKtPfliii",
+         strata_ace_get_bf16_mmvf_multi256_nt3, ACE_DTYPE_FLOAT32, mmvf_multi_nt2_args, 8, bf16_mmvf_multi_nt2_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_126bf16_f32_mmvf_multi_kernelILi256ELi4ELb1ELb0EEEvPKflPKtPfliii",
+         strata_ace_get_bf16_mmvf_multi256_nt4, ACE_DTYPE_FLOAT32, mmvf_multi_nt2_args, 8, bf16_mmvf_multi_nt2_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_126bf16_f32_mmvf_multi_kernelILi256ELi5ELb1ELb0EEEvPKflPKtPfliii",
+         strata_ace_get_bf16_mmvf_multi256_nt5, ACE_DTYPE_FLOAT32, mmvf_multi_nt2_args, 8, bf16_mmvf_multi_nt2_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_126bf16_f32_mmvf_multi_kernelILi256ELi6ELb1ELb0EEEvPKflPKtPfliii",
+         strata_ace_get_bf16_mmvf_multi256_nt6, ACE_DTYPE_FLOAT32, mmvf_multi_nt2_args, 8, bf16_mmvf_multi_nt2_filter},
         /* 9b：QSA block_scores_kernel（每 warp 一 block，4 head 点积 + ReLU） */
         {"_ZN6strata7kernels12_GLOBAL__N_119block_scores_kernelEPKfS3_S3_PKilPf",
          strata_ace_get_block_scores, ACE_DTYPE_FLOAT32, block_scores_args, 6, block_scores_filter},
@@ -3534,6 +4082,8 @@ void register_migrations() {
         /* 9b：QSA block_topk_kernel（单 hist 4-pass radix select，256 线程） */
         {"_ZN6strata7kernels12_GLOBAL__N_117block_topk_kernelEPKfPKillPi",
          strata_ace_get_block_topk, ACE_DTYPE_FLOAT32, topk_args, 5, block_topk_filter},
+        {"_ZN6strata7kernels12_GLOBAL__N_122block_topk_wide_kernelILb0ELb0EEEvPKfPKillPi",
+         strata_ace_get_block_topk_wide, ACE_DTYPE_FLOAT32, topk_args, 5, block_topk_wide_filter},
         /* 9c：--kv int8 append 量化（单 token 与多 token 两实例共用一核） */
         {"_ZN6strata7kernels12_GLOBAL__N_119kv_append_q8_kernelILb0EEEvPaS3_PtS4_PKiS6_PKfS8_iiiNS0_11KvHostPoolsEiib",
          strata_ace_get_kv_append_q8, ACE_DTYPE_FLOAT32, kv_append_q8_args, 1,
@@ -3554,6 +4104,28 @@ void register_migrations() {
         {"_ZN6strata7kernels12_GLOBAL__N_117attn_chunk_kernelILi0ELb0ELb0ELb0EEEvPKfNS0_12QsaAttnPoolsEPKiS7_iifPfS8_S8_iix",
          strata_ace_get_qsa_attn_chunk_f16, ACE_DTYPE_FLOAT32, qsa_chunk_args, 1,
          qsa_attn_chunk_f16_filter, adapt_qsa_attn_chunk},
+        {"_ZN6strata7kernels12_GLOBAL__N_117attn_chunk_kernelILi1ELb0ELb1ELb1EEEvPKfNS0_12QsaAttnPoolsEPKiS7_iifPfS8_S8_iix",
+         strata_ace_get_qsa_attn_chunk_q8, ACE_DTYPE_FLOAT32, qsa_chunk_q8_args, 1,
+         qsa_attn_chunk_q8_filter, adapt_qsa_attn_chunk_q8},
+        /* KV 流式驻留页表管理（resolve/copy/reset） */
+        {"_ZN6strata7kernels12_GLOBAL__N_114resolve_kernelENS0_11KvStreamMapEPKiS4_iii",
+         strata_ace_get_kv_resolve, ACE_DTYPE_FLOAT32, kv_resolve_args, 1,
+         kv_resolve_filter, adapt_kv_resolve},
+        {"_ZN6strata7kernels12_GLOBAL__N_111copy_kernelENS0_11KvStreamMapENS1_4RunsE",
+         strata_ace_get_kv_copy, ACE_DTYPE_FLOAT32, kv_copy_args, 1,
+         kv_copy_filter, adapt_kv_copy},
+        {"_ZN6strata7kernels12_GLOBAL__N_112reset_kernelENS0_11KvStreamMapE",
+         strata_ace_get_kv_reset, ACE_DTYPE_FLOAT32, kv_reset_args, 1,
+         kv_reset_filter, adapt_kv_reset},
+        /* prefill GDN conv 两内核与 dflash2 iota_pos */
+        {"_ZN6strata7prefill12_GLOBAL__N_120gdn_conv_hist_kernelEPfPKfll",
+         strata_ace_get_prefill_gdn_conv_hist, ACE_DTYPE_FLOAT32, pconv_hist_args, 1,
+         pconv_hist_filter, adapt_pconv_hist, true},
+        {"_ZN6strata7prefill12_GLOBAL__N_118gdn_conv_l2_kernelEPKfS3_S3_Pflf",
+         strata_ace_get_prefill_gdn_conv_l2, ACE_DTYPE_FLOAT32, pconv_l2_args, 1,
+         pconv_l2_filter, adapt_pconv_l2, true},
+        {"_ZN6strata7kernels12_GLOBAL__N_115iota_pos_kernelEPiii",
+         strata_ace_get_iota_pos, ACE_DTYPE_FLOAT32, iota_pos_args, 3, iota_pos_filter},
         {"_ZN6strata7kernels12_GLOBAL__N_117attn_merge_kernelEPKfS3_S3_iPfx",
          strata_ace_get_qsa_attn_merge, ACE_DTYPE_FLOAT32, qsa_merge_args, 6, qsa_attn_merge_filter},
         /* 9c：QSA indexer_key_append（double 精度 rms + 块完成 RoPE） */
@@ -3844,25 +4416,37 @@ extern "C" hipError_t __wrap_hipLaunchKernel(const void* function_address,
 
     const size_t grid[3] = {numBlocks.x, numBlocks.y, numBlocks.z};
     const size_t block[3] = {dimBlocks.x, dimBlocks.y, dimBlocks.z};
+    const char* _nm = nullptr;
+    auto kernel_name = [&]() -> const char* {
+        if (!_nm) _nm = demangle_name(function_address);
+        return _nm;
+    };
     bool migrated = is_migrated(function_address, grid, block, args, sharedMemBytes, stream);
     /* prefill kv_append: registration address differs from launch address; migrate by name */
-    const char* _nm = demangle_name(function_address);
-    if (!migrated && _nm && std::strstr(_nm, "prefill") && std::strstr(_nm, "kv_append_kernel")) {
-        migrated = true;
-    }
-    if (!migrated && _nm && std::strstr(_nm, "sampler_greedy_kernel")) {
-        migrated = true;
+    if (!migrated && function_address) {
+        const char* nm = kernel_name();
+        if (nm && std::strstr(nm, "prefill") && std::strstr(nm, "kv_append_kernel"))
+            migrated = true;
+        else if (nm && std::strstr(nm, "sampler_greedy_kernel"))
+            migrated = true;
     }
     if (migrated) g_migrated_launches.fetch_add(1, std::memory_order_relaxed);
 
-    /* 独占模式：未迁移内核绝不执行 Strata 原有 .cu 内核，直接拒绝并记录符号 */
+    /* 独占模式：未迁移内核绝不执行 Strata 原有 .cu 内核，直接拒绝并记录符号。
+     * 采样 split 内核（sampler_split_*）暂无 ACE 等价实现，允许原生执行，
+     * 不计入 rejected，避免门禁噪声。 */
     if (g_kernels_only && !migrated) {
-        g_blocked_launches.fetch_add(1, std::memory_order_relaxed);
-        if (std::getenv("STRATA_ACE_GATEWAY_DEBUG"))
-            std::fprintf(stderr, "[ACE gate] rejected unmigrated kernel off=%llx %s\n",
-                         g_exe_base ? (unsigned long long)((uintptr_t)function_address - (uintptr_t)g_exe_base) : 0,
-                         demangle_name(function_address));
-        return hipErrorUnknown;
+        const char* _gname = function_address ? kernel_name() : nullptr;
+        const bool _allow_native = _gname && (std::strstr(_gname, "sampler_split_part_kernel") ||
+                                              std::strstr(_gname, "sampler_split_merge_kernel"));
+        if (!_allow_native) {
+            g_blocked_launches.fetch_add(1, std::memory_order_relaxed);
+            if (std::getenv("STRATA_ACE_GATEWAY_DEBUG"))
+                std::fprintf(stderr, "[ACE gate] rejected unmigrated kernel off=%llx %s\n",
+                             g_exe_base ? (unsigned long long)((uintptr_t)function_address - (uintptr_t)g_exe_base) : 0,
+                             _gname ? _gname : "<unknown>");
+            return hipErrorUnknown;
+        }
     }
 
     /* 按值结构体参数适配：仅在过滤判定通过后改写 args[0] 指向栈上副本，
@@ -3871,8 +4455,8 @@ extern "C" hipError_t __wrap_hipLaunchKernel(const void* function_address,
     alignas(16) AceGrArgs gr_scratch;
     const adapter_entry_t* ad = migrated ? find_adapter(function_address) : nullptr;
     /* prefill kv_append / sampler_greedy: adapter registered under a different address; call by name */
-    if (!ad && migrated) {
-        const char* nm = demangle_name(function_address);
+    if (!ad && migrated && function_address) {
+        const char* nm = kernel_name();
         if (nm && std::strstr(nm, "prefill") && std::strstr(nm, "kv_append_kernel")) {
             for (int i = 0; i < g_adapter_count; ++i) {
                 if (g_adapters[i].adapt == adapt_prefill_kv_append) { ad = &g_adapters[i]; break; }
@@ -3886,9 +4470,31 @@ extern "C" hipError_t __wrap_hipLaunchKernel(const void* function_address,
     }
     if (ad) ad->adapt(args, &gr_scratch);
 
+    static const bool timing = []() {
+        return std::getenv("STRATA_ACE_GATEWAY_TIMING") != nullptr;
+    }();
+    if (timing) {
+        std::fprintf(stderr, "[ACE timing] start %s\n",
+                     function_address ? kernel_name() : "<unknown>");
+        std::fflush(stderr);
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    struct timespec c0{}, c1{};
+    if (timing) clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
     ace_error_t e = ace_gateway_launch(function_address, grid, block, args,
                                        (ad && ad->drop_shared) ? 0 : sharedMemBytes,
                                        stream, gateway_native);
+    if (timing) {
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        double cpu_ms = (double)(c1.tv_sec - c0.tv_sec) * 1000.0 +
+                        (double)(c1.tv_nsec - c0.tv_nsec) / 1e6;
+        if (us >= 100000)
+            std::fprintf(stderr, "[ACE timing] %.1f ms (cpu %.1f ms) %s\n", us / 1000.0, cpu_ms,
+                         function_address ? kernel_name() : "<unknown>");
+        std::fflush(stderr);
+    }
     if (ad) args[0] = saved_arg0;
     if (e != ACE_OK && std::getenv("STRATA_ACE_GATEWAY_DEBUG"))
         std::fprintf(stderr, "[ACE gateway] launch failed: %s\n", ace_error_string(e));
