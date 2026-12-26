@@ -32,14 +32,19 @@ ACE_KERNEL(ace_gr_norm_split_fast,
         const int lane = t & 31;
         const int warp = t >> 5;
         const int WARPS = BSIZE / 32;
-        ACE_SHARED(float, part, 16);
+        ACE_SHARED(float, part, 8);
         ACE_SHARED(float, s_rs_buf, 1);
         float* xn = m.xn + (size_t)tok * D;
+        const float* Rp = m.R[tok];
+        const float* Wp = m.w_norm[tok];
+        const float* Bp = m.bo_prev[tok];
+        float* Rsp = m.rs[tok];
         const int apply = m.apply[tok];
         const float gw = apply ? 2.0f * strata_ace_sigmoid(m.inj_prev[tok][c] / (float)HC) : 0.0f;
         const int KS = 3;
         int k0 = (c * N - 4 * t + 256 * 4 - 1) / (256 * 4);
         if (k0 < 0) k0 = 0;
+        const int bo_off = (c * N) / 4;
         float rr[3][4];
         float gg[3][4];
         int ok[3];
@@ -48,16 +53,19 @@ ACE_KERNEL(ace_gr_norm_split_fast,
             const int i = t * 4 + (k0 + j) * 256 * 4;
             ok[j] = i < (c + 1) * N;
             if (ok[j]) {
-                const float* Rp = m.R[tok] + i;
-                const float* Wp = m.w_norm[tok] + i;
-                rr[j][0] = Rp[0]; rr[j][1] = Rp[1]; rr[j][2] = Rp[2]; rr[j][3] = Rp[3];
-                gg[j][0] = Wp[0]; gg[j][1] = Wp[1]; gg[j][2] = Wp[2]; gg[j][3] = Wp[3];
+                const int i4 = t + (k0 + j) * 256;
+                k_vload4f_a(Rp, i4, rr[j][0], rr[j][1], rr[j][2], rr[j][3]);
+                k_vload4f_a(Wp, i4, gg[j][0], gg[j][1], gg[j][2], gg[j][3]);
                 if (apply) {
-                    const float* bp = m.bo_prev[tok] + (i - c * N);
-                    rr[j][0] = k_fma(bp[0], gw, rr[j][0]);
-                    rr[j][1] = k_fma(bp[1], gw, rr[j][1]);
-                    rr[j][2] = k_fma(bp[2], gw, rr[j][2]);
-                    rr[j][3] = k_fma(bp[3], gw, rr[j][3]);
+                    float b0;
+                    float b1;
+                    float b2;
+                    float b3;
+                    k_vload4f_a(Bp, i4 - bo_off, b0, b1, b2, b3);
+                    rr[j][0] = k_fma(b0, gw, rr[j][0]);
+                    rr[j][1] = k_fma(b1, gw, rr[j][1]);
+                    rr[j][2] = k_fma(b2, gw, rr[j][2]);
+                    rr[j][3] = k_fma(b3, gw, rr[j][3]);
                 }
             }
         }
@@ -81,18 +89,15 @@ ACE_KERNEL(ace_gr_norm_split_fast,
             float s = 0.0f;
             for (int w = 0; w < WARPS; ++w) s += part[w];
             s_rs_buf[0] = krsqrt(s / (float)N + m.eps);
-            m.rs[tok][c] = s_rs_buf[0];
+            Rsp[c] = s_rs_buf[0];
         }
         BARRIER();
         const float rs = s_rs_buf[0];
         ACE_LOOP_UNROLL
         for (int j = 0; j < KS; ++j) {
             if (ok[j]) {
-                float* xp = xn + t * 4 + (k0 + j) * 256 * 4;
-                xp[0] = rr[j][0] * rs;
-                xp[1] = rr[j][1] * rs;
-                xp[2] = rr[j][2] * rs;
-                xp[3] = rr[j][3] * rs;
+                k_vstore4f_a(xn, t + (k0 + j) * 256,
+                             rr[j][0] * rs, rr[j][1] * rs, rr[j][2] * rs, rr[j][3] * rs);
             }
         }
     }
@@ -122,8 +127,16 @@ ACE_KERNEL(ace_gr_up_fast,
             float lv;
             if (m.fuse) {
                 float s = 0.0f;
-                for (int sl = 0; sl < GS_S; ++sl)
-                    s += m.part[((size_t)sl * 8 + k) * GS_ROWS + r];
+                const float* p = m.part + (size_t)k * GS_ROWS + r;
+                if (GS_S == 4) {
+                    ACE_LOOP_UNROLL
+                    for (int sl = 0; sl < 4; ++sl) s += p[(size_t)sl * (8 * GS_ROWS)];
+                } else if (GS_S == 5) {
+                    ACE_LOOP_UNROLL
+                    for (int sl = 0; sl < 5; ++sl) s += p[(size_t)sl * (8 * GS_ROWS)];
+                } else {
+                    for (int sl = 0; sl < GS_S; ++sl) s += p[(size_t)sl * (8 * GS_ROWS)];
+                }
                 const float x = s / (float)HC;
                 lv = x / (1.0f + strata_ace_exp_fast(-x));
                 if (BID_X == 0) m.lo[k][r] = lv;
@@ -137,29 +150,27 @@ ACE_KERNEL(ace_gr_up_fast,
                 const int k = i / HC;
                 const int r = i - k * HC;
                 float s = 0.0f;
-                for (int sl = 0; sl < GS_S; ++sl)
-                    s += m.part[((size_t)sl * 8 + k) * GS_ROWS + LR + r];
+                const float* p = m.part + (size_t)k * GS_ROWS + LR + r;
+                if (GS_S == 4) {
+                    ACE_LOOP_UNROLL
+                    for (int sl = 0; sl < 4; ++sl) s += p[(size_t)sl * (8 * GS_ROWS)];
+                } else if (GS_S == 5) {
+                    ACE_LOOP_UNROLL
+                    for (int sl = 0; sl < 5; ++sl) s += p[(size_t)sl * (8 * GS_ROWS)];
+                } else {
+                    for (int sl = 0; sl < GS_S; ++sl) s += p[(size_t)sl * (8 * GS_ROWS)];
+                }
                 m.inject_out[k][r] = s;
             }
         }
         BARRIER();
         ACE_LOOP_UNROLL
-    for (int p = 0; p < 2; ++p) {
+        for (int p = 0; p < 2; ++p) {
             const int r = grp + 32 * p;
             const int c = r / 16;
             const int dd = r - c * 16;
             const int i = c * N + d0 + dd;
             const unsigned int* w4 = (const unsigned int*)(m.w_up + (size_t)i * LR);
-            unsigned int wv[8][4];
-            ACE_LOOP_UNROLL
-            for (int q = 0; q < 4; ++q) {
-                k_vload4u_a(w4, j + 8 * q, wv[q][0], wv[q][1], wv[q][2], wv[q][3]);
-            }
-            ACE_LOOP_UNROLL
-            for (int mm = 0; mm < TM; ++mm) {
-                k_vload4u_a(w4, 32 + j + 8 * mm,
-                            wv[4 + mm][0], wv[4 + mm][1], wv[4 + mm][2], wv[4 + mm][3]);
-            }
             float rv = 0.0f;
             float wn = 0.0f;
             float rsc = 0.0f;
@@ -172,37 +183,53 @@ ACE_KERNEL(ace_gr_up_fast,
                 if (apply) { bo = m.bo_prev[j][d0 + dd]; ip = m.inj_prev[j][c]; }
             }
             float mine = 0.0f;
+            unsigned int wv[4][4];
             ACE_LOOP_UNROLL
-            for (int k = 0; k < 8; ++k) {
-                if (k >= nt) break;
-                const float* l = slo + k * 512;
-                float sv;
-                if (TM == 1) {
-                    const float q0 = strata_ace_dot8_u4(wv[0][0], wv[0][1], wv[0][2], wv[0][3],
-                                                        l + j * 8) +
-                        strata_ace_dot8_u4(wv[4][0], wv[4][1], wv[4][2], wv[4][3],
-                                           l + (32 + j) * 8);
-                    const float q1 = strata_ace_dot8_u4(wv[1][0], wv[1][1], wv[1][2], wv[1][3],
-                                                       l + (j + 8) * 8);
-                    const float q2 = strata_ace_dot8_u4(wv[2][0], wv[2][1], wv[2][2], wv[2][3],
-                                                       l + (j + 16) * 8);
-                    const float q3 = strata_ace_dot8_u4(wv[3][0], wv[3][1], wv[3][2], wv[3][3],
-                                                       l + (j + 24) * 8);
-                    sv = strata_ace_xor8((q0 + q2) + (q1 + q3));
-                } else {
+            for (int q = 0; q < 4; ++q) {
+                k_vload4u_a(w4, j + 8 * q, wv[q][0], wv[q][1], wv[q][2], wv[q][3]);
+            }
+            if (TM == 0) {
+                /* LR=256（Qwen4 生产几何）：mm 循环不展开，避免 4 路 dot8 同时
+                 * 活跃把 VGPR 推过 84（3 块/CU 阈值，18KB 共享内存下 128 块
+                 * 单波完成；k 循环仍展开保留 ILP）。 */
+                ACE_LOOP_UNROLL
+                for (int k = 0; k < 8; ++k) {
+                    if (k >= nt) break;
+                    const float* l = slo + k * 512;
                     float pq[4];
-                    ACE_LOOP_UNROLL
+                    ACE_LOOP_UNROLL_N(1)
                     for (int mm = 0; mm < 4; ++mm) {
                         pq[mm] = strata_ace_dot8_u4(wv[mm][0], wv[mm][1], wv[mm][2], wv[mm][3],
                                                     l + (j + 8 * mm) * 8);
-                        if (mm < TM)
-                            pq[mm] += strata_ace_dot8_u4(wv[4 + mm][0], wv[4 + mm][1],
-                                                         wv[4 + mm][2], wv[4 + mm][3],
-                                                         l + (32 + j + 8 * mm) * 8);
                     }
-                    sv = strata_ace_xor8((pq[0] + pq[2]) + (pq[1] + pq[3]));
+                    const float sv = strata_ace_xor8((pq[0] + pq[2]) + (pq[1] + pq[3]));
+                    if (j == k) mine = sv;
                 }
-                if (j == k) mine = sv;
+            } else {
+                /* LR=320/384/512：尾块按 mm 顺序在 k 内计算（表达式顺序与原生
+                 * 一致），内层不展开以保持寄存器预算。 */
+                ACE_LOOP_UNROLL_N(1)
+                for (int k = 0; k < 8; ++k) {
+                    if (k >= nt) break;
+                    const float* l = slo + k * 512;
+                    float pq[4];
+                    ACE_LOOP_UNROLL_N(1)
+                    for (int mm = 0; mm < 4; ++mm) {
+                        pq[mm] = strata_ace_dot8_u4(wv[mm][0], wv[mm][1], wv[mm][2], wv[mm][3],
+                                                    l + (j + 8 * mm) * 8);
+                    }
+                    ACE_LOOP_UNROLL_N(1)
+                    for (int mm = 0; mm < 4; ++mm) {
+                        if (mm < TM) {
+                            unsigned int tw[4];
+                            k_vload4u_a(w4, 32 + j + 8 * mm, tw[0], tw[1], tw[2], tw[3]);
+                            pq[mm] += strata_ace_dot8_u4(tw[0], tw[1], tw[2], tw[3],
+                                                         l + (32 + j + 8 * mm) * 8);
+                        }
+                    }
+                    const float sv = strata_ace_xor8((pq[0] + pq[2]) + (pq[1] + pq[3]));
+                    if (j == k) mine = sv;
+                }
             }
             if (j < nt) {
                 float x0 = rv;

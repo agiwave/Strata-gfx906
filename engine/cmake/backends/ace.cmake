@@ -157,6 +157,17 @@ if(STRATA_BUILD_TESTS)
     strata_ace strata_kernels strata_prefill ${_strata_gpu_runtime_target})
   add_test(NAME ace_migration_bitwise COMMAND ace_migration_bitwise_test)
   set_tests_properties(ace_migration_bitwise PROPERTIES TIMEOUT 300)
+
+  # MoE K-quant（Q4_K/Q5_K/Q6_K/IQ4_XS）selftest：逐位对齐宿主参考（max_ulp=0）。
+  add_executable(ace_moe_selftest src/backends/ace/strata_ace_moe_selftest.c)
+  target_compile_definitions(ace_moe_selftest PRIVATE
+    STRATA_ACE_BACKEND_DEFAULT="${STRATA_ACE_BACKEND_DEFAULT}"
+    STRATA_ACE_BACKEND_DIR="${_strata_ace_lib_dir}")
+  target_link_libraries(ace_moe_selftest PRIVATE strata_ace ${_strata_gpu_runtime_target})
+  target_link_options(ace_moe_selftest PRIVATE -Wl,-u,strata_ace_kernels_devlib_pullin)
+  add_test(NAME ace_moe_selftest COMMAND ace_moe_selftest)
+  set_tests_properties(ace_moe_selftest PROPERTIES TIMEOUT 120
+    ENVIRONMENT "STRATA_ACE_SELFTEST_DEVICE=${STRATA_ACE_BACKEND_DEFAULT};ACE_BACKEND_DIR=${_strata_ace_lib_dir}")
 endif()
 
 message(STATUS "Strata: ACE backend enabled (root ${STRATA_ACE_ROOT}, backend ${STRATA_ACE_BACKEND_DEFAULT}, lib ${_strata_ace_lib_dir})")

@@ -210,7 +210,7 @@ static float ref_dot_q5k(const unsigned char* row, const unsigned char* xq, int 
 
 static float ref_dot_q6k(const unsigned char* row, const unsigned char* xq, int kbx, int iqs) {
     const unsigned char* b = row + (size_t)kbx * 210;
-    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 8;
+    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
     const int vh_shift = 2 * ((iqs % 16) / 8);
     const int vl = (int)ld_u32(b + 4 * iqs);
     const int vh = (int)(ld_u32(b + 128 + 4 * (8 * (iqs / 16) + iqs % 8)) >> vh_shift);

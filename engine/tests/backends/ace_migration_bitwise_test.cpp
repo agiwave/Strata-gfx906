@@ -39,6 +39,7 @@
 #include <deque>
 #include <limits>
 #include <algorithm>
+#include <functional>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -232,6 +233,11 @@ ace_kernel_t strata_ace_get_sampler_greedy(void);
 ace_kernel_t strata_ace_get_mmvq_wave_q80_nc7_r1(void);
 ace_kernel_t strata_ace_get_gr_down_single(void);
 ace_kernel_t strata_ace_get_gr_up_single(void);
+/* GR split/fast 热路径内核（gfx906 decode 默认 STRATA_GR_SPLIT=1） */
+ace_kernel_t strata_ace_get_gr_norm_split_fast(void);
+ace_kernel_t strata_ace_get_gr_up_fast(void);
+ace_kernel_t strata_ace_get_gr_down_split(void);
+ace_kernel_t strata_ace_get_gr_down_finish(void);
 }
 
 static ace_kernel_t q8p_wave_get(int ncols, int L) {
@@ -536,7 +542,33 @@ struct LaunchSpec {
     size_t shared_mem = 0;  // 原生动态共享内存字节数（ACE 侧用静态 shared 时为 0）
 };
 
-static void launch_native(const LaunchSpec& S) {
+/* 内核级基准模式：--bench [N]（或环境变量 ACE_BENCH_ITERS=N）。
+ * 每次 launch_native / launch_ace 在预热后连续发起 N 次，用 HIP event 计时，
+ * 在随后的 report()/bench_flush() 中输出两侧单次耗时与比值。逐位校验照常执行。
+ * 这样单个内核的优化可以在秒级内得到 A/B 数值，无需启动整模型。 */
+static int g_bench_iters = 0;
+static double g_pend_native_ms = 0.0;
+static double g_pend_ace_ms = 0.0;
+static int g_pend_native_n = 0;
+static int g_pend_ace_n = 0;
+
+static double bench_loop(int iters, const std::function<void()>& one) {
+    for (int i = 0; i < 3; ++i) one();   // 预热
+    hipEvent_t e0, e1;
+    HIP_CHECK(hipEventCreate(&e0));
+    HIP_CHECK(hipEventCreate(&e1));
+    HIP_CHECK(hipEventRecord(e0, g_stream));
+    for (int i = 0; i < iters; ++i) one();
+    HIP_CHECK(hipEventRecord(e1, g_stream));
+    HIP_CHECK(hipEventSynchronize(e1));
+    float ms = 0.0f;
+    HIP_CHECK(hipEventElapsedTime(&ms, e0, e1));
+    HIP_CHECK(hipEventDestroy(e0));
+    HIP_CHECK(hipEventDestroy(e1));
+    return static_cast<double>(ms) / iters;
+}
+
+static void launch_native_once(const LaunchSpec& S) {
     hipError_t e = __real_hipLaunchKernel(
         S.native_fn,
         dim3(static_cast<unsigned>(S.grid[0]), static_cast<unsigned>(S.grid[1]), static_cast<unsigned>(S.grid[2])),
@@ -546,6 +578,12 @@ static void launch_native(const LaunchSpec& S) {
         std::fprintf(stderr, "  [native] __real_hipLaunchKernel failed: %s\n", hipGetErrorString(e));
         std::exit(3);
     }
+}
+
+static void launch_native(const LaunchSpec& S) {
+    if (g_bench_iters <= 0) { launch_native_once(S); return; }
+    g_pend_native_ms += bench_loop(g_bench_iters, [&] { launch_native_once(S); });
+    ++g_pend_native_n;
 }
 
 static void launch_ace(const LaunchSpec& S) {
@@ -571,12 +609,29 @@ static void launch_ace(const LaunchSpec& S) {
             sizes[i] = 0;
         }
     }
-    ace_error_t e = ace_kernel_launch_async(g_dev, S.ace_fn, ACE_DTYPE_FLOAT32, &cfg,
-                                            processed, sizes, S.nargs, g_ast);
-    if (e != ACE_OK) {
-        std::fprintf(stderr, "  [ace] ace_kernel_launch_async failed: %s\n", ace_error_string(e));
-        std::exit(3);
-    }
+    auto one = [&] {
+        ace_error_t e = ace_kernel_launch_async(g_dev, S.ace_fn, ACE_DTYPE_FLOAT32, &cfg,
+                                                processed, sizes, S.nargs, g_ast);
+        if (e != ACE_OK) {
+            std::fprintf(stderr, "  [ace] ace_kernel_launch_async failed: %s\n", ace_error_string(e));
+            std::exit(3);
+        }
+    };
+    if (g_bench_iters <= 0) { one(); return; }
+    g_pend_ace_ms += bench_loop(g_bench_iters, one);
+    ++g_pend_ace_n;
+}
+
+static void bench_flush(const char* name) {
+    if (g_bench_iters <= 0 || (g_pend_native_n == 0 && g_pend_ace_n == 0)) return;
+    const double nat = g_pend_native_n ? g_pend_native_ms / g_pend_native_n : 0.0;
+    const double ace = g_pend_ace_n ? g_pend_ace_ms / g_pend_ace_n : 0.0;
+    std::printf("        bench: %s  native %.4f ms (%d)  ace %.4f ms (%d)",
+                name, nat, g_pend_native_n, ace, g_pend_ace_n);
+    if (nat > 0.0) std::printf("  ace/native %.2fx", ace / nat);
+    std::printf("\n");
+    g_pend_native_ms = g_pend_ace_ms = 0.0;
+    g_pend_native_n = g_pend_ace_n = 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -599,6 +654,7 @@ static void report(const char* name, const char* shape, const CmpResult& R, cons
                     static_cast<unsigned long long>(R.first_ace), R.max_ulp);
     }
     if (note && note[0]) std::printf("        注：%s\n", note);
+    bench_flush(name);
     std::fflush(stdout);
     R.ok() ? ++g_pass : ++g_fail;
 }
@@ -755,15 +811,15 @@ static void test_gdn_groups(int h_k, int h_v, int mode, uint64_t seed) {
 
     const int S = 128;
     const int C = 2 * S * h_k + S * h_v;
-    const int NG = 3;                    // 组数
-    const int ntok[3] = {1, 2, 3};
-    const int first[3] = {0, 1, 3};
-    const int total = 6;                 // sum(ntok)：窗口缓冲总行数
-    const int keep[3] = {1, 2, 2};       // commit 形态每组提交行数（<= ntok）
+    const int NG = 4;                    // 组数
+    const int ntok[4] = {3, 3, 3, 3};
+    const int first[4] = {0, 3, 6, 9};
+    const int total = 12;                // sum(ntok)：窗口缓冲总行数
+    const int keep[4] = {1, 2, 2, 3};    // commit 形态每组提交行数（<= ntok）
     const size_t state_stride = (size_t)S * S * h_v;   // 每组 state 元素数
 
     Rng r(seed);
-    std::vector<float> state_init(3 * state_stride),
+    std::vector<float> state_init(NG * state_stride),
         hbuf((size_t)total * C), gate((size_t)total * h_v), beta((size_t)total * h_v),
         z((size_t)total * S * h_v), gamma(S);
     for (auto& x : state_init) x = r.uni(-1.0f, 1.0f);
@@ -778,11 +834,11 @@ static void test_gdn_groups(int h_k, int h_v, int mode, uint64_t seed) {
     const size_t xq_bytes = xq_blocks * 36;           // GdnQ81：36B/块
 
     /* state 两侧独立（commit 写回）；y/xq 两侧独立输出；输入共享只读 */
-    Dbf d_state_n = dalloc(3 * state_stride * 4), d_state_a = dalloc(3 * state_stride * 4),
+    Dbf d_state_n = dalloc(NG * state_stride * 4), d_state_a = dalloc(NG * state_stride * 4),
         d_h = dalloc(hbuf.size() * 4), d_gate = dalloc(gate.size() * 4),
         d_beta = dalloc(beta.size() * 4), d_z = dalloc(z.size() * 4),
         d_gamma = dalloc(gamma.size() * 4), d_yn = dalloc(y_elems * 4),
-        d_ya = dalloc(y_elems * 4), d_keep = dalloc(3 * 4);
+        d_ya = dalloc(y_elems * 4), d_keep = dalloc(NG * 4);
     Dbf d_xqn {}, d_xqa {};
     if (q8) { d_xqn = dalloc(xq_bytes); d_xqa = dalloc(xq_bytes); }
     dwrite(d_state_n, state_init.data(), state_init.size() * 4);
@@ -792,7 +848,7 @@ static void test_gdn_groups(int h_k, int h_v, int mode, uint64_t seed) {
     dwrite(d_beta, beta.data(), beta.size() * 4);
     dwrite(d_z, z.data(), z.size() * 4);
     dwrite(d_gamma, gamma.data(), gamma.size() * 4);
-    int keep_h[3] = {keep[0], keep[1], keep[2]};
+    int keep_h[4] = {keep[0], keep[1], keep[2], keep[3]};
     dwrite(d_keep, keep_h, sizeof(keep_h));
 
     /* GdnGroups（原生第 16 参，按值）：两组各指向自己的 state 区 */
@@ -855,7 +911,7 @@ static void test_gdn_groups(int h_k, int h_v, int mode, uint64_t seed) {
     HIP_CHECK(hipStreamSynchronize(g_stream));
 
     std::vector<float> yn(y_elems), ya(y_elems);
-    std::vector<float> state_an(3 * state_stride), state_aa(state_an.size());
+    std::vector<float> state_an(NG * state_stride), state_aa(state_an.size());
     dread(yn.data(), d_yn, y_elems * 4);
     dread(ya.data(), d_ya, y_elems * 4);
     dread(state_an.data(), d_state_n, state_an.size() * 4);
@@ -863,7 +919,7 @@ static void test_gdn_groups(int h_k, int h_v, int mode, uint64_t seed) {
 
     char shape[128];
     std::snprintf(shape, sizeof(shape),
-                  "h_k=%d h_v=%d NG=3 ntok={1,2,3} first={0,1,3} keep={1,2,2} grid=(%d,3,1)",
+                  "h_k=%d h_v=%d NG=4 ntok={3,3,3,3} first={0,3,6,9} keep={1,2,2,3} grid=(%d,4,1)",
                   h_k, h_v, h_v);
     char name[64], note[160];
 
@@ -6537,7 +6593,278 @@ static void test_append(uint64_t seed) {
     report("append<false>", "D=128 R=4 pos=7", CR, "尾块/死池/活池/block_pos 逐位");
     dfree(d_raw);dfree(d_pos);dfree(d_gamma);dfree(d_tail);dfree(d_dead);dfree(d_pooled);dfree(d_bp);dfree(d_mtab);dfree(d_tailB);dfree(d_deadB);dfree(d_pooledB);dfree(d_bpB);
 }
-int main() {
+/* gfx906 decode 默认 STRATA_GR_SPLIT=1 的 GR 热路径内核逐位 + 计时：
+ *   gr_norm_split_fast / gr_down_split<9,true> / gr_down_finish / gr_up_fast。
+ * 这些内核依赖几何 N=2048 HC=4 LR=256（与 kCompiledGeometry 一致），
+ * gr_down_split 的切片和由原生模块内 g_gr_part 与 ACE 侧 m.part 各自承载。 */
+static void fill_bf16_rand(Rng& r, std::vector<unsigned short>& w, float lo_v, float hi_v) {
+    for (auto& v : w) {
+        const float f = r.uni(lo_v, hi_v);
+        unsigned u;
+        std::memcpy(&u, &f, 4);
+        v = static_cast<unsigned short>(u >> 16);
+    }
+}
+
+static void test_gr_norm_split_fast(int T, bool apply, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_125gr_norm_split_fast_kernelENS1_7GrMultiE";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gr_norm_split_fast: symbol not resolved\n"); ++g_fail; return; }
+    const int N = 2048, HC = 4, D = N * HC, LR = 256;
+    Rng r(seed);
+    std::vector<float> R((size_t)T * D), bo((size_t)T * N), inj((size_t)T * HC), wn(D);
+    for (auto& v : R) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : bo) v = r.uni(-1.0f, 1.0f);
+    for (auto& v : inj) v = r.uni(-3.0f, 3.0f);
+    for (auto& v : wn) v = r.uni(0.5f, 1.5f);
+    Dbf d_R = dalloc(R.size() * 4), d_bo = dalloc(bo.size() * 4), d_inj = dalloc(inj.size() * 4), d_wn = dalloc(wn.size() * 4);
+    Dbf d_rsN = dalloc((size_t)T * HC * 4), d_rsA = dalloc((size_t)T * HC * 4);
+    Dbf d_xnN = dalloc((size_t)T * D * 4), d_xnA = dalloc((size_t)T * D * 4);
+    dwrite(d_R, R.data(), R.size() * 4); dwrite(d_bo, bo.data(), bo.size() * 4);
+    dwrite(d_inj, inj.data(), inj.size() * 4); dwrite(d_wn, wn.data(), wn.size() * 4);
+    GrMultiMbt mn {};
+    AceGrMbt ma {};
+    ma.eps = 1e-6f; ma.N = N; ma.HC = HC; ma.LR = LR; ma.ntok = T; ma.fuse = 0;
+    for (int k = 0; k < T; ++k) {
+        strata::kernels::FusedGrArgs& a = mn.a[k];
+        a.R = (const float*)d_R.p + (size_t)k * D;
+        a.apply = apply;
+        a.bo_prev = (const float*)d_bo.p + (size_t)k * N;
+        a.inj_prev = (const float*)d_inj.p + (size_t)k * HC;
+        a.w_norm = (const float*)d_wn.p;
+        a.eps = 1e-6f;
+        a.rs = (float*)d_rsN.p + (size_t)k * HC;
+        ma.R[k] = a.R; ma.apply[k] = apply ? 1 : 0;
+        ma.bo_prev[k] = a.bo_prev; ma.inj_prev[k] = a.inj_prev;
+        ma.w_norm[k] = a.w_norm; ma.rs[k] = (float*)d_rsA.p + (size_t)k * HC;
+    }
+    mn.xn = (float*)d_xnN.p; mn.T = T; mn.fuse = false;
+    ma.xn = (float*)d_xnA.p;
+    void* na[1] = {&mn}; void* aa[1] = {&ma};
+    static const int asz[1] = {(int)sizeof(AceGrMbt)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_gr_norm_split_fast();
+    S.grid[0] = (size_t)T; S.grid[1] = HC; S.grid[2] = 1; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 1;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    std::vector<float> rsN((size_t)T * HC), rsA((size_t)T * HC), xnN((size_t)T * D), xnA((size_t)T * D);
+    dread(rsN.data(), d_rsN, rsN.size() * 4); dread(rsA.data(), d_rsA, rsA.size() * 4);
+    dread(xnN.data(), d_xnN, xnN.size() * 4); dread(xnA.data(), d_xnA, xnA.size() * 4);
+    CmpResult CR = cmp_f32(rsN.data(), rsA.data(), rsN.size());
+    if (CR.ok()) CR = cmp_f32(xnN.data(), xnA.data(), xnN.size());
+    char shape[96], name[64];
+    std::snprintf(shape, sizeof(shape), "T=%d N=%d HC=%d LR=%d apply=%d", T, N, HC, LR, apply ? 1 : 0);
+    std::snprintf(name, sizeof(name), "gr_norm_split_fast/T%d", T);
+    report(name, shape, CR, "rs 与 xn 逐位");
+    dfree(d_R); dfree(d_bo); dfree(d_inj); dfree(d_wn);
+    dfree(d_rsN); dfree(d_rsA); dfree(d_xnN); dfree(d_xnA);
+}
+
+static void test_gr_up_fast_nofuse(int T, bool apply, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_117gr_up_fast_kernelENS1_7GrMultiE";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gr_up_fast: symbol not resolved\n"); ++g_fail; return; }
+    const int N = 2048, HC = 4, D = N * HC, LR = 256;
+    Rng r(seed);
+    std::vector<float> R((size_t)T * D), bo((size_t)T * N), inj((size_t)T * HC), wn(D), lo((size_t)T * LR), rs((size_t)T * HC);
+    for (auto& v : R) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : bo) v = r.uni(-1.0f, 1.0f);
+    for (auto& v : inj) v = r.uni(-3.0f, 3.0f);
+    for (auto& v : wn) v = r.uni(0.5f, 1.5f);
+    for (auto& v : lo) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : rs) v = r.uni(0.5f, 2.0f);
+    std::vector<unsigned short> wu((size_t)HC * N * LR);
+    fill_bf16_rand(r, wu, -0.02f, 0.02f);
+    Dbf d_R = dalloc(R.size() * 4), d_RoN = dalloc((size_t)T * D * 4), d_RoA = dalloc((size_t)T * D * 4);
+    Dbf d_bo = dalloc(bo.size() * 4), d_inj = dalloc(inj.size() * 4), d_wn = dalloc(wn.size() * 4);
+    Dbf d_lo = dalloc(lo.size() * 4), d_rs = dalloc(rs.size() * 4), d_wu = dalloc(wu.size() * 2);
+    Dbf d_mN = dalloc((size_t)T * N * 4), d_mA = dalloc((size_t)T * N * 4);
+    dwrite(d_R, R.data(), R.size() * 4); dwrite(d_bo, bo.data(), bo.size() * 4);
+    dwrite(d_inj, inj.data(), inj.size() * 4); dwrite(d_wn, wn.data(), wn.size() * 4);
+    dwrite(d_lo, lo.data(), lo.size() * 4); dwrite(d_rs, rs.data(), rs.size() * 4); dwrite(d_wu, wu.data(), wu.size() * 2);
+    GrMultiMbt mn {};
+    AceGrMbt ma {};
+    ma.eps = 1e-6f; ma.N = N; ma.HC = HC; ma.LR = LR; ma.ntok = T; ma.fuse = 0;
+    for (int k = 0; k < T; ++k) {
+        strata::kernels::FusedGrArgs& a = mn.a[k];
+        a.R = (const float*)d_R.p + (size_t)k * D;
+        a.R_out = (float*)d_RoN.p + (size_t)k * D;
+        a.apply = apply;
+        a.bo_prev = (const float*)d_bo.p + (size_t)k * N;
+        a.inj_prev = (const float*)d_inj.p + (size_t)k * HC;
+        a.w_norm = (const float*)d_wn.p;
+        a.w_up = (const uint16_t*)d_wu.p;
+        a.eps = 1e-6f;
+        a.lo = (float*)d_lo.p + (size_t)k * LR;
+        a.rs = (float*)d_rs.p + (size_t)k * HC;
+        a.mixed = (float*)d_mN.p + (size_t)k * N;
+        ma.R[k] = a.R; ma.R_out[k] = (float*)d_RoA.p + (size_t)k * D; ma.apply[k] = apply ? 1 : 0;
+        ma.bo_prev[k] = a.bo_prev; ma.inj_prev[k] = a.inj_prev; ma.w_norm[k] = a.w_norm;
+        ma.lo[k] = a.lo; ma.rs[k] = a.rs; ma.mixed[k] = (float*)d_mA.p + (size_t)k * N;
+    }
+    mn.xn = nullptr; mn.T = T; mn.fuse = false;
+    ma.w_up = (const unsigned short*)d_wu.p; ma.xn = nullptr;
+    void* na[1] = {&mn}; void* aa[1] = {&ma};
+    static const int asz[1] = {(int)sizeof(AceGrMbt)};
+    LaunchSpec S {};
+    S.native_fn = fn; S.ace_fn = strata_ace_get_gr_up_fast();
+    S.grid[0] = (size_t)N / 16; S.grid[1] = 1; S.grid[2] = 1; S.block[0] = 256;
+    S.native_args = na; S.ace_args = aa; S.ace_sizes = asz; S.nargs = 1;
+    launch_native(S); launch_ace(S); HIP_CHECK(hipStreamSynchronize(g_stream));
+    std::vector<float> mN((size_t)T * N), mA((size_t)T * N);
+    dread(mN.data(), d_mN, mN.size() * 4); dread(mA.data(), d_mA, mA.size() * 4);
+    CmpResult CR = cmp_f32(mN.data(), mA.data(), mN.size());
+    if (apply) {
+        std::vector<float> rN((size_t)T * D), rA((size_t)T * D);
+        dread(rN.data(), d_RoN, rN.size() * 4); dread(rA.data(), d_RoA, rA.size() * 4);
+        if (CR.ok()) CR = cmp_f32(rN.data(), rA.data(), rN.size());
+    }
+    char shape[96], name[64];
+    std::snprintf(shape, sizeof(shape), "T=%d N=%d HC=%d LR=%d apply=%d fuse=0", T, N, HC, LR, apply ? 1 : 0);
+    std::snprintf(name, sizeof(name), "gr_up_fast/T%d", T);
+    report(name, shape, CR, "mixed/R_out 逐位");
+    dfree(d_R); dfree(d_RoN); dfree(d_RoA); dfree(d_bo); dfree(d_inj); dfree(d_wn);
+    dfree(d_lo); dfree(d_rs); dfree(d_wu); dfree(d_mN); dfree(d_mA);
+}
+
+static void test_gr_down_split(int T, bool fuse, uint64_t seed) {
+    const char* sym = "_ZN6strata7kernels12_GLOBAL__N_120gr_down_split_kernelILi9ELb1EEEvNS1_7GrMultiE";
+    const void* fn = symresolve::by_name(sym);
+    if (!fn) { std::printf("[ERROR] gr_down_split: symbol not resolved\n"); ++g_fail; return; }
+    const int N = 2048, HC = 4, LR = 256, D = N * HC;
+    const int GS_S = D / 2048, GS_ROWS = LR + HC, W9B = (GS_ROWS + 8) / 9;
+    Rng r(seed);
+    std::vector<float> xn((size_t)T * D), R((size_t)T * D), bo((size_t)T * N), inj((size_t)T * HC), wn(D);
+    for (auto& v : xn) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : R) v = r.uni(-2.0f, 2.0f);
+    for (auto& v : bo) v = r.uni(-1.0f, 1.0f);
+    for (auto& v : inj) v = r.uni(-3.0f, 3.0f);
+    for (auto& v : wn) v = r.uni(0.5f, 1.5f);
+    std::vector<unsigned short> wd((size_t)LR * D), wi((size_t)HC * D);
+    fill_bf16_rand(r, wd, -0.02f, 0.02f);
+    fill_bf16_rand(r, wi, -0.02f, 0.02f);
+    std::vector<unsigned short> wu;
+    if (fuse) { wu.resize((size_t)HC * N * LR); fill_bf16_rand(r, wu, -0.02f, 0.02f); }
+    Dbf d_xn = dalloc(xn.size() * 4), d_R = dalloc(R.size() * 4), d_bo = dalloc(bo.size() * 4);
+    Dbf d_inj = dalloc(inj.size() * 4), d_wn = dalloc(wn.size() * 4);
+    Dbf d_wd = dalloc(wd.size() * 2), d_wi = dalloc(wi.size() * 2);
+    Dbf d_loN = dalloc((size_t)T * LR * 4), d_loA = dalloc((size_t)T * LR * 4);
+    Dbf d_ioN = dalloc((size_t)T * HC * 4), d_ioA = dalloc((size_t)T * HC * 4);
+    Dbf d_rs = dalloc((size_t)T * HC * 4);
+    Dbf d_partA = dalloc((size_t)GS_S * 8 * GS_ROWS * 4);
+    Dbf d_mN = dalloc((size_t)T * N * 4), d_mA = dalloc((size_t)T * N * 4);
+    Dbf d_wu = dalloc(fuse ? wu.size() * 2 : 2);
+    dwrite(d_xn, xn.data(), xn.size() * 4); dwrite(d_R, R.data(), R.size() * 4);
+    dwrite(d_bo, bo.data(), bo.size() * 4); dwrite(d_inj, inj.data(), inj.size() * 4);
+    dwrite(d_wn, wn.data(), wn.size() * 4); dwrite(d_wd, wd.data(), wd.size() * 2);
+    dwrite(d_wi, wi.data(), wi.size() * 2);
+    if (fuse) dwrite(d_wu, wu.data(), wu.size() * 2);
+    GrMultiMbt mn {};
+    AceGrMbt ma {};
+    ma.eps = 1e-6f; ma.N = N; ma.HC = HC; ma.LR = LR; ma.ntok = T; ma.fuse = fuse ? 1 : 0;
+    for (int k = 0; k < T; ++k) {
+        strata::kernels::FusedGrArgs& a = mn.a[k];
+        a.R = (const float*)d_R.p + (size_t)k * D;
+        a.apply = false;
+        a.bo_prev = (const float*)d_bo.p + (size_t)k * N;
+        a.inj_prev = (const float*)d_inj.p + (size_t)k * HC;
+        a.w_norm = (const float*)d_wn.p;
+        a.w_down = (const uint16_t*)d_wd.p;
+        a.w_up = fuse ? (const uint16_t*)d_wu.p : nullptr;
+        a.w_inject = (const uint16_t*)d_wi.p;
+        a.eps = 1e-6f;
+        a.lo = (float*)d_loN.p + (size_t)k * LR;
+        a.rs = (float*)d_rs.p + (size_t)k * HC;
+        a.inject_out = (float*)d_ioN.p + (size_t)k * HC;
+        a.mixed = (float*)d_mN.p + (size_t)k * N;
+        ma.R[k] = a.R; ma.bo_prev[k] = a.bo_prev; ma.inj_prev[k] = a.inj_prev;
+        ma.w_norm[k] = a.w_norm;
+        ma.lo[k] = (float*)d_loA.p + (size_t)k * LR;
+        ma.rs[k] = a.rs;
+        ma.inject_out[k] = (float*)d_ioA.p + (size_t)k * HC;
+        ma.mixed[k] = (float*)d_mA.p + (size_t)k * N;
+    }
+    mn.xn = (float*)d_xn.p; mn.T = T; mn.fuse = fuse;
+    ma.xn = (float*)d_xn.p; ma.w_down = (const unsigned short*)d_wd.p;
+    ma.w_up = fuse ? (const unsigned short*)d_wu.p : nullptr;
+    ma.w_inject = (const unsigned short*)d_wi.p;
+    ma.part = (float*)d_partA.p;
+    void* na[1] = {&mn}; void* aa[1] = {&ma};
+    static const int asz[1] = {(int)sizeof(AceGrMbt)};
+    LaunchSpec Sd {};
+    Sd.native_fn = fn; Sd.ace_fn = strata_ace_get_gr_down_split();
+    Sd.grid[0] = W9B; Sd.grid[1] = GS_S; Sd.grid[2] = 1;
+    Sd.block[0] = 576; Sd.block[1] = 1; Sd.block[2] = 1;
+    Sd.shared_mem = (size_t)T * 2048 * sizeof(float);
+    Sd.native_args = na; Sd.ace_args = aa; Sd.ace_sizes = asz; Sd.nargs = 1;
+    launch_native(Sd); launch_ace(Sd);
+    bench_flush("gr_down_split");
+    char shape[96], name[64];
+    std::snprintf(shape, sizeof(shape), "T=%d N=%d HC=%d LR=%d fuse=%d", T, N, HC, LR, fuse ? 1 : 0);
+    if (fuse) {
+        const char* usym = "_ZN6strata7kernels12_GLOBAL__N_117gr_up_fast_kernelENS1_7GrMultiE";
+        const void* ufn = symresolve::by_name(usym);
+        LaunchSpec Su {};
+        Su.native_fn = ufn; Su.ace_fn = strata_ace_get_gr_up_fast();
+        Su.grid[0] = (size_t)N / 16; Su.grid[1] = 1; Su.grid[2] = 1; Su.block[0] = 256;
+        Su.native_args = na; Su.ace_args = aa; Su.ace_sizes = asz; Su.nargs = 1;
+        launch_native(Su); launch_ace(Su);
+        HIP_CHECK(hipStreamSynchronize(g_stream));
+        std::vector<float> loN((size_t)T * LR), loA((size_t)T * LR), ioN((size_t)T * HC), ioA((size_t)T * HC), mN((size_t)T * N), mA((size_t)T * N);
+        dread(loN.data(), d_loN, loN.size() * 4); dread(loA.data(), d_loA, loA.size() * 4);
+        dread(ioN.data(), d_ioN, ioN.size() * 4); dread(ioA.data(), d_ioA, ioA.size() * 4);
+        dread(mN.data(), d_mN, mN.size() * 4); dread(mA.data(), d_mA, mA.size() * 4);
+        CmpResult CR = cmp_f32(loN.data(), loA.data(), loN.size());
+        if (CR.ok()) CR = cmp_f32(ioN.data(), ioA.data(), ioN.size());
+        if (CR.ok()) CR = cmp_f32(mN.data(), mA.data(), mN.size());
+        std::snprintf(name, sizeof(name), "gr_down_split+up_fast_fuse/T%d", T);
+        report(name, shape, CR, "lo/inject_out/mixed 逐位（down_split + gr_up_fast fuse=1）");
+    } else {
+        const char* fsym = "_ZN6strata7kernels12_GLOBAL__N_121gr_down_finish_kernelENS1_7GrMultiE";
+        const void* ffn = symresolve::by_name(fsym);
+        LaunchSpec Sf {};
+        Sf.native_fn = ffn; Sf.ace_fn = strata_ace_get_gr_down_finish();
+        Sf.grid[0] = (size_t)(T * GS_ROWS + 255) / 256; Sf.grid[1] = 1; Sf.grid[2] = 1;
+        Sf.block[0] = 256; Sf.block[1] = 1; Sf.block[2] = 1;
+        Sf.native_args = na; Sf.ace_args = aa; Sf.ace_sizes = asz; Sf.nargs = 1;
+        launch_native(Sf); launch_ace(Sf);
+        HIP_CHECK(hipStreamSynchronize(g_stream));
+        std::vector<float> loN((size_t)T * LR), loA((size_t)T * LR), ioN((size_t)T * HC), ioA((size_t)T * HC);
+        dread(loN.data(), d_loN, loN.size() * 4); dread(loA.data(), d_loA, loA.size() * 4);
+        dread(ioN.data(), d_ioN, ioN.size() * 4); dread(ioA.data(), d_ioA, ioA.size() * 4);
+        CmpResult CR = cmp_f32(loN.data(), loA.data(), loN.size());
+        if (CR.ok()) CR = cmp_f32(ioN.data(), ioA.data(), ioN.size());
+        std::snprintf(name, sizeof(name), "gr_down_split+finish/T%d", T);
+        report(name, shape, CR, "lo/inject_out 逐位（down_split + gr_down_finish）");
+    }
+    dfree(d_xn); dfree(d_R); dfree(d_bo); dfree(d_inj); dfree(d_wn);
+    dfree(d_wd); dfree(d_wi); dfree(d_loN); dfree(d_loA); dfree(d_ioN); dfree(d_ioA);
+    dfree(d_rs); dfree(d_partA); dfree(d_mN); dfree(d_mA); dfree(d_wu);
+}
+
+static void parse_bench_args(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        const char* a = argv[i];
+        if (std::strcmp(a, "--bench") == 0) {
+            int n = 50;
+            if (i + 1 < argc && std::atoi(argv[i + 1]) > 0) n = std::atoi(argv[++i]);
+            g_bench_iters = n;
+        } else if (std::strncmp(a, "--bench=", 8) == 0) {
+            const int n = std::atoi(a + 8);
+            if (n > 0) g_bench_iters = n;
+        } else if (std::strcmp(a, "--help") == 0) {
+            std::printf("用法: %s [--bench [N]]   （默认 N=50；逐位校验 + 两侧内核计时）\n", argv[0]);
+            std::exit(0);
+        }
+    }
+    if (const char* e = std::getenv("ACE_BENCH_ITERS")) {
+        const int n = std::atoi(e);
+        if (n > 0) g_bench_iters = n;
+    }
+}
+
+int main(int argc, char** argv) {
+    parse_bench_args(argc, argv);
     /* 确保即使有代码路径触发 __wrap_hipLaunchKernel，迁移登记也不会介入本测试
      * （本测试只经 __real_hipLaunchKernel 与 ace_kernel_launch_async 直接启动）。 */
     setenv("STRATA_ACE_HOT", "none", 1);
@@ -6573,12 +6900,18 @@ int main() {
     /* 迁移表 12 内核 */
     test_gdn(1, 1, 4, 0x60D10001ull);
     test_gdn(2, 4, 8, 0x60D20002ull);
+    test_gdn(16, 32, 12, 0x60D30003ull);
+    test_gdn(16, 32, 16, 0x60D40004ull);
     /* 第六批：GDN groups 路径 x4（窗口/commit × 无q8/q8，多组 gg.n=3，
      * ntok 1/2/3、keep 1/2/2；原生 16 参直启 vs ACE 单参数镜像结构） */
     test_gdn_groups(1, 1, 0, 0x0D610024ull);
     test_gdn_groups(2, 4, 1, 0x0D620025ull);
     test_gdn_groups(1, 2, 2, 0x0D630026ull);
     test_gdn_groups(2, 2, 3, 0x0D640027ull);
+    test_gdn_groups(16, 32, 0, 0x0D650028ull);
+    test_gdn_groups(16, 32, 1, 0x0D660029ull);
+    test_gdn_groups(16, 32, 2, 0x0D67002Aull);
+    test_gdn_groups(16, 32, 3, 0x0D68002Bull);
     /* 第七批：GDN conv_l2 族 x4（multi 窗口/commit + groups 窗口/commit；
      * h_k=1 时仅 1/3 块走 L2 归一化，覆盖归一化分支两侧；groups 含早退） */
     test_gdn_conv_multi(1, 2, false, 0x0C010028ull);
@@ -6884,6 +7217,15 @@ int main() {
     test_gdn_step_commit_layers_hi(0xA00012ull);
     test_gr_down_single(0xA00032ull);
     test_gr_up_single(0xA00033ull);
+    /* gfx906 decode 默认 GR split/fast 热路径 */
+    test_gr_norm_split_fast(2, true, 0xB00001ull);
+    test_gr_norm_split_fast(3, false, 0xB00002ull);
+    test_gr_up_fast_nofuse(2, true, 0xB00003ull);
+    test_gr_up_fast_nofuse(3, false, 0xB00004ull);
+    test_gr_down_split(2, false, 0xB00005ull);
+    test_gr_down_split(3, false, 0xB00006ull);
+    test_gr_down_split(2, true, 0xB00007ull);
+    test_gr_down_split(3, true, 0xB00008ull);
 
     std::printf("\n==== 总结 ====\n");
     std::printf("迁移表内核：PASS %d / FAIL %d\n", g_pass, g_fail);

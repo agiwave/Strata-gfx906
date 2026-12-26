@@ -363,32 +363,103 @@ ACE_KERNEL(ace_gdn_ab,
         const int nt = a.t_n < a.max_t ? a.t_n : a.max_t;   /* EXACT_T=false: t < min(T, MAX_T) */
         const unsigned int* wu = (const unsigned int*)((const unsigned short*)(is_beta ? a.wb : a.wa) + (size_t) r * a.n);
         float acc[8];
+        ACE_LOOP_UNROLL
         for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
-        /* 通用循环路径：j = lane, lane+32, ... < n/8，每步 16B 权重（8 个 bf16）
-         * 与两个 float4 激活，8-fma 链（pass 升序、token 内层——与原生一致） */
-        /* uint32 视角下 8 个 bf16 = 4 个字：wu[j*4 .. j*4+3]（= 原生 uint4 w4[j]
-         * 的 16 字节）。注意不是 j*2——word w 只含元素 2w/2w+1，j*2 会错位到 4j。 */
-        for (int j = lane; j < a.n / 8; j += 32) {
-            const unsigned int w0 = wu[j * 4];
-            const unsigned int w1 = wu[j * 4 + 1];
-            const unsigned int w2 = wu[j * 4 + 2];
-            const unsigned int w3 = wu[j * 4 + 3];
-            for (int t = 0; t < nt; ++t) {
-                const float* xt = a.x + (size_t) t * a.n + j * 8;
-                float av = acc[t];
-                av = k_fma(strata_ace_u32_as_f32(w0 << 16), xt[0], av);
-                av = k_fma(strata_ace_u32_as_f32(w0 & 0xffff0000u), xt[1], av);
-                av = k_fma(strata_ace_u32_as_f32(w1 << 16), xt[2], av);
-                av = k_fma(strata_ace_u32_as_f32(w1 & 0xffff0000u), xt[3], av);
-                av = k_fma(strata_ace_u32_as_f32(w2 << 16), xt[4], av);
-                av = k_fma(strata_ace_u32_as_f32(w2 & 0xffff0000u), xt[5], av);
-                av = k_fma(strata_ace_u32_as_f32(w3 << 16), xt[6], av);
-                av = k_fma(strata_ace_u32_as_f32(w3 & 0xffff0000u), xt[7], av);
-                acc[t] = av;
+        /* 权重 16B（8 个 bf16）一次 uint4 读取，激活两次 float4 读取；
+         * 每 pass 内按 t 升序执行同序 8-fma 链（token 循环展开，保证 ILP 与
+         * 寄存器累加器，避免 acc[t] 运行期下标）。n=2048 走 8 pass 定长展开，
+         * 对齐原生 q4_lite 快路径。 */
+        const int n_pass = a.n / 8;
+        if (n_pass == 256) {
+            ACE_LOOP_UNROLL
+            for (int jj = 0; jj < 8; ++jj) {
+                const int j = lane + 32 * jj;
+                unsigned int w0;
+                unsigned int w1;
+                unsigned int w2;
+                unsigned int w3;
+                k_vload4u_a(wu, j, w0, w1, w2, w3);
+                const float f0 = strata_ace_u32_as_f32(w0 << 16);
+                const float f1 = strata_ace_u32_as_f32(w0 & 0xffff0000u);
+                const float f2 = strata_ace_u32_as_f32(w1 << 16);
+                const float f3 = strata_ace_u32_as_f32(w1 & 0xffff0000u);
+                const float f4 = strata_ace_u32_as_f32(w2 << 16);
+                const float f5 = strata_ace_u32_as_f32(w2 & 0xffff0000u);
+                const float f6 = strata_ace_u32_as_f32(w3 << 16);
+                const float f7 = strata_ace_u32_as_f32(w3 & 0xffff0000u);
+                ACE_LOOP_UNROLL
+                for (int t = 0; t < 8; ++t) {
+                    if (t >= nt) break;
+                    const float* xt = a.x + (size_t) t * a.n + j * 8;
+                    float x0;
+                    float x1;
+                    float x2;
+                    float x3;
+                    float x4;
+                    float x5;
+                    float x6;
+                    float x7;
+                    k_vload4f_a(xt, 0, x0, x1, x2, x3);
+                    k_vload4f_a(xt, 1, x4, x5, x6, x7);
+                    float av = acc[t];
+                    av = k_fma(f0, x0, av);
+                    av = k_fma(f1, x1, av);
+                    av = k_fma(f2, x2, av);
+                    av = k_fma(f3, x3, av);
+                    av = k_fma(f4, x4, av);
+                    av = k_fma(f5, x5, av);
+                    av = k_fma(f6, x6, av);
+                    av = k_fma(f7, x7, av);
+                    acc[t] = av;
+                }
+            }
+        } else {
+            for (int j = lane; j < n_pass; j += 32) {
+                unsigned int w0;
+                unsigned int w1;
+                unsigned int w2;
+                unsigned int w3;
+                k_vload4u_a(wu, j, w0, w1, w2, w3);
+                const float f0 = strata_ace_u32_as_f32(w0 << 16);
+                const float f1 = strata_ace_u32_as_f32(w0 & 0xffff0000u);
+                const float f2 = strata_ace_u32_as_f32(w1 << 16);
+                const float f3 = strata_ace_u32_as_f32(w1 & 0xffff0000u);
+                const float f4 = strata_ace_u32_as_f32(w2 << 16);
+                const float f5 = strata_ace_u32_as_f32(w2 & 0xffff0000u);
+                const float f6 = strata_ace_u32_as_f32(w3 << 16);
+                const float f7 = strata_ace_u32_as_f32(w3 & 0xffff0000u);
+                ACE_LOOP_UNROLL
+                for (int t = 0; t < 8; ++t) {
+                    if (t >= nt) break;
+                    const float* xt = a.x + (size_t) t * a.n + j * 8;
+                    float x0;
+                    float x1;
+                    float x2;
+                    float x3;
+                    float x4;
+                    float x5;
+                    float x6;
+                    float x7;
+                    k_vload4f_a(xt, 0, x0, x1, x2, x3);
+                    k_vload4f_a(xt, 1, x4, x5, x6, x7);
+                    float av = acc[t];
+                    av = k_fma(f0, x0, av);
+                    av = k_fma(f1, x1, av);
+                    av = k_fma(f2, x2, av);
+                    av = k_fma(f3, x3, av);
+                    av = k_fma(f4, x4, av);
+                    av = k_fma(f5, x5, av);
+                    av = k_fma(f6, x6, av);
+                    av = k_fma(f7, x7, av);
+                    acc[t] = av;
+                }
             }
         }
-        for (int t = 0; t < nt; ++t) {
+        ACE_LOOP_UNROLL
+        for (int t = 0; t < 8; ++t) {
+            if (t >= nt) break;
             float v = acc[t];
+            ACE_LOOP_UNROLL
             for (int o = 16; o > 0; o >>= 1)
                 v += strata_ace_shfl_xor(v, o);
             if (lane != 0) continue;

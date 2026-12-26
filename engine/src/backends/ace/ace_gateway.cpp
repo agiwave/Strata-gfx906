@@ -1234,13 +1234,13 @@ int gdn_groups_filter(const void*, const size_t grid[3], const size_t block[3],
         /* 非 groups 单槽形态：state 必须非空 */
         if (grid[1] != 1 || !*(const void* const*)args[0]) return 0;
         const int n_tok = *(const int*)args[11];
-        return (n_tok >= 1 && n_tok <= 8) ? 1 : 0;
+        return (n_tok >= 1 && n_tok <= strata::kernels::kVerifyLongT) ? 1 : 0;
     }
     /* groups 形态 */
     if (grp->n > 8 || grid[1] != (size_t)grp->n) return 0;
     for (int i = 0; i < grp->n; ++i) {
         if (!grp->state[i]) return 0;
-        if (grp->ntok[i] < 1 || grp->ntok[i] > 8) return 0;
+        if (grp->ntok[i] < 1 || grp->ntok[i] > strata::kernels::kVerifyLongT) return 0;
     }
     return 1;
 }
@@ -4466,6 +4466,14 @@ extern "C" hipError_t __wrap_hipLaunchKernel(const void* function_address,
                              _gname ? _gname : "<unknown>");
             return hipErrorUnknown;
         }
+    }
+
+    /* 过滤未通过（或未迁移）：必须直接走原生启动。适配内核在 ACE 热表中的
+     * gw_filter 为空，若继续进入 ace_gateway_launch 会跳过过滤并用未适配的
+     * 原始参数启动 ACE 内核（例如 GDN groups 适配器把指针参数错当结构体）。 */
+    if (!migrated) {
+        ace_error_t e = gateway_native(function_address, grid, block, args, sharedMemBytes, stream);
+        return e == ACE_OK ? hipSuccess : hipErrorUnknown;
     }
 
     /* 按值结构体参数适配：仅在过滤判定通过后改写 args[0] 指向栈上副本，
