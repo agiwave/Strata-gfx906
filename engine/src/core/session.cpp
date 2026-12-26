@@ -316,7 +316,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     const uint64_t rest = ws.qsa_rest;
     s.qsa_state_arena = at(ws.qsa_state);
     const int64_t qsa_arr_n = std::max<int64_t>(n_qsa_total + extra_q, s.qsa_ord0 + s.qsa_alloc);
-    s.qsa_states = new QsaState[(size_t) qsa_arr_n]();
+    s.qsa_states.adopt(new QsaState[(size_t) qsa_arr_n]());
     s.qsa_buf_arena = omit_scr ? nullptr : at(ws.qsa_buf);
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
@@ -419,9 +419,9 @@ bool session_init_meta(const ModelGeometry& g, int64_t max_cells, int64_t k, Ses
     s.shared_kv.reset();
     s.borrowed_scratch = false;
 
-    delete[] s.qsa_states;
+    s.qsa_states.release();
     const int64_t qsa_arr_n = std::max<int64_t>(n_qsa_total + extra_q, s.qsa_ord0 + s.qsa_alloc);
-    s.qsa_states = qsa_arr_n > 0 ? new QsaState[(size_t) qsa_arr_n]() : nullptr;
+    if (qsa_arr_n > 0) s.qsa_states.adopt(new QsaState[(size_t) qsa_arr_n]());
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
         const QsaState& src = prototype.qsa_states[s.qsa_ord0 + j];
         QsaState& dst = s.qsa_states[s.qsa_ord0 + j];
@@ -481,8 +481,7 @@ void session_release(SessionState& s) {
         qsa_state_elastic_release(qs);
     }
     if (s.meta_only) {
-        delete[] s.qsa_states;
-        s.qsa_states = nullptr;
+        s.qsa_states.release();
         s.meta_only = false;
     }
 }

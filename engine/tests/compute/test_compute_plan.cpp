@@ -9,6 +9,7 @@
 #include "strata/graph/graph.hpp"
 #include "strata/memory/arena.hpp"
 #include "strata/memory/session_layout.hpp"
+#include "strata/memory/kv_store.hpp"
 #include "strata/memory/workspace.hpp"
 #include "strata/model/tensor_role.hpp"
 
@@ -964,6 +965,29 @@ void test_workspace_plan() {
     CHECK(defaults.aligned_total() == 0);
 }
 
+void test_kv_store() {
+    using strata::core::QsaState;
+    strata::memory::KvStore empty;
+    CHECK(empty.data() == nullptr && !empty.owns());
+    CHECK(empty == nullptr && !(empty != nullptr));
+    QsaState borrowed[2]{};
+    empty.borrow(borrowed);
+    CHECK(empty.data() == borrowed && !empty.owns());
+    CHECK(&empty[1] == &borrowed[1]);
+    strata::memory::KvStore moved(std::move(empty));
+    CHECK(moved.data() == borrowed && empty.data() == nullptr);
+    moved.release();
+    CHECK(moved.data() == nullptr && !moved.owns());
+    QsaState* owned = new QsaState[3]();
+    moved.adopt(owned);
+    CHECK(moved.owns() && moved.data() == owned);
+    strata::memory::KvStore target;
+    target = std::move(moved);
+    CHECK(target.owns() && target.data() == owned && moved.data() == nullptr);
+    target.release();
+    CHECK(target.data() == nullptr && !target.owns());
+}
+
 }  // namespace
 
 int main() {
@@ -981,6 +1005,7 @@ int main() {
     test_arena_carver();
     test_session_layout();
     test_workspace_plan();
+    test_kv_store();
     test_layer_boundaries();
     if (g_fails == 0) {
         std::printf("test_compute_plan: ALL %d CHECKS PASSED\n", g_checks);

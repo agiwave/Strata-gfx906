@@ -17,6 +17,7 @@
 #include "strata/platform/runtime.hpp"
 #include "strata/core/hit_hook.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/memory/kv_store.hpp"
 #include "strata/host/pool.hpp"
 #include <cstdint>
 #include <memory>
@@ -48,7 +49,7 @@ struct SessionState {
     void flush_gdn_deferred_layer(int64_t ordinal, void* stream) const;
     bool reset_gdn_deferred(void* stream) const;
 
-    QsaState* qsa_states = nullptr;      ///< one per QSA layer
+    strata::memory::KvStore qsa_states;  ///< one per QSA layer（显式 owner：adopt/borrow）
     void* qsa_state_arena = nullptr;
     QsaBuffers qsa_bufs;                 ///< scratch, shared across the 12 (they never run concurrently)
     void* qsa_buf_arena = nullptr;

@@ -7480,7 +7480,7 @@ int main(int argc, char** argv) {
             }
             strata::core::SessionState ss{};
             ss.max_cells = o.max_context;
-            ss.qsa_states = qs.data();
+            ss.qsa_states.borrow(qs.data());
             const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
             ss.qsa_ord0 = (int) (lb / I);
             // no_ring: serve sizes the streamed ring to what the rig affords (scan's ring_room), so the gate's
