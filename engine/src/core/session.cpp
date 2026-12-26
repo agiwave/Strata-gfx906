@@ -4,6 +4,7 @@
 #include "strata/quant/host_blocks.hpp"
 #include "strata/core/session.hpp"
 #include "strata/compute/plan.hpp"
+#include "strata/exec/block_runner.hpp"
 #include "strata/core/pin_budget.hpp"
 namespace {
 strata::compute::ModelTopology session_topology(const strata::core::ModelGeometry& g) {
@@ -513,17 +514,6 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     s.ple_token = -1;
 }
 
-/// Sets `s.gdn.state`/`conv_state` for `layer`, which is what makes one layer's GDN state its own.  Shared by
-/// the direct and captured paths so the two cannot disagree about which slice a layer owns.
-void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
-    const auto topo = session_topology(g);
-    const auto slot = topo.layer(layer);
-    if (slot.is_qsa()) return;
-    const int64_t gdn_index = slot.state_ord;
-    s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
-    s.gdn.conv_state = s.gdn.state + strata::model::state_schema_from_geometry(g).recurrent_floats;
-}
-
 /// The per-token staging every QSA layer's captured H2D reads FROM.  Must run before each replay: the graphs
 /// captured the SOURCE POINTER, not the value, and that is exactly why the buffers are pinned and fixed.
 void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s) {
@@ -562,12 +552,8 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
     ScopedE12CaptureKey e12_scope(gr.e12_scratch_tag);
 
     const strata::compute::ModelTopology topo = session_topology(g);
+    const exec::BlockRunner runner(tables, g, topo, s);
     for (int64_t l = layer_lo; l < layer_hi; ++l) {
-        gdn_point_at(g, l, s);
-        const strata::compute::LayerSlot slot = topo.layer(l);
-        const bool qsa = slot.is_paged_kv();
-        QsaState& qst = qsa ? s.qsa_states[slot.state_ord] : s.qsa_states[s.qsa_primary()];
-
         // **TWO GRAPHS PER LAYER, SPLIT AT THE ROUTER.**  `pre` ends with the doorbell rung; the host then runs
         // the CPU pool on what it published; `post` combines those experts with THIS layer's weights.  Capturing
         // them together is what the old single graph could not do, and the reason it could not is that
@@ -586,11 +572,8 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
             err.clear();
             // R0.9: `half` is 0 for every mode except the split capture, where it selects a prefix of the
             // stages so the mixer and the FFN-front-plus-router can be timed separately.
-            const bool ok = post
-                                ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, err)
-                                : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
-                                                  s.block, (void*) cs, err, s.db, s.ple.ready() ? &s.ple : nullptr,
-                                                  half, stage_prefix);
+            const bool ok = post ? runner.post(l, parts, (void*) cs, err)
+                                 : runner.pre(l, 0, 0, (void*) cs, err, half, stage_prefix);
             if (!ok) {
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " + err;
                 return false;
@@ -1159,18 +1142,14 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
     strata::rt::Stream cs = (strata::rt::Stream) stream;
     s.flush_gdn_deferred(stream);
     const strata::compute::ModelTopology topo = session_topology(g);
+    const exec::BlockRunner runner(tables, g, topo, s);
 
     for (int64_t l = 0; l < g.n_layers; ++l) {
-        // THE RECURRENT LAYERS EACH GET THEIR OWN STATE, and `GdnBuffers` carries it - so the session points the
+        // THE RECURRENT LAYERS EACH GET THEIR OWN STATE, and `GdnBuffers` carries it - so the runner points the
         // shared scratch at the right slice before each call.  Sharing one state across layers would make every
         // layer start from the previous layer's recurrence, which produces a perfectly finite answer.
-        const strata::compute::LayerSlot slot = topo.layer(l);
-        if (!slot.is_paged_kv()) gdn_point_at(g, l, s);
-
         err.clear();
-        QsaState& qst = slot.is_paged_kv() ? s.qsa_states[slot.state_ord] : s.qsa_states[s.qsa_primary()];
-        const bool ok = block_layer(tables, g, l, pos, pos_base, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, parts,
-                                    stream, err, nullptr, s.ple.ready() ? &s.ple : nullptr);
+        const bool ok = runner.block(l, pos, pos_base, parts, stream, err);
         if (!ok) {
             err = "layer " + std::to_string(l) + ": " + err;
             return false;
@@ -1233,14 +1212,11 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
     }
     ScopedE12CaptureKey e12_scope(tg.e12_scratch_tag);
     const strata::compute::ModelTopology topo = session_topology(g);
+    const exec::BlockRunner runner(tables, g, topo, s);
     bool ok = true;
     for (int64_t l = 0; l < g.n_layers && ok; ++l) {
-        gdn_point_at(g, l, s);
-        const strata::compute::LayerSlot slot = topo.layer(l);
-        QsaState& qst = slot.is_paged_kv() ? s.qsa_states[slot.state_ord] : s.qsa_states[s.qsa_primary()];
         err.clear();
-        ok = block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k, s.block, (void*) cs, err, s.db,
-                             s.ple.ready() ? &s.ple : nullptr);
+        ok = runner.pre(l, 0, 0, (void*) cs, err);
         if (!ok) { err = "session_capture_token: pre layer " + std::to_string(l) + ": " + err; break; }
         if (hits != nullptr) {
             // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.
@@ -1256,7 +1232,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
         if (hits != nullptr)
             strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
-        ok = block_layer_post(tables, g, l, s.k, s.moe, s.block, parts_dev, (void*) cs, err);
+        ok = runner.post(l, parts_dev, (void*) cs, err);
         if (!ok) { err = "session_capture_token: post layer " + std::to_string(l) + ": " + err; break; }
     }
     strata::rt::Graph graph = nullptr;
