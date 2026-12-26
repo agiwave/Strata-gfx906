@@ -1076,19 +1076,16 @@ ACE_KERNEL(ace_qsa_attn_chunk_q8,
     } strata_ace_qsa_attn_chunk_q8_t;
     float strata_ace_reduce12(const float* part, int lane) {
         float r8[8];
-        _Pragma("unroll")
         for (int i = 0; i < 8; ++i) {
             const int hi = (lane & 16) != 0;
             r8[i] = (hi ? part[i + 8] : part[i]) + strata_ace_shfl_xor(hi ? part[i] : part[i + 8], 16);
         }
         float r4[4];
-        _Pragma("unroll")
         for (int i = 0; i < 4; ++i) {
             const int hi = (lane & 8) != 0;
             r4[i] = (hi ? r8[i + 4] : r8[i]) + strata_ace_shfl_xor(hi ? r8[i] : r8[i + 4], 8);
         }
         float r2[2];
-        _Pragma("unroll")
         for (int i = 0; i < 2; ++i) {
             const int hi = (lane & 4) != 0;
             r2[i] = (hi ? r4[i + 2] : r4[i]) + strata_ace_shfl_xor(hi ? r4[i] : r4[i + 2], 4);
@@ -1129,7 +1126,6 @@ ACE_KERNEL(ace_qsa_attn_chunk_q8,
             }
             return;
         }
-        _Pragma("unroll")
         for (int i = t; i < 8 * 256; i += 256) {
             const int d = i % 256;
             const int sd = d ^ ((d >> 3) & 4);
@@ -1158,7 +1154,6 @@ ACE_KERNEL(ace_qsa_attn_chunk_q8,
                 const unsigned int raw1 = strata_ace_ld_u32(codes + 4);
                 const unsigned short sbits = a.k_scale[srow[c] * 4 + (lane * 8) / 64];
                 const float sc = k_f16_to_f32(sbits);
-                _Pragma("unroll")
                 for (int j = 0; j < 8; ++j) {
                     const unsigned int raw = (j < 4) ? raw0 : raw1;
                     const int code = (int)((raw >> (8 * (j & 3))) & 0xffu);
@@ -1167,7 +1162,6 @@ ACE_KERNEL(ace_qsa_attn_chunk_q8,
             }
             float part[16];
             const int qflip = lane & 4;
-            _Pragma("unroll")
             for (int h = 0; h < 8; ++h) {
                 const float* qp = &sq[h * 256 + lane * 8];
                 float q0;
@@ -1183,7 +1177,6 @@ ACE_KERNEL(ace_qsa_attn_chunk_q8,
                 part[h] = k8[0] * q0 + k8[1] * q1 + k8[2] * q2 + k8[3] * q3 +
                           k8[4] * q4 + k8[5] * q5 + k8[6] * q6 + k8[7] * q7;
             }
-            _Pragma("unroll")
             for (int h = 8; h < 16; ++h) part[h] = 0.0f;
             const float score = strata_ace_reduce12(part, lane);
             const int head = ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
@@ -1208,17 +1201,14 @@ ACE_KERNEL(ace_qsa_attn_chunk_q8,
         }
         BARRIER();
         float acc[8];
-        _Pragma("unroll")
         for (int h = 0; h < 8; ++h) acc[h] = 0.0f;
         for (int c = 0; c < n_here; ++c) {
             if (srow[c] < 0) continue;
             const float sc = k_f16_to_f32(a.v_scale[srow[c] * 4 + t / 64]);
             const float v = (float)((int)a.v_q[srow[c] * 256 + t]) * sc;
-            _Pragma("unroll")
             for (int h = 0; h < 8; ++h)
                 acc[h] = k_fma(sp[h * 64 + c], v, acc[h]);
         }
-        _Pragma("unroll")
         for (int h = 0; h < 8; ++h)
             part_acc[((size_t)slot * 8 + h) * 256 + t] = acc[h];
     }

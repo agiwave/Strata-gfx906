@@ -607,14 +607,12 @@ ACE_KERNEL(NAME, \
                 const unsigned int QS = (FT == 12) ? 16u : 48u; \
                 const unsigned char* b = blob + (unsigned long long)bi * BB + row_off; \
                 const unsigned char* q = b + QS + 32 * (ib >> 1); \
-                _Pragma("unroll") \
                 for (int k = 0; k < 8; ++k) r[k] = strata_ace_ld_u32(q + 4 * k); \
                 r[8] = strata_ace_ld_u32(b); \
                 r[9] = strata_ace_ld_u32(b + 4); \
                 r[10] = strata_ace_ld_u32(b + 8); \
                 r[11] = strata_ace_ld_u32(b + 12); \
                 if (FT == 13) { \
-                    _Pragma("unroll") \
                     for (int k = 0; k < 8; ++k) r[12 + k] = strata_ace_ld_u32(b + 16 + 4 * k); \
                 } \
             } else if (FT == 14) { \
@@ -623,7 +621,6 @@ ACE_KERNEL(NAME, \
                 const int k4 = ib & 3; \
                 const unsigned char* ql = b + 64 * h + 32 * (k4 & 1); \
                 const unsigned char* qh = b + 128 + 32 * h; \
-                _Pragma("unroll") \
                 for (int k = 0; k < 8; ++k) { \
                     r[k] = strata_ace_ld_u32(ql + 4 * k); \
                     r[8 + k] = strata_ace_ld_u32(qh + 4 * k); \
@@ -644,7 +641,6 @@ ACE_KERNEL(NAME, \
         auto load_a = [&](int st, unsigned int (&ar)[9]) { \
             if (a_thr) { \
                 const unsigned char* p = abase + (unsigned long long)st * 144ull + a_vo; \
-                _Pragma("unroll") \
                 for (int k = 0; k < 9; ++k) ar[k] = strata_ace_ld_u32(p + 4 * k); \
             } \
         }; \
@@ -666,18 +662,15 @@ ACE_KERNEL(NAME, \
                     sc = (sb_of(r, ib + 4) & 15u) | ((sb_of(r, ib - 4) >> 6) << 4); \
                     m = (sb_of(r, ib + 4) >> 4) | ((sb_of(r, ib) >> 6) << 4); \
                 } \
-                _Pragma("unroll") \
                 for (int k = 0; k < 8; ++k) w[k] = r[k]; \
                 if (FT == 12) { \
                     w[8] = r[8]; \
                     w[9] = sc | (m << 8); \
                 } else { \
-                    _Pragma("unroll") \
                     for (int k = 0; k < 8; ++k) w[8 + k] = r[12 + k]; \
                     w[16] = r[8]; \
                     w[17] = sc | (m << 8); \
                 } \
-                _Pragma("unroll") \
                 for (int k = 0; k < 8; ++k) { \
                     unsigned int v = (w[k] >> (4 * (ib & 1))) & 0x0f0f0f0fu; \
                     if (FT == 13) v |= ((w[8 + k] >> ib) & 0x01010101u) << 4; \
@@ -689,12 +682,10 @@ ACE_KERNEL(NAME, \
                 base = k_f16_to_f32((unsigned short)(w[D] & 0xffffu)); \
                 minv = -k_f16_to_f32((unsigned short)(w[D] >> 16)) * (float)(w[D + 1] >> 8); \
             } else if (FT == 14) { \
-                _Pragma("unroll") \
                 for (int k = 0; k < 16; ++k) w[k] = r[k]; \
                 w[16] = r[16]; \
                 w[17] = r[17]; \
                 const int k4 = ib & 3; \
-                _Pragma("unroll") \
                 for (int k = 0; k < 8; ++k) { \
                     const unsigned int lo = (w[k] >> (4 * (k4 >> 1))) & 0x0f0f0f0fu; \
                     const unsigned int hi = ((w[8 + k] >> (2 * k4)) & 0x03030303u) << 4; \
@@ -712,7 +703,6 @@ ACE_KERNEL(NAME, \
                 w[2] = r[2]; \
                 w[3] = r[3]; \
                 w[4] = (r[4] & 0xffffu) | (ls << 16); \
-                _Pragma("unroll") \
                 for (int k = 0; k < 4; ++k) { \
                     unsigned int lo; \
                     unsigned int hi; \
@@ -742,7 +732,6 @@ ACE_KERNEL(NAME, \
                 s_ad[b * SZD + tid] = strata_ace_u32_as_f32(ar[0]); \
                 if (FT == 12 || FT == 13) { \
                     int sum = k_dot4_i8((int)ar[1], 0x01010101, 0); \
-                    _Pragma("unroll") \
                     for (int k = 2; k < 9; ++k) sum = k_dot4_i8((int)ar[k], 0x01010101, sum); \
                     s_as[b * SZD + tid] = strata_ace_u32_as_f32(ar[0]) * (float)sum; \
                 } \
@@ -753,14 +742,11 @@ ACE_KERNEL(NAME, \
         const int half = ty >> 3; \
         const int ey = ty & 7; \
         float acc[8][4]; \
-        _Pragma("unroll") \
         for (int j = 0; j < 8; ++j) { \
-            _Pragma("unroll") \
             for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f; \
         } \
         unsigned int wraw[20]; \
         unsigned int ar[9]; \
-        _Pragma("unroll") \
         for (int k = 0; k < 9; ++k) ar[k] = 0; \
         load_w(0, wraw); \
         load_a(0, ar); \
@@ -779,19 +765,16 @@ ACE_KERNEL(NAME, \
             const float* Db = s_ad + b * SZD; \
             const float* Sb = s_as + b * SZD; \
             if (NR != 0) { \
-                _Pragma("unroll 1") \
                 for (int blk = 0; blk < 4; ++blk) { \
                     unsigned int rc[2][4]; \
                     unsigned int wv0[2][4]; \
                     unsigned int wv1[2][4]; \
-                    _Pragma("unroll") \
                     for (int i = 0; i < 2; ++i) { \
                         const int row = tx + 16 * (2 * half + i); \
                         k_vload4u_a(Rb, row * 5 + blk, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
                         k_vload4u_a(W, row * 9 + blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
                         k_vload4u_a(W, row * 9 + blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
                     } \
-                    _Pragma("unroll") \
                     for (int j = 0; j < NJ; ++j) { \
                         if (8 * j >= nv) break; \
                         { \
@@ -801,7 +784,6 @@ ACE_KERNEL(NAME, \
                             unsigned int a1[4]; \
                             k_vload4u_a(Ab, arow * 9 + blk * 2, a0[0], a0[1], a0[2], a0[3]); \
                             k_vload4u_a(Ab, arow * 9 + blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
-                            _Pragma("unroll") \
                             for (int i = 0; i < 2; ++i) { \
                                 int s0 = k_dot4_i8((int)wv0[i][0], (int)a0[0], 0); \
                                 s0 = k_dot4_i8((int)wv0[i][1], (int)a0[1], s0); \
@@ -830,19 +812,16 @@ ACE_KERNEL(NAME, \
                     } \
                 } \
             } else { \
-                _Pragma("unroll 1") \
                 for (int blk = 0; blk < 4; ++blk) { \
                     unsigned int rc[4][4]; \
                     unsigned int wv0[4][4]; \
                     unsigned int wv1[4][4]; \
-                    _Pragma("unroll") \
                     for (int i = 0; i < 4; ++i) { \
                         const int row = tx + 16 * i; \
                         k_vload4u_a(Rb, row * 5 + blk, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
                         k_vload4u_a(W, row * 9 + blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
                         k_vload4u_a(W, row * 9 + blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
                     } \
-                    _Pragma("unroll") \
                     for (int j = 0; j < TM; ++j) { \
                         if (16 * j >= nv) break; \
                         { \
@@ -852,7 +831,6 @@ ACE_KERNEL(NAME, \
                             unsigned int a1[4]; \
                             k_vload4u_a(Ab, arow * 9 + blk * 2, a0[0], a0[1], a0[2], a0[3]); \
                             k_vload4u_a(Ab, arow * 9 + blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
-                            _Pragma("unroll") \
                             for (int i = 0; i < 4; ++i) { \
                                 int s0 = k_dot4_i8((int)wv0[i][0], (int)a0[0], 0); \
                                 s0 = k_dot4_i8((int)wv0[i][1], (int)a0[1], s0); \
@@ -890,7 +868,6 @@ ACE_KERNEL(NAME, \
         if (NR != 0) { \
             if (GU != 0) { \
                 float* ex = (float*)s_w; \
-                _Pragma("unroll") \
                 for (int j = 0; j < NJ; ++j) { \
                     if (8 * j >= nv) continue; \
                     if (half == 1) { \
@@ -902,7 +879,6 @@ ACE_KERNEL(NAME, \
                 BARRIER(); \
                 if (half == 0) { \
                     const int nb = (int)(a.n_ff / 32); \
-                    _Pragma("unroll") \
                     for (int j = 0; j < NJ; ++j) { \
                         if (8 * j >= nv) break; \
                         { \
@@ -915,7 +891,6 @@ ACE_KERNEL(NAME, \
                             const float h0 = (g0 / (1.0f + strata_ace_exp_fast(-g0))) * u0; \
                             const float h1 = (g1 / (1.0f + strata_ace_exp_fast(-g1))) * u1; \
                             float amax = fmaxf(fabsf(h0), fabsf(h1)); \
-                            _Pragma("unroll") \
                             for (int o = 8; o > 0; o >>= 1) \
                                 amax = fmaxf(amax, strata_ace_shfl_xor(amax, o)); \
                             if (e < e_hi) { \
@@ -937,7 +912,6 @@ ACE_KERNEL(NAME, \
                     } \
                 } \
             } else { \
-                _Pragma("unroll") \
                 for (int j = 0; j < NJ; ++j) { \
                     { \
                         const int e = e_lo + ey + 8 * j; \
@@ -953,7 +927,6 @@ ACE_KERNEL(NAME, \
         } else { \
             if (GU != 0) { \
                 const int nb = (int)(a.n_ff / 32); \
-                _Pragma("unroll") \
                 for (int j = 0; j < TM; ++j) { \
                     if (16 * j >= nv) continue; \
                     { \
@@ -963,7 +936,6 @@ ACE_KERNEL(NAME, \
                         const float h0 = (g0 / (1.0f + strata_ace_exp_fast(-g0))) * acc[j][2]; \
                         const float h1 = (g1 / (1.0f + strata_ace_exp_fast(-g1))) * acc[j][3]; \
                         float amax = fmaxf(fabsf(h0), fabsf(h1)); \
-                        _Pragma("unroll") \
                         for (int o = 8; o > 0; o >>= 1) \
                             amax = fmaxf(amax, strata_ace_shfl_xor(amax, o)); \
                         if (e < e_hi) { \
@@ -984,7 +956,6 @@ ACE_KERNEL(NAME, \
                     } \
                 } \
             } else { \
-                _Pragma("unroll") \
                 for (int j = 0; j < TM; ++j) { \
                     { \
                         const int e = e_lo + ty + 16 * j; \
@@ -1124,14 +1095,12 @@ ACE_KERNEL(NAME, \
                 const unsigned int QS = (FT == 12) ? 16u : 48u; \
                 const unsigned char* b = wrowb + (unsigned long long)bi * BB; \
                 const unsigned char* q = b + QS + 32 * (ib >> 1); \
-                _Pragma("unroll") \
                 for (int k = 0; k < 8; ++k) r[k] = strata_ace_ld_u32(q + 4 * k); \
                 r[8] = strata_ace_ld_u32(b); \
                 r[9] = strata_ace_ld_u32(b + 4); \
                 r[10] = strata_ace_ld_u32(b + 8); \
                 r[11] = strata_ace_ld_u32(b + 12); \
                 if (FT == 13) { \
-                    _Pragma("unroll") \
                     for (int k = 0; k < 8; ++k) r[12 + k] = strata_ace_ld_u32(b + 16 + 4 * k); \
                 } \
             } else if (FT == 14) { \
@@ -1140,7 +1109,6 @@ ACE_KERNEL(NAME, \
                 const int k4 = ib & 3; \
                 const unsigned char* ql = b + 64 * h + 32 * (k4 & 1); \
                 const unsigned char* qh = b + 128 + 32 * h; \
-                _Pragma("unroll") \
                 for (int k = 0; k < 8; ++k) { \
                     r[k] = strata_ace_ld_u32(ql + 4 * k); \
                     r[8 + k] = strata_ace_ld_u32(qh + 4 * k); \
@@ -1159,7 +1127,6 @@ ACE_KERNEL(NAME, \
         }; \
         auto load_a = [&](int st, unsigned int (&ar)[9]) { \
             const unsigned char* p = abase + (unsigned long long)st * 72ull + a_vo; \
-            _Pragma("unroll") \
             for (int k = 0; k < 9; ++k) ar[k] = strata_ace_ld_u32(p + 4 * k); \
         }; \
         auto store_w = [&](int b, int st, const unsigned int (&r)[20]) { \
@@ -1180,18 +1147,15 @@ ACE_KERNEL(NAME, \
                     sc = (sb_of(r, ib + 4) & 15u) | ((sb_of(r, ib - 4) >> 6) << 4); \
                     m = (sb_of(r, ib + 4) >> 4) | ((sb_of(r, ib) >> 6) << 4); \
                 } \
-                _Pragma("unroll") \
                 for (int k = 0; k < 8; ++k) w[k] = r[k]; \
                 if (FT == 12) { \
                     w[8] = r[8]; \
                     w[9] = sc | (m << 8); \
                 } else { \
-                    _Pragma("unroll") \
                     for (int k = 0; k < 8; ++k) w[8 + k] = r[12 + k]; \
                     w[16] = r[8]; \
                     w[17] = sc | (m << 8); \
                 } \
-                _Pragma("unroll") \
                 for (int k = 0; k < 8; ++k) { \
                     unsigned int v = (w[k] >> (4 * (ib & 1))) & 0x0f0f0f0fu; \
                     if (FT == 13) v |= ((w[8 + k] >> ib) & 0x01010101u) << 4; \
@@ -1203,12 +1167,10 @@ ACE_KERNEL(NAME, \
                 base = k_f16_to_f32((unsigned short)(w[D] & 0xffffu)); \
                 minv = -k_f16_to_f32((unsigned short)(w[D] >> 16)) * (float)(w[D + 1] >> 8); \
             } else if (FT == 14) { \
-                _Pragma("unroll") \
                 for (int k = 0; k < 16; ++k) w[k] = r[k]; \
                 w[16] = r[16]; \
                 w[17] = r[17]; \
                 const int k4 = ib & 3; \
-                _Pragma("unroll") \
                 for (int k = 0; k < 8; ++k) { \
                     const unsigned int lo = (w[k] >> (4 * (k4 >> 1))) & 0x0f0f0f0fu; \
                     const unsigned int hi = ((w[8 + k] >> (2 * k4)) & 0x03030303u) << 4; \
@@ -1226,7 +1188,6 @@ ACE_KERNEL(NAME, \
                 w[2] = r[2]; \
                 w[3] = r[3]; \
                 w[4] = (r[4] & 0xffffu) | (ls << 16); \
-                _Pragma("unroll") \
                 for (int k = 0; k < 4; ++k) { \
                     unsigned int lo; \
                     unsigned int hi; \
@@ -1254,15 +1215,12 @@ ACE_KERNEL(NAME, \
             s_ad[idx] = strata_ace_u32_as_f32(ar[0]); \
             if (FT == 12 || FT == 13) { \
                 int sum = k_dot4_i8((int)ar[1], 0x01010101, 0); \
-                _Pragma("unroll") \
                 for (int k = 2; k < 9; ++k) sum = k_dot4_i8((int)ar[k], 0x01010101, sum); \
                 s_as[idx] = strata_ace_u32_as_f32(ar[0]) * (float)sum; \
             } \
         }; \
         float acc[16][4]; \
-        _Pragma("unroll") \
         for (int j = 0; j < 16; ++j) { \
-            _Pragma("unroll") \
             for (int i = 0; i < 4; ++i) acc[j][i] = 0.0f; \
         } \
         unsigned int wraw[20]; \
@@ -1284,19 +1242,16 @@ ACE_KERNEL(NAME, \
             const unsigned int* Rb = s_r + b * 1024; \
             const float* Db = s_ad + b * 256; \
             const float* Sb = s_as + b * 256; \
-            _Pragma("unroll 1") \
             for (int blk = 0; blk < 2; ++blk) { \
                 unsigned int rc[4][4]; \
                 unsigned int wv0[4][4]; \
                 unsigned int wv1[4][4]; \
-                _Pragma("unroll") \
                 for (int i = 0; i < 4; ++i) { \
                     const int row = lane + 32 * i; \
                     k_vload4u_a(Rb, blk * 128 + row, rc[i][0], rc[i][1], rc[i][2], rc[i][3]); \
                     k_vload4u_a(W + row * 20, blk * 2, wv0[i][0], wv0[i][1], wv0[i][2], wv0[i][3]); \
                     k_vload4u_a(W + row * 20, blk * 2 + 1, wv1[i][0], wv1[i][1], wv1[i][2], wv1[i][3]); \
                 } \
-                _Pragma("unroll") \
                 for (int j = 0; j < 16; ++j) { \
                     if (ebase + j < nv) { \
                         const int e = ebase + j; \
@@ -1305,7 +1260,6 @@ ACE_KERNEL(NAME, \
                         unsigned int a1[4]; \
                         k_vload4u_a(Ab + e * 20, blk * 2, a0[0], a0[1], a0[2], a0[3]); \
                         k_vload4u_a(Ab + e * 20, blk * 2 + 1, a1[0], a1[1], a1[2], a1[3]); \
-                        _Pragma("unroll") \
                         for (int i = 0; i < 4; ++i) { \
                             int s0 = k_dot4_i8((int)wv0[i][0], (int)a0[0], 0); \
                             s0 = k_dot4_i8((int)wv0[i][1], (int)a0[1], s0); \
@@ -1341,17 +1295,14 @@ ACE_KERNEL(NAME, \
         } \
         if (GU != 0) { \
             const int nb = (int)(a.n_ff / 32); \
-            _Pragma("unroll") \
             for (int j = 0; j < 16; ++j) { \
                 if (ebase + j < nv) { \
                     const int e = e_lo + ebase + j; \
-                    _Pragma("unroll") \
                     for (int half = 0; half < 2; ++half) { \
                         const float g0 = acc[j][half]; \
                         const float u0 = acc[j][2 + half]; \
                         const float h0 = (g0 / (1.0f + strata_ace_exp_fast(-g0))) * u0; \
                         float amax = fabsf(h0); \
-                        _Pragma("unroll") \
                         for (int o = 16; o > 0; o >>= 1) \
                             amax = fmaxf(amax, strata_ace_shfl_xor(amax, o)); \
                         const float d_inv = 127.0f / amax; \
@@ -1369,7 +1320,6 @@ ACE_KERNEL(NAME, \
                 } \
             } \
         } else { \
-            _Pragma("unroll") \
             for (int j = 0; j < 16; ++j) { \
                 if (ebase + j < nv) { \
                     const int e = e_lo + ebase + j; \
