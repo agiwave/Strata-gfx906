@@ -78,4 +78,30 @@ struct QsaMixerArgs {
 
 bool qsa_prefill_mixer(const QsaMixerArgs& args);
 
+/// 解码 QSA 策略开关（由执行器解析，块内不读全局配置）。
+struct QsaDecodePolicy {
+    bool fast_select = false;
+    bool fast_attn = false;
+    bool native_bf16_projections = false;
+    bool native_flash_attn_short = false;
+    bool publish_kernel = true;
+};
+
+/// 单 token 解码 QSA mixer：投影、KV 追加、indexer、选择、注意力、门控与输出投影。
+struct QsaDecodeArgs {
+    const core::WeightTable& tables;
+    const core::ModelGeometry& geometry;
+    int64_t layer = 0;
+    int64_t pos = 0;
+    int32_t pos_base = 0;
+    const core::QsaState& state;
+    const core::QsaBuffers& buffers;
+    const float* x = nullptr;
+    float* out = nullptr;
+    void* stream = nullptr;
+    float* dump = nullptr;
+    QsaDecodePolicy policy{};
+};
+bool qsa_decode_mixer(const QsaDecodeArgs& args, std::string& err);
+
 }  // namespace strata::blocks
