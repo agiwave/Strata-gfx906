@@ -93,6 +93,7 @@ set(STRATA_HOST_SOURCES
     src/core/shared_kv_pool.cpp
     src/core/verify.cpp
     src/core/verify_report.cpp
+    src/core/verify_taps.cpp
     src/core/vmm.cpp
     src/core/weights.cpp
     src/compute/plan.cpp
