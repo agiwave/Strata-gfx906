@@ -2,14 +2,19 @@
 #include "strata/blocks/hyper_connection/block.hpp"
 
 #include "strata/blocks/projection.hpp"
+#include "strata/core/layer.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/weights.hpp"
+#include "strata/kernels/cvec.hpp"
+#include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/gr.hpp"
 #include "strata/platform/runtime.hpp"
 #include "strata/prefill/kernels.hpp"
 
 #include "../../prefill/wmma_gemm.h"
 
 #include <algorithm>
+#include <exception>
 
 namespace strata::blocks {
 namespace {
@@ -107,6 +112,101 @@ bool hc_prefill_read(const HcReadArgs& args) {
     if (wd_q8.data) {
         core::NativeDense::hc_bf16_release(cs, 0, 0);
         core::NativeDense::hc_bf16_release(cs, 1, 0);
+    }
+    return true;
+}
+
+bool hc_decode_read(const HcDecodeReadArgs& args, std::string& err) {
+    const core::ModelGeometry& g = args.geometry;
+    const core::LayerView v(args.tables, args.layer);
+    const strata::rt::Stream stream = (strata::rt::Stream) args.stream;
+    const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    // 两个 half 的 GR 张量名称只差前缀；保持对两半都做引擎形态检查。
+    const char* pre[2] = {"hc_attn_", "hc_ffn_"};
+    const core::WeightRef* w_norm[2];
+    const core::WeightRef* w_down[2];
+    const core::WeightRef* w_up[2];
+    const core::WeightRef* w_inject[2];
+    for (int h = 0; h < 2; ++h) {
+        const std::string a = std::string(pre[h]) + "norm.weight";
+        const std::string d = std::string(pre[h]) + "down.weight";
+        const std::string u = std::string(pre[h]) + "up.weight";
+        const std::string i = std::string(pre[h]) + "inject.weight";
+        w_norm[h] = v.get(a.c_str());
+        w_down[h] = v.get(d.c_str());
+        w_up[h] = v.get(u.c_str());
+        w_inject[h] = v.get(i.c_str());
+        if (!w_norm[h] || !w_down[h] || !w_up[h] || !w_inject[h]) {
+            err = v.name((std::string(pre[h]) + "{norm,down,up,inject}.weight").c_str()) + " is missing";
+            return false;
+        }
+        if (w_down[h]->kind != core::WeightKind::Bf16InF32 || w_up[h]->kind != core::WeightKind::Bf16InF32 ||
+            w_inject[h]->kind != core::WeightKind::Bf16InF32 || w_norm[h]->kind != core::WeightKind::F32) {
+            err = v.name(pre[h]) + "has the wrong engine forms (norm must be F32, the other three bf16)";
+            return false;
+        }
+    }
+    const core::BlockBuffers& bb = args.buffers;
+    const int half = args.half;
+    float* R = bb.R;
+    if (args.fused) {
+        strata::kernels::FusedGrArgs fa;
+        fa.R = R;
+        fa.R_out = R;
+        fa.apply = args.apply;
+        fa.bo_prev = args.bo_prev;
+        fa.inj_prev = args.inj_prev;
+        fa.w_norm = (const float*) w_norm[half]->data;
+        fa.w_down = core::NativeDense::hc_bf16_view(*w_down[half], stream, 0, 1);
+        fa.w_up = core::NativeDense::hc_bf16_view(*w_up[half], stream, 1, 1);
+        fa.s_down = w_down[half]->q8_scale;
+        fa.s_up = w_up[half]->q8_scale;
+        fa.w_inject = (const uint16_t*) w_inject[half]->data;
+        fa.eps = kEps;
+        fa.lo = bb.gr.lo;
+        fa.rs = bb.gr_rs;
+        fa.inject_out = args.inject_out;
+        fa.mixed = bb.mixed;
+        strata::kernels::fused_gr_read(fa, stream);
+    } else {
+        const core::WeightRef& wd = *w_down[half];
+        const core::WeightRef& wu = *w_up[half];
+        if (wd.q8_scale || wu.q8_scale) {
+            err = "STRATA_HC_REQ8 needs the fused hyper-connection read";
+            return false;
+        }
+        strata::kernels::gr_read(R, (const float*) w_norm[half]->data,
+                                 core::NativeDense::hc_bf16_view(wd, stream, 0, 1),
+                                 core::NativeDense::hc_bf16_view(wu, stream, 1, 1),
+                                 (const uint16_t*) w_inject[half]->data, kEps, gs, bb.gr, bb.mixed, bb.inject,
+                                 stream);
+    }
+    return true;
+}
+
+bool hc_decode_write(const HcDecodeWriteArgs& args, std::string& err) {
+    const core::ModelGeometry& g = args.geometry;
+    const core::BlockBuffers& bb = args.buffers;
+    const strata::rt::Stream stream = (strata::rt::Stream) args.stream;
+    const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    try {
+        if (!args.fused) {
+            strata::kernels::gr_write(bb.R, bb.block_out, bb.inject, gs, bb.R, stream);
+            if (args.steer)
+                strata::kernels::cvec_apply(bb.R, args.layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false,
+                                            stream);
+        } else if (args.layer == g.n_layers - 1) {
+            strata::kernels::gr_write(bb.R, bb.block_out, bb.inject2, gs, bb.R, stream);
+            if (args.steer)
+                strata::kernels::cvec_apply(bb.R, args.layer, 1, g.hc * g.n_embd, nullptr, 0, nullptr, 0, false,
+                                            stream);
+        } else if (args.steer) {
+            strata::kernels::cvec_apply(bb.R, args.layer, 1, g.hc * g.n_embd, bb.block_out, g.n_embd, bb.inject2,
+                                        g.hc, true, stream);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("block_layer_post: ") + e.what();
+        return false;
     }
     return true;
 }
