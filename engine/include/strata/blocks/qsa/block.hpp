@@ -1,0 +1,81 @@
+// include/strata/blocks/qsa/block.hpp - QSA 计算块（分页注意力 mixer）。
+#pragma once
+
+#include "strata/blocks/block.hpp"
+#include "strata/core/geometry.hpp"
+#include "strata/core/layer.hpp"
+#include "strata/core/layout.hpp"
+#include "strata/kernels/kv_stream.hpp"
+#include "strata/kernels/qsa.hpp"
+#include "strata/memory/kv_format.hpp"
+#include "strata/operations/selector.hpp"
+#include "strata/prefill/gemm.hpp"
+
+#include <cstdint>
+#include <string>
+
+namespace strata::blocks {
+
+/// STRATA_QSA_FUSE_NR / STRATA_QSA_FUSE_GATE 策略查询（在块实现内一次性读取，热路径不再读环境）。
+bool qsa_fuse_nr();
+bool qsa_fuse_gate();
+
+/// 把 KV staging/cache 视图转成 attention 读池。
+strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, const int32_t* table,
+                                       memory::KvFormat storage);
+
+/// Batched QSA mixer for one prompt slice: projections, K norm/rope, KV append (host mirror/staging),
+/// Q/indexer-Q norm/rope, indexer append, block selection, prompt attention, gate and output projection.
+struct QsaMixerArgs {
+    strata::prefill::Gemm& gemm;
+    const core::ModelGeometry& g;
+    const core::LayerView& v;
+    const core::QsaState& st;
+    const strata::kernels::QsaShapes& s;
+    const uint16_t* mixed_h = nullptr;
+    const uint16_t* mixed_bf = nullptr;
+    const uint16_t* mixed_bf_lo = nullptr;
+    float* Kc = nullptr;
+    float* Vc = nullptr;
+    float* Qf = nullptr;
+    float* q_idx = nullptr;
+    float* idx_raw = nullptr;
+    float* q = nullptr;
+    float* attn = nullptr;
+    uint16_t* attn_h = nullptr;
+    float* attn_scratch = nullptr;
+    float* bo = nullptr;
+    float* sel_scores = nullptr;
+    int32_t* sel_ids = nullptr;
+    const int32_t* steps_dev = nullptr;
+    const int32_t* steps_host = nullptr;
+    const strata::kernels::KvHostPools* stage = nullptr;
+    const int32_t* ident_table = nullptr;
+    int64_t n = 0;
+    int64_t p0 = 0;
+    int64_t ld_a = 0;
+    int64_t max_cells = 0;
+    int64_t sel_batch = 0;
+    int64_t max_blocks = 0;
+    int64_t attn_batch = 0;
+    int64_t cap = 0;
+    int64_t max_rows = 0;
+    strata::operations::SelectorOp selector_op{};
+    bool allow_shared_index = false;
+    bool unstage_hybrid = false;
+    bool mirror_exclude_dma = false;
+    bool proj_x_bf16 = false;
+    bool q_idx_after_rot = false;
+    bool per_token_idx = false;
+    bool old_sel = false;
+    bool old_attn = false;
+    bool kv_host_dma = true;
+    bool allow_o_bf16 = false;
+    void* stream = nullptr;
+    BlockTiming timing{};
+    std::string* err = nullptr;
+};
+
+bool qsa_prefill_mixer(const QsaMixerArgs& args);
+
+}  // namespace strata::blocks

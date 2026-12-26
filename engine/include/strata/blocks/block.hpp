@@ -28,7 +28,16 @@ inline bool is_mixer(BlockKind kind) noexcept {
 }
 
 /// 块内阶段标记（用于可选计时诊断，由执行器注入回调，块本身不依赖 prefill 计时器）。
-enum class BlockStage : int { Conv = 0, Recurrence = 1, Output = 2 };
+enum class BlockStage : int {
+    Conv = 0,
+    Recurrence = 1,
+    Output = 2,
+    Qsa = 10,
+    KvStage = 11,
+    QsaIdx = 12,
+    QsaSel = 13,
+    QsaAttn = 14,
+};
 
 struct BlockTiming {
     void* ctx = nullptr;

@@ -141,6 +141,7 @@ bool ple_batch_enabled() {
 #include "strata/prefill/kernels.hpp"
 #include "strata/blocks/gdn/block.hpp"
 #include "strata/blocks/ple/block.hpp"
+#include "strata/blocks/qsa/block.hpp"
 #include "strata/blocks/projection.hpp"
 #include "strata/prefill/kva.hpp"   // STRATA_KVA: the optional approximate-prefill plan (research, off by default)
 #include <algorithm>
@@ -230,6 +231,11 @@ using strata::blocks::bf16_proj;
 using strata::blocks::GdnMixerArgs;
 using strata::blocks::gdn_prefill_mixer;
 using strata::blocks::native_proj;
+using strata::blocks::pools_of;
+using strata::blocks::QsaMixerArgs;
+using strata::blocks::qsa_prefill_mixer;
+using strata::blocks::qsa_fuse_gate;
+using strata::blocks::qsa_fuse_nr;
 namespace {
 
 inline bool tilecert_qsa_on() {
@@ -886,14 +892,6 @@ inline bool hc_pad() { return pf_hcdown() || hcd_exact(); }
 // STRATA_QSA_FUSE_GATE (default on, =0 keeps the separate gate_attn pass): the attention output gate sigmoid(gate) * O in the
 // epilogue of the matrix-core prompt attention (qsa_prompt_attn_batch_gated; the same bits as gate_attn).  Only where that
 // kernel runs and the output is not rotated back (kv_rot / hybrid K8V4 rotate it before the gate).
-inline bool qsa_fuse_gate() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_QSA_FUSE_GATE"); return !(e != nullptr && e[0] == '0'); }();
-    return v;
-}
-inline bool qsa_fuse_nr() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_QSA_FUSE_NR"); return !(e != nullptr && e[0] == '0'); }();
-    return v;
-}
 inline bool cvec_fuse() {
     static const bool v = [] { const char* e = std::getenv("STRATA_CVEC_FUSE"); return e && e[0] == '1'; }();
     return v;
@@ -1710,14 +1708,6 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
         st.k_pool = o.take<uint16_t>(rows * s.head_dim, ok);
         st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
     }
-}
-strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, const int32_t* table, memory::KvFormat storage) {
-    strata::kernels::QsaAttnPools p;
-    p.storage=storage;
-    p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
-    p.k_q4 = h.k_q4; p.v_q4 = h.v_q4;
-    p.page_table = table;
-    return p;
 }
 }  // namespace
 
@@ -4041,6 +4031,22 @@ void gdn_timing_mark(void* ctx, strata::blocks::BlockStage stage) {
                                                                         : kPfGdnOut;
     c->pt->mark(phase, c->cs);
 }
+struct QsaTimingCtx {
+    PfTimer* pt;
+    strata::rt::Stream cs;
+};
+void qsa_timing_mark(void* ctx, strata::blocks::BlockStage stage) {
+    auto* c = (QsaTimingCtx*) ctx;
+    int phase = kPfQsa;
+    switch (stage) {
+    case strata::blocks::BlockStage::KvStage: phase = kPfKvStage; break;
+    case strata::blocks::BlockStage::QsaIdx: phase = kPfQsaIdx; break;
+    case strata::blocks::BlockStage::QsaSel: phase = kPfQsaSel; break;
+    case strata::blocks::BlockStage::QsaAttn: phase = kPfQsaAttn; break;
+    default: phase = kPfQsa; break;
+    }
+    c->pt->mark(phase, c->cs);
+}
 // multi-GPU: the peer's own timeline (STRATA_PREFILL_TIMING): marks on the peer stream, folded with the primary's
 enum PePhase { kPeIdle, kPeMoeIn, kPeMoeGemm, kPeMoeOut, kPeCount };
 const char* const kPeNames[kPeCount] = {"idle", "moe in", "moe gemm", "moe out"};
@@ -4195,246 +4201,6 @@ struct KvaTap {
         return true;
     }
 };
-
-// Shared QSA batched mixer composition for the prompt paths: projections, norm/rope, KV append (and optional
-// host mirroring/staging), indexer append, block selection and prompt attention.  Both walkers call this with
-// their own slice length/position and step tables so the kernel sequence cannot drift between them.
-struct QsaMixerArgs {
-    Gemm& gemm;
-    const core::ModelGeometry& g;
-    const core::LayerView& v;
-    const core::QsaState& st;
-    const strata::kernels::QsaShapes& s;
-    const uint16_t* mixed_h = nullptr;
-    const uint16_t* mixed_bf = nullptr;
-    const uint16_t* mixed_bf_lo = nullptr;
-    float* Kc = nullptr;
-    float* Vc = nullptr;
-    float* Qf = nullptr;
-    float* q_idx = nullptr;
-    float* idx_raw = nullptr;
-    float* q = nullptr;
-    float* attn = nullptr;
-    uint16_t* attn_h = nullptr;
-    float* attn_scratch = nullptr;
-    float* bo = nullptr;
-    float* sel_scores = nullptr;
-    int32_t* sel_ids = nullptr;
-    const int32_t* steps_dev = nullptr;
-    const int32_t* steps_host = nullptr;
-    const strata::kernels::KvHostPools* stage = nullptr;
-    const int32_t* ident_table = nullptr;
-    int64_t n = 0;
-    int64_t p0 = 0;
-    int64_t ld_a = 0;
-    int64_t max_cells = 0;
-    int64_t sel_batch = 0;
-    int64_t max_blocks = 0;
-    int64_t attn_batch = 0;
-    int64_t cap = 0;
-    int64_t max_rows = 0;
-    operations::SelectorOp selector_op{};
-    bool allow_shared_index = false;
-    bool unstage_hybrid = false;
-    bool mirror_exclude_dma = false;
-    bool proj_x_bf16 = false;
-    bool q_idx_after_rot = false;
-    bool per_token_idx = false;
-    bool old_sel = false;
-    bool old_attn = false;
-    bool kv_host_dma = true;
-    bool allow_o_bf16 = false;
-    void* stream = nullptr;
-    PfTimer* pt = nullptr;
-    std::string* err = nullptr;
-};
-
-bool qsa_prefill_mixer(const QsaMixerArgs& args) {
-    const core::LayerView& v = args.v;
-    const core::QsaState& st = args.st;
-    const strata::kernels::QsaShapes& s = args.s;
-    const strata::rt::Stream cs = (strata::rt::Stream) args.stream;
-    const int64_t n = args.n;
-    const int64_t p0 = args.p0;
-    const core::WeightRef *wq = need(v, "attn_q.weight", *args.err), *wk = need(v, "attn_k.weight", *args.err),
-                          *wv = need(v, "attn_v.weight", *args.err), *wo = need(v, "attn_output.weight", *args.err),
-                          *wik = need(v, "indexer.k_proj.weight", *args.err),
-                          *wiq = need(v, "indexer.q_proj.weight", *args.err),
-                          *wqn = need(v, "attn_q_norm.weight", *args.err),
-                          *wkn = need(v, "attn_k_norm.weight", *args.err),
-                          *wiqn = need(v, "indexer.q_norm.weight", *args.err),
-                          *wikn = need(v, "indexer.k_norm.weight", *args.err);
-    if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
-    if (args.pt) args.pt->mark(kPfQsa, cs);
-    const uint16_t* proj_bf16 = args.proj_x_bf16 ? args.mixed_bf : nullptr;
-    if (!native_proj(args.gemm, wk, args.mixed_h, args.Kc, n, v.name("attn_k.weight"), *args.err, 0, 0,
-                     proj_bf16)) return false;
-    if (!native_proj(args.gemm, wv, args.mixed_h, args.Vc, n, v.name("attn_v.weight"), *args.err, 0, 0,
-                     proj_bf16)) return false;
-    if (!native_proj(args.gemm, wq, args.mixed_h, args.Qf, n, v.name("attn_q.weight"), *args.err, 0, 0,
-                     proj_bf16)) return false;
-    if (!bf16_proj(args.gemm, wik, args.mixed_bf, args.idx_raw, n, v.name("indexer.k_proj.weight"), *args.err, 0,
-                   args.mixed_bf_lo)) return false;
-    if (!bf16_proj(args.gemm, wiq, args.mixed_bf, args.q_idx, n, v.name("indexer.q_proj.weight"), *args.err, 0,
-                   args.mixed_bf_lo)) return false;
-    if (qsa_fuse_nr()) {
-        rms_rope_rows(args.Kc, kKvW, kHeadDim, args.Kc, kKvW, (const float*) wkn->data, n, kNKv, kHeadDim, EPS, p0,
-                      strata::kernels::rope_scaling(), cs);
-    } else {
-        rms_rows(args.Kc, (const float*) wkn->data, n * 2, 256, 256, EPS, cs);
-        rope(args.Kc, n, kNKv, kHeadDim, kKvW, p0, strata::kernels::rope_scaling(), cs);
-    }
-    const bool staged = st.kv_mode == 1;
-    if (staged) {
-        if (args.pt) args.pt->mark(kPfKvStage, cs);
-        strata::kernels::kv_stage_from_host(pools_of(*args.stage, args.ident_table, st.storage), st.host,
-                                            core::qsa_kv_format(st),
-                                            (p0 + s.page_size - 1) / s.page_size, s, cs);
-        if (args.pt) args.pt->mark(kPfQsa, cs);
-    }
-    const bool host_by_dma = core::kv_host_dma_use(args.kv_host_dma, staged, args.stage->present());
-    const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
-    if (st.kv_hybrid) {
-        strata::kernels::fwht256_inplace_cuda(args.Vc, n * 2, cs);
-        const strata::kernels::KvHostPools hk = strata::kernels::kv_hybrid_k_half(st.host),
-                                           hv = strata::kernels::kv_hybrid_v_half(st.host),
-                                           sk = strata::kernels::kv_hybrid_k_half(*args.stage),
-                                           sv = strata::kernels::kv_hybrid_v_half(*args.stage);
-        const bool mirror = st.host.present() && (!args.mirror_exclude_dma || !host_by_dma);
-        kv_append(args.Kc, args.Kc, n, p0, st.page_table, s.page_size, nullptr, nullptr, st.k_q, st.k_q,
-                  st.k_scale, st.k_scale, cs, mirror ? &hk : nullptr, staged ? &sk : nullptr);
-        strata::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, n, args.Vc, args.Vc, s, cs,
-                                      mirror ? &hv : nullptr, staged ? &sv : nullptr);
-        if (args.unstage_hybrid && host_by_dma)
-            strata::kernels::kv_unstage_to_host(pools_of(*args.stage, args.ident_table, st.storage), st.host,
-                                                core::qsa_kv_format(st), p0 / s.page_size,
-                                                (p0 + n + s.page_size - 1) / s.page_size, s, cs);
-    } else {
-        if (st.kv_rot) {
-            strata::kernels::fwht256_inplace_cuda(args.Kc, n * 2, cs);
-            strata::kernels::fwht256_inplace_cuda(args.Vc, n * 2, cs);
-        }
-        if (st.kv_q4)
-            strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, n, args.Kc, args.Vc, s, cs, host_w,
-                                          staged ? args.stage : nullptr);
-        else
-            kv_append(args.Kc, args.Vc, n, p0, st.page_table, s.page_size,
-                      st.kv_int8 ? nullptr : st.k_pool, st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q,
-                      st.k_scale, st.v_scale, cs, host_w, staged ? args.stage : nullptr, 0, st.storage);
-        if (host_by_dma)
-            strata::kernels::kv_unstage_to_host(pools_of(*args.stage, args.ident_table, st.storage), st.host,
-                                                core::qsa_kv_format(st), p0 / s.page_size,
-                                                (p0 + n + s.page_size - 1) / s.page_size, s, cs);
-    }
-    auto norm_q_idx = [&]() {
-        if (qsa_fuse_nr()) {
-            rms_rope_rows(args.q_idx, kIdxQW, kIdxK, args.q_idx, kIdxQW, (const float*) wiqn->data, n, kIdxQHeads,
-                          kIdxK, EPS, p0, strata::kernels::rope_scaling(), cs);
-        } else {
-            rms_rows(args.q_idx, (const float*) wiqn->data, n * kIdxQHeads, kIdxK, kIdxK, EPS, cs);
-            rope(args.q_idx, n, kIdxQHeads, kIdxK, kIdxQW, p0, strata::kernels::rope_scaling(), cs);
-        }
-    };
-    if (qsa_fuse_nr()) {
-        rms_rope_rows(args.Qf, kQFull, 2 * kHeadDim, args.q, kQW, (const float*) wqn->data, n, kNHead, kHeadDim,
-                      EPS, p0, strata::kernels::rope_scaling(), cs);
-        if (!args.q_idx_after_rot) norm_q_idx();
-    } else {
-        split_q(args.Qf, args.q, n, cs);
-        rms_rows(args.q, (const float*) wqn->data, n * kNHead, kHeadDim, kHeadDim, EPS, cs);
-        rope(args.q, n, kNHead, kHeadDim, kQW, p0, strata::kernels::rope_scaling(), cs);
-        if (!args.q_idx_after_rot) norm_q_idx();
-    }
-    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(args.q, n * kNHead, cs);
-    if (args.q_idx_after_rot) norm_q_idx();
-    const strata::kernels::QsaIndexerBuffers ib{
-        st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos,
-        (args.allow_shared_index && st.idx_pooled_shared) ? st.page_table : nullptr,
-        (args.allow_shared_index && st.idx_pooled_shared && st.shared_kv && st.shared_kv->arena)
-            ? st.shared_kv->arena->total_pages : 0};
-    if (args.pt) args.pt->mark(kPfQsaIdx, cs);
-    try {
-        if (!args.per_token_idx) {
-            strata::kernels::native_qsa_indexer_append_batch(args.idx_raw, n, p0, 0, (const float*) wikn->data,
-                                                             EPS, ib, s, args.max_cells,
-                                                             strata::kernels::rope_scaling(), cs);
-        } else {
-            for (int64_t t = 0; t < n; ++t) {
-                const int32_t* step_t = args.steps_dev + t * strata::kernels::kStepCount;
-                strata::kernels::native_qsa_indexer_append(args.idx_raw + t * kIdxK,
-                                                           step_t + strata::kernels::kStepPos, 0,
-                                                           (const float*) wikn->data, EPS, ib, s, args.max_cells,
-                                                           strata::kernels::rope_scaling(), cs);
-            }
-        }
-    } catch (const std::exception& e) {
-        *args.err = std::string("prefill indexer: ") + e.what();
-        return false;
-    }
-    if (args.pt) args.pt->mark(kPfQsaSel, cs);
-    const bool tp_on = (!args.allow_shared_index || !st.idx_pooled_shared) && strata::kernels::qsa_two_pass_on();
-    const int64_t tp_min = strata::kernels::qsa_two_pass_min_blocks();
-    const uint64_t tp_bytes = (uint64_t) args.max_rows * ZV * sizeof(float);
-    const int64_t tp_nbid =
-        (int64_t) args.steps_host[(size_t) ((n - 1) * strata::kernels::kStepCount + strata::kernels::kStepNBid)];
-    const bool tp_ok = tp_on && tp_nbid + 1 >= tp_min &&
-                       strata::kernels::qsa_two_pass_keys(st.idx_pooled, tp_nbid, args.sel_batch, args.max_blocks,
-                                                          args.attn, tp_bytes, cs);
-    for (int64_t q0 = 0; q0 < n; q0 += args.sel_batch) {
-        const int64_t nb = std::min(args.sel_batch, n - q0);
-        const int32_t* steps0 = args.steps_dev + q0 * strata::kernels::kStepCount;
-        const int64_t active =
-            (int64_t) args.steps_host[(size_t) ((q0 + nb - 1) * strata::kernels::kStepCount +
-                                                strata::kernels::kStepNBid)] + 1;
-        if (args.allow_shared_index && st.idx_pooled_shared) {
-            strata::kernels::qsa_block_scores_paged(args.selector_op, st.idx_pooled, st.idx_dead, st.page_table,
-                                                    args.q_idx + q0 * kIdxQW, steps0, nb, args.max_blocks, s,
-                                                    args.sel_scores, cs, active);
-        } else {
-            const bool tp_call = tp_ok && !args.old_sel && active >= tp_min &&
-                                 strata::kernels::qsa_block_scores_two_pass(
-                                     st.idx_pooled, st.idx_dead, args.q_idx + q0 * kIdxQW, steps0, nb,
-                                     args.sel_batch, args.max_blocks, s, args.sel_scores, args.attn, tp_bytes, cs,
-                                     active, args.selector_op);
-            if (!tp_call && (args.old_sel || !strata::kernels::qsa_block_scores_tc(
-                                                   st.idx_pooled, st.idx_dead, args.q_idx + q0 * kIdxQW, steps0,
-                                                   nb, args.max_blocks, s, args.sel_scores, cs, active))) {
-                strata::kernels::qsa_block_scores(args.selector_op, st.idx_pooled, st.idx_dead,
-                                                  args.q_idx + q0 * kIdxQW, steps0, nb, args.max_blocks, s,
-                                                  args.sel_scores, cs, active);
-            }
-        }
-        strata::kernels::qsa_block_topk(args.selector_op, args.sel_scores, steps0, nb, args.max_blocks, args.cap,
-                                         s, args.sel_ids + q0 * args.cap, cs, active);
-    }
-    const strata::kernels::QsaAttnPools pools =
-        staged ? pools_of(*args.stage, args.ident_table, st.storage) : core::qsa_attn_pools(st);
-    if (args.pt) args.pt->mark(kPfQsaAttn, cs);
-    bool qsa_o_bf16 = false;
-    const bool gated =
-        !args.old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
-        strata::kernels::qsa_prompt_attn_batch_gated(args.q, pools, args.sel_ids, args.steps_dev, args.cap, s,
-                                                     args.Qf, args.attn_h,
-                                                     args.ld_a > 0 ? args.ld_a : ZV, n, cs,
-                                                     args.allow_o_bf16 ? &qsa_o_bf16 : nullptr);
-    if (!gated && (args.old_attn || !strata::kernels::qsa_prompt_attn_batch(
-                                         args.q, pools, args.sel_ids, args.steps_dev, args.cap, s, args.attn, n,
-                                         cs))) {
-        for (int64_t q0 = 0; q0 < n; q0 += args.attn_batch) {
-            const int64_t nb = std::min(args.attn_batch, n - q0);
-            strata::kernels::qsa_decode_attn_batch(
-                args.q + q0 * kQW, pools, args.sel_ids + q0 * args.cap,
-                args.steps_dev + q0 * strata::kernels::kStepCount, args.cap, s, args.attn_scratch,
-                args.attn + q0 * kQW, nb, cs);
-        }
-    }
-    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(args.attn, n * kNHead, cs);
-    if (args.pt) args.pt->mark(kPfQsa, cs);
-    if (!gated) gate_attn(args.attn, args.Qf, args.attn_h, n, cs, args.ld_a);
-    if (!native_proj(args.gemm, wo, args.attn_h, args.bo, n, v.name("attn_output.weight"), *args.err, 0,
-                     args.ld_a, (args.allow_o_bf16 && qsa_o_bf16) ? args.attn_h : nullptr)) return false;
-    return true;
-}
 
 }  // namespace
 
@@ -10901,7 +10667,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         qa.kv_host_dma = kv_host_dma;
                         qa.allow_o_bf16 = true;
                         qa.stream = cs;
-                        qa.pt = &pt;
+                        QsaTimingCtx timing{&pt, cs};
+                        qa.timing.ctx = &timing;
+                        qa.timing.mark_fn = &qsa_timing_mark;
                         qa.err = &err;
                         if (!qsa_prefill_mixer(qa)) return false;
                         ++qsa_index;
