@@ -1,3 +1,4 @@
+#include "strata/graph/graph.hpp"
 #include "strata/model/model.hpp"
 #include "strata/platform/runtime.hpp"
 #include "strata/ace/kernel_refs.hpp"
@@ -1461,6 +1462,7 @@ struct Prefill::Impl {
     const core::ModelGeometry* g = nullptr;
     model::ModelDesc model_desc{};
     model::ModelTopology topology{};
+    graph::CompiledGraph model_graph{};
     core::SessionState* ss = nullptr;
     core::ExpertSource* src = nullptr;
     const core::ExpertCache* cache = nullptr;
@@ -2403,6 +2405,11 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.model_desc = model::model_desc_from_geometry(g);
     m.topology = model::ModelTopology(m.model_desc.spec);
+    m.model_graph = graph::build_model_graph(m.model_desc.spec);
+    if (m.model_graph.empty()) {
+        err = "prefill: model graph validation failed";
+        return false;
+    }
     m.T = chunk; m.cs = (strata::rt::Stream) stream; m.stats = &stats_;
     m.routed_upload=prefill_policy_.routed;
     m.selector_op=selector_op_;
