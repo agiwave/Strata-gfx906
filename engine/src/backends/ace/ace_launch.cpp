@@ -1941,7 +1941,7 @@ void adapt_prefill_kv_append(void** args, void* scratch) {
     d->stage_v_q4 = stage->v_q4;
     d->ld_kv = *(const long long*)args[13];
     d->storage = *(const int*)args[14];
-    d->fp8 = *(const int*)args[15];
+    d->fp8 = *(const bool*)args[15];
     args[0] = scratch;
 }
 
@@ -2951,7 +2951,7 @@ int prefill_kv_append_filter(const void*, const size_t grid[3], const size_t blo
     if (block[0] != 64 || block[1] != 1 || block[2] != 1) return 0;
     if (!args[0] || !args[1] || !args[3]) return 0;
     /* fp8 path not migrated: only non-fp8 launches */
-    if (args[15] && *(const int*)args[15] != 0) return 0;
+    if (args[15] && *(const bool*)args[15]) return 0;
     return 1;
 }
 int sampler_greedy_filter(const void*, const size_t grid[3], const size_t block[3],
@@ -2997,9 +2997,9 @@ int select_walk_filter(const void*, const size_t grid[3], const size_t block[3],
     return *(const int*)args[2] >= 1 ? 1 : 0;
 }
 
-/* 9l：dequant_flat / dequant_gu —— 仅放行生产用到的 Q4_K/Q5_K/Q6_K/IQ4_XS */
+/* 9l：dequant_flat / dequant_gu —— Q8_0 与生产用到的 K-quant */
 static int ace_dequant_ty_ok(int ty) {
-    return ty == 12 || ty == 13 || ty == 14 || ty == 23;
+    return ty == 8 || ty == 12 || ty == 13 || ty == 14 || ty == 23;
 }
 
 int dequant_flat_filter(const void*, const size_t grid[3], const size_t block[3],
@@ -4086,7 +4086,7 @@ static const DescKey kKeys[] = {
     { "append_first", "0,0,0", 195 },
     { "append_blocks", "0,0,0", 196 },
     { "append_layers", "0", 197 },
-    { "kv_append_kernel", "", 198 },
+    { "prefill_kv_append_kernel", "", 198 },
     { "sampler_greedy_kernel", "", 199 },
     { "sampler_split_part_kernel", "", 263 },
     { "sampler_split_merge_kernel", "", 264 },

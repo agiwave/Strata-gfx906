@@ -626,7 +626,7 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
     if (T <= 0) return;
     strata::dispatch::Stats::get().note(!k_pool?"kv_prefill_int8":
         storage==memory::KvFormat::Bf16?"kv_prefill_bf16":"kv_prefill_fp16");
-     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_kv_append_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) T, 2, 8))), ::strata::rt::to_dim3((64)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_prefill_kv_append_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) T, 2, 8))), ::strata::rt::to_dim3((64)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
         host ? *host : strata::kernels::KvHostPools{}, stage ? *stage : strata::kernels::KvHostPools{},
         ld_kv > 0 ? ld_kv : 512, storage STRATA_KVF8_ARG);
     check("kv_append");
@@ -1040,13 +1040,13 @@ void f32_to_r16(const float* src, uint16_t* dst, int64_t n, void* stream) {
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
     if (T <= 0) return;
     if constexpr ((HV & 3) == 0) {
-        if ((((uintptr_t) ab | (uintptr_t) dt | (uintptr_t) ssm_a | (uintptr_t) gate | (uintptr_t) beta) & 15u) == 0) {
-             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_gates4_kernel_v0), ::strata::rt::to_dim3((blocks_for(T * (HV / 4)))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), reinterpret_cast<const float4*>(ab), reinterpret_cast<const float4*>(dt),
-                reinterpret_cast<const float4*>(ssm_a), reinterpret_cast<float4*>(gate),
-                reinterpret_cast<float4*>(beta), T);
-            check("gdn_gates");
-            return;
-        }
+        /* gates4 ACE 实现按标量 float 访存，不要求 16B 对齐；长提示的分块预填充
+         * 缓冲可能只按 4B 对齐，直接启动可避免回退到未实现的 gdn_gates_kernel。 */
+         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_gates4_kernel_v0), ::strata::rt::to_dim3((blocks_for(T * (HV / 4)))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), reinterpret_cast<const float4*>(ab), reinterpret_cast<const float4*>(dt),
+            reinterpret_cast<const float4*>(ssm_a), reinterpret_cast<float4*>(gate),
+            reinterpret_cast<float4*>(beta), T);
+        check("gdn_gates");
+        return;
     }
      ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_gates_kernel"), ::strata::rt::to_dim3((blocks_for(T * HV))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ab, dt, ssm_a, gate, beta, T);
     check("gdn_gates");
@@ -1070,18 +1070,18 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
         const bool fused = fused_mode != 0;
         if (fused_mode >= 2) {
              ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_conv_w_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(C / 128, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), history, qkv, conv_w, h, T, eps);
-             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_conv_hist_kernel_v0), ::strata::rt::to_dim3((C / 128)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), history, qkv, T);
+             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_conv_hist_kernel_v0), ::strata::rt::to_dim3((C / 128)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), history, qkv, T, (long long) C);
             check("gdn_conv");
             return;
         }
         if (fused) {
              ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_conv_l2_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), history, qkv, conv_w, h, T, eps);
-             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_conv_hist_kernel_v0), ::strata::rt::to_dim3((C / 128)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), history, qkv, T);
+             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_conv_hist_kernel_v0), ::strata::rt::to_dim3((C / 128)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), history, qkv, T, (long long) C);
             check("gdn_conv");
             return;
         }
          ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_conv_tiled_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), history, qkv, conv_w, h, T);
-         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_conv_hist_kernel_v0), ::strata::rt::to_dim3((C / 128)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), history, qkv, T);
+         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_conv_hist_kernel_v0), ::strata::rt::to_dim3((C / 128)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), history, qkv, T, (long long) C);
     }
      ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_l2_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3(2 * HK, (unsigned) T))), ::strata::rt::to_dim3((S)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), h, eps);
     check("gdn_conv");

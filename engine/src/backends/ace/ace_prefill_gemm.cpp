@@ -20,6 +20,7 @@ namespace {
 struct DqGeom { int block_elems; int block_bytes; };
 bool dq_geom(int ty, DqGeom& g) {
     switch (ty) {
+        case 8: g = {256, 272}; return true;   // Q8_0 (8×34B)
         case 12: g = {256, 144}; return true;  // Q4_K
         case 13: g = {256, 176}; return true;  // Q5_K
         case 14: g = {256, 210}; return true;  // Q6_K
@@ -202,7 +203,10 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     const int64_t rows_per_pass = scratch_elems_ / K;
     const uint16_t* xptr = X_bf16 ? X_bf16 : X;
-    const int xf = X_bf16 ? 0 : 1;
+    /* f16_io_（STRATA_HIP_PROMPT_F16）：本阶段的 16 位激活统一是 FP16 位型，X_bf16 指向的也是
+     * FP16 图像而非 BF16；此时必须把 x_f16 标志置 1，否则 GEMM 会把 FP16 位型当 BF16 解码，
+     * 激活被放大成 1e10 量级并在后续归一化/门控中产生 NaN。 */
+    const int xf = (X_bf16 && !f16_io_) ? 0 : 1;
     int64_t n0 = 0;
     while (n0 < N) {
         const int64_t n = std::min(N - n0, rows_per_pass);

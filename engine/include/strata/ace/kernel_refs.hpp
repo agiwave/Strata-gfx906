@@ -924,6 +924,14 @@ struct ace_kernref_kv_append_kernel_v0 {
     }
 };
 inline constexpr ace_kernref_kv_append_kernel_v0 ace_kref_kv_append_kernel_v0{};
+struct ace_kernref_prefill_kv_append_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("prefill_kv_append_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_prefill_kv_append_kernel_v0 ace_kref_prefill_kv_append_kernel_v0{};
 
 template <bool MULTI = false>
 struct ace_kernref_kv_append_q8_kernel_v0 {

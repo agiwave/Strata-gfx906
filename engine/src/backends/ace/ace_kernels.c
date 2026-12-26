@@ -1365,8 +1365,19 @@ ACE_DEVICE_LIB(strata_ace_dequant,
             y[j + 16] = (unsigned short)k_f32_to_f16(d * (float)strata_ace_iq4nl_val(q4[j] >> 4));
         }
     }
+    /* ty=8 Q8_0：8 个 32 元块合并为 256 元组，块 34B（d@0 f16, qs@2 int8） */
+    void strata_ace_dq_q8_0(const unsigned char* vx, long long ibs, unsigned short* yy, int tid) {
+        const int blk = tid >> 2;
+        const int off = (tid & 3) * 8;
+        const unsigned char* b = vx + (size_t) ibs * 272 + (size_t) blk * 34;
+        const float d = k_f16_to_f32(strata_ace_ld_u16(b));
+        const signed char* q = (const signed char*)(b + 2 + off);
+        unsigned short* y = yy + tid * 8;
+        for (int j = 0; j < 8; ++j) y[j] = (unsigned short) k_f32_to_f16(d * (float) q[j]);
+    }
     void strata_ace_dequant_f16(int ty, const unsigned char* vx, long long ibs, unsigned short* yy, int tid) {
-        if (ty == 12) strata_ace_dq_q4_k(vx, ibs, yy, tid);
+        if (ty == 8) strata_ace_dq_q8_0(vx, ibs, yy, tid);
+        else if (ty == 12) strata_ace_dq_q4_k(vx, ibs, yy, tid);
         else if (ty == 13) strata_ace_dq_q5_k(vx, ibs, yy, tid);
         else if (ty == 14) strata_ace_dq_q6_k(vx, ibs, yy, tid);
         else if (ty == 23) strata_ace_dq_iq4_xs(vx, ibs, yy, tid);
