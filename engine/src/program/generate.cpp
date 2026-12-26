@@ -238,15 +238,6 @@ using DraftReady = DraftControl::Readiness;
 #endif
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
-#if defined(STRATA_HAVE_HY4_FLASH)
-#include "strata/hy4flash_gguf/engine.hpp"
-#endif
-#if defined(STRATA_HAVE_MUSE_GLIMMER)
-#include "strata/muse_glimmer/engine.hpp"
-#endif
-#if defined(STRATA_HAVE_QWEN35)
-#include "strata/qwen35/engine.hpp"
-#endif
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -4310,18 +4301,7 @@ int main(int argc, char** argv) {
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
-            // hy_v4_flash only where STRATA_HY4_FLASH_RUNS is defined (not STRATA_HAVE_HY4_FLASH): the NVIDIA (CUDA) builds with
-            // -DSTRATA_BUILD_HY4_FLASH=ON define it (cmake/hy4_flash_gguf.cmake); the Metal option defines only HAVE.  This list is what
-            // setup and `strata launch` take as "a model of this family can be downloaded and served".
-#if defined(STRATA_HY4_FLASH_RUNS) && defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe qwen35 hy_v4_flash\n");
-#elif defined(STRATA_HY4_FLASH_RUNS)
-            std::printf("qwen4exp hy_v4_flash\n");
-#elif defined(STRATA_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe qwen35\n");
-#else
             std::printf("qwen4exp\n");
-#endif
             return 0;
         }
         // `strata --geometry`: the name of the model shape the kernels are compiled for (the geometry header's kGeometryName: flash_next for the default build);
@@ -4493,37 +4473,6 @@ int main(int argc, char** argv) {
                                  "Measured on an NVIDIA card with an IQ3_S pack: decode about 3%% slower with the model mostly cached, none with a small expert cache; "
                                  "prompt speed and other cards and packs not measured yet\n", share_note.c_str());
         }
-    }
-    // Dispatch models with dedicated engines before entering the Flash-Next path.
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
-        strata::ModelFamily family = strata::ModelFamily::Unknown;
-        try {
-            // A split model carries general.architecture in its first shard only, and the flag may name any
-            // shard, so resolve the set before reading the header.
-            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
-            family = strata::model_family(meta);
-        } catch (const std::exception&) {
-            // not readable here: the normal path below reports it
-        }
-#if defined(STRATA_HAVE_QWEN35)
-        if (family == strata::ModelFamily::Qwen35Moe || family == strata::ModelFamily::Qwen35Dense)
-            return strata::qwen35::run(argc, argv);
-#endif
-#if defined(STRATA_HAVE_MUSE_GLIMMER)
-        if (family == strata::ModelFamily::MuseGlimmer) return strata::muse_glimmer::run(argc, argv);
-#endif
-#if defined(STRATA_HAVE_HY4_FLASH)
-        if (family == strata::ModelFamily::Hy4Flash) return strata::hy4_flash::run(argc, argv);
-#else
-        if (family == strata::ModelFamily::Hy4Flash) {
-            std::fprintf(stderr, "strata: this engine build has no Hy4-Flash (GGUF) support. Hy4-Flash GGUF runs in the NVIDIA (CUDA) builds "
-                                 "of Strata; the Metal, AMD (HIP), Intel (SYCL) and CPU-only builds do not include it. Use an NVIDIA CUDA engine "
-                                 "(a build with -DSTRATA_BUILD_HY4_FLASH=ON), or a model this engine runs.\n");
-            return 2;
-        }
-#endif
-        break;   // the first model flag decides; Flash-Next and anything unknown go on into this engine
     }
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) && !defined(STRATA_HIP_GFX906)
     // #5162 / #5649 / #5718 / #6127: ROCm/TheRock dynamic queue assignment can colocate prompt H2D copy streams

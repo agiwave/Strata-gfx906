@@ -87,7 +87,7 @@ bool Q4File::read_float(const TensorInfo& t, int section, std::vector<float>& ou
         for (size_t i = 0; i < n; ++i) { uint16_t b; std::memcpy(&b, raw.data() + 2 * i, 2); out[i] = f16_to_f32(b); }
         return true;
     case Fmt::S4_K: case Fmt::S5_K: case Fmt::S6_K: case Fmt::S8_K: {
-        const int code = ling32::fmt_sk_code(t.fmt);
+        const int code = fmt_sk_code(t.fmt);
         const size_t sb = static_cast<size_t>(sk_bytes(code));
         if (n % 256 != 0 || raw.size() % sb != 0 || raw.size() / sb != n / 256) { err = t.name + ": S_K byte count"; return false; }
         out.resize(n);
