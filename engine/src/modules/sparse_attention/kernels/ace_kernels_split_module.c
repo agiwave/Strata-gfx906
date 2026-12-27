@@ -294,6 +294,33 @@ ACE_KERNEL(ace_qsa_norm256,
     }
 )
 
+ACE_KERNEL(ace_qsa_norm_grouped256,
+    void ace_qsa_norm_grouped256(const float* input, const float* gamma, float* output,
+                                 int n_cols, int groups, float eps) {
+        const int tid = LID_X;
+        const long long row_offset = (long long)BID_X * n_cols;
+        input += row_offset;
+        output += row_offset;
+        gamma += (long long)(BID_X % groups) * n_cols;
+        float partial = 0.0f;
+        for (int col = tid; col < n_cols; col += 256) {
+            const float x = input[col];
+            partial += x * x;
+        }
+        ACE_SHARED(float, sums, 32);
+        partial = strata_ace_warp_sum_xor(partial);
+        const int lane = tid % 32;
+        if (lane == 0) sums[tid / 32] = partial;
+        BARRIER();
+        partial = lane < 8 ? sums[lane] : 0.0f;
+        partial = strata_ace_warp_sum_xor(partial);
+        const float mean = partial / n_cols;
+        const float scale = krsqrt(mean + eps);
+        for (int col = tid; col < n_cols; col += 256)
+            output[col] = scale * input[col] * gamma[col];
+    }
+)
+
 ACE_KERNEL(ace_kv_append_q8,
     typedef struct {
         signed char* k_q;
@@ -1130,6 +1157,16 @@ ACE_KERNEL(ace_kv_reset,
     }
 )
 
+ACE_KERNEL(ace_ring_table,
+    void ace_ring_table(int* table, long long n_blocks, long long n_slots) {
+        if (n_slots <= 0) return;
+        const long long i0 = (long long) BID_X * 256 + LID_X;
+        const long long st = (long long) 64 * 256;
+        for (long long i = i0; i < n_blocks; i += st)
+            table[i] = (int) (i % n_slots);
+    }
+)
+
 ACE_KERNEL(ace_prefill_kv_append,
     void ace_prefill_kv_append(strata_ace_prefill_kv_append_args_t a) {
         const float* K = a.K;
@@ -1237,6 +1274,10 @@ ace_kernel_t strata_ace_get_kv_resolve(void) { return _ace_get_ace_kv_resolve();
 ace_kernel_t strata_ace_get_kv_copy(void) { return _ace_get_ace_kv_copy(); }
 
 ace_kernel_t strata_ace_get_kv_reset(void) { return _ace_get_ace_kv_reset(); }
+
+ace_kernel_t strata_ace_get_qsa_norm_grouped256(void) { return _ace_get_ace_qsa_norm_grouped256(); }
+
+ace_kernel_t strata_ace_get_ring_table(void) { return _ace_get_ace_ring_table(); }
 
 ace_kernel_t strata_ace_get_prefill_kv_append(void) { return _ace_get_ace_prefill_kv_append(); }
 

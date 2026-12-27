@@ -238,7 +238,7 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 }
 
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("add_streams_broadcast_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), h, e, R, n_embd, hc);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_add_streams_broadcast_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), h, e, R, n_embd, hc);
     check("add_streams_broadcast");
 }
 

@@ -78,10 +78,7 @@ void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float*
     if (!std::isfinite(epsilon) || epsilon < 0.0f)
         throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
     buffers(input, count * 4, gamma, std::size_t(n_cols) * 4, output, stream);
-    if (n_cols < 1024)
-         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_norm_v0<256>), ::strata::rt::to_dim3((unsigned(n_rows))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(static_cast<strata::rt::Stream>(stream)), input, gamma, output, n_cols, epsilon);
-    else
-         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_norm_v0<1024>), ::strata::rt::to_dim3((unsigned(n_rows))), ::strata::rt::to_dim3((1024)), (size_t)(0), (::strata::rt::Stream)(static_cast<strata::rt::Stream>(stream)), input, gamma, output, n_cols, epsilon);
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_norm_v0<256>), ::strata::rt::to_dim3((unsigned(n_rows))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(static_cast<strata::rt::Stream>(stream)), input, gamma, output, n_cols, epsilon);
     check_launch();
 }
 void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* output,
@@ -91,12 +88,7 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* 
     if (!std::isfinite(epsilon) || epsilon < 0.0f)
         throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
     buffers(input, count * 4, gamma, std::size_t(n_cols) * groups * 4, output, stream);
-    if (n_cols < 1024)
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("norm_grouped"), ::strata::rt::to_dim3((unsigned(n_rows))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(static_cast<strata::rt::Stream>(stream)), input, gamma, output, n_cols,
-                                                                                         groups, epsilon);
-    else
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("norm_grouped"), ::strata::rt::to_dim3((unsigned(n_rows))), ::strata::rt::to_dim3((1024)), (size_t)(0), (::strata::rt::Stream)(static_cast<strata::rt::Stream>(stream)), input, gamma, output, n_cols,
-                                                                                           groups, epsilon);
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_norm_grouped_v0<256>), ::strata::rt::to_dim3((unsigned(n_rows))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(static_cast<strata::rt::Stream>(stream)), input, gamma, output, n_cols, groups, epsilon);
     check_launch();
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,

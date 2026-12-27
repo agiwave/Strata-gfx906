@@ -1915,47 +1915,11 @@ bool native_q8_0_tc_exact_v2_multi(const void* x_q8_1, int n_in, int ncols,
     return true;
 }
 
-template<int NCOLS>
-void q8_0_pair_launch(const Q80Block* w1, const Q80Block* w2, const Q81Block* x, float* y1, float* y2, int n_in, int n_out,
-                      strata::rt::Stream s) {
-    using F = SmallTraits<Q80Block, 8>;
-    const strata::rt::Dim3 threads(WARP, WARPS);
-    const unsigned grid = grid_pad(unsigned(2 * n_out), WARP * WARPS);
-    if (s26_tsum_on())
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_mmvq_multi_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((threads)), (size_t)(0), (::strata::rt::Stream)(s), w1, x, y1, n_in, n_out, w2, y2);
-    else
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_mmvq_multi_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((threads)), (size_t)(0), (::strata::rt::Stream)(s), w1, x, y1, n_in, n_out, w2, y2);
-}
-
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
-    using F = SmallTraits<Q80Block, 8>;
-    // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
-    const int max_pair =
-        8;
-    const int min_pair =
-        2;
-    if (ggml_type != 8 || !g_multi_exact || ncols < min_pair || ncols > max_pair || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
-        n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
-        return false;
-    const auto& reg = q8_packed_registry();
-    if (reg.count(w1) || reg.count(w2)) return false;
-    const auto* a = static_cast<const Q80Block*>(w1);
-    const auto* b = static_cast<const Q80Block*>(w2);
-    const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const auto s = static_cast<strata::rt::Stream>(stream);
-    switch (ncols) {
-        case 2: q8_0_pair_launch<2>(a, b, x, y1, y2, n_in, n_out, s); break;
-        case 3: q8_0_pair_launch<3>(a, b, x, y1, y2, n_in, n_out, s); break;
-        case 4: q8_0_pair_launch<4>(a, b, x, y1, y2, n_in, n_out, s); break;
-        case 5: q8_0_pair_launch<5>(a, b, x, y1, y2, n_in, n_out, s); break;
-        case 6: q8_0_pair_launch<6>(a, b, x, y1, y2, n_in, n_out, s); break;
-        case 7: q8_0_pair_launch<7>(a, b, x, y1, y2, n_in, n_out, s); break;
-        case 8: q8_0_pair_launch<8>(a, b, x, y1, y2, n_in, n_out, s); break;
-        default: q8_0_pair_launch<8>(a, b, x, y1, y2, n_in, n_out, s); break;
-    }
-    launch_check();
-    return true;
+    (void) ggml_type; (void) w1; (void) w2; (void) x_q8_1; (void) y1; (void) y2;
+    (void) n_in; (void) n_out; (void) ncols; (void) stream;
+    return false;   // ACE 后端暂未移植融合 pair 内核，由调用方回退到两次单次 MMVQ
 }
 
 // ---- begin inlined engine/src/kernels/cuda/q8_tc_exact.cuh ----
@@ -2003,9 +1967,46 @@ namespace {
 
 // ---- end inlined engine/src/kernels/cuda/q8_tc_exact.cuh ----
 
+template <int NCOLS>
+static void q8_wave_mmvq_launch(const void* weights, const void* x_q8_1, float* y,
+                                int n_in, int n_out, void* stream) {
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_mmvq_wave_q80_r1_v0<NCOLS>),
+                                ::strata::rt::to_dim3((unsigned) ((n_out + 3) / 4)), ::strata::rt::to_dim3((256)),
+                                (size_t) (0), (::strata::rt::Stream) (stream), weights, x_q8_1, y, n_in, n_out);
+}
+
+static bool q8_wave_mmvq(const void* weights, const void* x_q8_1, float* y,
+                         int n_in, int n_out, int ncols, void* stream) {
+    if (n_in <= 0 || n_in % 32 != 0 || n_out <= 0 || ncols < 1) return false;
+    if (ncols > 8) {
+        const std::size_t x_col_bytes = std::size_t(n_in / 32) * 36;
+        const auto* xb = static_cast<const std::uint8_t*>(x_q8_1);
+        for (int c0 = 0; c0 < ncols;) {
+            const int chunk = (std::min)(8, ncols - c0);
+            q8_wave_mmvq(weights, xb + std::size_t(c0) * x_col_bytes,
+                         y + std::size_t(c0) * std::size_t(n_out), n_in, n_out, chunk, stream);
+            c0 += chunk;
+        }
+        return true;
+    }
+    switch (ncols) {
+        case 1: q8_wave_mmvq_launch<1>(weights, x_q8_1, y, n_in, n_out, stream); break;
+        case 2: q8_wave_mmvq_launch<2>(weights, x_q8_1, y, n_in, n_out, stream); break;
+        case 3: q8_wave_mmvq_launch<3>(weights, x_q8_1, y, n_in, n_out, stream); break;
+        case 4: q8_wave_mmvq_launch<4>(weights, x_q8_1, y, n_in, n_out, stream); break;
+        case 5: q8_wave_mmvq_launch<5>(weights, x_q8_1, y, n_in, n_out, stream); break;
+        case 6: q8_wave_mmvq_launch<6>(weights, x_q8_1, y, n_in, n_out, stream); break;
+        case 7: q8_wave_mmvq_launch<7>(weights, x_q8_1, y, n_in, n_out, stream); break;
+        case 8: q8_wave_mmvq_launch<8>(weights, x_q8_1, y, n_in, n_out, stream); break;
+        default: return false;
+    }
+    return true;
+}
+
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+    if (q8_wave_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     if (q8_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_TC_EXACT=1|2 (0-ULP)
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);

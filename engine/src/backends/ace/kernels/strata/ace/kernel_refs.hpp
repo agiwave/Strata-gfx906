@@ -971,6 +971,24 @@ struct ace_kernref_kv_ring_kernel_v0 {
 };
 inline constexpr ace_kernref_kv_ring_kernel_v0 ace_kref_kv_ring_kernel_v0{};
 
+struct ace_kernref_add_streams_broadcast_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("add_streams_broadcast_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_add_streams_broadcast_kernel_v0 ace_kref_add_streams_broadcast_kernel_v0{};
+
+struct ace_kernref_ring_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("ring_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_ring_kernel_v0 ace_kref_ring_kernel_v0{};
+
 struct ace_kernref_logits_nonfinite_kernel_v0 {
     operator const void*() const {
         static const void* const d = ::strata::ace::detail::lookup_cached("logits_nonfinite_kernel",
@@ -1055,6 +1073,19 @@ struct ace_kernref_native_mmvq_wave_kernel_v0 {
 template <typename F, int NCOLS, int R>
 inline constexpr ace_kernref_native_mmvq_wave_kernel_v0<F, NCOLS, R> ace_kref_native_mmvq_wave_kernel_v0{};
 
+template <int NCOLS>
+struct ace_kernref_mmvq_wave_q80_r1_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("native_mmvq_wave_kernel",
+            ::strata::ace::detail::join_keys(std::string("SmallTraits<Q80Block,8>"),
+                ::strata::ace::detail::value_key(NCOLS),
+                ::strata::ace::detail::value_key(1)));
+        return d;
+    }
+};
+template <int NCOLS>
+inline constexpr ace_kernref_mmvq_wave_q80_r1_v0<NCOLS> ace_kref_mmvq_wave_q80_r1_v0{};
+
 template <int NCOLS, int R, int L, bool STREAM = false>
 struct ace_kernref_native_q8_0_packed_wave_kernel_v0 {
     operator const void*() const {
@@ -1105,6 +1136,17 @@ struct ace_kernref_norm_v0 {
 };
 template <int BlockSize>
 inline constexpr ace_kernref_norm_v0<BlockSize> ace_kref_norm_v0{};
+
+template <int BlockSize>
+struct ace_kernref_norm_grouped_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("norm_grouped",
+            ::strata::ace::detail::join_keys(::strata::ace::detail::value_key(BlockSize)));
+        return d;
+    }
+};
+template <int BlockSize>
+inline constexpr ace_kernref_norm_grouped_v0<BlockSize> ace_kref_norm_grouped_v0{};
 
 struct ace_kernref_norm_rope_qk_kernel_v0 {
     operator const void*() const {

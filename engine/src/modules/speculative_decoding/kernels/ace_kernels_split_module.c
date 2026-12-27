@@ -317,6 +317,17 @@ ACE_KERNEL(ace_df2_select_pair_q4,
     }
 )
 
+ACE_KERNEL(ace_add_streams_broadcast,
+    void ace_add_streams_broadcast(const float* h, const float* e, float* R, long long n, int hc) {
+        const int t = BID_Y;
+        const long long i = (long long) BID_X * 256 + LID_X;
+        if (i >= n * hc) return;
+        R[(size_t) t * n * hc + i] = h[(size_t) t * n * hc + i] + e[(size_t) t * n + (i % n)];
+    }
+)
+
+ace_kernel_t strata_ace_get_add_streams_broadcast(void) { return _ace_get_ace_add_streams_broadcast(); }
+
 ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void) { return _ace_get_ace_df2_gemm_rows_r1(); }
 
 ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void) { return _ace_get_ace_df2_gemm_rows_r4(); }

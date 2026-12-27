@@ -171,6 +171,9 @@ ace_kernel_t strata_ace_get_df2_quant_rows(void);
 ace_kernel_t strata_ace_get_df2_rms_quant(void);
 ace_kernel_t strata_ace_get_norm_rope_qk(void);
 ace_kernel_t strata_ace_get_kv_ring(void);
+ace_kernel_t strata_ace_get_ring_table(void);
+ace_kernel_t strata_ace_get_qsa_norm_grouped256(void);
+ace_kernel_t strata_ace_get_add_streams_broadcast(void);
 ace_kernel_t strata_ace_get_attn_merge(void);
 ace_kernel_t strata_ace_get_attn_part(void);
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt8(void);
@@ -3518,6 +3521,9 @@ int df2_rms_quant_filter(const void*, const size_t grid[3], const size_t block[3
     static const int pconv_hist_args[1] = {(int)sizeof(AcePconvHistArgs)};
     static const int pconv_l2_args[1] = {(int)sizeof(AcePconvL2Args)};
     static const int iota_pos_args[3] = {0, (int)sizeof(int), (int)sizeof(int)};
+    static const int ring_table_args[3] = {0, (int)sizeof(long long), (int)sizeof(long long)};
+    static const int norm_grouped_args[6] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(float)};
+    static const int add_streams_broadcast_args[5] = {0, 0, 0, (int)sizeof(long long), (int)sizeof(int)};
     static const int i8_expert_args[1] = {(int)sizeof(AceI8Args)};
     static const int qsa_merge_args[6] = {0, 0, 0, (int)sizeof(int), 0, (int)sizeof(long long)};
     /* 9c：KV gather int8（13 参直通，末尾 bool fp8 由 filter 限定 false） */
@@ -3936,6 +3942,9 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_sampler_coupled_stage, ACE_DTYPE_FLOAT32, sampler_coupled_stage_args, 6, nullptr, nullptr, false },
     { strata_ace_get_sampler_coupled_penalize, ACE_DTYPE_FLOAT32, sampler_coupled_penalize_args, 8, nullptr, nullptr, false },
     { strata_ace_get_sampler_coupled_merge, ACE_DTYPE_FLOAT32, sampler_coupled_merge_args, 16, nullptr, nullptr, false },
+    { strata_ace_get_ring_table, ACE_DTYPE_FLOAT32, ring_table_args, 3, nullptr, nullptr, false },
+    { strata_ace_get_qsa_norm_grouped256, ACE_DTYPE_FLOAT32, norm_grouped_args, 6, nullptr, nullptr, false },
+    { strata_ace_get_add_streams_broadcast, ACE_DTYPE_FLOAT32, add_streams_broadcast_args, 5, nullptr, nullptr, false },
 };
 static const int kDescCount = (int)(sizeof(kDescs) / sizeof(kDescs[0]));
 
@@ -4218,6 +4227,9 @@ static const DescKey kKeys[] = {
     { "sampler_coupled_stage_kernel", "", 270 },
     { "sampler_coupled_penalize_kernel", "", 271 },
     { "sampler_coupled_merge_kernel", "", 272 },
+    { "ring_kernel", "", 273 },
+    { "norm_grouped", "256", 274 },
+    { "add_streams_broadcast_kernel", "", 275 },
 };
 static const int kKeyCount = (int)(sizeof(kKeys) / sizeof(kKeys[0]));
 

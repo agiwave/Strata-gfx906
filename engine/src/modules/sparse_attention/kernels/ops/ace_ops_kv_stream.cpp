@@ -344,7 +344,10 @@ void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, cons
 }
 
 void kv_ring_table(int32_t* page_table, int64_t n_blocks, int64_t n_slots, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("ring_kernel"), ::strata::rt::to_dim3((64)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), page_table, n_blocks, n_slots);
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_ring_kernel_v0),
+                                ::strata::rt::to_dim3((64)), ::strata::rt::to_dim3((256)),
+                                (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream),
+                                page_table, n_blocks, n_slots);
     check("ring table");
 }
 
