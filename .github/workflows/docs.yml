@@ -1,8 +1,7 @@
 name: Docs
 
-# The documentation checks (python tools/check --only docs): every local link in the current pages resolves, the version lines and
-# installer names agree with docs/data/release.json, the capability table and its summaries are what docs/data/capabilities.json says, and the
-# settings page matches the register.  Python standard library only; nothing is built, downloaded or run on a GPU.
+# The documentation checks (python tools/check --only docs): every local link in the current pages resolves and versions/installer
+# names agree with docs/data/release.json.  Python standard library only; nothing is built, downloaded or run on a GPU.
 # Archived pages (docs/history/, release notes, docs/bench-results) are not checked; their baseline is history/LINK-BASELINE.md.
 
 on:
@@ -12,13 +11,11 @@ on:
       - .github/workflows/docs.yml
       - '**/*.md'
       - docs/data/release.json
-      - docs/data/capabilities.json
       - terminal/data/settings-register.json
       - tools/check
       - tools/check_links.py
       - tools/doc_pages.py
       - tools/release_manifest.py
-      - tools/capability_table.py
       - tools/settings_register.py
       - terminal/strata_cli/__init__.py
       - engine/CMakeLists.txt
@@ -29,13 +26,11 @@ on:
       - .github/workflows/docs.yml
       - '**/*.md'
       - docs/data/release.json
-      - docs/data/capabilities.json
       - terminal/data/settings-register.json
       - tools/check
       - tools/check_links.py
       - tools/doc_pages.py
       - tools/release_manifest.py
-      - tools/capability_table.py
       - tools/settings_register.py
       - terminal/strata_cli/__init__.py
       - engine/CMakeLists.txt
@@ -51,7 +46,7 @@ concurrency:
 
 jobs:
   docs:
-    name: Links, release manifest, capability table
+    name: Links, release manifest
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

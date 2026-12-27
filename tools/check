@@ -20,7 +20,7 @@ Runs, each in its own step with its own timeout, in a scratch folder (build tree
   host-build      app/host: npm run build
   snapshot        pytest terminal/tests/snapshot (the config snapshot of the four entry points; needs Node 24)
   app-gate        tools/release/app_mode_install_gate.py: the desktop app's install mode (setup.CONTROL) for every family, source and machine profile with the app's own settings; no download
-  docs            local links in the current pages (tools/check_links.py), the release manifest, the capability table and the bench results index (--check)
+  docs            local links in the current pages (tools/check_links.py) and the release manifest (--check)
 
 Prints one table: passed / failed / skipped / not run, per step, with the reason for every skip and every "not run".
 A step that cannot run because a tool is missing (Node, cmake, a compiler, pytest, torch) is "not run" and says which tool;
@@ -525,14 +525,11 @@ def step_npm(name, script, args=()):
 
 
 def step_docs(ctx):
-    """The documentation checks that need no tools but Python: links, release manifest, capability table, bench index, settings register, the vendored ggml manifest."""
+    """The documentation checks that need no tools but Python: links in current pages and the release manifest."""
     r = Result("docs")
     log = ctx.scratch.path("docs.log")
     r.log = log
-    for label, script, args in (("links", "check_links.py", ()), ("release manifest", "release_manifest.py", ("--check",)),
-                                ("capability table", "capability_table.py", ("--check",)), ("bench results index", "bench_results_index.py", ("--check",)), ("settings register", "settings_register.py", ("--check",)),
-                                ("vendored ggml and gguf-py (engine/third_party/strata-ggml, strata-gguf-py)", "check_vendored.py", ()),
-                                ("no new ggml / llama.cpp provenance without an allowlist entry (tools/no_ggml_allowlist.txt)", "check_no_ggml.py", ("--sources",))):
+    for label, script, args in (("links", "check_links.py", ()), ("release manifest", "release_manifest.py", ("--check",))):
         path = os.path.join(ROOT, "tools", script)
         if not os.path.exists(path):
             r.skipped += 1

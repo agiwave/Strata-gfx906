@@ -16,4 +16,4 @@
 | [../engine/src/engine/artifact/quant/UPSTREAM.md](../engine/src/engine/artifact/quant/UPSTREAM.md) | 量化代码上游归属 |
 
 旧的 CUDA/HIP/SYCL/Metal 指南、其它模型文档、历史基准与发布说明已删除。
-`docs/data/` 仅作为发布/能力表工具保留的机器可读清单，不是当前 Qwen4 运行时架构文档。
+`docs/data/release.json` 是发布脚本保留的机器可读发布清单，不是当前 Qwen4 运行时架构文档。

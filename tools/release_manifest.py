@@ -34,28 +34,9 @@ INSTALLER_RE = re.compile(r"Strata-(\d+\.\d+(?:\.\d+)*)-(?:windows-x64-setup\.ex
 
 V = r"(\d+\.\d+(?:\.\d+)*)"
 # (page, regex, manifest keys): the regex has one group per key, each holding a version.  A rule that matches nothing is
-# an error, so rewording a line cannot quietly switch its check off.
-LINES = [
-    ("docs/README.md", r"This documentation is for version " + V + r"\.", ["product_version"]),
-    ("docs/INSTALL.md", r"\(version " + V + r"\)", ["product_version"]),
-    ("docs/AI_SETUP.md", r"install Strata \(version " + V + r"\)", ["product_version"]),
-    ("docs/SOURCE_INSTALL.md", r"use Strata \(version " + V + r"\)", ["product_version"]),
-    ("AGENTS.md", r"^Version " + V + r", engine " + V + r"\.", ["product_version", "engine_version"]),
-    ("docs/AI_REFERENCE.md", r"against the " + V + r" release tree \(app and Terminal " + V + r"; Control " + V + r", engines " + V + r"\)",
-     ["product_version", "product_version", "control_version", "engine_version"]),
-    ("tools/packaging/UPDATES.md", r"one per OS \(" + V + r"\)", ["product_version"]),
-    ("tools/packaging/UPDATES.md", r'"app": \{[^\n]*\n\s*"version": "' + V + '"', ["product_version"]),
-    ("tools/packaging/UPDATES.md", r"--target [a-z0-9_-]+ +--version " + V, ["product_version"]),
-    ("tools/packaging/UPDATES.md", r'"control": \{"version": "' + V + '"', ["control_version"]),
-    ("tools/packaging/UPDATES.md", r"pack-control <control folder> --version " + V, ["control_version"]),
-    ("tools/packaging/UPDATES.md", r"VERSION file\s*\n\s*# \(" + V + r"\)", ["control_version"]),
-    ("tools/packaging/UPDATES.md", r'"version": "' + V + r'", "platform": "linux-x86_64", "backend": "cuda"', ["engine_version"]),
-    ("tools/packaging/UPDATES.md", r"engine/strata-engine-" + V + r"-linux-x86_64-cuda-cuda13", ["engine_version"]),
-    ("docs/MEDIA_KIT.md", r"for Strata " + V + r"\.", ["product_version"]),
-    ("tools/packaging/README.md", r"\(app and Terminal " + V + r", Control " + V + r", engines " + V + r"\)", ["product_version", "control_version", "engine_version"]),
-    ("tools/packaging/ENGINE-COMPONENT.md", r'"name": "strata-engine", "version": "' + V + '"', ["engine_version"]),
-    ("tools/packaging/ENGINE-COMPONENT.md", r"package_engine.py --src <build folder> --backend cuda --version " + V, ["engine_version"]),
-]
+# an error, so rewording a line cannot quietly switch its check off.  当前 fork 的 docs/ 只保留 Qwen4 运行时文档，
+# 不再包含旧产品版本行；发布脚本仍可通过 --write 更新当前页面里的安装包文件名。
+LINES = []
 
 
 def load():

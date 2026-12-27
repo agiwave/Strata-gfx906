@@ -34,11 +34,11 @@ class ReleaseManifest(unittest.TestCase):
 
     def test_version_lines_are_rewritten_and_a_second_pass_changes_nothing(self):
         m = rm.load()
-        page, regex, keys = [r for r in rm.LINES if r[0] == "AGENTS.md"][0]
+        regex = r"Version " + rm.V + r", engine " + rm.V + r"\."
         text = "Version 0.2.5, engine 0.1.50. The public model families"
-        once = rm.rewrite(text, regex, keys, m)
+        once = rm.rewrite(text, regex, ["product_version", "engine_version"], m)
         self.assertEqual(once, "Version %s, engine %s. The public model families" % (m["product_version"], m["engine_version"]))
-        self.assertEqual(rm.rewrite(once, regex, keys, m), once)
+        self.assertEqual(rm.rewrite(once, regex, ["product_version", "engine_version"], m), once)
 
     def test_a_drifting_manifest_is_reported(self):
         m = copy.deepcopy(rm.load())
