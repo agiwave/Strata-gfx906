@@ -328,7 +328,7 @@ void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     }
     const int64_t units = (most + 3) / 4;
     const unsigned bx = (unsigned) ((units + 255) / 256 < 32 ? (units + 255) / 256 : 32);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("copy_from_mapped_multi_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(bx < 1 ? 1 : bx, (unsigned) n))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), a);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_copy_from_mapped_multi_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3(bx < 1 ? 1 : bx, (unsigned) n))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), a);
     check_launch("copy_from_mapped_multi");
 }
 

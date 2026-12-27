@@ -971,6 +971,48 @@ struct ace_kernref_kv_ring_kernel_v0 {
 };
 inline constexpr ace_kernref_kv_ring_kernel_v0 ace_kref_kv_ring_kernel_v0{};
 
+struct ace_kernref_window_ids_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("window_ids_kernel", ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_window_ids_kernel_v0 ace_kref_window_ids_kernel_v0{};
+struct ace_kernref_window_ids_floor_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("window_ids_floor_kernel", ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_window_ids_floor_kernel_v0 ace_kref_window_ids_floor_kernel_v0{};
+struct ace_kernref_window_ids_floors_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("window_ids_floors_kernel", ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_window_ids_floors_kernel_v0 ace_kref_window_ids_floors_kernel_v0{};
+struct ace_kernref_group_resident_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("group_resident_kernel", ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_group_resident_kernel_v0 ace_kref_group_resident_kernel_v0{};
+struct ace_kernref_group_resident_wide_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("group_resident_wide_kernel", ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_group_resident_wide_kernel_v0 ace_kref_group_resident_wide_kernel_v0{};
+struct ace_kernref_dense_steps_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("dense_steps_kernel", ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_dense_steps_kernel_v0 ace_kref_dense_steps_kernel_v0{};
 struct ace_kernref_add_streams_broadcast_kernel_v0 {
     operator const void*() const {
         static const void* const d = ::strata::ace::detail::lookup_cached("add_streams_broadcast_kernel",
@@ -1559,5 +1601,77 @@ struct ace_kernref_weighted_rms_norm_v0 {
 };
 template <int BlockSize>
 inline constexpr ace_kernref_weighted_rms_norm_v0<BlockSize> ace_kref_weighted_rms_norm_v0{};
+
+struct ace_kernref_row_top_prob_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("row_top_prob_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_row_top_prob_kernel_v0 ace_kref_row_top_prob_kernel_v0{};
+
+struct ace_kernref_copy_row_to_first_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("copy_row_to_first_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_copy_row_to_first_kernel_v0 ace_kref_copy_row_to_first_kernel_v0{};
+
+struct ace_kernref_mtp_select_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("mtp_select_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_mtp_select_kernel_v0 ace_kref_mtp_select_kernel_v0{};
+
+struct ace_kernref_force_token_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("force_token_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_force_token_kernel_v0 ace_kref_force_token_kernel_v0{};
+
+struct ace_kernref_map_ids_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("map_ids_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_map_ids_kernel_v0 ace_kref_map_ids_kernel_v0{};
+
+struct ace_kernref_ident_hits_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("ident_hits_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_ident_hits_kernel_v0 ace_kref_ident_hits_kernel_v0{};
+
+struct ace_kernref_or_u32_rows_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("or_u32_rows_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_or_u32_rows_kernel_v0 ace_kref_or_u32_rows_kernel_v0{};
+
+struct ace_kernref_copy_from_mapped_multi_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("copy_from_mapped_multi_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_copy_from_mapped_multi_kernel_v0 ace_kref_copy_from_mapped_multi_kernel_v0{};
 
 } // namespace strata::ace

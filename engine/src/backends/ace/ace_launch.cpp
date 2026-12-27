@@ -173,7 +173,20 @@ ace_kernel_t strata_ace_get_norm_rope_qk(void);
 ace_kernel_t strata_ace_get_kv_ring(void);
 ace_kernel_t strata_ace_get_ring_table(void);
 ace_kernel_t strata_ace_get_qsa_norm_grouped256(void);
+ace_kernel_t strata_ace_get_row_top_prob(void);
+ace_kernel_t strata_ace_get_copy_row_to_first(void);
+ace_kernel_t strata_ace_get_mtp_select(void);
+ace_kernel_t strata_ace_get_force_token(void);
+ace_kernel_t strata_ace_get_map_ids(void);
+ace_kernel_t strata_ace_get_ident_hits(void);
+ace_kernel_t strata_ace_get_or_u32_rows(void);
 ace_kernel_t strata_ace_get_add_streams_broadcast(void);
+ace_kernel_t strata_ace_get_window_ids(void);
+ace_kernel_t strata_ace_get_window_ids_floor(void);
+ace_kernel_t strata_ace_get_window_ids_floors(void);
+ace_kernel_t strata_ace_get_dense_steps(void);
+ace_kernel_t strata_ace_get_group_resident(void);
+ace_kernel_t strata_ace_get_group_resident_wide(void);
 ace_kernel_t strata_ace_get_attn_merge(void);
 ace_kernel_t strata_ace_get_attn_part(void);
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt8(void);
@@ -182,6 +195,7 @@ ace_kernel_t strata_ace_get_apply_rope(void);
 ace_kernel_t strata_ace_get_rms_rope_rows(void);
 ace_kernel_t strata_ace_get_copy_from_mapped(void);
 ace_kernel_t strata_ace_get_copy_i32_from_mapped(void);
+ace_kernel_t strata_ace_get_copy_from_mapped_multi(void);
 ace_kernel_t strata_ace_get_rope_inv(void);
 ace_kernel_t strata_ace_get_rope_table_inv(void);
 ace_kernel_t strata_ace_get_tap_rows(void);
@@ -1974,6 +1988,19 @@ void adapt_prefill_kv_append(void** args, void* scratch) {
     args[0] = scratch;
 }
 
+struct AceMappedCopies {
+    struct {
+        void* dst;
+        const void* src;
+        long long words;
+    } c[8];
+};
+
+void adapt_copy_from_mapped_multi(void** args, void* scratch) {
+    std::memcpy(scratch, args[0], sizeof(AceMappedCopies));
+    args[0] = scratch;
+}
+
 void adapt_sampler_greedy(void** args, void* scratch) {
     AceSamplerGreedyArgs* d = (AceSamplerGreedyArgs*)scratch;
     d->logits = *(const float**)args[0];
@@ -3523,7 +3550,18 @@ int df2_rms_quant_filter(const void*, const size_t grid[3], const size_t block[3
     static const int iota_pos_args[3] = {0, (int)sizeof(int), (int)sizeof(int)};
     static const int ring_table_args[3] = {0, (int)sizeof(long long), (int)sizeof(long long)};
     static const int norm_grouped_args[6] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(float)};
+    static const int row_top_prob_args[4] = {0, (int)sizeof(int), 0, 0};
+    static const int copy_row_to_first_args[7] = {0, 0, (int)sizeof(long long), 0, (int)sizeof(long long), 0, (int)sizeof(long long)};
+    static const int mtp_select_args[10] = {0, (int)sizeof(long long), 0, 0, 0, 0, 0, (int)sizeof(int), 0, 0};
+    static const int force_token_args[3] = {0, 0, (int)sizeof(int)};
+    static const int map_ids_args[3] = {0, 0, (int)sizeof(int)};
+    static const int ident_hits_args[5] = {0, (int)sizeof(int), 0, 0, 0};
+    static const int or_u32_rows_args[3] = {0, 0, (int)sizeof(int)};
     static const int add_streams_broadcast_args[5] = {0, 0, 0, (int)sizeof(long long), (int)sizeof(int)};
+    static const int window_ids_args[4] = {0, (int)sizeof(int), 0, (int)sizeof(long long)};
+    static const int window_ids_floor_args[5] = {0, (int)sizeof(int), 0, (int)sizeof(long long), 0};
+    static const int dense_steps_args[3] = {0, (int)sizeof(int), 0};
+    static const int group_resident_args[10] = {0, (int)sizeof(int), (int)sizeof(int), 0, (int)sizeof(long long), 0, 0, 0, 0, 0};
     static const int i8_expert_args[1] = {(int)sizeof(AceI8Args)};
     static const int qsa_merge_args[6] = {0, 0, 0, (int)sizeof(int), 0, (int)sizeof(long long)};
     /* 9c：KV gather int8（13 参直通，末尾 bool fp8 由 filter 限定 false） */
@@ -3576,6 +3614,7 @@ int df2_rms_quant_filter(const void*, const size_t grid[3], const size_t block[3
     /* 9j：mapped 拷贝 / rope 表 / dflash2 行工具 / logits 非有限 / iota / PLE 批 */
     static const int copy_from_mapped_args[3] = {0, 0, (int)sizeof(long long)};
     static const int copy_i32_from_mapped_args[3] = {0, 0, (int)sizeof(long long)};
+    static const int copy_from_mapped_multi_args[1] = {(int)sizeof(AceMappedCopies)};
     static const int rope_inv_args[2] = {(int)sizeof(float), 0};
     static const int rope_table_inv_args[4] = {0, (int)sizeof(int), 0, 0};
     static const int tap_rows_args[5] = {0, 0, (int)sizeof(long long), (int)sizeof(long long), (int)sizeof(int)};
@@ -3945,6 +3984,20 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_ring_table, ACE_DTYPE_FLOAT32, ring_table_args, 3, nullptr, nullptr, false },
     { strata_ace_get_qsa_norm_grouped256, ACE_DTYPE_FLOAT32, norm_grouped_args, 6, nullptr, nullptr, false },
     { strata_ace_get_add_streams_broadcast, ACE_DTYPE_FLOAT32, add_streams_broadcast_args, 5, nullptr, nullptr, false },
+    { strata_ace_get_window_ids, ACE_DTYPE_FLOAT32, window_ids_args, 4, nullptr, nullptr, false },
+    { strata_ace_get_window_ids_floor, ACE_DTYPE_FLOAT32, window_ids_floor_args, 5, nullptr, nullptr, false },
+    { strata_ace_get_window_ids_floors, ACE_DTYPE_FLOAT32, window_ids_floor_args, 5, nullptr, nullptr, false },
+    { strata_ace_get_dense_steps, ACE_DTYPE_FLOAT32, dense_steps_args, 3, nullptr, nullptr, false },
+    { strata_ace_get_group_resident, ACE_DTYPE_FLOAT32, group_resident_args, 10, nullptr, nullptr, false },
+    { strata_ace_get_group_resident_wide, ACE_DTYPE_FLOAT32, group_resident_args, 10, nullptr, nullptr, false },
+    { strata_ace_get_row_top_prob, ACE_DTYPE_FLOAT32, row_top_prob_args, 4, nullptr, nullptr, false },
+    { strata_ace_get_copy_row_to_first, ACE_DTYPE_FLOAT32, copy_row_to_first_args, 7, nullptr, nullptr, false },
+    { strata_ace_get_mtp_select, ACE_DTYPE_FLOAT32, mtp_select_args, 10, nullptr, nullptr, false },
+    { strata_ace_get_force_token, ACE_DTYPE_FLOAT32, force_token_args, 3, nullptr, nullptr, false },
+    { strata_ace_get_map_ids, ACE_DTYPE_FLOAT32, map_ids_args, 3, nullptr, nullptr, false },
+    { strata_ace_get_ident_hits, ACE_DTYPE_FLOAT32, ident_hits_args, 5, nullptr, nullptr, false },
+    { strata_ace_get_or_u32_rows, ACE_DTYPE_FLOAT32, or_u32_rows_args, 3, nullptr, nullptr, false },
+    { strata_ace_get_copy_from_mapped_multi, ACE_DTYPE_FLOAT32, copy_from_mapped_multi_args, 1, adapt_copy_from_mapped_multi, nullptr, true },
 };
 static const int kDescCount = (int)(sizeof(kDescs) / sizeof(kDescs[0]));
 
@@ -4230,6 +4283,20 @@ static const DescKey kKeys[] = {
     { "ring_kernel", "", 273 },
     { "norm_grouped", "256", 274 },
     { "add_streams_broadcast_kernel", "", 275 },
+    { "window_ids_kernel", "", 276 },
+    { "window_ids_floor_kernel", "", 277 },
+    { "window_ids_floors_kernel", "", 278 },
+    { "dense_steps_kernel", "", 279 },
+    { "group_resident_kernel", "", 280 },
+    { "group_resident_wide_kernel", "", 281 },
+    { "row_top_prob_kernel", "", 282 },
+    { "copy_row_to_first_kernel", "", 283 },
+    { "mtp_select_kernel", "", 284 },
+    { "force_token_kernel", "", 285 },
+    { "map_ids_kernel", "", 286 },
+    { "ident_hits_kernel", "", 287 },
+    { "or_u32_rows_kernel", "", 288 },
+    { "copy_from_mapped_multi_kernel", "", 289 },
 };
 static const int kKeyCount = (int)(sizeof(kKeys) / sizeof(kKeys[0]));
 

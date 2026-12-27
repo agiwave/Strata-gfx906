@@ -829,3 +829,107 @@ ace_kernel_t strata_ace_get_route_top8(void) { return _ace_get_ace_route_top8();
 
 ace_kernel_t strata_ace_get_route_topk_w64(void) { return _ace_get_ace_route_topk_w64(); }
 
+
+ACE_KERNEL(ace_group_resident,
+    void ace_group_resident(const int* ids, int n, int k_per_tok, const unsigned char* base,
+                            long long blob, unsigned long long* grp_ptr, int* grp_start,
+                            int* counts, int* ent_dst, int* ent_tok) {
+        ACE_SHARED(int, e_s, 128);
+        ACE_SHARED(int, first_s, 128);
+        ACE_SHARED(int, size_s, 128);
+        ACE_SHARED(int, gidx_s, 128);
+        ACE_SHARED(int, gstart_s, 129);
+        const int i = LID_X;
+        const int e = i < n ? ids[i] : -1;
+        e_s[i] = e;
+        BARRIER();
+        int first = i;
+        int rank = 0;
+        int size = 0;
+        if (i < n) {
+            for (int j = 0; j < i; ++j)
+                if (e_s[j] == e) { if (first == i) first = j; ++rank; }
+            if (first == i)
+                for (int j = i; j < n; ++j) size += e_s[j] == e;
+        }
+        first_s[i] = first;
+        size_s[i] = (i < n && first == i) ? size : 0;
+        BARRIER();
+        if (i == 0) {
+            int gi = 0;
+            int acc = 0;
+            for (int j = 0; j < n; ++j)
+                if (first_s[j] == j) {
+                    gidx_s[j] = gi;
+                    gstart_s[gi] = acc;
+                    grp_ptr[gi] = (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
+                    grp_start[gi] = acc;
+                    acc += size_s[j];
+                    ++gi;
+                }
+            grp_start[gi] = acc;
+            counts[0] = gi;
+            counts[1] = acc;
+        }
+        BARRIER();
+        if (i < n) {
+            const int at = gstart_s[gidx_s[first]] + rank;
+            ent_dst[at] = i;
+            ent_tok[at] = i / k_per_tok;
+        }
+    }
+)
+
+ACE_KERNEL(ace_group_resident_wide,
+    void ace_group_resident_wide(const int* ids, int n, int k_per_tok, const unsigned char* base,
+                                 long long blob, unsigned long long* grp_ptr, int* grp_start,
+                                 int* counts, int* ent_dst, int* ent_tok) {
+        ACE_SHARED(int, e_s, 1024);
+        ACE_SHARED(int, first_s, 1024);
+        ACE_SHARED(int, rank_s, 1024);
+        ACE_SHARED(int, size_s, 1024);
+        ACE_SHARED(int, gidx_s, 1024);
+        ACE_SHARED(int, gstart_s, 1025);
+        for (int i = LID_X; i < n; i += 256) e_s[i] = ids[i];
+        BARRIER();
+        for (int i = LID_X; i < n; i += 256) {
+            const int e = e_s[i];
+            int first = i;
+            int rank = 0;
+            int size = 0;
+            for (int j = 0; j < i; ++j)
+                if (e_s[j] == e) { if (first == i) first = j; ++rank; }
+            if (first == i)
+                for (int j = i; j < n; ++j) size += (e_s[j] == e);
+            first_s[i] = first;
+            rank_s[i] = rank;
+            size_s[i] = (first == i) ? size : 0;
+        }
+        BARRIER();
+        if (LID_X == 0) {
+            int gi = 0;
+            int acc = 0;
+            for (int j = 0; j < n; ++j)
+                if (first_s[j] == j) {
+                    gidx_s[j] = gi;
+                    gstart_s[gi] = acc;
+                    grp_ptr[gi] = (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
+                    grp_start[gi] = acc;
+                    acc += size_s[j];
+                    ++gi;
+                }
+            grp_start[gi] = acc;
+            counts[0] = gi;
+            counts[1] = acc;
+        }
+        BARRIER();
+        for (int i = LID_X; i < n; i += 256) {
+            const int at = gstart_s[gidx_s[first_s[i]]] + rank_s[i];
+            ent_dst[at] = i;
+            ent_tok[at] = i / k_per_tok;
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_group_resident(void) { return _ace_get_ace_group_resident(); }
+ace_kernel_t strata_ace_get_group_resident_wide(void) { return _ace_get_ace_group_resident_wide(); }

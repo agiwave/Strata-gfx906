@@ -326,7 +326,165 @@ ACE_KERNEL(ace_add_streams_broadcast,
     }
 )
 
+ACE_KERNEL(ace_window_ids,
+    void ace_window_ids(int* steps, int window, int* ids, long long stride) {
+        const int q = BID_Y;
+        int* st = steps + (long long) q * 4;
+        const int n_kv = st[1];
+        int start = n_kv > window ? n_kv - window : 0;
+        if (start > n_kv - 1) start = n_kv > 0 ? n_kv - 1 : 0;
+        const int width = n_kv - start;
+        const int stp = 8 * 256;
+        for (int j = BID_X * 256 + LID_X; j < width; j += stp)
+            ids[(long long) q * stride + j] = start + j;
+        BARRIER();
+        if (BID_X == 0 && LID_X == 0) st[3] = width;
+    }
+)
+
+ACE_KERNEL(ace_window_ids_floor,
+    void ace_window_ids_floor(int* steps, int window, int* ids, long long stride, const int* floor_cell) {
+        const int q = BID_Y;
+        int* st = steps + (long long) q * 4;
+        const int n_kv = st[1];
+        int start = n_kv > window ? n_kv - window : 0;
+        const int floor = floor_cell[0];
+        if (floor > start) start = floor;
+        if (start > n_kv - 1) start = n_kv > 0 ? n_kv - 1 : 0;
+        const int width = n_kv - start;
+        const int stp = 8 * 256;
+        for (int j = BID_X * 256 + LID_X; j < width; j += stp)
+            ids[(long long) q * stride + j] = start + j;
+        BARRIER();
+        if (BID_X == 0 && LID_X == 0) st[3] = width;
+    }
+)
+
+ACE_KERNEL(ace_window_ids_floors,
+    void ace_window_ids_floors(int* steps, int window, int* ids, long long stride, const int* floor_cells) {
+        const int q = BID_Y;
+        int* st = steps + (long long) q * 4;
+        const int n_kv = st[1];
+        int start = n_kv > window ? n_kv - window : 0;
+        const int floor = floor_cells[q];
+        if (floor > start) start = floor;
+        if (start > n_kv - 1) start = n_kv > 0 ? n_kv - 1 : 0;
+        const int width = n_kv - start;
+        const int stp = 8 * 256;
+        for (int j = BID_X * 256 + LID_X; j < width; j += stp)
+            ids[(long long) q * stride + j] = start + j;
+        BARRIER();
+        if (BID_X == 0 && LID_X == 0) st[3] = width;
+    }
+)
+
+ACE_KERNEL(ace_dense_steps,
+    void ace_dense_steps(const int* cells, int n, int* steps) {
+        const int i = LID_X;
+        if (i < n) {
+            const int c = cells[i];
+            steps[i * 4 + 0] = c;
+            steps[i * 4 + 1] = c + 1;
+            steps[i * 4 + 2] = (c + 1) / 4;
+            steps[i * 4 + 3] = c + 1;
+        }
+    }
+)
+
+ACE_KERNEL(ace_row_top_prob,
+    void ace_row_top_prob(const float* logits, int n_vocab, const int* ids, float* probs) {
+        ACE_SHARED(float, part, 32);
+        const int t = BID_X;
+        const float* l = logits + (size_t) t * n_vocab;
+        const float m = l[ids[t]];
+        float s = 0.0f;
+        for (int i = LID_X; i < n_vocab; i += BSIZE_X) s += strata_ace_exp_fast(l[i] - m);
+        s = strata_ace_warp_sum_xor(s);
+        if ((LID_X & 31) == 0) part[LID_X >> 5] = s;
+        BARRIER();
+        if (LID_X == 0) {
+            float tot = 0.0f;
+            for (int w = 0; w < BSIZE_X / 32; ++w) tot += part[w];
+            probs[t] = 1.0f / tot;
+        }
+    }
+)
+
+ACE_KERNEL(ace_copy_row_to_first,
+    void ace_copy_row_to_first(const int* row_dev, float* a, long long a_n, float* b, long long b_n,
+                               float* c, long long c_n) {
+        const long long row = row_dev[0];
+        if (row == 0) return;
+        const long long i0 = (long long) BID_X * BSIZE_X + LID_X;
+        const long long st = (long long) GRID_X * BSIZE_X;
+        for (long long i = i0; i < a_n; i += st) a[i] = a[row * a_n + i];
+        for (long long i = i0; i < b_n; i += st) b[i] = b[row * b_n + i];
+        for (long long i = i0; i < c_n; i += st) c[i] = c[row * c_n + i];
+    }
+)
+
+ACE_KERNEL(ace_mtp_select,
+    void ace_mtp_select(const float* R_src, long long stride, const int* ids, const int* row_dev,
+                        float* R_dst, int* tok_dst, int* out, int j, const float* probs, float* out_p) {
+        const long long row = row_dev[0];
+        for (long long i = (long long) BID_X * BSIZE_X + LID_X; i < stride;
+             i += (long long) GRID_X * BSIZE_X)
+            R_dst[i] = R_src[(size_t) row * stride + i];
+        BARRIER();
+        if (BID_X == 0 && LID_X == 0) {
+            const int tok = ids[row];
+            tok_dst[0] = tok;
+            if (probs != nullptr && out_p != nullptr) ((volatile float*) out_p)[j] = probs[row];
+            k_threadfence_system();
+            if (out != nullptr) ((volatile int*) out)[j] = tok;
+        }
+    }
+)
+
+ACE_KERNEL(ace_force_token,
+    void ace_force_token(int* tok, const int* force, int j) {
+        const int f = ((const volatile int*) force)[j];
+        if (f >= 0) tok[0] = f;
+    }
+)
+
+ACE_KERNEL(ace_map_ids,
+    void ace_map_ids(int* ids, const int* table, int n) {
+        const int i = LID_X;
+        if (i < n) ids[i] = table[ids[i]];
+    }
+)
+
+ACE_KERNEL(ace_ident_hits,
+    void ace_ident_hits(const int* ids, int n, int* slot, int* dst, int* count) {
+        const int i = LID_X;
+        if (i < n) {
+            slot[i] = ids[i];
+            dst[i] = i;
+        }
+        if (i == 0) count[0] = n;
+    }
+)
+
+ACE_KERNEL(ace_or_u32_rows,
+    void ace_or_u32_rows(unsigned int* dst, const unsigned int* src, int n) {
+        for (int i = BID_X * BSIZE_X + LID_X; i < n; i += GRID_X * BSIZE_X)
+            dst[i] = dst[i] | src[i];
+    }
+)
+
+ace_kernel_t strata_ace_get_row_top_prob(void) { return _ace_get_ace_row_top_prob(); }
+ace_kernel_t strata_ace_get_copy_row_to_first(void) { return _ace_get_ace_copy_row_to_first(); }
+ace_kernel_t strata_ace_get_mtp_select(void) { return _ace_get_ace_mtp_select(); }
+ace_kernel_t strata_ace_get_force_token(void) { return _ace_get_ace_force_token(); }
+ace_kernel_t strata_ace_get_map_ids(void) { return _ace_get_ace_map_ids(); }
+ace_kernel_t strata_ace_get_ident_hits(void) { return _ace_get_ace_ident_hits(); }
+ace_kernel_t strata_ace_get_or_u32_rows(void) { return _ace_get_ace_or_u32_rows(); }
 ace_kernel_t strata_ace_get_add_streams_broadcast(void) { return _ace_get_ace_add_streams_broadcast(); }
+ace_kernel_t strata_ace_get_window_ids(void) { return _ace_get_ace_window_ids(); }
+ace_kernel_t strata_ace_get_window_ids_floor(void) { return _ace_get_ace_window_ids_floor(); }
+ace_kernel_t strata_ace_get_window_ids_floors(void) { return _ace_get_ace_window_ids_floors(); }
+ace_kernel_t strata_ace_get_dense_steps(void) { return _ace_get_ace_dense_steps(); }
 
 ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void) { return _ace_get_ace_df2_gemm_rows_r1(); }
 

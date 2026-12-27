@@ -244,7 +244,7 @@ void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_e
 
 void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t* count, void* stream) {
     if (n < 1 || n > 1024) { std::fprintf(stderr, "ident_hits: n out of range\n"); std::exit(1); }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("ident_hits_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, n, slot, dst, count);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_ident_hits_kernel_v0), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, n, slot, dst, count);
     check("ident_hits");
 }
 
@@ -254,19 +254,19 @@ namespace {
 
 void copy_row_to_first(const int32_t* row_dev, float* a, int64_t a_n, float* b, int64_t b_n, float* c, int64_t c_n,
                        void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("copy_row_to_first_kernel"), ::strata::rt::to_dim3((16)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), row_dev, a, a_n, b, b_n, c, c_n);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_copy_row_to_first_kernel_v0), ::strata::rt::to_dim3((16)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), row_dev, a, a_n, b, b_n, c, c_n);
     check("copy_row_to_first");
 }
 
 void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const int32_t* row_dev, float* R_dst,
                 int32_t* tok_dst, int32_t* out, int j, void* stream, const float* probs, float* out_p) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("mtp_select_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_mtp_select_kernel_v0), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R_src, R_stride, ids, row_dev, R_dst, tok_dst, out, j,
                                                             probs, out_p);
     check("mtp_select");
 }
 
 void force_token(int32_t* tok, const int32_t* force, int j, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("force_token_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), tok, force, j);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_force_token_kernel_v0), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), tok, force, j);
     check("force_token");
 }
 
@@ -285,12 +285,12 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
 }
 
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("map_ids_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((64)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, table, n);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_map_ids_kernel_v0), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((64)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, table, n);
     check("map_ids");
 }
 
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("row_top_prob_kernel"), ::strata::rt::to_dim3((n_rows)), ::strata::rt::to_dim3((1024)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, ids, probs);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_row_top_prob_kernel_v0), ::strata::rt::to_dim3((n_rows)), ::strata::rt::to_dim3((1024)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), logits, n_vocab, ids, probs);
     check("row_top_prob");
 }
 
@@ -333,7 +333,7 @@ namespace {
 void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream) {
     if (n <= 0) return;
     const int blocks = (n + 255) / 256;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("or_u32_rows_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) blocks))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), dst, src, n);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_or_u32_rows_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) blocks))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), dst, src, n);
     check("or_u32_rows");
 }
 
@@ -351,7 +351,7 @@ namespace {
 }  // namespace
 
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("window_ids_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(8, (unsigned) n))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), steps, window, ids, (long long) ids_stride);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_window_ids_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3(8, (unsigned) n))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), steps, window, ids, (long long) ids_stride);
     check("window_ids");
 }
 
@@ -363,7 +363,7 @@ namespace {
 
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
                       void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("window_ids_floor_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(8, (unsigned) n))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), steps, window, ids, (long long) ids_stride,
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_window_ids_floor_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3(8, (unsigned) n))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), steps, window, ids, (long long) ids_stride,
                                                                                     floor_cell);
     check("window_ids_floor");
 }
@@ -374,13 +374,13 @@ namespace {
 
 void window_ids_floors(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cells,
                        void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("window_ids_floors_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(8, (unsigned) n))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), steps, window, ids, (long long) ids_stride,
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_window_ids_floors_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3(8, (unsigned) n))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), steps, window, ids, (long long) ids_stride,
                                                                                      floor_cells);
     check("window_ids_floors");
 }
 
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dense_steps_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((64)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), cells, n, steps);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_dense_steps_kernel_v0), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((64)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), cells, n, steps);
     check("dense_steps");
 }
 

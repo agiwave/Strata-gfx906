@@ -53,6 +53,44 @@ ACE_KERNEL(ace_copy_i32_from_mapped,
     }
 )
 
+ACE_KERNEL(ace_copy_from_mapped_multi,
+    typedef struct {
+        void* dst;
+        const void* src;
+        long long words;
+    } strata_ace_mapped_copy_t;
+
+    typedef struct {
+        strata_ace_mapped_copy_t c[8];
+    } strata_ace_mapped_copies_t;
+
+    void ace_copy_from_mapped_multi(strata_ace_mapped_copies_t a) {
+        const strata_ace_mapped_copy_t c = a.c[BID_Y];
+        const long long i0 = (long long)BID_X * BSIZE_X + LID_X;
+        const long long st = (long long)GRID_X * BSIZE_X;
+        if ((c.words & 3) == 0 && ((unsigned long long)c.dst & 15) == 0 &&
+            ((unsigned long long)c.src & 15) == 0) {
+            float* d = (float*)c.dst;
+            const volatile float* s = (const volatile float*)c.src;
+            for (long long i = i0; i < c.words / 4; i += st) {
+                const long long o = i * 4;
+                const float v0 = s[o];
+                const float v1 = s[o + 1];
+                const float v2 = s[o + 2];
+                const float v3 = s[o + 3];
+                d[o] = v0;
+                d[o + 1] = v1;
+                d[o + 2] = v2;
+                d[o + 3] = v3;
+            }
+        } else {
+            int* d = (int*)c.dst;
+            const volatile int* s = (const volatile int*)c.src;
+            for (long long i = i0; i < c.words; i += st) d[i] = s[i];
+        }
+    }
+)
+
 ACE_KERNEL(ace_rope_inv,
     void ace_rope_inv(float theta, double* inv) {
         const int i = LID_X;
@@ -570,6 +608,8 @@ ace_kernel_t strata_ace_get_to_bf16_f16(void) { return _ace_get_ace_to_bf16_f16(
 ace_kernel_t strata_ace_get_copy_from_mapped(void) { return _ace_get_ace_copy_from_mapped(); }
 
 ace_kernel_t strata_ace_get_copy_i32_from_mapped(void) { return _ace_get_ace_copy_i32_from_mapped(); }
+
+ace_kernel_t strata_ace_get_copy_from_mapped_multi(void) { return _ace_get_ace_copy_from_mapped_multi(); }
 
 ace_kernel_t strata_ace_get_rope_inv(void) { return _ace_get_ace_rope_inv(); }
 

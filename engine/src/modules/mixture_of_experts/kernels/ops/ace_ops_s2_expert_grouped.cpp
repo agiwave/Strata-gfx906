@@ -454,10 +454,10 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
                         int32_t* ent_tok, void* stream) {
     if (n < 1 || n > 1024) { std::fprintf(stderr, "moe_group_resident: n must be 1..1024\n"); std::exit(1); }
     if (n <= 128)
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("group_resident_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, n, k_per_tok, base, (long long) blob, grp_ptr,
+         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_group_resident_kernel_v0), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, n, k_per_tok, base, (long long) blob, grp_ptr,
                                                                    grp_start, counts, ent_dst, ent_tok);
     else
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("group_resident_wide_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, n, k_per_tok, base, (long long) blob, grp_ptr,
+         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_group_resident_wide_kernel_v0), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, n, k_per_tok, base, (long long) blob, grp_ptr,
                                                                         grp_start, counts, ent_dst, ent_tok);
     check("moe_group_resident", stream);
 }
