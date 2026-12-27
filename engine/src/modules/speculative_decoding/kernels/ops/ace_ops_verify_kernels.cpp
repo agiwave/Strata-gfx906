@@ -464,13 +464,6 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
-static bool gdn_commit_hi() {
-    static const bool v = [] {
-        const char* e = std::getenv("STRATA_GDN_COMMIT_HI");
-        return e != nullptr && std::atoi(e) != 0;
-    }();
-    return v;
-}
 
 void gdn_conv_commit_groups(const GdnConvCommitGroups& groups, const float* qkv, int channels, void* stream) {
     if (groups.n <= 0) return;
@@ -504,12 +497,8 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
         return false;
     strata::rt::Stream st = (strata::rt::Stream) stream;
      ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_conv_commit_layers_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) ((conv_channels + 255) / 256), (unsigned) n_layers))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), state + conv_off, (long long) state_stride, qkv, (long long) qkv_stride, conv_channels, n_keep);
-    if (gdn_commit_hi()) {
-         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_step_commit_layers_hi_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) h_v, 4u, (unsigned) n_layers))), ::strata::rt::to_dim3((strata::rt::Dim3(32, RG))), (size_t)(0), (::strata::rt::Stream)(st), state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
-            h_k, h_v, n_keep);
-    } else
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_step_commit_layers_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) h_v, 4u, (unsigned) n_layers))), ::strata::rt::to_dim3((strata::rt::Dim3(32, RG))), (size_t)(0), (::strata::rt::Stream)(st), state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride, h_k, h_v,
-        n_keep);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_step_commit_layers_hi_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) h_v, 4u, (unsigned) n_layers))), ::strata::rt::to_dim3((strata::rt::Dim3(32, RG))), (size_t)(0), (::strata::rt::Stream)(st), state, (long long) state_stride, h, (long long) h_stride, conv_channels, gate, beta, (long long) gb_stride,
+        h_k, h_v, n_keep);
     check("gdn_commit_layers");
     return true;
 }

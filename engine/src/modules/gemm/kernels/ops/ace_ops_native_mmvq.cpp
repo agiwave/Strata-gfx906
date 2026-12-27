@@ -1069,7 +1069,16 @@ bool native_q8_0_packed_enabled() {
         const char* v = std::getenv("STRATA_Q8_PACKED");
         return v && v[0] == '1' && v[1] == '\0';
     }();
-    return enabled || q8_sm60_on();
+    if (!(enabled || q8_sm60_on())) return false;
+    // packed Q8_0 内核按 wave64 几何实现；warp32 设备（如 CUDA）回退到 GGUF 布局的 raw wave 内核，避免静默错算。
+    int dev = 0;
+    strata::rt::DeviceProps props{};
+    if (strata::rt::get_device(&dev) != strata::rt::Ok ||
+        strata::rt::get_device_properties(&props, dev) != strata::rt::Ok) {
+        (void) strata::rt::last_error();
+        return false;
+    }
+    return props.warp_size >= 64;
 }
 
 bool native_q8_0_packed_eligible(int n_in, int n_out) {

@@ -1287,6 +1287,14 @@ struct PeerPrefill {
     // each - the grouping tables' reason for mapped memory too), and cudaMemcpyPeerAsync would be staged by the
     // driver.  `back_at` / `back_rows`: the rows this layer sends back.
     bool p2p = true;
+    // 主设备与 peer 属不同 ACE 后端（如 HIP+CUDA）：event handle 不能跨后端互等，且两家的宿主映射
+    // 内存不能被对方 GPU 解引用；跨设备同步与数据交换改走宿主中转（本端映射缓冲 *_p）。
+    bool cross_backend = false;
+    uint16_t* host_x16_p = nullptr;
+    float* host_x_p = nullptr, *host_w_p = nullptr, *host_sum_p = nullptr, *host_rows_p = nullptr;
+    uint16_t* host_sum16_p = nullptr;
+    size_t host_x16_p_cap = 0, host_x_p_cap = 0, host_w_p_cap = 0;
+    size_t host_sum16_p_cap = 0, host_sum_p_cap = 0, host_rows_p_cap = 0;
     // The row table and the group bounds go the same way: the primary's are pinned for its own device only (or
     // pageable), and a copy from them on the peer's stream would hold up the host until that stream is idle.
     float* host_x = nullptr;              // T x N activations (mapped, portable)
@@ -1356,6 +1364,12 @@ struct PeerPrefill {
         if (host_x16) strata::rt::free_host(host_x16);
         if (host_sum16) strata::rt::free_host(host_sum16);
         if (host_adds) strata::rt::free_host(host_adds);
+        if (host_x16_p) strata::rt::free_host(host_x16_p);
+        if (host_x_p) strata::rt::free_host(host_x_p);
+        if (host_w_p) strata::rt::free_host(host_w_p);
+        if (host_sum_p) strata::rt::free_host(host_sum_p);
+        if (host_sum16_p) strata::rt::free_host(host_sum16_p);
+        if (host_rows_p) strata::rt::free_host(host_rows_p);
     }
 };
 

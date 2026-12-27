@@ -750,10 +750,12 @@ ACE_KERNEL(ace_route_topk_w64,
         logits += (long long)tk * 256;
         ids += (long long)tk * 8;
         weights += (long long)tk * 8;
-        const int lane = LID_X;
-        unsigned int rkey[4];
-        for (int j = 0; j < 4; ++j) {
-            float x = logits[lane + j * 64];
+        const int W = k_wave_size() >= 64 ? 64 : 32;   /* 64-lane 与 32-lane 均可：每 lane 持 256/W 个专家 */
+        const int NL = 256 / W;
+        const int lane = (int)LID_X;
+        unsigned int rkey[8];
+        for (int j = 0; j < NL; ++j) {
+            float x = logits[lane + j * W];
             if (isnan(x)) x = strata_ace_u32_as_f32(0xff7fffffu);   /* -FLT_MAX（ACE JIT 无 math.h 常量） */
             rkey[j] = strata_ace_route_key(x);
         }
@@ -762,30 +764,30 @@ ACE_KERNEL(ace_route_topk_w64,
         for (int rank = 0; rank < 8; ++rank) {
             unsigned int best = rkey[0];
             int expert = lane;
-            for (int j = 1; j < 4; ++j) {
+            for (int j = 1; j < NL; ++j) {
                 const int bb = rkey[j] > best;
                 best = bb ? rkey[j] : best;
-                expert = bb ? (lane + j * 64) : expert;
+                expert = bb ? (lane + j * W) : expert;
             }
-            for (int mask = 32; mask; mask >>= 1) {
-                const unsigned int other = strata_ace_shfl_xor64_u(best, mask);
-                const int other_id = strata_ace_shfl_xor64_i(expert, mask);
+            for (int mask = W / 2; mask; mask >>= 1) {
+                const unsigned int other = k_shuffle_xor_w(best, mask, W);
+                const int other_id = k_shuffle_xor_w(expert, mask, W);
                 const int bb = (other > best) || (other == best && other_id < expert);
                 best = bb ? other : best;
                 expert = bb ? other_id : expert;
             }
             const float bestf = strata_ace_route_unkey(best);
             if (rank == 0) top0_logit = bestf;
-            const int win = (expert & 63) == lane;
-            for (int j = 0; j < 4; ++j) {
-                if (win && lane + j * 64 == expert) rkey[j] = 0u;
+            const int win = (expert & (W - 1)) == lane;
+            for (int j = 0; j < NL; ++j) {
+                if (win && lane + j * W == expert) rkey[j] = 0u;
             }
             if (win) ids[rank] = expert;
             if (rank == (lane & 31)) sel_logit = bestf;
         }
         const float w_raw = (lane < 8) ? strata_ace_exp_acc(sel_logit - top0_logit) : 0.0f;
         float selected_sum = w_raw;
-        for (int mask = 16; mask; mask >>= 1) selected_sum += strata_ace_shfl_xor64(selected_sum, mask);
+        for (int mask = 16; mask; mask >>= 1) selected_sum += k_shuffle_xor_w(selected_sum, mask, W);
         selected_sum = fmaxf(selected_sum, 6.103515625e-5f);
         if (lane < 8) weights[lane] = w_raw / selected_sum;
     }

@@ -56,6 +56,10 @@ ace_kernel_t strata_ace_get_group_resident_wide(void);
 ace_kernel_t strata_ace_get_hit_select(void);
 ace_kernel_t strata_ace_get_hit_select_multi(void);
 ace_kernel_t strata_ace_get_add_hits(void);
+ace_kernel_t strata_ace_get_peer_gather_add(void);
+ace_kernel_t strata_ace_get_peer_scatter_add(void);
+ace_kernel_t strata_ace_get_moe_combine_peer(void);
+ace_kernel_t strata_ace_get_moe_combine_peer16(void);
 namespace strata { namespace ace { namespace {
 
 
@@ -465,7 +469,7 @@ int route_top8_filter(const void*, const size_t grid[3], const size_t block[3],
 int route_topk_w64_filter(const void*, const size_t grid[3], const size_t block[3],
                           void** args, size_t shared_mem, void*) {
     if (!args || !args[0] || !args[1] || !args[2]) return 0;
-    if (block[0] != 64 || shared_mem != 0) return 0;
+    if ((block[0] != 64 && block[0] != 32) || shared_mem != 0) return 0;
     if (block[1] < 1 || block[1] > 4 || block[2] != 1) return 0;
     if (grid[1] != 1 || grid[2] != 1 || grid[0] < 1) return 0;
     const int n_tok = *(const int*)args[3];
@@ -526,6 +530,12 @@ int resident_plan_filter(const void*, const size_t grid[3], const size_t block[3
     static const int hit_select_args[7] = {0, 0, (int)sizeof(int), (int)sizeof(int), 0, 0, 0};
 
     static const int add_hits_args[5] = {0, 0, 0, 0, (int)sizeof(int)};
+    static const int peer_gather_add_args[8] = {0, 0, (int)sizeof(long long), 0, 0, 0, 0, 0};
+    static const int peer_scatter_add_args[5] = {0, 0, 0, 0, (int)sizeof(long long)};
+    static const int moe_combine_peer_args[9] = {0, 0, 0, 0, 0, 0, (int)sizeof(long long), 0,
+                                                 (int)sizeof(long long)};
+    static const int moe_combine_peer16_args[9] = {0, 0, 0, 0, 0, 0, (int)sizeof(long long), 0,
+                                                   (int)sizeof(long long)};
 
     static const int resident_plan_args[13] = {0, (int)sizeof(int), (int)sizeof(int), 0,
                                                (int)sizeof(int), 0, 0, (int)sizeof(long long),
@@ -564,6 +574,10 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_hit_select, ACE_DTYPE_FLOAT32, hit_select_args, 7, nullptr, nullptr, false },
     { strata_ace_get_hit_select_multi, ACE_DTYPE_FLOAT32, hit_select_args, 7, nullptr, nullptr, false },
     { strata_ace_get_add_hits, ACE_DTYPE_FLOAT32, add_hits_args, 5, nullptr, nullptr, false },
+    { strata_ace_get_peer_gather_add, ACE_DTYPE_FLOAT32, peer_gather_add_args, 8, nullptr, nullptr, false },
+    { strata_ace_get_peer_scatter_add, ACE_DTYPE_FLOAT32, peer_scatter_add_args, 5, nullptr, nullptr, false },
+    { strata_ace_get_moe_combine_peer, ACE_DTYPE_FLOAT32, moe_combine_peer_args, 9, nullptr, nullptr, false },
+    { strata_ace_get_moe_combine_peer16, ACE_DTYPE_FLOAT32, moe_combine_peer16_args, 9, nullptr, nullptr, false },
 };
 
 static const DescKey kKeys[] = {
@@ -598,6 +612,10 @@ static const DescKey kKeys[] = {
     { "hit_select_kernel", "", 28 },
     { "hit_select_multi_kernel", "", 29 },
     { "add_hits_kernel", "", 30 },
+    { "peer_gather_add_kernel", "", 31 },
+    { "peer_scatter_add_kernel", "", 32 },
+    { "moe_combine_peer_kernel", "", 33 },
+    { "moe_combine_peer16_kernel", "", 34 },
 };
 
 }  // namespace

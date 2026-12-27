@@ -1585,96 +1585,86 @@ ACE_KERNEL(ace_embed_rows,
 )
 ace_kernel_t strata_ace_get_embed_rows(void) { return _ace_get_ace_embed_rows(); }
 
-/* 9x：native_mmvq_wave_kernel<SmallTraits<Q80Block,8>, 7, 1>（gfx906 wave64 的
- * Q8_0 7-column GEMV，native_mmvq.cu:3685 实例）。Q80Block { half d; int8_t qs[32]; }
- * 34B；Q81Block { half2 ds; int8_t qs[32]; } 36B。每 64-lane wave 负责一行 7 列，
+/* 9x：native_mmvq_wave_kernel<SmallTraits<Q80Block,8>, NCOLS, 1>（gfx906 wave64 的
+ * Q8_0 GEMV，native_mmvq.cu:3685 实例）。Q80Block { half d; int8_t qs[32]; }
+ * 34B；Q81Block { half2 ds; int8_t qs[32]; } 36B。每 64-lane wave 负责一行 NCOLS 列，
  * 每 lane 载入 2 个相邻的 4B 权重字与 2 个激活字，两个 k_dot4_i8 链（与原
- * STRATA_DP4A 顺序一致）后 d0*d1*(float)sumi 累加；末尾 64-lane XOR 归约
- * （32-lane 后端回退 32 子组归约）。 */
-ACE_KERNEL(ace_mmvq_wave_q80_nc7_r1,
-    void ace_mmvq_wave_q80_nc7_r1(const unsigned char* w, const unsigned char* x,
-                                  float* y, int n_in, int n_out) {
-        const int lane = (int)(LID_X & 63);
-        const int row0 = (int)(BID_X * 4 + (LID_X >> 6));
-        if (row0 >= n_out) return;
-        const int blocks_per_row = n_in / 32;
-        const int x_stride = n_in / 32;
-        const int kqs = 2 * (lane % 4);
-        float tmp[7];
-        for (int j = 0; j < 7; ++j) tmp[j] = 0.0f;
-        for (int kbx = lane / 4; kbx < blocks_per_row; kbx += 16) {
-            const int kby = kbx;
-            const unsigned char* wb = w + ((long long)row0 * blocks_per_row + kbx) * 34;
-            int v0 = (int)strata_ace_ld_u32(wb + 2 + 4 * (kqs + 0));
-            int v1 = (int)strata_ace_ld_u32(wb + 2 + 4 * (kqs + 1));
-            const float d0 = k_f16_to_f32(strata_ace_ld_u16(wb));
-            for (int j = 0; j < 7; ++j) {
-                const unsigned char* xb = x + ((long long)j * x_stride + kby) * 36;
-                int sumi = 0;
-                const int u0 = (int)strata_ace_ld_u32(xb + 4 + 4 * (kqs + 0));
-                const int u1 = (int)strata_ace_ld_u32(xb + 4 + 4 * (kqs + 1));
-                sumi = k_dot4_i8(v0, u0, sumi);
-                sumi = k_dot4_i8(v1, u1, sumi);
-                const float d1 = k_f16_to_f32(strata_ace_ld_u16(xb));
-                tmp[j] += d0 * d1 * (float)sumi;
-            }
-        }
-        for (int j = 0; j < 7; ++j) {
-            float v = tmp[j];
-            if (k_wave_size() >= 64) {
-                for (int off = 32; off > 0; off >>= 1)
-                    v += k_shuffle_xor_w(v, off, 64);
-            } else {
-                v = k_subgroup_reduce_sum(v, 32);
-            }
-            if (lane == 0) y[(long long)j * n_out + row0] = v;
-        }
-    }
-)
-ace_kernel_t strata_ace_get_mmvq_wave_q80_nc7_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc7_r1(); }
-
-/* native_mmvq_wave_kernel<SmallTraits<Q80Block,8>, NCOLS, 1> 的其余列宽实例。 */
+ * STRATA_DP4A 顺序一致）后 d0*d1*(float)sumi 累加；末尾 64-lane XOR 归约。
+ * 32-lane 后端（CUDA warp32）：一个 warp 负责一行，每个物理 lane 以交错步长
+ * 覆盖逻辑 lane l 与 l+32 的块序列（tmp[0]/tmp[1]），最后 tmp[0]+tmp[1] 后再做
+ * 32-lane XOR 归约，与 wave64 的 off=32,16,..,1 归约树逐位一致。 */
 #define DEF_MMVQ_WAVE_Q80_R1(NC) \
 ACE_KERNEL(ace_mmvq_wave_q80_nc##NC##_r1, \
     void ace_mmvq_wave_q80_nc##NC##_r1(const unsigned char* w, const unsigned char* x, \
                                        float* y, int n_in, int n_out) { \
-        const int lane = (int)(LID_X & 63); \
-        const int row0 = (int)(BID_X * 4 + (LID_X >> 6)); \
-        if (row0 >= n_out) return; \
         const int blocks_per_row = n_in / 32; \
         const int x_stride = n_in / 32; \
+        if (k_wave_size() >= 64) { \
+            const int lane = (int)(LID_X & 63); \
+            const int row0 = (int)(BID_X * 4 + (LID_X >> 6)); \
+            if (row0 >= n_out) return; \
+            const int kqs = 2 * (lane % 4); \
+            float tmp[NC]; \
+            for (int j = 0; j < NC; ++j) tmp[j] = 0.0f; \
+            for (int kbx = lane / 4; kbx < blocks_per_row; kbx += 16) { \
+                const unsigned char* wb = w + ((long long)row0 * blocks_per_row + kbx) * 34; \
+                int v0 = (int)strata_ace_ld_u32(wb + 2 + 4 * (kqs + 0)); \
+                int v1 = (int)strata_ace_ld_u32(wb + 2 + 4 * (kqs + 1)); \
+                const float d0 = k_f16_to_f32(strata_ace_ld_u16(wb)); \
+                for (int j = 0; j < NC; ++j) { \
+                    const unsigned char* xb = x + ((long long)j * x_stride + kbx) * 36; \
+                    int sumi = 0; \
+                    const int u0 = (int)strata_ace_ld_u32(xb + 4 + 4 * (kqs + 0)); \
+                    const int u1 = (int)strata_ace_ld_u32(xb + 4 + 4 * (kqs + 1)); \
+                    sumi = k_dot4_i8(v0, u0, sumi); \
+                    sumi = k_dot4_i8(v1, u1, sumi); \
+                    const float d1 = k_f16_to_f32(strata_ace_ld_u16(xb)); \
+                    tmp[j] += d0 * d1 * (float)sumi; \
+                } \
+            } \
+            for (int j = 0; j < NC; ++j) { \
+                float v = tmp[j]; \
+                for (int off = 32; off > 0; off >>= 1) \
+                    v += k_shuffle_xor_w(v, off, 64); \
+                if (lane == 0) y[(long long)j * n_out + row0] = v; \
+            } \
+            return; \
+        } \
+        const int lane = (int)(LID_X & 31); \
+        const int row0 = (int)(BID_X * 8 + (LID_X >> 5)); \
+        if (row0 >= n_out) return; \
         const int kqs = 2 * (lane % 4); \
-        float tmp[NC]; \
-        for (int j = 0; j < NC; ++j) tmp[j] = 0.0f; \
-        for (int kbx = lane / 4; kbx < blocks_per_row; kbx += 16) { \
-            const int kby = kbx; \
+        const int base = lane / 4; \
+        float tmp[2][NC]; \
+        for (int p = 0; p < 2; ++p) \
+            for (int j = 0; j < NC; ++j) tmp[p][j] = 0.0f; \
+        int pass = 0; \
+        for (int kbx = base; kbx < blocks_per_row; kbx += 8, pass ^= 1) { \
             const unsigned char* wb = w + ((long long)row0 * blocks_per_row + kbx) * 34; \
             int v0 = (int)strata_ace_ld_u32(wb + 2 + 4 * (kqs + 0)); \
             int v1 = (int)strata_ace_ld_u32(wb + 2 + 4 * (kqs + 1)); \
             const float d0 = k_f16_to_f32(strata_ace_ld_u16(wb)); \
             for (int j = 0; j < NC; ++j) { \
-                const unsigned char* xb = x + ((long long)j * x_stride + kby) * 36; \
+                const unsigned char* xb = x + ((long long)j * x_stride + kbx) * 36; \
                 int sumi = 0; \
                 const int u0 = (int)strata_ace_ld_u32(xb + 4 + 4 * (kqs + 0)); \
                 const int u1 = (int)strata_ace_ld_u32(xb + 4 + 4 * (kqs + 1)); \
                 sumi = k_dot4_i8(v0, u0, sumi); \
                 sumi = k_dot4_i8(v1, u1, sumi); \
                 const float d1 = k_f16_to_f32(strata_ace_ld_u16(xb)); \
-                tmp[j] += d0 * d1 * (float)sumi; \
+                tmp[pass][j] += d0 * d1 * (float)sumi; \
             } \
         } \
         for (int j = 0; j < NC; ++j) { \
-            float v = tmp[j]; \
-            if (k_wave_size() >= 64) { \
-                for (int off = 32; off > 0; off >>= 1) \
-                    v += k_shuffle_xor_w(v, off, 64); \
-            } else { \
-                v = k_subgroup_reduce_sum(v, 32); \
-            } \
+            float v = tmp[0][j] + tmp[1][j]; \
+            v = k_subgroup_reduce_sum(v, 32); \
             if (lane == 0) y[(long long)j * n_out + row0] = v; \
         } \
     } \
 )
+DEF_MMVQ_WAVE_Q80_R1(7)
+ace_kernel_t strata_ace_get_mmvq_wave_q80_nc7_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc7_r1(); }
+
 DEF_MMVQ_WAVE_Q80_R1(1)
 DEF_MMVQ_WAVE_Q80_R1(2)
 DEF_MMVQ_WAVE_Q80_R1(3)

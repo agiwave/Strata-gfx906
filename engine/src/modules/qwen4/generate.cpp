@@ -66,16 +66,21 @@ int strata_program_generate_main(int argc, char** argv) {
         rdna23_user_env.gdn_chunked = has("STRATA_GDN_CHUNKED");
     }
     (void) rdna23_user_env;
+    const int arch_primary = [] {
+        const char* v = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
+        const int n = v != nullptr ? std::atoi(v) : 0;
+        return n > 0 ? n : 0;
+    }();
     {   // gfx906 (MI50 / MI60 / Radeon VII): the measured exact speed switches are the defaults of this build
         strata::rt::DeviceProps ad{};
-        if (strata::rt::get_device_properties(&ad, 0) == strata::rt::Ok)
+        if (strata::rt::get_device_properties(&ad, arch_primary) == strata::rt::Ok)
             strata::core::apply_arch_defaults(ad.gcnArchName, ad.integrated != 0, o.batch, kMmqBuilt);
         else (void) strata::rt::last_error();
     }
     {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
         // any engine code reads its switches (they are read at first use), and the user's own settings are kept
         strata::rt::DeviceProps ad{};
-        if (strata::rt::get_device_properties(&ad, 0) == strata::rt::Ok) {
+        if (strata::rt::get_device_properties(&ad, arch_primary) == strata::rt::Ok) {
             // an integrated Radeon (UMA / APU: the device property, not the name): the matrix-core prompt set is on by
             // default.  Only when EVERY visible GPU is integrated and of the same architecture, so a box that also holds a
             // discrete card (whichever the engine ends up using) keeps the old defaults.

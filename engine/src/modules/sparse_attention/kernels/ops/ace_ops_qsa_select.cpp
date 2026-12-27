@@ -772,6 +772,19 @@ void qsa_block_topk(const ::strata::scheduler::SelectorOp& dispatch_policy, cons
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
     const bool old=dispatch_policy.old;
     if (nq <= 0) return;
+    // 寄存器/流式变体按 1024 线程几何设计，仅在 wave64 目标上满足寄存器/块资源约束；
+    // 32-lane 目标（warp=32）改用逐位一致的 radix ref 变体（256 线程），避免启动 701。
+    static const bool ref_only = [] {
+        int dev = 0;
+        if (::strata::rt::get_device(&dev) != ::strata::rt::Ok) return false;
+        ::strata::rt::DeviceProps p{};
+        if (::strata::rt::get_device_properties(&p, dev) != ::strata::rt::Ok) return false;
+        return p.warp_size > 0 && p.warp_size < 64;
+    }();
+    if (ref_only) {
+        qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
+        return;
+    }
     // the blocks a query can have: the call's active count when the caller knows it (the prompt path), else the capacity.
     // Decode (no count) keeps the capacity rule and the original register width: nothing changes there.
     const bool counted = active_blocks > 0;

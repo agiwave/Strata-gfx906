@@ -2068,9 +2068,14 @@ size_t i8_smem_bytes(int gu, int dt, int tm, bool gg = false) {
 }
 int i8_env_int(const char* name, int dflt);
 size_t i8_smem_limit() {
-    int dev = 0, v = 0;
+    int dev = 0;
+    strata::rt::DeviceProps p{};
     size_t lim = 48 * 1024;
-    if (strata::rt::get_device(&dev) == strata::rt::Ok && strata::rt::device_get_attribute(&v, strata::rt::DeviceAttr::MaxSharedMemoryPerBlockOptin, dev) == strata::rt::Ok && v > 0) lim = (size_t) v;
+    // ACE 内核用静态共享内存（ACE_SHARED），上限是每块静态共享内存而非 opt-in 动态上限：
+    // CUDA sm86 静态上限 48 KiB（tile 4/8 会被列入但编不过），HIP 卡可为 64 KiB。
+    if (strata::rt::get_device(&dev) == strata::rt::Ok &&
+        strata::rt::get_device_properties(&p, dev) == strata::rt::Ok && p.max_shared_memory > 0)
+        lim = p.max_shared_memory;
     const int o = i8_env_int("STRATA_I8_SMEM_LIMIT", 0);   // research / the parity test: pretend a smaller device
     return o > 0 && (size_t) o < lim ? (size_t) o : lim;
 }

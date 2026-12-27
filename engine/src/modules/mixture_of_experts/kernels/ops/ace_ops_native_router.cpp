@@ -102,7 +102,12 @@ void native_router_topk_logits(const float* logits, int32_t* ids, float* weights
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * 8 * 4) ||
         !valid(weights, (size_t) n_tok * 8 * 4))
         throw std::invalid_argument("native_router_topk_logits: a stream and aligned [n,256] / [n,8] buffers");
-     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_route_topk_logits_w64_v0<256, 8>), ::strata::rt::to_dim3(((unsigned) ((n_tok + 3) / 4))), ::strata::rt::to_dim3((strata::rt::Dim3(64, n_tok < 4 ? n_tok : 4))), (size_t)(0), (::strata::rt::Stream)(static_cast<strata::rt::Stream>(stream)), logits, ids, weights, n_tok);
+    int cur = 0;
+    ::strata::rt::DeviceProps props{};
+    ::strata::rt::get_device(&cur);
+    ::strata::rt::get_device_properties(&props, cur);
+    const unsigned lanes = props.warp_size >= 64 ? 64u : 32u;
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_route_topk_logits_w64_v0<256, 8>), ::strata::rt::to_dim3(((unsigned) ((n_tok + 3) / 4))), ::strata::rt::to_dim3((strata::rt::Dim3(lanes, n_tok < 4 ? n_tok : 4))), (size_t)(0), (::strata::rt::Stream)(static_cast<strata::rt::Stream>(stream)), logits, ids, weights, n_tok);
     const auto error = strata::rt::last_error();
     if (error != strata::rt::Ok) throw std::runtime_error(strata::rt::error_string(error));
 }

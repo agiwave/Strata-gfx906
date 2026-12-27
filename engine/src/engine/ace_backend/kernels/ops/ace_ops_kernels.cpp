@@ -1062,7 +1062,7 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
         }();
         int fused_mode = env_mode;
         if (fused_mode < 0) {
-            fused_mode = 0;
+            fused_mode = 1;   // ACE 移植只提供 conv+L2 的 gdn_conv_l2 内核，未设置时直接走它
         }
         if (env_mode != 0 && strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_CONVW", true)) {
             fused_mode = 2;
@@ -1127,14 +1127,14 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     }
     if (variant == 1) {
         if (T > 0) {
-            static const int pp = [] { const char* v = std::getenv("STRATA_GDN_PP"); return v ? std::atoi(v) : 0; }();
+            static const int pp = [] { const char* v = std::getenv("STRATA_GDN_PP"); return v ? std::atoi(v) : 1; }();
             if (pp == 2)
                  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_rec_quad2c_kernel"), ::strata::rt::to_dim3((HV * (S / C2CB))), ::strata::rt::to_dim3((QTH)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), state, h, gate, beta, y, T);
             else if (pp)
                  ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_rec_quad_pp_kernel_v0), ::strata::rt::to_dim3((HV * (S / QCB))), ::strata::rt::to_dim3((QTH)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), state, h, gate, beta, y, T);
             else
                  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_rec_quad_kernel"), ::strata::rt::to_dim3((HV * (S / QCB))), ::strata::rt::to_dim3((QTH)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), state, h, gate, beta, y, T);
-            static const bool noy = [] { const char* v = std::getenv("STRATA_GDN_NOY"); return v && std::atoi(v) != 0; }();
+            static const bool noy = [] { const char* v = std::getenv("STRATA_GDN_NOY"); return v == nullptr || std::atoi(v) != 0; }();
             if (with_out && noy)
                  ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_out_norm_loop_kernel_v0<false>), ::strata::rt::to_dim3(((unsigned) std::min<int64_t>(T * HV, 4096))), ::strata::rt::to_dim3((S)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), z, gamma, eps, y, y16, T * HV, ld16);
             else if (with_out)
@@ -1165,10 +1165,9 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 }
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16) {
-    // Aurora (S23): four lanes per column + the grid-stride norm, the same bits (tests/hip/gdn_rec_head.cpp);
-    // STRATA_GDN_HEAD=1 (on by default on gfx1151; off with STRATA_GDN_HEAD=0 or STRATA_GDN_REC_HEADS) takes them
-    // (AMD builds only; the arch defaults set STRATA_GDN_HEAD=1 on gfx1151 and leave other cards on the earlier kernels)
-    static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
+    // ACE 移植只保留了 variant 1（quad_pp + out_norm_loop）内核，默认走它；STRATA_GDN_HEAD=0 / STRATA_GDN_REC_HEADS
+    // 可显式切到旧的 variant 0（仅作 A/B，非 ACE 移植路径）。
+    static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v == nullptr || std::atoi(v) != 0; }();
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true);
 }
@@ -1182,7 +1181,7 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 }
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream) {
-    static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v == nullptr || std::atoi(v) != 0; }();
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
                         stream, 0, /*with_out=*/false);
@@ -1271,7 +1270,10 @@ namespace {
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
     const int64_t n4 = n / 4, b = std::min<int64_t>((n4 + 255) / 256, 4096);
-    if (n4 > 0)  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("copy_f4_kernel"), ::strata::rt::to_dim3(((unsigned) b)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), (float4*) dst, (const float4*) src, n4);
+    if (n4 > 0) {
+        static const void* const desc = ::strata_ace_desc_lookup("copy_f4_kernel", "");
+        ::strata::rt::launch_kernel(desc, ::strata::rt::to_dim3(((unsigned) b)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), dst, src, n4);
+    }
     if (n % 4) copy_i32((int32_t*) dst + n4 * 4, (const int32_t*) src + n4 * 4, n % 4, stream);
     check("copy_f32_wide");
 }
@@ -1296,36 +1298,41 @@ namespace {
 }  // namespace
 void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
                         const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("moe_combine_peer16_kernel"), ::strata::rt::to_dim3((blocks_for(T * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), Dm, slot, w, shared, sg, peer16,
-                                                                                      rows_local, bo, T);
+    static const void* const desc = ::strata_ace_desc_lookup("moe_combine_peer16_kernel", "");
+    ::strata::rt::launch_kernel(desc, ::strata::rt::to_dim3((blocks_for(T * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), Dm, slot, w, shared, sg, peer16,
+                                                                                     rows_local, bo, T);
     check("moe_combine_peer16");
 }
 void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk, const int32_t* pair, const int32_t* tok,
                      const int32_t* start, const int32_t* list, int64_t n_tok, void* stream) {
     if (n_tok <= 0) return;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("peer_gather_add_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) ((N + 255) / 256), (unsigned) n_tok))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), sum, rows, r0, wk, pair, tok, start, list);
+    static const void* const desc = ::strata_ace_desc_lookup("peer_gather_add_kernel", "");
+    ::strata::rt::launch_kernel(desc, ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) ((N + 255) / 256), (unsigned) n_tok))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), sum, rows, r0, wk, pair, tok, start, list);
     check("peer_gather_add");
 }
 void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("sums_to_f16_kernel"), ::strata::rt::to_dim3((blocks_for(n))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), x, y, n);
+    static const void* const desc = ::strata_ace_desc_lookup("sums_to_f16_kernel", "");
+    ::strata::rt::launch_kernel(desc, ::strata::rt::to_dim3((blocks_for(n))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), x, y, n);
     check("sums_to_f16");
 }
 void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("f16_to_f32_wide_kernel"), ::strata::rt::to_dim3((blocks_for(n / 8))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), reinterpret_cast<float4*>(dst),
-                                                                                    reinterpret_cast<const uint4*>(src), n / 8);
+    static const void* const desc = ::strata_ace_desc_lookup("f16_to_f32_wide_kernel", "");
+    ::strata::rt::launch_kernel(desc, ::strata::rt::to_dim3((blocks_for(n / 8))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), dst, src, n / 8);
     check("f16_to_f32_wide");
 }
 void moe_combine_peer(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
                       const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("moe_combine_peer_kernel"), ::strata::rt::to_dim3((blocks_for(T * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), Dm, slot, w, shared, sg, peer, rows_local,
-                                                                                    bo, T);
+    static const void* const desc = ::strata_ace_desc_lookup("moe_combine_peer_kernel", "");
+    ::strata::rt::launch_kernel(desc, ::strata::rt::to_dim3((blocks_for(T * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), Dm, slot, w, shared, sg, peer, rows_local,
+                                                                                  bo, T);
     check("moe_combine_peer");
 }
 void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream) {
     if (n <= 0) return;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("peer_scatter_add_kernel"), ::strata::rt::to_dim3((blocks_for(n * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), sum, rows, wk, pair, n);
+    static const void* const desc = ::strata_ace_desc_lookup("peer_scatter_add_kernel", "");
+    ::strata::rt::launch_kernel(desc, ::strata::rt::to_dim3((blocks_for(n * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), sum, rows, wk, pair, n);
     check("peer_scatter_add");
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,

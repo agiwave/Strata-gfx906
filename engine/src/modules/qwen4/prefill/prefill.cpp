@@ -542,6 +542,12 @@ bool Prefill::set_peer(strata::mixture_of_experts::PeerExpertTier* peer, int64_t
     int prev = 0;
     strata::rt::get_device(&prev);
     pp->dev = peer->device();
+    {
+        strata::rt::DeviceProps a{}, b{};
+        if (strata::rt::get_device_properties(&a, prev) == strata::rt::Ok &&
+            strata::rt::get_device_properties(&b, pp->dev) == strata::rt::Ok)
+            pp->cross_backend = a.type != b.type;
+    }
     strata::rt::set_device(pp->dev);
     bool ok = strata::rt::stream_create(&pp->s, strata::rt::StreamNonBlocking) == strata::rt::Ok &&
               strata::rt::event_create_with_flags(&pp->ev_done, strata::rt::EventDisableTiming) == strata::rt::Ok;
@@ -673,6 +679,28 @@ bool Prefill::set_peer(strata::mixture_of_experts::PeerExpertTier* peer, int64_t
         }
         if (ok) host(pp->host_src, pp->host_src_cap, (size_t) pp->cap_rows);
         if (ok) host(pp->host_bounds, bounds_cap, PeerPrefill::kHostBounds);
+        if (ok && pp->cross_backend) {
+            // 跨后端：主设备的 GPU 需要读/写自己的宿主映射缓冲，不能被另一家的映射指针代替。
+            auto host_p = [&](auto*& ptr, size_t& cap, size_t n) {
+                if (strata::rt::host_alloc((void**) &ptr, n * sizeof(*ptr),
+                                           strata::rt::HostAllocPortable | strata::rt::HostAllocMapped, prev) != strata::rt::Ok) {
+                    strata::rt::last_error();
+                    ptr = nullptr;
+                    ok = false;
+                    return;
+                }
+                cap = n;
+            };
+            if (pp->f16) host_p(pp->host_x16_p, pp->host_x16_p_cap, (size_t) m.T_max * N);
+            else host_p(pp->host_x_p, pp->host_x_p_cap, (size_t) m.T_max * N);
+            if (ok && pp->sums) {
+                host_p(pp->host_w_p, pp->host_w_p_cap, (size_t) m.T_max * K);
+                if (ok && pp->f16) host_p(pp->host_sum16_p, pp->host_sum16_p_cap, (size_t) m.T_max * N);
+                else if (ok) host_p(pp->host_sum_p, pp->host_sum_p_cap, (size_t) m.T_max * N);
+            } else if (ok) {
+                host_p(pp->host_rows_p, pp->host_rows_p_cap, (size_t) pp->cap_rows * N);
+            }
+        }
         if (!ok) {
             strata::rt::set_device(prev);
             err = "prefill peer: the host route's pinned buffers (" +
@@ -3928,19 +3956,31 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 strata::rt::stream_wait_event(P.x_stream, P.ev_x, 0);
                                 xs = P.x_stream;
                             }
-                            if (!P.p2p && P.f16) strata::rt::memcpy_async(P.host_x16, m.mixed_h, (size_t) T * N * 2, strata::rt::CopyDeviceToHost, xs);
-                            else if (!P.p2p) strata::rt::memcpy_async(P.host_x, m.mixed, (size_t) T * N * 4, strata::rt::CopyDeviceToHost, xs);
+                            void* xdst = P.cross_backend ? (P.f16 ? (void*) P.host_x16_p : (void*) P.host_x_p)
+                                                         : (P.f16 ? (void*) P.host_x16 : (void*) P.host_x);
+                            if (!P.p2p && P.f16) strata::rt::memcpy_async(xdst, m.mixed_h, (size_t) T * N * 2, strata::rt::CopyDeviceToHost, xs);
+                            else if (!P.p2p) strata::rt::memcpy_async(xdst, m.mixed, (size_t) T * N * 4, strata::rt::CopyDeviceToHost, xs);
                             if (P.sums) {   // the routing weights, and each peer row's routed pair (t * K + k)
-                                strata::rt::memcpy_async(P.host_w, m.w, (size_t) T * K * 4, strata::rt::CopyDeviceToHost, xs);
+                                strata::rt::memcpy_async(P.cross_backend ? (void*) P.host_w_p : (void*) P.host_w, m.w,
+                                                         (size_t) T * K * 4, strata::rt::CopyDeviceToHost, xs);
                                 for (int64_t i = 0; i < T * K; ++i)
                                     if (const int32_t r = slot_h[(size_t) i]; r >= peer_at) P.host_pair[r - peer_at] = (int32_t) i;
                             }
                             strata::rt::event_record(P.ev_in, xs);
+                            // 跨后端 event 不能互等：主设备先等拷贝落盘，再通过宿主把输入搬到 peer 可读的映射区。
+                            if (P.cross_backend) {
+                                strata::rt::stream_sync(xs);
+                                if (!P.p2p) {
+                                    if (P.f16) std::memcpy(P.host_x16, P.host_x16_p, (size_t) T * N * 2);
+                                    else std::memcpy(P.host_x, P.host_x_p, (size_t) T * N * 4);
+                                }
+                                if (P.sums) std::memcpy(P.host_w, P.host_w_p, (size_t) T * K * 4);
+                            }
                             int prevd = 0;
                             strata::rt::get_device(&prevd);
                             strata::rt::set_device(P.dev);
                             const strata::rt::Stream ps = P.s;
-                            strata::rt::stream_wait_event(ps, P.ev_in, 0);
+                            if (!P.cross_backend) strata::rt::stream_wait_event(ps, P.ev_in, 0);
                             if (P.out_pending) { strata::rt::stream_wait_event(ps, P.ev_done, 0); P.out_pending = false; }
                             pe.mark(kPeMoeIn, ps);
                             if (peer_i8) {
@@ -4939,9 +4979,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         m.pend_wall_n = n_stream;
                     }
                     if (peer_now) {   // multi-GPU: the peer's rows are in Dm (or, without P2P, in host memory)
-                        strata::rt::stream_wait_event(m.cs, m.pp->ev_done, 0);
+                        if (m.pp->cross_backend) {
+                            int pcur = 0;
+                            strata::rt::get_device(&pcur);
+                            if (pcur != m.pp->dev) strata::rt::set_device(m.pp->dev);
+                            strata::rt::event_sync(m.pp->ev_done);
+                            if (pcur != m.pp->dev) strata::rt::set_device(pcur);
+                            // 跨后端：把 peer 写回其宿主映射区的结果搬到主设备可直接读的映射区。
+                            if (m.pp->sums) {
+                                if (m.pp->f16) std::memcpy(m.pp->host_sum16_p, m.pp->host_sum16, (size_t) T * N * 2);
+                                else std::memcpy(m.pp->host_sum_p, m.pp->host_sum, (size_t) T * N * 4);
+                            } else if (!m.pp->p2p) {
+                                std::memcpy(m.pp->host_rows_p, m.pp->host_rows, (size_t) m.pp->back_rows * N * 4);
+                            }
+                        } else {
+                            strata::rt::stream_wait_event(m.cs, m.pp->ev_done, 0);
+                        }
                         if (!m.pp->p2p && !m.pp->sums)
-                            copy_f32_wide(m.Dm + (size_t) m.pp->back_at * N, m.pp->host_rows, m.pp->back_rows * N, m.cs);
+                            copy_f32_wide(m.Dm + (size_t) m.pp->back_at * N,
+                                          m.pp->cross_backend ? m.pp->host_rows_p : m.pp->host_rows,
+                                          m.pp->back_rows * N, m.cs);
                     }
                     // K9-C2 (CUDA): when the MoE combine feeds directly into gr_write_norm_rs on the next half, fuse
                     // moe_combine + gr_write_norm_rs [+ next-half HC inject] into one 1-block-per-token kernel (zero bo DRAM
@@ -4951,9 +5008,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     bool combine_deferred = false;
                     if (!combine_deferred) {
                         if (peer_now && m.pp->sums && m.pp->f16)
-                            moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
+                            moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg,
+                                               m.pp->cross_backend ? m.pp->host_sum16_p : m.pp->host_sum16,
+                                               m.pp->back_at, m.bo, T, m.cs);
                         else if (peer_now && m.pp->sums)
-                            moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
+                            moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg,
+                                             m.pp->cross_backend ? m.pp->host_sum_p : m.pp->host_sum,
+                                             m.pp->back_at, m.bo, T, m.cs);
                         else if (dm16_used && rows_cpu == 0)
                             moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
                         else

@@ -59,6 +59,9 @@ ace_kernel_t strata_ace_get_scatter_rows_fixed(void);
 ace_kernel_t strata_ace_get_scatter_signal(void);
 ace_kernel_t strata_ace_get_copy_rows_from_mapped(void);
 ace_kernel_t strata_ace_get_peer_plan(void);
+ace_kernel_t strata_ace_get_sums_to_f16(void);
+ace_kernel_t strata_ace_get_f16_to_f32_wide(void);
+ace_kernel_t strata_ace_get_copy_f4(void);
 namespace strata { namespace ace { namespace {
 
 
@@ -397,6 +400,9 @@ int peer_plan_filter(const void*, const size_t grid[3], const size_t block[3],
     static const int scatter_signal_args[5] = {0, (int)sizeof(unsigned int), 0, 0, (int)sizeof(unsigned int)};
     static const int copy_rows_from_mapped_args[7] = {0, 0, (int)sizeof(long long), 0, 0, 0, (int)sizeof(unsigned int)};
     static const int peer_plan_args[14] = {0, (int)sizeof(int), (int)sizeof(int), 0, (int)sizeof(int), 0, 0, (int)sizeof(long long), 0, 0, 0, 0, 0, 0};
+    static const int sums_to_f16_args[3] = {0, 0, (int)sizeof(long long)};
+    static const int f16_to_f32_wide_args[3] = {0, 0, (int)sizeof(long long)};
+    static const int copy_f4_args[3] = {0, 0, (int)sizeof(long long)};
 
 static const AceKernelDesc kDescs[] = {
     { strata_ace_get_iota_pos, ACE_DTYPE_FLOAT32, iota_pos_args, 3, nullptr, iota_pos_filter, false },
@@ -427,6 +433,9 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_scatter_signal, ACE_DTYPE_FLOAT32, scatter_signal_args, 5, nullptr, scatter_signal_filter, false },
     { strata_ace_get_copy_rows_from_mapped, ACE_DTYPE_FLOAT32, copy_rows_from_mapped_args, 7, nullptr, copy_rows_from_mapped_filter, false },
     { strata_ace_get_peer_plan, ACE_DTYPE_FLOAT32, peer_plan_args, 14, nullptr, peer_plan_filter, false },
+    { strata_ace_get_sums_to_f16, ACE_DTYPE_FLOAT32, sums_to_f16_args, 3, nullptr, nullptr, false },
+    { strata_ace_get_f16_to_f32_wide, ACE_DTYPE_FLOAT32, f16_to_f32_wide_args, 3, nullptr, nullptr, false },
+    { strata_ace_get_copy_f4, ACE_DTYPE_FLOAT32, copy_f4_args, 3, nullptr, nullptr, false },
 };
 
 static const DescKey kKeys[] = {
@@ -458,6 +467,9 @@ static const DescKey kKeys[] = {
     { "scatter_signal_kernel", "", 25 },
     { "copy_rows_from_mapped_kernel", "", 26 },
     { "peer_plan_kernel", "", 27 },
+    { "sums_to_f16_kernel", "", 28 },
+    { "f16_to_f32_wide_kernel", "", 29 },
+    { "copy_f4_kernel", "", 30 },
 };
 
 }  // namespace

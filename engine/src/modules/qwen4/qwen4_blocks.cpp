@@ -1575,7 +1575,12 @@ int qwen4_block_main(int argc, char** argv) {
         return 1;
     }
     strata::rt::DeviceProps props;
-    if (strata::rt::get_device_properties(&props, 0) != strata::rt::Ok) {
+    const int arch_primary = [] {
+        const char* v = std::getenv("STRATA_PRIMARY_DEVICE");
+        const int n = v != nullptr ? std::atoi(v) : 0;
+        return n > 0 ? n : 0;
+    }();
+    if (strata::rt::get_device_properties(&props, arch_primary) != strata::rt::Ok) {
         std::fprintf(stderr, "qwen4_blocks: get_device_properties failed: %s\n",
                      strata::rt::error_string(strata::rt::last_error()));
         return 1;
