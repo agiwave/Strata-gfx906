@@ -105,11 +105,6 @@ set(STRATA_HOST_SOURCES
     src/quant/dequant.cpp
     src/quant/act_ref.cpp
     src/quant/sk_codecs.cpp
-    src/spec/controller.cpp
-    src/spec/draft_policy.cpp
-    src/spec/draft_source.cpp
-    src/spec/pack_bpe_codec.cpp
-    src/spec/suffix_drafter.cpp
     src/host/nvfp4_decode_sm120_absent.cpp
     src/artifact/strata_reader.cpp
     src/q4lite/q4_file.cpp
@@ -121,6 +116,11 @@ set(STRATA_HOST_SOURCES
 file(GLOB_RECURSE STRATA_ZSTD_SOURCES CONFIGURE_DEPENDS third_party/zstd-dec/common/*.c third_party/zstd-dec/decompress/*.c)
 
 # ---------------------------------------------------------------------------
+# 各计算模块私有 include 根（仅内部头，不进入公共 include）。
+file(GLOB STRATA_MODULE_INTERNAL_ROOTS LIST_DIRECTORIES true CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/modules/*/include")
+include_directories(${STRATA_MODULE_INTERNAL_ROOTS})
+
 # 计算模块自动发现：扫描 src/modules/* 平级目录生成 module id -> 入口索引。
 # 新增计算模块只需添加平级目录并定义唯一 STRATA_MODULE_ENTRY 入口，无需改公共头或注册表。
 # ---------------------------------------------------------------------------

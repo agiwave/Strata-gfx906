@@ -437,6 +437,16 @@ int main() {
     }
     CHECK(fs::exists(root / "src/backends/ace/kernels/ace_kernels_generic.c"),
           "generic ACE kernels live in backend internal kernels directory");
+    CHECK(!fs::exists(root / "include/strata/spec"),
+          "speculative drafting headers removed from public include tree");
+    for (const char* h : {"controller.hpp", "draft_controller.hpp", "draft_copy.hpp", "draft_policy.hpp",
+                          "draft_source.hpp", "linear_draft_plan.hpp", "pack_bpe_codec.hpp",
+                          "span_proposers.hpp", "suffix_drafter.hpp", "ubtree.hpp"}) {
+        CHECK(fs::exists(root / "src/modules/speculative_decoding/include/strata/spec" / std::string(h)),
+              "speculative drafting header owned by speculative_decoding module");
+    }
+    CHECK(fs::exists(root / "src/modules/speculative_decoding/spec/controller.cpp"),
+          "speculative drafting implementation owned by speculative_decoding module");
     CHECK(!fs::exists(root / "src/backends/ace/ace_kernels_tq.c"),
           "TQ ACE kernel source removed from global backend kernels");
     for (const char* mod : {"gemm", "mixture_of_experts", "sparse_attention"}) {
