@@ -50,7 +50,7 @@
 - 67 个模块专属内核头已迁入各模块 `src/modules/<id>/kernels/strata/kernels/`（QSA/KV、GDN、MoE/共享专家、GR、PLE、GEMM/量化、采样、DFlash2/验证等），59 个对应 ACE 启动封装 `.cpp` 迁入 `src/modules/<id>/kernels/ops/`；采样、GDN、GEMM、Router 四个纯 `ACE_KERNEL` C 源迁入对应模块 `kernels/`。
 - CMake 在内部构建时把各模块 `kernels/` 根目录加入 include path，保持 `strata/kernels/...` 虚拟路径兼容，不向公共 `include/strata/kernels` 暴露模块专属头。
 - 公共 `include/strata/kernels` 与 `include/strata/ace` 目录已完全移除；剩余跨模块共享基础头（位运算、架构、RoPE、`kernel_refs.hpp`、公共启动封装等）与 4 个通用启动封装 `.cpp` 位于 `src/backends/ace/kernels/` 后端内部目录，不对模块公共接口暴露。
-- 9 个模块专属 prefill 支持头迁入 `src/modules/<id>/kernels/strata/prefill/`（MoE 融合/量化/MoE MMQ 与 GDN chunk 布局）；公共 `include/strata/prefill` 仅保留跨模块共享头。
+- 9 个模块专属 prefill 支持头迁入 `src/modules/<id>/kernels/strata/prefill/`（MoE 融合/量化/MoE MMQ 与 GDN chunk 布局）；其余跨模块共享 prefill 工具头随后迁入后端内部 include 根，公共 `include/strata/prefill` 已完全移除。
 - `ace_kernels_attn/gemv/gr/moe.c` 四个混合 ACE C 编译单元已按模块拆分为各模块 `kernels/ace_kernels_split_module.c`（103 个 ACE_KERNEL 及 getter）：GDN 2、GEMM 2、HyperConnection 21、MoE 19、PLE 4、qwen4 4、sampler 1、sparse_attention 17、speculative_decoding 11，其余 22 个通用内核归入后端内部 `ace_kernels_generic.c`；CMake 自动发现各模块 `kernels/*.c`。`ace_kernels_tq.c` 按模块拆分为 gemm（bf16 MMVF NT 变体）、mixture_of_experts（TQ down/record）、sparse_attention（block score/topk）三个模块的 `kernels/ace_kernels_tq_module.c`；`ace_kernels_quant.c` 整体归入 quantization 模块 `kernels/`。后端全局仅保留共享设备库 `ace_kernels.c` 与通用 `ace_kernels_generic.c`。公共 `include/strata/prefill` 中剩余 9 个跨模块共享工具头（融合 tile 规则、GDN chunk/probe、prefill GEMM/内核辅助、MMQ margin、MoE fused/iq、QSA query rows）迁入 `src/backends/ace/kernels/strata/prefill/`；与公共 `include/strata/kernels`、`include/strata/ace` 一样，头文件路径统一并入后端内部 include 根。公共 `include/strata/spec` 的 10 个投机解码头与 `src/spec` 的 6 个实现文件整体迁入 `speculative_decoding` 模块（`include/strata/spec/` 与 `spec/`）；CMake 为 `src/modules/*/include` 建立模块私有 include 根，模块私有头通过虚拟 `strata/...` 路径解析但不进入公共 include。旧 `include/strata/operations/` 的 4 个通用 prefill/selector 调度策略头迁入 `include/strata/scheduler/` 并统一到 `strata::scheduler` 命名空间，`operations/` 目录移除；空目录 `include/strata/exec` 清理。
 
 ### 热路径与符号可见性
@@ -77,4 +77,4 @@
 
 - `test_modules`：自动发现、schema 完整性、平级目录/统一入口边界、基础设施不混入模块、多分片 placement/shard 实例创建销毁测试。
 - `test_module_kernels`：有可用设备时在真实设备上验证 `elementwise`/`quantization`/`gemm`/`sampler` 的 compute op，无设备时打印跳过并返回成功。
-- `test_compute_plan`、Qwen4 块级 golden、多轮 smoke、长提示与 8K prefill 基线继续作为回归门槛。
+- `test_compute_plan` 4913 项、`test_modules` 759 项、`test_module_kernels` 56 项全部通过；Qwen4 块级 golden 41 项通过；多轮 smoke 输出 `MULTI_TURN_OK`；重构后 8K prefill 复测 8084 fresh tokens 为 1041.4 tok/s（不低于约 1040 tok/s 基线），decode 107 tok/s。
