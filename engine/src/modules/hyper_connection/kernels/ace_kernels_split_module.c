@@ -1,26 +1,8 @@
-/* src/backends/ace/ace_kernels_gr.c - Strata 推理算子的 ACE_KERNEL 移植（按功能域拆分）。
- * 本文件只含 ACE_KERNEL 与 getter，公共设备库统一由 ace_kernels.c 注入，
- * 保证跨翻译单元的 helper 注册顺序与单一文件实现完全一致。 */
+/* 由混合 ACE_KERNEL 编译单元按模块拆分：模块私有 ACE 内核与 getter。 */
 #include "ace.h"
 #include <math.h>
+int strata_ace_prefill_f16_active(void);
 
-/* ============================================================================
- * 第三批：融合超连接读（STRATA_GR_SPLIT / GR_FUSE / GR_W9 路径，gfx906 默认）
- *
- * 原生内核：
- *   gr_norm_split_fast_kernel<<<dim3(n_tok, HC), 256>>>        (fused_gr.cu:1251)
- *   gr_down_split_kernel<9,true><<<dim3(29, GS_S), 576, dsm>>> (fused_gr.cu:2324)
- *   gr_up_fast_kernel<<<128, 256>>>                            (fused_gr.cu:2196)
- *   gr_down_finish_kernel                                      (fused_gr.cu:2376)
- *
- * 原生按值接收 GrMulti（编译期几何）；这里按值接收 strata_ace_gr_t：语义与
- * 字段一一对应，并额外携带运行期几何（N/HC/LR）与切片和缓冲区 part，
- * 同一份 ACE_KERNEL 可适配任意编译期几何。数值运算与累加顺序逐位对齐。
- *
- * gr_down_split 的转置 tile（FT=true）只改变共享内存布局；其点积在数学上
- * 等价于对每个 lane 读取 8 个连续 float 做同一顺序的 8 次 fma，因此这里直接
- * 从 xn 全局内存读取（免动态共享内存），结果逐位一致。
- * ============================================================================ */
 ACE_KERNEL(ace_gr_norm_split_fast,
     void ace_gr_norm_split_fast(strata_ace_gr_t m) {
         const int tok = BID_X;
@@ -373,19 +355,6 @@ ACE_KERNEL(ace_gr_down_finish,
     }
 )
 
-ace_kernel_t strata_ace_get_gr_norm_split_fast(void) { return _ace_get_ace_gr_norm_split_fast(); }
-ace_kernel_t strata_ace_get_gr_up_fast(void) { return _ace_get_ace_gr_up_fast(); }
-ace_kernel_t strata_ace_get_gr_down_split(void) { return _ace_get_ace_gr_down_split(); }
-ace_kernel_t strata_ace_get_gr_down_finish(void) { return _ace_get_ace_gr_down_finish(); }
-/* ============================================================================
- * 第四批：GR postops（native_gr_postops.cu:42/49/85，匿名命名空间）
- * down_silu / pre_gated<true,false> / post_multi。与已迁移 ace_post 同族：
- * sigmoid 用精确 expf（ACE kexp 在 gfx906 与原生 expf 逐位一致，ace_post
- * 逐位验证已证实），scale_zero_bias(x,s) = __fmaf_rn(s,x,0) => k_fma(s,x,0)。
- * 注意：__fmul_rn 对应普通 *（无加数、不收缩），但 __fadd_rn 不能对应普通 + ——
- * clang HIP 默认 contract 标志会把 sum + (x*w) 融合成 fma；plain 变体的累加链
- * 必须经 strata_ace_fadd_rn（contract(off) pragma）阻断融合，见该辅助函数注释。
- * ============================================================================ */
 ACE_KERNEL(ace_gr_down_silu,
     void ace_gr_down_silu(float* lo, int count, float scale) {
         const long long i = (long long)BID_X * BSIZE_X + LID_X;
@@ -394,7 +363,7 @@ ACE_KERNEL(ace_gr_down_silu,
         lo[i] = x / (1.0f + kexp(-x));
     }
 )
-/* pre_gated<Fused=true>：sum 用 __fmaf_rn 链，mixed = scale * sum（普通乘） */
+
 ACE_KERNEL(ace_gr_pre_gated_fused,
     void ace_gr_pre_gated_fused(const float* xn, float* gate, float* mixed,
                                 int n_embd, int hc, float scale) {
@@ -415,7 +384,7 @@ ACE_KERNEL(ace_gr_pre_gated_fused,
         mixed[t * nE + d] = scale * sum;
     }
 )
-/* pre_gated<Fused=false>：sum 首项取 product、后续 __fadd_rn；mixed = fma(scale,sum,0) */
+
 ACE_KERNEL(ace_gr_pre_gated_plain,
     void ace_gr_pre_gated_plain(const float* xn, float* gate, float* mixed,
                                 int n_embd, int hc, float scale) {
@@ -436,7 +405,7 @@ ACE_KERNEL(ace_gr_pre_gated_plain,
         mixed[t * nE + d] = k_fma(scale, sum, 0.0f);
     }
 )
-/* post_multi（native_gr_postops.cu:85）：post 的 stride 版（r/b/i 各自 token 步长） */
+
 ACE_KERNEL(ace_gr_post_multi,
     void ace_gr_post_multi(const float* residual, const float* block_out, const float* inject,
                            float* output, int n_embd, int hc, float scale,
@@ -455,16 +424,7 @@ ACE_KERNEL(ace_gr_post_multi,
         output[i] = k_fma(block_out[d], weight, residual[i]);
     }
 )
-ace_kernel_t strata_ace_get_gr_down_silu(void) { return _ace_get_ace_gr_down_silu(); }
-ace_kernel_t strata_ace_get_gr_pre_gated_fused(void) { return _ace_get_ace_gr_pre_gated_fused(); }
-ace_kernel_t strata_ace_get_gr_pre_gated_plain(void) { return _ace_get_ace_gr_pre_gated_plain(); }
-ace_kernel_t strata_ace_get_gr_post_multi(void) { return _ace_get_ace_gr_post_multi(); }
 
-/* ============================================================================
- * 9f：prefill 超连接族（gr_silu4_kernel / gr_mix_r_kernel / gr_write_norm_rs_kernel）
- * 原生 prefill/kernels.cu；q4_lite 编译几何 N=2048、HC=4、D=8192 烘入。
- * 仅实现 g_act_f16==0 的 bf16 激活镜像路径；prompt_f16 生效时网关回退原生。
- * ========================================================================== */
 ACE_KERNEL(ace_gr_silu4,
     void ace_gr_silu4(strata_ace_gr_silu4_t a) {
         const long long i = (long long)BID_X * BSIZE_X + LID_X;
@@ -552,17 +512,6 @@ ACE_KERNEL(ace_gr_write_norm_rs,
     }
 )
 
-ace_kernel_t strata_ace_get_gr_silu4(void) { return _ace_get_ace_gr_silu4(); }
-ace_kernel_t strata_ace_get_gr_mix_r(void) { return _ace_get_ace_gr_mix_r(); }
-ace_kernel_t strata_ace_get_gr_write_norm_rs(void) { return _ace_get_ace_gr_write_norm_rs(); }
-/* ==========================================================================
- * 9k：prefill 超连接写/广播/行归约、to_bf16、QSA tail、i8 量化/分块、dflash2 walk
- *
- * 几何烘入与 9f 一致：N=2048、HC=4、D=8192（filter 校验宿主 kCompiledGeometry）。
- * gr_norm_rs / to_bf16 走 act16 的 bf16 路径（g_act_f16==0）；prompt_f16 生效时
- * filter 拒绝并回退原生。i8_quantize 的 block_q8_1 布局为 {float d; int8_t qs[32]}
- * （36B，ds 写入 FP32 位模式），与原生 i8_expert.cuh 一致。
- * ========================================================================== */
 ACE_KERNEL(ace_gr_broadcast,
     void ace_gr_broadcast(const float* e, float* R, long long Tlen) {
         const long long i = (long long)GID_X;
@@ -615,32 +564,6 @@ ACE_KERNEL(ace_gr_norm_rs,
     }
 )
 
-ACE_KERNEL(ace_to_bf16,
-    void ace_to_bf16(const float* x, unsigned short* y, unsigned short* ylo, long long n) {
-        for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < n;
-             i += (long long)GRID_X * BSIZE_X) {
-            const float val = x[i];
-            const unsigned short h = strata_ace_bf16_from_f32(val);
-            y[i] = h;
-            if (ylo) ylo[i] = strata_ace_bf_lo(val, h);
-        }
-    }
-)
-
-ace_kernel_t strata_ace_get_gr_broadcast(void) { return _ace_get_ace_gr_broadcast(); }
-ace_kernel_t strata_ace_get_gr_write(void) { return _ace_get_ace_gr_write(); }
-ACE_KERNEL(ace_to_bf16_f16,
-    void ace_to_bf16_f16(const float* x, unsigned short* y, unsigned short* ylo, long long n) {
-        for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < n;
-             i += (long long)GRID_X * BSIZE_X) {
-            const float val = x[i];
-            const unsigned short h = strata_ace_hf_sat(val);
-            y[i] = h;
-            if (ylo) ylo[i] = strata_ace_bf_lo(val, h);
-        }
-    }
-)
-
 ACE_KERNEL(ace_gr_norm_rs_f16,
     void ace_gr_norm_rs_f16(const float* R, const float* w, float eps, float* rs_out,
                             unsigned short* xn16, unsigned short* xn16_lo,
@@ -671,22 +594,6 @@ ACE_KERNEL(ace_gr_norm_rs_f16,
     }
 )
 
-/* 由 Strata 网关依据运行期 prompt_f16 开关选择 act16 的实现，零 ABI 改动。 */
-int strata_ace_prefill_f16_active(void);
-
-ace_kernel_t strata_ace_get_gr_norm_rs(void) {
-    return strata_ace_prefill_f16_active() ? _ace_get_ace_gr_norm_rs_f16() : _ace_get_ace_gr_norm_rs();
-}
-ace_kernel_t strata_ace_get_to_bf16(void) {
-    return strata_ace_prefill_f16_active() ? _ace_get_ace_to_bf16_f16() : _ace_get_ace_to_bf16();
-}
-ace_kernel_t strata_ace_get_to_bf16_f16(void) { return _ace_get_ace_to_bf16_f16(); }
-ace_kernel_t strata_ace_get_gr_norm_rs_f16(void) { return _ace_get_ace_gr_norm_rs_f16(); }
-/* 9o：gr_norm_fast_kernel（STRATA_GR_FAST=1 的 latency-hidden norm 路径）。
- * 单 block 单 token，256 线程、float4 步长 1024，8 组 float4 覆盖 D=8192；
- * 4 路 ss 按 c=i/N 归集，warp_sum 后共享内存 part[8][4] 按 warp 升序求和，
- * rs = rsqrt(s/N + eps)，最后 xn = (r + bo_prev*gw) * w_norm * rs。
- * 与原生 gr_norm_fast_kernel（fused_gr.cu:2118）逐位一致，几何由 filter 校验。 */
 ACE_KERNEL(ace_gr_norm_fast,
     void ace_gr_norm_fast(strata_ace_gr_t m) {
         const int tok = BID_X;
@@ -756,13 +663,7 @@ ACE_KERNEL(ace_gr_norm_fast,
         }
     }
 )
-ace_kernel_t strata_ace_get_gr_norm_fast(void) { return _ace_get_ace_gr_norm_fast(); }
 
-/* 9r：gr_down_multi_kernel<2048,8,false>（STRATA_GR_SPLIT=0 && GR_FUSE=0 路径）。
- * 原生 TILEV=2048 经动态共享内存暂存 [T][2048]（最高 64 KiB）；ACE 采用
- * TILEV=1024（静态 32 KiB，规避 gfx906 48 KiB 静态上限）。tile 仅改变暂存粒度，
- * lane 的 chunk 序列 lane+32*q 随 tile 严格递增，8-fma 链与 32-lane XOR 归约
- * 顺序完全不变，故与原生逐位一致。 */
 ACE_KERNEL(ace_gr_down_multi,
     void ace_gr_down_multi(strata_ace_gr_t m) {
         const int t = LID;
@@ -819,13 +720,7 @@ ACE_KERNEL(ace_gr_down_multi,
         }
     }
 )
-ace_kernel_t strata_ace_get_gr_down_multi(void) { return _ace_get_ace_gr_down_multi(); }
 
-/* 9s：gr_down_staged_kernel<MAX_T,EXACT_T>（PRECISION_STAGED 路径，7 个实例）。
- * 原生经 cp.async 双缓冲按 h=0..7 升序累加，每个 lane 的 8 元素 chunk 序列
- * lane+32*q 随 h 严格递增（与 gr_down_multi/单 Token 内核逐位一致，见
- * fused_gr.cu:1435 注释）。ACE 以 TILEV=1024 静态共享内存按同一升序求和，
- * 并用 exact_t/max_t 承载模板常量（k0 = BID_Y * max_t）。 */
 ACE_KERNEL(ace_gr_down_staged,
     void ace_gr_down_staged(strata_ace_gr_t m) {
         const int t = LID;
@@ -883,13 +778,7 @@ ACE_KERNEL(ace_gr_down_staged,
         }
     }
 )
-ace_kernel_t strata_ace_get_gr_down_staged(void) { return _ace_get_ace_gr_down_staged(); }
 
-/* 9x：gr_down_kernel<false>（单 token，bf16 权重，fused_gr.cu:175）。
- * 共享内存保留整行 xn[D]（静态 8192 float 容量，filter 限定 q4_lite/同类 D<=8192
- * 且原生 kDownDynXn=false）；两阶段：先算 R'*w_norm 与流平方和 rs，
- * 再 8 个 warp 各做一行 w_down / w_inject 的 bf16 dot8 + warp_sum。
- * 数值运算顺序（fmaf 链、sq 表达式、warp XOR、silu 除法）逐位对齐原生。 */
 ACE_KERNEL(ace_gr_down_single,
     void ace_gr_down_single(strata_ace_gr_t m) {
         const int t = LID;
@@ -969,12 +858,7 @@ ACE_KERNEL(ace_gr_down_single,
         }
     }
 )
-ace_kernel_t strata_ace_get_gr_down_single(void) { return _ace_get_ace_gr_down_single(); }
 
-/* 9x：gr_up_kernel<false>（单 token，bf16 权重，fused_gr.cu:236）。
- * 每 block 32 列 x HC 流共 128 行，8 warp 循环处理 16 行/warp；
- * lo[LR]（静态 512 float 容量）与 g[HC][32]（128 float）共享内存布局相同，
- * dot8 链 + warp_sum，lane0 写 R_out/mixed；逐位对齐原生。 */
 ACE_KERNEL(ace_gr_up_single,
     void ace_gr_up_single(strata_ace_gr_t m) {
         const int t = LID;
@@ -1026,4 +910,76 @@ ACE_KERNEL(ace_gr_up_single,
         }
     }
 )
+
+ACE_KERNEL(ace_gr_rms_norm_w1024,
+    void ace_gr_rms_norm_w1024(const float* input, const float* gamma, float* output,
+                               int n_cols, float eps) {
+        const int tid = LID_X;
+        const long long row = (long long)BID_Y * GRID_X + BID_X;
+        const long long row_offset = row * n_cols;
+        input += row_offset;
+        gamma += (long long)BID_X * n_cols;
+        output += row_offset;
+        float partial = 0.0f;
+        for (int col = tid; col < n_cols; col += 1024) {
+            const float value = input[col];
+            partial += value * value;
+        }
+        ACE_SHARED(float, sums, 32);
+        partial = strata_ace_warp_sum_xor(partial);
+        const int lane = tid % 32;
+        if (lane == 0) sums[tid / 32] = partial;
+        BARRIER();
+        partial = 0.0f;
+        if (lane < 32) partial = sums[lane];
+        partial = strata_ace_warp_sum_xor(partial);
+        const float mean = partial / n_cols;
+        const float scale = krsqrt(mean + eps);
+        for (int col = tid; col < n_cols; col += 1024) output[col] = scale * input[col] * gamma[col];
+    }
+)
+
+ace_kernel_t strata_ace_get_gr_norm_split_fast(void) { return _ace_get_ace_gr_norm_split_fast(); }
+
+ace_kernel_t strata_ace_get_gr_up_fast(void) { return _ace_get_ace_gr_up_fast(); }
+
+ace_kernel_t strata_ace_get_gr_down_split(void) { return _ace_get_ace_gr_down_split(); }
+
+ace_kernel_t strata_ace_get_gr_down_finish(void) { return _ace_get_ace_gr_down_finish(); }
+
+ace_kernel_t strata_ace_get_gr_down_silu(void) { return _ace_get_ace_gr_down_silu(); }
+
+ace_kernel_t strata_ace_get_gr_pre_gated_fused(void) { return _ace_get_ace_gr_pre_gated_fused(); }
+
+ace_kernel_t strata_ace_get_gr_pre_gated_plain(void) { return _ace_get_ace_gr_pre_gated_plain(); }
+
+ace_kernel_t strata_ace_get_gr_post_multi(void) { return _ace_get_ace_gr_post_multi(); }
+
+ace_kernel_t strata_ace_get_gr_silu4(void) { return _ace_get_ace_gr_silu4(); }
+
+ace_kernel_t strata_ace_get_gr_mix_r(void) { return _ace_get_ace_gr_mix_r(); }
+
+ace_kernel_t strata_ace_get_gr_write_norm_rs(void) { return _ace_get_ace_gr_write_norm_rs(); }
+
+ace_kernel_t strata_ace_get_gr_broadcast(void) { return _ace_get_ace_gr_broadcast(); }
+
+ace_kernel_t strata_ace_get_gr_write(void) { return _ace_get_ace_gr_write(); }
+
+ace_kernel_t strata_ace_get_gr_norm_rs(void) {
+    return strata_ace_prefill_f16_active() ? _ace_get_ace_gr_norm_rs_f16() : _ace_get_ace_gr_norm_rs();
+}
+
+ace_kernel_t strata_ace_get_gr_norm_rs_f16(void) { return _ace_get_ace_gr_norm_rs_f16(); }
+
+ace_kernel_t strata_ace_get_gr_norm_fast(void) { return _ace_get_ace_gr_norm_fast(); }
+
+ace_kernel_t strata_ace_get_gr_down_multi(void) { return _ace_get_ace_gr_down_multi(); }
+
+ace_kernel_t strata_ace_get_gr_down_staged(void) { return _ace_get_ace_gr_down_staged(); }
+
+ace_kernel_t strata_ace_get_gr_down_single(void) { return _ace_get_ace_gr_down_single(); }
+
 ace_kernel_t strata_ace_get_gr_up_single(void) { return _ace_get_ace_gr_up_single(); }
+
+ace_kernel_t strata_ace_get_gr_rms_norm_w1024(void) { return _ace_get_ace_gr_rms_norm_w1024(); }
+

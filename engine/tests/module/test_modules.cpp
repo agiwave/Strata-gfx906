@@ -425,6 +425,18 @@ int main() {
           "ACE kernel_refs removed from public include/strata/ace");
     CHECK(fs::exists(root / "src/backends/ace/kernels/strata/ace/kernel_refs.hpp"),
           "ACE kernel_refs lives in backend internal include root");
+    for (const char* legacy : {"ace_kernels_attn.c", "ace_kernels_gemv.c", "ace_kernels_gr.c", "ace_kernels_moe.c"}) {
+        CHECK(!fs::exists(root / "src/backends/ace" / legacy),
+              "mixed module ACE_KERNEL source removed from global backend kernels");
+    }
+    for (const char* mod : {"gated_deltanet", "gemm", "hyper_connection", "mixture_of_experts",
+                            "per_layer_embedding", "qwen4", "sampler", "sparse_attention",
+                            "speculative_decoding"}) {
+        CHECK(fs::exists(root / "src/modules" / mod / "kernels/ace_kernels_split_module.c"),
+              "module owns split ACE_KERNEL source");
+    }
+    CHECK(fs::exists(root / "src/backends/ace/kernels/ace_kernels_generic.c"),
+          "generic ACE kernels live in backend internal kernels directory");
     CHECK(!fs::exists(root / "include/strata/kernels"),
           "no public strata/kernels header directory remains");
     CHECK(!fs::exists(root / "src/backends/ace/ops"),

@@ -55,17 +55,14 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/kernels)
 
 set(STRATA_ACE_KERNEL_SOURCES
     src/backends/ace/ace_kernels.c
-    src/backends/ace/ace_kernels_attn.c
-    src/modules/gated_deltanet/kernels/ace_kernels_gdn.c
-    src/backends/ace/ace_kernels_gemv.c
-    src/backends/ace/ace_kernels_gr.c
-    src/backends/ace/ace_kernels_moe.c
     src/backends/ace/ace_kernels_quant.c
-    src/modules/gemm/kernels/ace_kernels_gemm.c
-    src/modules/mixture_of_experts/kernels/ace_kernels_router.c
-    src/modules/sampler/kernels/ace_kernels_sampler.c
     src/backends/ace/ace_kernels_tq.c
+    src/backends/ace/kernels/ace_kernels_generic.c
 )
+# 各计算模块私有 ACE_KERNEL C 源文件自动发现。
+file(GLOB STRATA_MODULE_ACE_KERNEL_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/modules/*/kernels/*.c")
+list(APPEND STRATA_ACE_KERNEL_SOURCES ${STRATA_MODULE_ACE_KERNEL_SOURCES})
 
 file(GLOB STRATA_ACE_OP_SOURCES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/kernels/ops/*.cpp

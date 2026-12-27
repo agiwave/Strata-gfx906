@@ -1,18 +1,112 @@
-/* src/backends/ace/ace_kernels_moe.c - Strata 推理算子的 ACE_KERNEL 移植（按功能域拆分）。
- * 本文件只含 ACE_KERNEL 与 getter，公共设备库统一由 ace_kernels.c 注入，
- * 保证跨翻译单元的 helper 注册顺序与单一文件实现完全一致。 */
+/* 由混合 ACE_KERNEL 编译单元按模块拆分：模块私有 ACE 内核与 getter。 */
 #include "ace.h"
 #include <math.h>
+int strata_ace_prefill_f16_active(void);
 
-/* ============================================================================
- * MoE 路由专家：gate/up 与 down（iq_kernels.cu 的 native_gu_kernel /
- * native_down_kernel / native_down_multi_kernel 通用分支）
- *
- * 原生按值接收 NativeExpertLayout（字段镜像为 strata_ace_nel_t，与宿主
- * AceNelArgs 布局一致），另外把 TG/TD 放到运行期参数 tg/td。
- * 每行由一个 32-lane 子组负责（block=256 → 每块 8 行），lane 内按 k = lane
- * 步长 32 累加，最后 32-lane XOR 归约（16,8,4,2,1）与原生 warp_sum 一致。
- * ============================================================================ */
+ACE_KERNEL(ace_resident_plan,
+    void ace_resident_plan(const int* ids, int n, int k, const int* res,
+                           int n_expert, const unsigned char* cache_base,
+                           const unsigned long long* slot_off, long long blob,
+                           int* pl, long long capx, unsigned int* skip,
+                           unsigned int ring, volatile unsigned int* plan_err) {
+        ACE_SHARED(int, s_ids, 128);
+        ACE_SHARED(int, s_excl, 128);
+        ACE_SHARED(int, s_wsum, 4);
+        ACE_SHARED(int, s_bad, 1);
+        const int tid = LID_X;
+        if (tid == 0) s_bad[0] = 0;
+        BARRIER();
+        int eid = -1;
+        int slot = -1;
+        if (tid < n) {
+            eid = ids[tid];
+            s_ids[tid] = eid;
+            slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+            if (slot < 0) atomic_or(&s_bad[0], 1);
+        }
+        BARRIER();
+        if (s_bad[0]) {
+            if (tid == 0 && skip != nullptr) *skip = 0;
+            if (tid == 0 && skip == nullptr) {
+                pl[0] = 0; pl[1] = 0; pl[2] = 0;
+                if (plan_err != nullptr) { *plan_err = 1; k_threadfence_system(); }
+            }
+            return;
+        }
+        int first_j = tid;
+        int rank_in_group = 0;
+        int count_same = 0;
+        if (tid < n) {
+            for (int j = 0; j < n; ++j) {
+                if (s_ids[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < tid) ++rank_in_group;
+                    ++count_same;
+                }
+            }
+        }
+        const int is_first = (tid < n && first_j == tid && slot >= 0) ? 1 : 0;
+        const int my_cnt = is_first ? count_same : 0;
+        const int my_pack = (my_cnt << 16) | is_first;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        int pref = my_pack;
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = k_shuffle_up_w(pref, d, 32);
+            if (lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (lane == 31) s_wsum[warp] = pref;
+        BARRIER();
+        int* counts = pl;
+        int* start = pl + 4;
+        int* dst = start + capx + 1;
+        int* tok = dst + capx;
+        const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+        unsigned long long* ptr = (unsigned long long*)(pl + ptr_off);
+        int* start2 = pl + ptr_off + 4 * capx;
+        if (is_first) {
+            int tot = s_excl[tid];
+            for (int w = 0; w < 4; ++w) {
+                if (w < warp) tot += s_wsum[w];
+            }
+            const int grp_idx = tot & 0xffff;
+            const int ent_start = tot >> 16;
+            ptr[grp_idx] = (unsigned long long)(cache_base +
+                (slot_off ? (size_t)slot_off[slot] : (size_t)slot * (size_t)blob));
+            start[grp_idx] = ent_start;
+        }
+        if (tid < n) {
+            const int fj_warp = first_j >> 5;
+            int fj_tot = s_excl[first_j];
+            for (int w = 0; w < 4; ++w) {
+                if (w < fj_warp) fj_tot += s_wsum[w];
+            }
+            const int out_idx = (fj_tot >> 16) + rank_in_group;
+            dst[out_idx] = tid;
+            tok[out_idx] = tid / k;
+        }
+        if (tid == 0) {
+            int groups = 0;
+            int entries = 0;
+            for (int w = 0; w < 4; ++w) {
+                groups += (s_wsum[w] & 0xffff);
+                entries += (s_wsum[w] >> 16);
+            }
+            const int final_entries = n;
+            start[groups] = final_entries;
+            start2[0] = final_entries;
+            counts[0] = groups;
+            counts[1] = final_entries;
+            counts[2] = 0;
+            if (skip != nullptr) {
+                k_threadfence();
+                *skip = ring;
+            }
+        }
+    }
+)
+
 ACE_KERNEL(ace_native_gu_kq,
     void ace_native_gu_kq(strata_ace_gu_t m) {
         const int lane = LID & 31;
@@ -83,10 +177,6 @@ ACE_KERNEL(ace_native_down_kq,
     }
 )
 
-/* native_down_multi_kernel<TD, SUB_DOWN, false, false> 的通用分支（SUB_DOWN=true 时覆盖
- * Q6_K 等非 kq_type 类型；SUB_DOWN=false 的 hb==16 分支在数值上等价于同一 row_dot_multi）。
- * 同一 entry 的逐 k 累加顺序与 row_dot_multi 一致，warp_sum 后各 lane 值相同，
- * 故 lane==0 写出等价于原生 lane==c 写出。 */
 ACE_KERNEL(ace_native_down_multi_kq,
     void ace_native_down_multi_kq(strata_ace_dn_t m) {
         const int lane = LID & 31;
@@ -127,15 +217,6 @@ ACE_KERNEL(ace_native_down_multi_kq,
     }
 )
 
-/* ============================================================================
- * MoE 路由专家 LDS 布局（gfx906 默认 STRATA_EXP_MODE=7）：
- * native_gu_lds_kernel<23,1,0/1> / native_gu_kernel<23> 与
- * native_down_lds_kernel<12/13/14,256,...>。
- * 原生把激活暂存到动态共享内存后按 (row, entry) 做 lane 步长 32 的逐 k 累加
- * 与 32-lane XOR 归约；暂存不改变浮点累加顺序，故 ACE 直接全局直读，
- * 并按行块 rpb（native_gu_kernel 为 8，native_gu_lds_kernel 为 64，
- * native_down_lds_kernel 为 64）做网格步进，逐位等价。
- * ============================================================================ */
 ACE_KERNEL(ace_native_gu_iq4xs,
     void ace_native_gu_iq4xs(strata_ace_gu_iq_t m) {
         const int lane = LID & 31;
@@ -239,10 +320,6 @@ ACE_KERNEL(ace_native_down_lds_kq,
     }
 )
 
-ace_kernel_t strata_ace_get_native_gu_kq(void) { return _ace_get_ace_native_gu_kq(); }
-ace_kernel_t strata_ace_get_native_down_kq(void) { return _ace_get_ace_native_down_kq(); }
-ace_kernel_t strata_ace_get_native_down_multi_kq(void) { return _ace_get_ace_native_down_multi_kq(); }
-ace_kernel_t strata_ace_get_native_gu_iq4xs(void) { return _ace_get_ace_native_gu_iq4xs(); }
 ACE_KERNEL(ace_native_gu_q4k,
     void ace_native_gu_q4k(strata_ace_gu_t m) {
         const int lane = LID & 31;
@@ -279,6 +356,7 @@ ACE_KERNEL(ace_native_gu_q4k,
         }
     }
 )
+
 ACE_KERNEL(ace_native_gu_q5k,
     void ace_native_gu_q5k(strata_ace_gu_t m) {
         const int lane = LID & 31;
@@ -315,6 +393,7 @@ ACE_KERNEL(ace_native_gu_q5k,
         }
     }
 )
+
 ACE_KERNEL(ace_native_down_lds_q4k,
     void ace_native_down_lds_q4k(strata_ace_dn_lds_t m) {
         const int lane = LID & 31;
@@ -365,6 +444,7 @@ ACE_KERNEL(ace_native_down_lds_q4k,
         }
     }
 )
+
 ACE_KERNEL(ace_native_down_lds_q5k,
     void ace_native_down_lds_q5k(strata_ace_dn_lds_t m) {
         const int lane = LID & 31;
@@ -415,6 +495,7 @@ ACE_KERNEL(ace_native_down_lds_q5k,
         }
     }
 )
+
 ACE_KERNEL(ace_native_down_lds_q6k,
     void ace_native_down_lds_q6k(strata_ace_dn_lds_t m) {
         const int lane = LID & 31;
@@ -465,21 +546,7 @@ ACE_KERNEL(ace_native_down_lds_q6k,
         }
     }
 )
-ace_kernel_t strata_ace_get_native_gu_q4k(void) { return _ace_get_ace_native_gu_q4k(); }
-ace_kernel_t strata_ace_get_native_gu_q5k(void) { return _ace_get_ace_native_gu_q5k(); }
-ace_kernel_t strata_ace_get_native_down_lds_q4k(void) { return _ace_get_ace_native_down_lds_q4k(); }
-ace_kernel_t strata_ace_get_native_down_lds_q5k(void) { return _ace_get_ace_native_down_lds_q5k(); }
-ace_kernel_t strata_ace_get_native_down_lds_q6k(void) { return _ace_get_ace_native_down_lds_q6k(); }
-ace_kernel_t strata_ace_get_native_down_lds_kq(void) { return _ace_get_ace_native_down_lds_kq(); }
-/* ============================================================================
- * 9a 子批：MoE decode 族（Qwen4 实测启动清单，逐位镜像原生内核）
- * ==========================================================================*/
 
-/* history_advance_kernel（ple.cu:47）：PLE history 列移位 + 末行写入。
- * 每线程一个通道；column[row] = column[row+1] 顺序移位后写 normalized。
- * 原生签名为 2 参（网关直通 ABI），编译期几何烘入：NG_HC_DIM = hc*n_embd
- * = 4*2048 = 8192、NG_HIST = 9（ngram.hpp；filter 校验宿主常量一致，
- * 几何变化即回退原生）。 */
 ACE_KERNEL(ace_moe_hist_advance,
     void ace_moe_hist_advance(float* history, const float* normalized) {
         const int channel = BID_X * BSIZE_X + LID_X;
@@ -490,9 +557,6 @@ ACE_KERNEL(ace_moe_hist_advance,
     }
 )
 
-/* gather_rows16_kernel（prefill/kernels.cu:4031）：按 src 行号做 uint4（16B =
- * 8 个 bf16）整行拷贝。原生以 uint4 视图读写；ACE 侧分解为 4 个 u32 拷贝，
- * 纯搬运逐位一致（避免 CPU 路径的向量类型依赖）。 */
 ACE_KERNEL(ace_moe_gather_rows16,
     void ace_moe_gather_rows16(const unsigned short* x, const int* src,
                                unsigned short* dst, long long n, long long width) {
@@ -513,17 +577,6 @@ ACE_KERNEL(ace_moe_gather_rows16,
     }
 )
 
-/* gate_attn_kernel（prefill/kernels.cu:4224）：QSA 注意力输出按 query 行尾 gate
- * 做 sigmoid 门控并写 f16（hf = __float2half_rn）。原生签名为 5 参（网关直通
- * ABI），CompiledQsaQueryRows 编译期几何烘入（q4_lite：n_head=16、head_dim=256，
- * width=16*256=4096；filter 仅校验启动覆盖）：query_offset(i) = (i/256)*512 + i%256
- * （只依赖 head_dim），gate 在该 2*head_dim 段末尾（+256）；output_offset(i, ld16)
- * = (i/4096)*ld16 + i%4096。expf 为精确版（strata_ace_exp_acc），尾乘 hf(a*sig)
- * 由 hipcc 融合为 gfx906 v_fma_mixlo_f16（float×float 精确积单次舍入到 f16），
- * ACE 侧以 strata_ace_f32_mul_to_f16 等价实现，避免双重舍入在半精度中点处
- * 产生 1-ULP 差异（T=7 逐位回归已覆盖）。
- * 注：n_head 必须取 q4_lite 的 16（非 flash_next 默认 24），否则 width 错误、
- * output_offset 在 i>=4096 处与原生发散。 */
 ACE_KERNEL(ace_moe_gate_attn,
     void ace_moe_gate_attn(const float* a, const float* qf, unsigned short* o16,
                            long long n, long long ld16) {
@@ -538,10 +591,6 @@ ACE_KERNEL(ace_moe_gate_attn,
     }
 )
 
-/* swiglu_pair4_kernel<false>（prefill/kernels.cu:4014）：SwiGLU(g)*u → 饱和 f16。
- * 逐元素 gv/(1+__expf(-gv))*uv（除法/乘法均普通舍入，__expf 近似指数），
- * hf_sat 饱和转换。原生 float4/uint2 视图分解为标量读写（纯 reshape 逐位一致）。
- * OUT_BF16=false 实例（hf_sat 路径）；OUT_BF16=true 实例不在本批。 */
 ACE_KERNEL(ace_moe_swiglu_pair4,
     void ace_moe_swiglu_pair4(const float* g, const float* u, unsigned int* h16,
                               long long n4) {
@@ -564,354 +613,7 @@ ACE_KERNEL(ace_moe_swiglu_pair4,
         h16[i * 2 + 1] = hi;
     }
 )
-ace_kernel_t strata_ace_get_moe_hist_advance(void) { return _ace_get_ace_moe_hist_advance(); }
-ace_kernel_t strata_ace_get_moe_gather_rows16(void) { return _ace_get_ace_moe_gather_rows16(); }
-ace_kernel_t strata_ace_get_moe_gate_attn(void) { return _ace_get_ace_moe_gate_attn(); }
-ace_kernel_t strata_ace_get_moe_swiglu_pair4(void) { return _ace_get_ace_moe_swiglu_pair4(); }
 
-/* conv_residual_kernel（native_ple_postops.cu:75）：PLE 因果卷积（4 抽头，
- * history 列布局 [c][HISTORY]，第 3 抽头取 normalized）+ SiLU（精确 expf）
- * + 残差 result = hidden + (gated + activation)。全部显式舍入
- * （__fmul_rn/__fadd_rn → strata_ace_fmul_rn/fadd_rn），循环变量避开单字母。
- * D = n_embd*hc（生产 8192），HISTORY=9 由适配层传入。 */
-ACE_KERNEL(ace_ple_conv_residual,
-    void ace_ple_conv_residual(const float* history, const float* normalized,
-                               const unsigned short* weights, const float* hidden,
-                               const float* gated, float* conv, float* result) {
-        const int c = BID_X * BSIZE_X + LID_X;
-        if (c >= 8192) return;
-        float sum = 0.0f;
-        for (int idx = 0; idx < 4; ++idx) {
-            const float x = idx == 3 ? normalized[c]
-                                     : history[(long long)c * 9 + 3 * idx];
-            const float w = k_f16_to_f32(weights[(long long)c * 4 + idx]);
-            const float term = strata_ace_fmul_rn(x, w);
-            sum = idx == 0 ? term : strata_ace_fadd_rn(sum, term);
-        }
-        const float activation = sum / (1.0f + strata_ace_exp_acc(-sum));
-        conv[c] = activation;
-        result[c] = strata_ace_fadd_rn(hidden[c], strata_ace_fadd_rn(gated[c], activation));
-    }
-)
-
-/* gate_kernel（native_ple_postops.cu:44）：PLE 超连接 key/query 点积门控。
- * 512 线程 × 8 个部分lane（d = tid + j*512），乘积显式 __fmul_rn（注释明确
- * "materialized MUL rounding (never a dot FMA)"），部分和顺序累加后 32-lane
- * XOR 树归约 + shared 二级归约（lane < 16）。尾步 fma(scale,sum,0)、
- * sqrt(fmax(fabs,1e-6))、符号sigmoid（精确 expf）。N=n_embd 运行期参数。 */
-ACE_KERNEL(ace_ple_gate,
-    void ace_ple_gate(const float* key, const float* query, float* gate,
-                      float scale) {
-        float sums[8];
-        for (int j = 0; j < 8; ++j) sums[j] = 0.0f;
-        for (int j = 0; j < 8; ++j) {
-            const int d = LID_X + j * 512;
-            const float p = d < 2048
-                ? strata_ace_fmul_rn(key[(long long)BID_X * 2048 + d],
-                                     query[(long long)BID_X * 2048 + d])
-                : 0.0f;
-            sums[j] += p;
-        }
-        float sum = 0.0f;
-        for (int j = 0; j < 8; ++j) sum += sums[j];
-        ACE_SHARED(float, partials, 32);
-        sum = strata_ace_warp_sum_xor(sum);
-        const int lane = LID_X % 32;
-        if (!lane) partials[LID_X / 32] = sum;
-        BARRIER();
-        sum = lane < 16 ? partials[lane] : 0.0f;
-        sum = strata_ace_warp_sum_xor(sum);
-        if (LID_X == 0) {
-            const float s = strata_ace_fmadd_rn(scale, sum, 0.0f);
-            const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
-            const float sign = (float)((s > 0.0f) - (s < 0.0f));
-            gate[BID_X] = 1.0f / (1.0f + strata_ace_exp_acc(-strata_ace_fmul_rn(sign, mag)));
-        }
-    }
-)
-
-/* rms_rep_kernel（native_ple_postops.cu:100）：PLE 的 RMSNorm，gamma 行按
- * H 循环重复（row % H 取组）。原生签名为 (input, gamma, output) 3 参，N=2048、
- * H=4、NG_RMS_EPS=1e-6f、BlockSize=1024 全部烘入（网关直通 ABI，filter 校验
- * 宿主几何一致）。partial += value*value 依赖编译器 contract（原生与 ACE
- * 同为 clang -O2 contract=on，均融合为 fma，逐位一致）；输出链
- * scale*input*gamma 普通乘法；mean = partial / 2048（原生以编译期常量 N 除，
- * 无 fast-math 下同为真除法，见 native_ple_postops.cu:125 注释）。 */
-ACE_KERNEL(ace_ple_rms_rep,
-    void ace_ple_rms_rep(const float* input, const float* gamma, float* output) {
-        const int tid = LID_X;
-        const long long row_offset = (long long)BID_X * 2048;
-        input += row_offset;
-        output += row_offset;
-        gamma += (long long)(BID_X % 4) * 2048;
-        float partial = 0.0f;
-        for (int col = tid; col < 2048; col += 1024) {
-            const float value = input[col];
-            partial += value * value;
-        }
-        ACE_SHARED(float, sums, 32);
-        partial = strata_ace_warp_sum_xor(partial);
-        const int lane = tid % 32;
-        if (lane == 0) sums[tid / 32] = partial;
-        BARRIER();
-        partial = 0.0f;
-        if (lane < 32) partial = sums[lane];
-        partial = strata_ace_warp_sum_xor(partial);
-        const float mean = partial / 2048;
-        const float scale = krsqrt(mean + 1e-6f);
-        for (int col = tid; col < 2048; col += 1024) output[col] = scale * input[col] * gamma[col];
-    }
-)
-
-/* weighted_rms_norm<1024>（native_gr_norm.cu:46）：GR 每 token 路径的加权
- * RMSNorm。2D grid（n_rows, n_tok）：row = BID_Y*GRID_X + BID_X，gamma 组偏移
- * BID_X*n_cols（每 gamma 组一块行带）。与 rms_rep 同为 contract 依赖的平方和、
- * 运行期 n_cols 除法、krsqrt、普通乘输出链；BlockSize=1024（n_cols>=1024 分支）。 */
-ACE_KERNEL(ace_gr_rms_norm_w1024,
-    void ace_gr_rms_norm_w1024(const float* input, const float* gamma, float* output,
-                               int n_cols, float eps) {
-        const int tid = LID_X;
-        const long long row = (long long)BID_Y * GRID_X + BID_X;
-        const long long row_offset = row * n_cols;
-        input += row_offset;
-        gamma += (long long)BID_X * n_cols;
-        output += row_offset;
-        float partial = 0.0f;
-        for (int col = tid; col < n_cols; col += 1024) {
-            const float value = input[col];
-            partial += value * value;
-        }
-        ACE_SHARED(float, sums, 32);
-        partial = strata_ace_warp_sum_xor(partial);
-        const int lane = tid % 32;
-        if (lane == 0) sums[tid / 32] = partial;
-        BARRIER();
-        partial = 0.0f;
-        if (lane < 32) partial = sums[lane];
-        partial = strata_ace_warp_sum_xor(partial);
-        const float mean = partial / n_cols;
-        const float scale = krsqrt(mean + eps);
-        for (int col = tid; col < n_cols; col += 1024) output[col] = scale * input[col] * gamma[col];
-    }
-)
-
-/* norm<256>（native_qsa.cu:45）：QSA 路径 RMSNorm。1D grid（每块一行），
- * gamma 无组偏移，BlockSize=256（8 个 warp，二级归约 lane < 8 三目取数）。
- * 其余语义与 weighted_rms_norm 相同（contract 平方和、运行期除法、krsqrt）。 */
-ACE_KERNEL(ace_qsa_norm256,
-    void ace_qsa_norm256(const float* input, const float* gamma, float* output,
-                         int n_cols, float eps) {
-        const int tid = LID_X;
-        const long long row_offset = (long long)BID_X * n_cols;
-        input += row_offset;
-        output += row_offset;
-        float partial = 0.0f;
-        for (int col = tid; col < n_cols; col += 256) {
-            const float x = input[col];
-            partial += x * x;
-        }
-        ACE_SHARED(float, sums, 32);
-        partial = strata_ace_warp_sum_xor(partial);
-        const int lane = tid % 32;
-        if (lane == 0) sums[tid / 32] = partial;
-        BARRIER();
-        partial = lane < 8 ? sums[lane] : 0.0f;
-        partial = strata_ace_warp_sum_xor(partial);
-        const float mean = partial / n_cols;
-        const float scale = krsqrt(mean + eps);
-        for (int col = tid; col < n_cols; col += 256) output[col] = scale * input[col] * gamma[col];
-    }
-)
-ACE_KERNEL(ace_ple_postops_fused,
-    void ace_ple_postops_fused(const float* projected_key, const float* hidden, const float* value,
-                               const float* history, const float* norm_key, const float* norm_query,
-                               const float* norm_conv, const unsigned short* conv_w,
-                               float* key_out, float* query_out, float* gate_out, float* gated_out,
-                               float* norm_out, float* conv_out, float* result_out,
-                               int n_cols, float eps, float scale) {
-        const int tid = LID_X;
-        const int head = BID_X;
-        const int lane = tid % 32;
-        ACE_SHARED(float, skey, 2048);
-        ACE_SHARED(float, squery, 2048);
-        ACE_SHARED(float, sgated, 2048);
-        ACE_SHARED(float, snorm, 2048);
-        ACE_SHARED(float, sums, 64);
-        ACE_SHARED(float, partials, 32);
-        ACE_SHARED(float, ggate, 1);
-        const long long off = (long long)head * 2048;
-        const float* kin = projected_key + off;
-        const float* hin = hidden + off;
-        float pk = 0.0f;
-        float pq = 0.0f;
-        for (int col = tid; col < 2048; col += 1024) {
-            const float xk = kin[col];
-            pk += xk * xk;
-            const float xh = hin[col];
-            pq += xh * xh;
-        }
-        pk = strata_ace_warp_sum_xor(pk);
-        pq = strata_ace_warp_sum_xor(pq);
-        if (lane == 0) {
-            sums[tid / 32] = pk;
-            sums[32 + tid / 32] = pq;
-        }
-        BARRIER();
-        pk = 0.0f;
-        pq = 0.0f;
-        if (lane < 32) {
-            pk = sums[lane];
-            pq = sums[32 + lane];
-        }
-        pk = strata_ace_warp_sum_xor(pk);
-        pq = strata_ace_warp_sum_xor(pq);
-        {
-            const float mean_k = pk / n_cols;
-            const float scale_k = krsqrt(mean_k + eps);
-            const float mean_q = pq / n_cols;
-            const float scale_q = krsqrt(mean_q + eps);
-            const float* kg = norm_key + off;
-            const float* qg = norm_query + off;
-            float* kout = key_out + off;
-            float* qout = query_out + off;
-            float* nout = norm_out + off;
-            for (int col = tid; col < 2048; col += 1024) {
-                const float yk = scale_k * kin[col] * kg[col];
-                skey[col] = yk;
-                kout[col] = yk;
-                const float yq = scale_q * hin[col] * qg[col];
-                squery[col] = yq;
-                if (qout != nout) qout[col] = yq;
-            }
-        }
-        BARRIER();
-        if (tid < 512) {
-            float s0 = 0.0f;
-            float s1 = 0.0f;
-            float s2 = 0.0f;
-            float s3 = 0.0f;
-            float s4 = 0.0f;
-            float s5 = 0.0f;
-            float s6 = 0.0f;
-            float s7 = 0.0f;
-            float g0 = 0.0f;
-            float g1 = 0.0f;
-            float g2 = 0.0f;
-            float g3 = 0.0f;
-            float g4 = 0.0f;
-            float g5 = 0.0f;
-            float g6 = 0.0f;
-            float g7 = 0.0f;
-            const int d0 = tid;
-            const int d1 = tid + 512;
-            const int d2 = tid + 1024;
-            const int d3 = tid + 1536;
-            const int d4 = tid + 2048;
-            const int d5 = tid + 2560;
-            const int d6 = tid + 3072;
-            const int d7 = tid + 3584;
-            g0 = d0 < 2048 ? strata_ace_fmul_rn(skey[d0], squery[d0]) : 0.0f;
-            g1 = d1 < 2048 ? strata_ace_fmul_rn(skey[d1], squery[d1]) : 0.0f;
-            g2 = d2 < 2048 ? strata_ace_fmul_rn(skey[d2], squery[d2]) : 0.0f;
-            g3 = d3 < 2048 ? strata_ace_fmul_rn(skey[d3], squery[d3]) : 0.0f;
-            g4 = d4 < 2048 ? strata_ace_fmul_rn(skey[d4], squery[d4]) : 0.0f;
-            g5 = d5 < 2048 ? strata_ace_fmul_rn(skey[d5], squery[d5]) : 0.0f;
-            g6 = d6 < 2048 ? strata_ace_fmul_rn(skey[d6], squery[d6]) : 0.0f;
-            g7 = d7 < 2048 ? strata_ace_fmul_rn(skey[d7], squery[d7]) : 0.0f;
-            s0 += g0;
-            s1 += g1;
-            s2 += g2;
-            s3 += g3;
-            s4 += g4;
-            s5 += g5;
-            s6 += g6;
-            s7 += g7;
-            float sum = 0.0f;
-            sum += s0;
-            sum += s1;
-            sum += s2;
-            sum += s3;
-            sum += s4;
-            sum += s5;
-            sum += s6;
-            sum += s7;
-            sum = strata_ace_warp_sum_xor(sum);
-            if (!lane) partials[tid / 32] = sum;
-        }
-        BARRIER();
-        if (tid < 512) {
-            float sum = lane < 16 ? partials[lane] : 0.0f;
-            sum = strata_ace_warp_sum_xor(sum);
-            if (tid == 0) {
-                const float s = strata_ace_fmadd_rn(scale, sum, 0.0f);
-                const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
-                const float sign = (float)((s > 0.0f) - (s < 0.0f));
-                const float gv = 1.0f / (1.0f + strata_ace_exp_acc(-strata_ace_fmul_rn(sign, mag)));
-                gate_out[head] = gv;
-                ggate[0] = gv;
-            }
-        }
-        BARRIER();
-        const float gv = ggate[0];
-        float* gout = gated_out + off;
-        for (int col = tid; col < 2048; col += 1024) {
-            const float y = value[col] * gv;
-            sgated[col] = y;
-            gout[col] = y;
-        }
-        const float* cg = norm_conv + off;
-        float* nout = norm_out + off;
-        float partial = 0.0f;
-        for (int col = tid; col < 2048; col += 1024) {
-            const float x = sgated[col];
-            partial += x * x;
-        }
-        partial = strata_ace_warp_sum_xor(partial);
-        if (lane == 0) sums[tid / 32] = partial;
-        BARRIER();
-        partial = 0.0f;
-        if (lane < 32) partial = sums[lane];
-        partial = strata_ace_warp_sum_xor(partial);
-        {
-            const float mean = partial / n_cols;
-            const float kscale = krsqrt(mean + eps);
-            for (int col = tid; col < 2048; col += 1024) {
-                const float y = kscale * sgated[col] * cg[col];
-                snorm[col] = y;
-                nout[col] = y;
-            }
-        }
-        for (int col = tid; col < 2048; col += 1024) {
-            const long long g = off + col;
-            float csum = 0.0f;
-            for (int idx = 0; idx < 4; ++idx) {
-                const float x = idx == 3 ? snorm[col] : history[g * 9 + 3 * idx];
-                const float w = k_f16_to_f32(conv_w[g * 4 + idx]);
-                const float term = strata_ace_fmul_rn(x, w);
-                csum = idx == 0 ? term : strata_ace_fadd_rn(csum, term);
-            }
-            const float activation = csum / (1.0f + strata_ace_exp_acc(-csum));
-            conv_out[g] = activation;
-            result_out[g] = strata_ace_fadd_rn(hidden[g], strata_ace_fadd_rn(sgated[col], activation));
-        }
-    }
-)
-
-ace_kernel_t strata_ace_get_ple_conv_residual(void) { return _ace_get_ace_ple_conv_residual(); }
-ace_kernel_t strata_ace_get_ple_postops_fused(void) { return _ace_get_ace_ple_postops_fused(); }
-ace_kernel_t strata_ace_get_ple_gate(void) { return _ace_get_ace_ple_gate(); }
-ace_kernel_t strata_ace_get_ple_rms_rep(void) { return _ace_get_ace_ple_rms_rep(); }
-ace_kernel_t strata_ace_get_gr_rms_norm_w1024(void) { return _ace_get_ace_gr_rms_norm_w1024(); }
-ace_kernel_t strata_ace_get_qsa_norm256(void) { return _ace_get_ace_qsa_norm256(); }
-
-/* combine_k_vec4<false,false>（native_moe.cu:90）：MoE 专家部分和组合。
- * 原生 6 参 ABI：(parts4, weights, shared4, output4, n4, sg)，ZADD=false/
- * GATED=false 实例不读取 shared4/sg。首专家乘积普通舍入（p0*w0，注释明确
- * "the first product rounded"），随后 KU-1=7 个专家按序 fmaf 链（逐位契约，
- * 见 native_moe.cu:126 注释），KU=8 烘入（q4_lite n_expert_used；生产
- * Qwen4-35B-A3B 即 q4_lite 形状，见 docs/QWEN4_35B.md）。grid ((n4+127)/128, n_tok)、
- * block 128；tk=BID_Y。原生 float4 视图分解为标量（4 float/组），
- * fmaf → k_fma（GPU fmaf，与原生 fmaf() 逐位一致）。 */
 ACE_KERNEL(ace_moe_combine_vec4,
     void ace_moe_combine_vec4(const float* parts, const float* weights,
                               const float* shared4, float* output,
@@ -951,12 +653,6 @@ ACE_KERNEL(ace_moe_combine_vec4,
     }
 )
 
-/* moe_combine4_kernel（prefill/kernels.cu:4058）：slot 间接寻址的专家行组合。
- * 原生 8 参 ABI：(Dm, slot, w, shared, sg, bo, T, row_sd)，N=2048、KU=8 烘入
- * （q4_lite n_expert_used）。每线程 4 列（float4），8 个专家的权重/行先全部
- * 载入（ww/vx 数组，行乘 row_sd 可选缩放），再按专家序 fmaf 链；尾步 shared
- * 门控 s + sh*g（contract 依赖，原生与 ACE 同融合）。sigm = 1/(1+__expf(-x))。
- * grid blocks_for(T*(N/4))、block 256。vx[32]/ww[8] 数组尺寸按 KU=8 烘入。 */
 ACE_KERNEL(ace_moe_combine4,
     void ace_moe_combine4(const float* Dm, const int* slot, const float* w,
                           const float* shared, const float* sg, float* bo,
@@ -1003,16 +699,6 @@ ACE_KERNEL(ace_moe_combine4,
     }
 )
 
-/* route_kernel<8>（prefill/kernels.cu:3881）：prefill 路由 top-K（REG=8，
- * 原生 5 参 ABI (logits, ids, wout, T, ld)，ld 为原生默认实参 REG*32=256，
- * KU=8 烘入（q4_lite n_expert_used））。32-lane warp，256 线程 = 8 warp，每 warp
- * 一个 token。softmax（精确 expf、1/warp_sum 普通除、NaN→-FLT_MAX）后 8 轮
- * warp 内 top-k：局部 8 寄存器扫描 + XOR 树（best 浮点 / expert 整型双 shuffle，
- * 最小 id 胜平局），胜者 lane 以常量索引展开置 -INFINITY（避免动态索引
- * 溢出到 local memory）。selected_sum 经 warp_sum 后 fmax 下限
- * 6.103515625e-5。ids/wout 前 8 lane 写出。
- * ACE JIT 无 math.h 的 INFINITY/FLT_MAX，以 strata_ace_u32_as_f32 位模式
- * （0xff800000=-INF、0xff7fffff=-FLT_MAX）等价替换，逐位一致。 */
 ACE_KERNEL(ace_route_top8,
     void ace_route_top8(const float* logits, int* ids, float* wout,
                         long long ntok, long long ld) {
@@ -1056,16 +742,6 @@ ACE_KERNEL(ace_route_top8,
     }
 )
 
-/* route_topk_logits_w64<256,8>（native_router.cu:285，gfx906 生产路径）：
- * 64-lane wavefront 路由 top-K。每 wavefront 一个 token（block dim3(64,4)，
- * tk = BID_X*4 + LID_Y——LID_Y=threadIdx.y 是块内 token 行；误用 BID_Y=blockIdx.y
- * 会令 grid[1]=1 时块内 4 行全算同一 token、漏写其余 token），V = NE/64 = 4 个 key/lane。
- * route_key 保序整数键
- * （NaN→-FLT_MAX、-0 并入 +0），KU 轮 64-lane XOR 树（mask 32..1，浮点键 +
- * 整型索引双 shuffle，最小 id 胜平局），胜者 lane 置键 0。权重 = 选中 logit
- * 减 top0 的 expf（精确）再按 32-lane 子组和（XOR 距离 16..1、width 64，
- * 两个 32-lane 子组独立归约；lane>=32 的 w_raw 为 0 不影响）归一，
- * 下限 6.103515625e-5。 */
 ACE_KERNEL(ace_route_topk_w64,
     void ace_route_topk_w64(const float* logits, int* ids, float* weights,
                             int n_tok) {
@@ -1115,110 +791,41 @@ ACE_KERNEL(ace_route_topk_w64,
     }
 )
 
-/* bf16_f32_mmvf_kernel<256>（native_bf16.cu:87）：bf16 权重 × f32 激活的单行
- * GEMV（每块一个输出）。原生 6 参 ABI 全匹配。build-ace 定义 STRATA_Q4_OPT
- * （strata_geometry.cmake 对 q4_lite+CUDA/HIP 恒定义）且 HIP 下 STRATA_MMVF_Q4W
- * 需 fast 位 2（mmvf_fast() 在 q4_opt_enabled() 时置位），故生产 Qwen4
- * n_in=2048 走 Q4 分支：4 遍展开（wv[4]/xv 先行载入，低/高半各一次有序 fma，
- * 与通用循环同序）。另有 fast!=0 且 n_in==2560 的 5 遍展开与通用步进循环。
- * CHK 诊断分支（fast==2）只写统计缓冲（g_mmvf_chk），不影响输出，省略。
- * 归约：32-lane XOR 树 → shared partials（8 warp）→ 32-lane XOR 树，t==0 写出。
- * grid = grid_pad(n_out, 256)（gfx906 上恒等；padded 块由 n_out 守卫）。 */
-ACE_KERNEL(ace_bf16_mmvf256,
-    void ace_bf16_mmvf256(const float* x, const unsigned short* w, float* y,
-                          int n_in, int fast, int n_out) {
-        if ((int)BID_X >= n_out) return;
-        const int t = LID_X;
-        const unsigned int* weights2 = (const unsigned int*)(w + (long long)BID_X * n_in);
-        ACE_SHARED(float, partials, 32);
-        if (t < 32) partials[t] = 0.0f;
-        BARRIER();
-        float acc = 0.0f;
-        if ((fast & 4) != 0 && n_in == 2048) {
-            unsigned int wv[4];
-            float xv[8];
-            for (int qq = 0; qq < 4; ++qq) {
-                wv[qq] = weights2[t + qq * 256];
-                xv[2 * qq] = x[(t + qq * 256) * 2];
-                xv[2 * qq + 1] = x[(t + qq * 256) * 2 + 1];
-            }
-            for (int qq = 0; qq < 4; ++qq) {
-                acc = k_fma(strata_ace_u32_as_f32((wv[qq] & 0xffffu) << 16), xv[2 * qq], acc);
-                acc = k_fma(strata_ace_u32_as_f32(wv[qq] & 0xffff0000u), xv[2 * qq + 1], acc);
-            }
-        } else if (fast != 0 && n_in == 2560) {
-            unsigned int wv[5];
-            float xv[10];
-            for (int qq = 0; qq < 5; ++qq) {
-                wv[qq] = weights2[t + qq * 256];
-                xv[2 * qq] = x[(t + qq * 256) * 2];
-                xv[2 * qq + 1] = x[(t + qq * 256) * 2 + 1];
-            }
-            for (int qq = 0; qq < 5; ++qq) {
-                acc = k_fma(strata_ace_u32_as_f32((wv[qq] & 0xffffu) << 16), xv[2 * qq], acc);
-                acc = k_fma(strata_ace_u32_as_f32(wv[qq] & 0xffff0000u), xv[2 * qq + 1], acc);
-            }
-        } else {
-            for (int pair = t; pair < n_in / 2; pair += 256) {
-                const unsigned int weight = weights2[pair];
-                acc = k_fma(strata_ace_u32_as_f32((weight & 0xffffu) << 16), x[pair * 2], acc);
-                acc = k_fma(strata_ace_u32_as_f32(weight & 0xffff0000u), x[pair * 2 + 1], acc);
-            }
-        }
-        acc = strata_ace_warp_sum_xor(acc);
-        if ((t & 31) == 0) partials[t / 32] = acc;
-        BARRIER();
-        if (t < 32) acc = strata_ace_warp_sum_xor(partials[t]);
-        if (t == 0) y[BID_X] = acc;
-    }
-)
+ace_kernel_t strata_ace_get_resident_plan(void) { return _ace_get_ace_resident_plan(); }
+
+ace_kernel_t strata_ace_get_native_gu_kq(void) { return _ace_get_ace_native_gu_kq(); }
+
+ace_kernel_t strata_ace_get_native_down_kq(void) { return _ace_get_ace_native_down_kq(); }
+
+ace_kernel_t strata_ace_get_native_down_multi_kq(void) { return _ace_get_ace_native_down_multi_kq(); }
+
+ace_kernel_t strata_ace_get_native_gu_iq4xs(void) { return _ace_get_ace_native_gu_iq4xs(); }
+
+ace_kernel_t strata_ace_get_native_down_lds_kq(void) { return _ace_get_ace_native_down_lds_kq(); }
+
+ace_kernel_t strata_ace_get_native_gu_q4k(void) { return _ace_get_ace_native_gu_q4k(); }
+
+ace_kernel_t strata_ace_get_native_gu_q5k(void) { return _ace_get_ace_native_gu_q5k(); }
+
+ace_kernel_t strata_ace_get_native_down_lds_q4k(void) { return _ace_get_ace_native_down_lds_q4k(); }
+
+ace_kernel_t strata_ace_get_native_down_lds_q5k(void) { return _ace_get_ace_native_down_lds_q5k(); }
+
+ace_kernel_t strata_ace_get_native_down_lds_q6k(void) { return _ace_get_ace_native_down_lds_q6k(); }
+
+ace_kernel_t strata_ace_get_moe_hist_advance(void) { return _ace_get_ace_moe_hist_advance(); }
+
+ace_kernel_t strata_ace_get_moe_gather_rows16(void) { return _ace_get_ace_moe_gather_rows16(); }
+
+ace_kernel_t strata_ace_get_moe_gate_attn(void) { return _ace_get_ace_moe_gate_attn(); }
+
+ace_kernel_t strata_ace_get_moe_swiglu_pair4(void) { return _ace_get_ace_moe_swiglu_pair4(); }
 
 ace_kernel_t strata_ace_get_moe_combine_vec4(void) { return _ace_get_ace_moe_combine_vec4(); }
+
 ace_kernel_t strata_ace_get_moe_combine4(void) { return _ace_get_ace_moe_combine4(); }
+
 ace_kernel_t strata_ace_get_route_top8(void) { return _ace_get_ace_route_top8(); }
+
 ace_kernel_t strata_ace_get_route_topk_w64(void) { return _ace_get_ace_route_topk_w64(); }
-ace_kernel_t strata_ace_get_bf16_mmvf256(void) { return _ace_get_ace_bf16_mmvf256(); }
-ACE_KERNEL(ace_select_walk,
-    void ace_select_walk(const float* pair_sc, const int* tok, int rows,
-                         int* out_tok, float* out_prob) {
-        if (LID_X != 0) return;
-        int b = 0;
-        for (int i = 0; i < rows; ++i) {
-            const float* sc = pair_sc + b * 16;
-            int bj = 0;
-            float bv = sc[0];
-            for (int j = 1; j < 16; ++j)
-                if (sc[j] > bv) { bv = sc[j]; bj = j; }
-            float z = 0.0f;
-            for (int j = 0; j < 16; ++j) z += strata_ace_exp_fast(sc[j] - bv);
-            out_tok[i] = tok[i * 16 + bj];
-            out_prob[i] = 1.0f / z;
-            b = 1 + i * 16 + bj;
-        }
-    }
-)
 
-ace_kernel_t strata_ace_get_select_walk(void) { return _ace_get_ace_select_walk(); }
-ACE_KERNEL(ace_conv_residual_batch,
-    void ace_conv_residual_batch(const float* history, const float* normalized,
-                                 const unsigned short* weights, float* hidden,
-                                 const float* gated, int ntok) {
-        const long long i = (long long)BID_X * BSIZE_X + LID_X;
-        if (i >= (long long)ntok * 8192) return;
-        const int t = (int)(i / 8192);
-        const int c = (int)(i % 8192);
-        float sum = 0.0f;
-        for (int k = 0; k < 4; ++k) {
-            const int p = t - 9 + 3 * k;
-            const float x = p >= 0 ? normalized[(long long)p * 8192 + c]
-                                   : history[(long long)c * 9 + (9 + p)];
-            const float wk = k_f16_to_f32(weights[(long long)c * 4 + k]);
-            const float term = strata_ace_fmul_rn(x, wk);
-            sum = k == 0 ? term : strata_ace_fadd_rn(sum, term);
-        }
-        const float activation = sum / (1.0f + strata_ace_exp_acc(-sum));
-        hidden[i] = strata_ace_fadd_rn(hidden[i], strata_ace_fadd_rn(gated[i], activation));
-    }
-)
-
-ace_kernel_t strata_ace_get_conv_residual_batch(void) { return _ace_get_ace_conv_residual_batch(); }
