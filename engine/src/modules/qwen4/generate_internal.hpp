@@ -1778,6 +1778,9 @@ bool peer_on(const Options& o) ;
 strata::platform::DevicePlan plan_qwen4_ple(bool has_peer, uint64_t peer_budget, uint64_t ple_bytes,
                                             uint64_t cold_expert_bytes, bool prefer_peer);
 
+/// 进程级启动准备（环境变量/IO/版本与诊断入口）；exit_now 表示调用方应立即返回该退出码。
+int prepare_generate_process(int argc, char** argv, bool& exit_now);
+
 /// 解析命令行到 Options；返回进程退出码，exit_now 表示调用方应立即返回该码。
 int parse_generate_options(int argc, char** argv, Options& o, bool& have_tokens,
                            bool& ram_keep_by_flag, bool& exit_now);

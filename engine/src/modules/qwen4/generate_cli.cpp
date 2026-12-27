@@ -54,6 +54,188 @@ strata::platform::DevicePlan plan_qwen4_ple(bool has_peer, uint64_t peer_budget,
     return plan;
 }
 
+int prepare_generate_process(int argc, char** argv, bool& exit_now) {
+    // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
+    // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
+    // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // A requested pipelined MTP window needs deferred commits. Keep an explicit
+    // self-commit choice, but prevent architecture defaults from silently overriding the request.
+    if (strata::program::batch_groups::disable_default_self_commit(::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"), ::strata::program::RuntimeConfig::value("STRATA_BATCH_SELF_COMMIT"))) {
+        setenv("STRATA_BATCH_SELF_COMMIT", "0", 0);
+    }
+    // #4866 (PR #4867): keep the kernel's NUMA scanner off the memory the GPU reads, before any thread is made or anything allocated
+    // (include/strata/platform/numa_balancing.hpp: it evicted the GPU queues for minutes per start on a two-socket host).  AMD only:
+    // the userptr / SVM registration of hipHostRegister is what the scanner's invalidations evict the queues for.
+    if (const std::string numa = strata::platform::numa_balancing::keep_scanner_off(); !numa.empty())
+        std::fprintf(stderr, "%s\n", numa.c_str());
+    strata::platform::restore_normal_io_priority();   // #4733: not the low disk priority of the program that started this one
+    // Qwen4 大计算块位级测试 / 性能基线入口（不进入模型加载与 serve）。
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--qwen4-block-test") == 0 || std::strcmp(argv[i], "--qwen4-block-bench") == 0 ||
+            std::strcmp(argv[i], "--qwen4-block-list") == 0) {
+            exit_now = true;
+            return strata::core::qwen4_block_main(argc, argv);
+        }
+    }
+    // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched
+    for (int i = 1; i < argc && i < 3; ++i) {
+        if (std::strcmp(argv[i], "--version") == 0 || std::strcmp(argv[i], "-V") == 0) {
+            std::printf("strata %s\n", STRATA_VERSION);
+            exit_now = true;
+            return 0;
+        }
+        // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
+        if (std::strcmp(argv[i], "--families") == 0) {
+            std::printf("qwen4exp\n");
+            exit_now = true;
+            return 0;
+        }
+        // `strata --geometry`: the name of the model shape the kernels are compiled for (the geometry header's kGeometryName: flash_next for the default build);
+        // Control checks it against the shape of the package's signed manifest (strata_control/shape_engine.py)
+        if (std::strcmp(argv[i], "--geometry") == 0) {
+            std::printf("%s\n", strata::core::kGeometryName);
+            exit_now = true;
+            return 0;
+        }
+        // `strata --expert-support GU,D,N_EMBD,N_FF` (#6059): whether this BUILD has GPU expert kernels for experts of these ggml types
+        // (gate/up, down) and sizes - "supported" (exit 0) or "unsupported" (exit 3); a malformed value exits 2.  Answered here, before any
+        // GPU is touched (prime_hw_queues below asks the runtime for its devices): it says what the engine was compiled for, not whether a
+        // card is present.  The type ids are bounded before the int cast and the sizes before any product is formed.
+        if (std::strcmp(argv[i], "--expert-support") == 0) {
+            std::vector<int64_t> v;
+            std::string e;
+            const auto type_ok = [](int64_t t) { return t >= 0 && t <= 255; };
+            const auto size_ok = [](int64_t n) { return n > 0 && n <= (int64_t(1) << 20); };
+            if (i + 1 >= argc || !parse_i64_list(argv[i + 1], v, e) || v.size() != 4 || !type_ok(v[0]) || !type_ok(v[1]) ||
+                !size_ok(v[2]) || !size_ok(v[3])) {
+                std::fprintf(stderr, "--expert-support wants GU,D,N_EMBD,N_FF: two ggml type ids (0-255) and two sizes (1-1048576)\n");
+                exit_now = true;
+                return 2;
+            }
+            const bool ok = strata::kernels::native_expert_supported((int) v[0], (int) v[1], v[2], v[3]);
+            std::printf("%s\n", ok ? "supported" : "unsupported");
+            exit_now = true;
+            return ok ? 0 : 3;
+        }
+    }
+    // AMD, a file-backed arena (STRATA_ARENA_MMAP): ROCclr copies a pageable source of 1 MiB or more by locking its
+    // pages in place (a GPU userptr), and keeps them - so every expert the VRAM fill copied from the mapped
+    // experts.bin stayed resident, the release of the VRAM-held ones was undone by the driver at once, and a
+    // 32 GB PC ran with ~0.3 GB free: the kernel swapped, and a turn's checkpoint took 25-80 s.  Above this size
+    // ROCclr stages through its own pinned buffers instead; decode is unchanged (49.06 vs 49.16 ms/window).
+    //
+    // Weight-load wedge (2026-12-10, 4x AMD Instinct MI50, gfx906): the pin-in-place path is also the multi-GPU
+    // weight-load killer. The startup expert-profile fill copies ~1.38 MB experts from the mapped pack - i.e. ONE
+    // GPU userptr registration of the source pages PER COPY, thousands of times per stage, on a host with 15 GiB of
+    // RAM and XNACK on (amdgpu.noretry=0). Every run died with a compute-queue fence timeout ("qcm fence wait loop
+    // timeout expired" -> queue preemption fails -> BACO reset, "GPU reset begin! Source: 4") at a random pair in a
+    // random stage: 8/8 attempts on a 28 h-clean boot, never on the primary device's own fill, never in
+    // pinned-source reproducers, and never in the decode-time refill path. With the threshold raised so the copies
+    // stage instead of pin: 5/5 clean full 4-stage loads, zero resets, and the fill measured FASTER (372 MB/s vs
+    // 60-250 MB/s - staging beats page-locking). Weight loads are the common case this protects; the arena case
+    // above is one instance of it.
+    //
+    // Default on for every AMD/Linux run. STRATA_PIN_XFER=1 restores pin-in-place; an explicit
+    // GPU_PINNED_MIN_XFER_SIZE always wins (setenv overwrite=0).
+    if (!std::getenv("GPU_PINNED_MIN_XFER_SIZE") && !std::getenv("STRATA_PIN_XFER"))
+        setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; staging instead of pin-in-place (see above)
+    else if (::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP") && ::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP")[0] == '1')
+        setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
+    // XFER (kfd_quiet.hpp): on an integrated gfx11 (every GPU node of the KFD topology a gfx1103 / gfx1150 / gfx1151: the class is
+    // read from the topology files, since the device properties need HIP up) and on a discrete RDNA2 card (#9873: every GPU node a
+    // gfx1030 / gfx1031 / gfx1032) the same setting by default, so that no pageable source of a copy (the check's vectors at load,
+    // the lent refill's blobs without a registered arena) becomes a userptr the kernel can move under a running dispatch, and on
+    // RDNA2 so that tens of GB of expert complement do not exhaust the IOMMU through KFD SVM DMA mappings in Translated mode.
+    // A value the caller set wins; STRATA_KFD_QUIET(_XFER)=0 sets nothing.
+    {
+        const auto nodes = strata::core::kfd_quiet::read_topology("/sys/class/kfd/kfd/topology/nodes");
+        const bool cls = strata::core::kfd_quiet::nodes_in_class(nodes) || strata::core::kfd_quiet::nodes_in_rdna2_class(nodes);
+        if (const char* v = strata::core::kfd_quiet::xfer_value(cls, ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET"), ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET_XFER"),
+                                                               ::strata::program::RuntimeConfig::value("GPU_PINNED_MIN_XFER_SIZE"))) {
+            setenv("GPU_PINNED_MIN_XFER_SIZE", v, 0);
+            if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
+                std::fprintf(stderr, "strata trace: kfd quiet: GPU_PINNED_MIN_XFER_SIZE=%s (pageable copies staged by the runtime)\n", v);
+        }
+    }
+    {   // #5060: a package built against a kpack ROCm carries rocBLAS's device code in <exe folder>/kpack; point the kpack loader at it
+        // (kpack_path.hpp).  No such folder (every release package) = nothing set; a value the caller set wins.
+        const std::string kp = strata::core::kpack_path::apply(strata::core::kpack_path::exe_dir());
+        if (!kp.empty() && ::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr) std::fprintf(stderr, "strata trace: ROCM_KPACK_PATH=%s\n", kp.c_str());
+    }
+    // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM — EXCEPT when
+    // running on sm_70 (V100 / Titan V) through the volta-forever libcuda shim, where EAGER forces multi-minute JIT
+    // translation of unused sm_80+/sm_90+/sm_120 kernels (volta_forever.hpp switches the default to LAZY).
+    if (strata::core::apply_default_cuda_module_loading()) {
+        std::fprintf(stderr, "strata: volta-forever detected (%s): setting CUDA_MODULE_LOADING=LAZY\n",
+                     strata::core::volta_forever_version_str() ? strata::core::volta_forever_version_str() : "env");
+    }
+    if (launch_blocking())
+        std::fprintf(stderr, "warning: CUDA_LAUNCH_BLOCKING=1: the verify windows cannot run with blocking launches, so "
+                             "the first one after a prompt hangs until the watchdog ends the engine (#1341). Unset it; "
+                             "STRATA_PF_STEP_SYNC=1 narrows down a failing prompt step without it\n");
+    // --gpu LIST pins the visible GPUs (nvidia-smi/PCI order) from the command line instead of the caller's
+    // environment: CUDA_VISIBLE_DEVICES is read at the first CUDA call, so this has to happen here, before
+    // anything else.  The value itself is consumed again by the option loop below.
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) != "--gpu") continue;
+        // The caller's own environment is overridden, so say so (a stale CUDA_VISIBLE_DEVICES from a launcher
+        // would otherwise silently lose to the flag).
+        const char* envname = "CUDA_VISIBLE_DEVICES";
+        envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
+        const char* prev = ::strata::program::RuntimeConfig::value(envname);
+        if (prev && prev[0] && std::string(prev) != argv[i + 1])
+            std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", argv[i + 1], envname, prev);
+        setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
+        setenv(envname, argv[i + 1], 1);
+        break;
+    }
+    {   // STRATA_REPEATABLE=1: see g_repeatable above.  Nothing here runs without it.
+        const char* rv = std::getenv("STRATA_REPEATABLE");
+        if (rv != nullptr && rv[0] != '\0' && rv[0] != '0') {
+            g_repeatable = true;
+            const char* keep[3][2] = {{"STRATA_PREFILL_CPU_SHARE", "0"}, {"STRATA_SPEC_FIXED", "1"}, {"STRATA_ADAPT_OVERLAP", "0"}};
+            std::string set_note;
+            for (const auto& kv : keep) {
+                if (std::getenv(kv[0]) != nullptr) continue;   // a value you set is kept
+                setenv(kv[0], kv[1], 0);
+                set_note += std::string(set_note.empty() ? "" : ", ") + kv[0] + "=" + kv[1];
+            }
+            std::fprintf(stderr, "strata: repeatable mode ON (STRATA_REPEATABLE=1): every expert that is not in the GPU cache runs on the CPU "
+                                 "(--pcie-frac 0 unless you give one)%s%s: the same answer for a single chat on the same card, whatever the RAM "
+                                 "state; parallel chats can still differ, because batched arithmetic depends on how the chats overlap\n",
+                         set_note.empty() ? "" : "; set ", set_note.c_str());
+        }
+    }
+    {   // --deterministic / STRATA_DETERMINISTIC=1: see g_deterministic above.  Nothing here runs without it.
+        bool det = false;
+        for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--deterministic") det = true;
+        if (const char* dv = ::strata::program::RuntimeConfig::value("STRATA_DETERMINISTIC")) det = det || (dv[0] != '\0' && dv[0] != '0');
+        if (det) {
+            g_deterministic = true;
+            const char* sh = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_CPU_SHARE");
+            std::string share_note;
+            if (sh == nullptr) {
+                setenv("STRATA_PREFILL_CPU_SHARE", "0", 0);
+                share_note = "the prompt does not use CPU experts (STRATA_PREFILL_CPU_SHARE=0)";
+            } else {
+                share_note = std::string("STRATA_PREFILL_CPU_SHARE=") + sh + " is kept, so the prompt may not repeat exactly";
+            }
+            // the draft policy picks each verify window's size from live round times, and a different window is a different batch for the verifier, so two runs
+            // can print different tokens: STRATA_SPEC_FIXED=1 is its fixed cost table (draft_policy.hpp), the same words it uses for --draft-costs
+            if (::strata::program::RuntimeConfig::value("STRATA_SPEC_FIXED") == nullptr) {
+                setenv("STRATA_SPEC_FIXED", "1", 0);
+                share_note += " and the window sizes follow a fixed cost table, not the round times (STRATA_SPEC_FIXED=1)";
+            }
+            std::fprintf(stderr, "strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every missed expert is computed on the GPU "
+                                 "(--pcie-frac 1 unless you give one) and %s, so the same prompt and settings give the same answer on every run. "
+                                 "Measured on an NVIDIA card with an IQ3_S pack: decode about 3%% slower with the model mostly cached, none with a small expert cache; "
+                                 "prompt speed and other cards and packs not measured yet\n", share_note.c_str());
+        }
+    }
+    return 0;
+}
+
 int parse_generate_options(int argc, char** argv, Options& o, bool& have_tokens,
                            bool& ram_keep_by_flag, bool& exit_now) {
     bool have_logits_stride = false;
