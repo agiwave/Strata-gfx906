@@ -18,8 +18,8 @@ std::vector<DeviceCapabilities> discover_local_device_topology() {
         d.compute = true;
         d.holds_layers = !cap.is_cpu;
         d.holds_experts = true;
-        // 当前 PLE row provider 由宿主 CPU（PleTable）与 peer helper（PeerAccelerator）提供；
-        // 本机加速器 PLE provider 尚未实现，因此按能力声明为 false，后续 provider 注册后可打开。
+        // 通用拓扑默认把 CPU 声明为 PLE owner；加速器同样可承载设备 PLE 表（per_layer_embedding
+        // 的 upload_to_device + ACE gather/dequant），由多设备放置求解器按显式设备能力/预算分配。
         d.holds_ple = cap.is_cpu;
         d.holds_kv = !cap.is_cpu;
         d.supports_collective = false;  // ACE 跨设备 collective 执行尚未接入

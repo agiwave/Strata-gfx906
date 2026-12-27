@@ -1,6 +1,6 @@
 # UI backlog from the October 2026 campaign
 
-When the dated UI documents moved to [history/apps/host](../../../docs/history/apps/host/docs), the requirements in them that were not done, or not shown to be done, were copied here.
+When the dated UI documents moved to history/apps/host, the requirements in them that were not done, or not shown to be done, were copied here.
 Each row names its source in `history/`. "Open" means a search of `src/` and `server/` on 7 November 2026 found nothing for it. "Check" means related
 code exists but nothing shows the requirement was met or tested. This is a list to triage, not a promise.
 
@@ -46,9 +46,9 @@ code exists but nothing shows the requirement was met or tested. This is a list 
 ## Not captured individually
 
 - The 16 screen plans list about 190 numbered items, of which the index says about a quarter were executed. The rest stay in
-  [history/apps/host/docs/plans](../../../docs/history/apps/host/docs/plans/README.md); read the plan for a screen before changing that screen.
+  history/apps/host/docs/plans; read the plan for a screen before changing that screen.
 - The audit-fix campaign left 80 of its 177 findings as "optional, not scheduled" (all low priority); 91 were implemented and 6 closed by removal.
-  The finding ids and the task each belongs to are in [history/apps/host/audit-fixes/FINDING-STATUS.md](../../../docs/history/apps/host/audit-fixes/FINDING-STATUS.md).
+  The finding ids and the task each belongs to are in history/apps/host/audit-fixes/FINDING-STATUS.md.
   By task: T11 chat 18, T13 serving 13, T09 model page 8, T15 skills and tasks 7, T10 engine page 6, T16 settings and setup 5, T18 preview panel 4,
   T01, T03, T12 and T19 three each, T05 and T17 two each, T04, T07 and T14 one each.
 - Declined by the owner, so not backlog: Tuning's nine flat fields in two groups, the Settings section order, renaming "More" to Settings, and repeating About's config paths.

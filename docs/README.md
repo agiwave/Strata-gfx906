@@ -6,11 +6,14 @@
 | --- | --- |
 | [../README.md](../README.md) | 项目概览、构建、运行、验证 |
 | [INSTALL.md](INSTALL.md) | 从源码构建与启动 |
-| [QWEN4_35B.md](QWEN4_35B.md) | Qwen4 模型资产、配置与 ACE 单后端架构 |
-| [COMPUTE_FRAMEWORK.md](COMPUTE_FRAMEWORK.md) | 调度视角计算流程、通用/多路/多设备规划框架与回归测试 |
+| [QWEN4_35B.md](QWEN4_35B.md) | Qwen4 模型资产、配置与运行说明 |
+| [MODULE_ARCHITECTURE.md](MODULE_ARCHITECTURE.md) | 计算模块契约、目录边界、内核表与多设备接口 |
+| [MULTI_DEVICE_ARCHITECTURE.md](MULTI_DEVICE_ARCHITECTURE.md) | 设备拓扑、资源放置、ACE 多设备暴露与配置 |
+| [COMPUTE_FRAMEWORK.md](COMPUTE_FRAMEWORK.md) | 调度视角计算流程、通用/多路/多设备规划框架 |
 | [KERNEL_OPTIMIZATION_ANALYSIS.md](KERNEL_OPTIMIZATION_ANALYSIS.md) | 逐类内核优化分析与优先级 |
 | [../AGENTS.md](../AGENTS.md) | 仓库开发约束 |
 | [../engine/tests/qwen4/README.md](../engine/tests/qwen4/README.md) | Qwen4 精度测试工具 |
-| [../engine/src/quant/UPSTREAM.md](../engine/src/quant/UPSTREAM.md) | 量化代码上游归属 |
+| [../engine/src/engine/artifact/quant/UPSTREAM.md](../engine/src/engine/artifact/quant/UPSTREAM.md) | 量化代码上游归属 |
 
 旧的 CUDA/HIP/SYCL/Metal 指南、其它模型文档、历史基准与发布说明已删除。
+`docs/data/` 仅作为发布/能力表工具保留的机器可读清单，不是当前 Qwen4 运行时架构文档。

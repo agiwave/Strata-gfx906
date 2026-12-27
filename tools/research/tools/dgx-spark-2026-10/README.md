@@ -6,7 +6,7 @@ unified-memory box. Each script starts a server from a run config, sends greedy 
 
 | Script | Question |
 | --- | --- |
-| `dgx_smoke.py` | The drop's gate in one command: setup detection, one benchmark cell, the identity gate and a needle, each with a band. It calls `tools/dgx_bench.py`, which stays in `tools/` because [DGX_SPARK_LINUX.md](../../../../docs/DGX_SPARK_LINUX.md) documents it. |
+| `dgx_smoke.py` | The drop's gate in one command: setup detection, one benchmark cell, the identity gate and a needle, each with a band. It calls `tools/dgx_bench.py`, which stays in `tools/` because DGX_SPARK_LINUX.md documents it. |
 | `dgx_quality.py`, `dgx_quality24.py`, `dgx_gate_ref.py` | Same greedy prompts through two configs (5, then 24 prompts), or against a recorded set of answers. |
 | `dgx_needle.py`, `dgx_longctx.py`, `dgx_128k.py` | Hide a fact in a long prompt and ask for it back, at 12K, 60K and 100K tokens. |
 | `dgx_kvresident.py`, `dgx_kvresident2.py` | Is decode at 47K to 56K limited by KV streaming? Compare `--kv-resident` settings. |

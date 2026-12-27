@@ -11,7 +11,7 @@
    - 宿主侧只能调用 `strata::rt`（`engine/include/strata/platform/runtime.hpp`）或 ACE 公开 API。
 2. **Qwen4 基线不能回退**
    - 构建：`cmake -S engine -B build-ace2 && cmake --build build-ace2 --target strata -j`
-   - 基线验证：`bash /tmp/bisect_math.sh ""` 期望 `SKIP=[] -> '4' R ''`。
+   - 基线验证：`bash /tmp/bisect_math.sh ""` 期望 `SKIP=[] -> '2 + 2 = **4**.' R ''`。
    - 正常配置带 DFlash2 草稿；改动后同时验证基线路径与带草稿服务路径。
 3. **宿主与内核分层**
    - 纯宿主元数据/拓扑/布局在 `engine/include/strata/host/` 与 `engine/src/engine/scheduler/`，不包含数值计算内核。
@@ -22,14 +22,14 @@
 
 ## 目录
 
-- `engine/src/modules/<id>/`：各计算模块私有内核与 ACE 描述符表（`kernels/ace_kernel_table.cpp`）、算子包装（`kernels/ops/`）。
+- `engine/src/modules/<id>/`：各计算模块私有内核、私有头与 ACE 描述符表（`kernels/ace_kernel_table.cpp`）、算子包装（`kernels/ops/`）；PLE/ngram/PleTable 归属 `per_layer_embedding/`，跨设备冷专家 `PeerExpertTier` 归属 `mixture_of_experts/`。
 - `engine/src/framework/`：模块发现、`get`/`invoke` 框架。
-- `engine/src/engine/runtime/`：ACE 运行时封装（设备、内存、流、图、VMM、pinned、通信规划）。
-- `engine/src/engine/memory/`：权重表、专家缓存/专家源、远端与 peer 专家、CPU MoE pool。
+- `engine/src/engine/runtime/`：ACE 运行时封装（设备、内存、流、图、VMM、pinned、设备拓扑、通信规划）。
+- `engine/src/engine/memory/`：权重表、专家缓存/专家源、远端多卡专家缓存、CPU MoE pool。
 - `engine/src/engine/scheduler/`：计算计划、算子绑定、图/模型拓扑、布局与 CPU 池宿主适配。
-- `engine/src/engine/artifact/`：权重/量化/q4lite/ngram/PLE 读取与 native dense/head。
+- `engine/src/engine/artifact/`：权重/量化/q4lite 读取与 native dense/head。
 - `engine/src/engine/policy/`：架构默认策略。
-- `engine/src/engine/ace_backend/`：ACE 通用启动运行时、描述符基础设施与共享设备库；不保存全局内核表。
+- `engine/src/engine/ace_backend/`：ACE 通用启动运行时、描述符基础设施与共享设备库（`device_lib/*.inl`）；不保存全局内核表。
 - `engine/src/program/`：命令行入口。
 - `engine/tests/qwen4/`：Qwen4 精度测试工具。
 - `tools/start-chat.sh`、`strata-gfx906-qwen4.json`：本地启动入口与 Qwen4 配置。
@@ -41,3 +41,7 @@
 - [docs/README.md](docs/README.md)
 - [docs/INSTALL.md](docs/INSTALL.md)
 - [docs/QWEN4_35B.md](docs/QWEN4_35B.md)
+- [docs/MODULE_ARCHITECTURE.md](docs/MODULE_ARCHITECTURE.md)
+- [docs/MULTI_DEVICE_ARCHITECTURE.md](docs/MULTI_DEVICE_ARCHITECTURE.md)
+- [docs/COMPUTE_FRAMEWORK.md](docs/COMPUTE_FRAMEWORK.md)
+- [docs/KERNEL_OPTIMIZATION_ANALYSIS.md](docs/KERNEL_OPTIMIZATION_ANALYSIS.md)

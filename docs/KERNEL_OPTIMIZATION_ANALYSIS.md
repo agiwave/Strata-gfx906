@@ -4,8 +4,9 @@
 `agierCompute/tests/bench_qwen4.c`、`agierCompute/docs/QWEN4_BACKEND_ANALYSIS.md`。
 
 本文按 Qwen4 推理热路径逐类分析 Strata 当前 ACE 内核的实现、与 agierCompute 中 Qwen4 调优研究成果的
-差距，以及可落地的优化项。内核实现统一在 `engine/src/backends/ace/ace_kernels*.c`，宿主包装在
-`engine/src/backends/ace/ops/`。
+差距，以及可落地的优化项。内核实现统一在各计算模块 `engine/src/modules/<id>/kernels/*.c`，描述符表在
+`kernels/ace_kernel_table.cpp`，宿主包装在 `kernels/ops/`；共享设备库在
+`engine/src/engine/ace_backend/device_lib/*.inl`。
 
 > 说明：本轮未在设备上重跑性能基准；agierCompute 的加速比是其文档记录值，用于确定优化方向和
 > 验证方法。Strata 侧落地每项优化前应先补对应基准与正确性用例。
@@ -17,8 +18,8 @@
 - `ace_ops_native_mmvq.cpp`：AMD wave64 布局，一条 wavefront 负责一行、一个 block 4 条 wavefront，
   按列数 `NCOLS=1..8` 编译期特化；另有 packed Q8_0 wave/smem 变体、BF16/量化专家内核。
 - `ace_kernels_quant.c`：`ace_mmvq_wave_q80_nc{1..8}_r1` 等，仅 `R=1`（wave 每行单行）；
-  `ace_kernels_quant.c` 与 `ace_launch.cpp` 描述表中没有 `R=2/4` 的实例（描述表仅
-  `SmallTraits<Q80Block,8>,N,1`，`ace_launch.cpp:3818-3825`）。
+  `engine/src/modules/quantization/kernels/ace_kernels_quant.c` 与模块描述符表中没有 `R=2/4` 的实例（描述表仅
+  `SmallTraits<Q80Block,8>,N,1`，`engine/src/modules/quantization/kernels/ace_kernel_table.cpp`）。
 - `ace_ops_native_mmvq.cpp:677-701` 已预留 `STRATA_MMVQ_WAVE_R=2/4` 的启动分支与
   `n_out >= 2560` 阈值，但默认 `R=1`，且 ACE 侧缺少对应内核/描述符，当前无法真正启用。
 
@@ -33,8 +34,8 @@ agierCompute Qwen4 研究结论：
 
 优化建议（按收益排序）：
 
-1. **补齐 R=2/4 多行 wave 内核与描述符**：在 `ace_kernels_quant.c` 增加
-   `native_mmvq_wave_kernel<F,NCOLS,R>` 的 R=2/4 实例（gfx906 wave64），在 `ace_launch.cpp` 注册描述符，
+1. **补齐 R=2/4 多行 wave 内核与描述符**：在 `engine/src/modules/quantization/kernels/ace_kernels_quant.c` 增加
+   `native_mmvq_wave_kernel<F,NCOLS,R>` 的 R=2/4 实例（gfx906 wave64），在模块 `kernels/ace_kernel_table.cpp` 注册描述符，
    并用 `STRATA_MMVQ_WAVE_R` 实测阈值后决定是否默认开启。R 增大不改变每行求和顺序，可保持逐位一致，
    同时把 wave 数减少、让多条权重加载在途。
 2. **向量化与打包点积**：统一使用 32/64/128-bit 权重与激活加载（当前部分内核按字节/16-bit 读取并逐
@@ -51,10 +52,10 @@ agierCompute Qwen4 研究结论：
 
 当前实现：
 
-- `ace_kernels_attn.c`：`ace_qsa_attn_chunk_f16` / `ace_qsa_attn_chunk_q8` 以 CHUNK=64 cell 分块、
+- `engine/src/modules/sparse_attention/kernels/ace_kernels_split_module.c`：`ace_qsa_attn_chunk_f16` / `ace_qsa_attn_chunk_q8` 以 CHUNK=64 cell 分块、
   256 线程、每 kvh 8 个 query head，配合 `ace_qsa_attn_merge` 做 split-KV 合并；KV append/gather、
   indexer key append 独立内核。
-- `ace_ops_qsa_decode_attn.cpp`：按 KV 模式、槽位、批量窗口选择不同模板实例，响应 batch/window。
+- `engine/src/modules/sparse_attention/kernels/ops/ace_ops_qsa_decode_attn.cpp`：按 KV 模式、槽位、批量窗口选择不同模板实例，响应 batch/window。
 - 从 `ace_qsa_attn_chunk_f16` 可见 K 侧逐元素 `const unsigned short b = base[j]; k_f16_to_f32(b)`，
   并以 `sq[8*256]`、`sp[8*64]` 共享内存保存 query/score。
 
@@ -85,7 +86,7 @@ agierCompute Qwen4 研究结论：
 
 ## 3. GDN 递推（recurrent mixer）
 
-当前实现（`ace_kernels_gdn.c`）：
+当前实现（`engine/src/modules/gated_deltanet/kernels/ace_kernels_gdn.c`）：
 
 - `ace_gdn_step_norm_multi`：固定 `S=128`、4 个 row-group、每线程 32 行 state 常驻寄存器，
   grid=(h_v)、block=(S,4)，每 token 双缓冲预取 `k/q` 并用共享内存归约 `red_kv/red_o`，含多个
@@ -121,12 +122,12 @@ agierCompute 研究结论：
 
 当前实现：
 
-- `ace_kernels_moe.c`：格式特化的 decode 专家内核族（`ace_native_gu_kq`、`ace_native_down_kq`、
+- `engine/src/modules/mixture_of_experts/kernels/ace_kernels_split_module.c`：格式特化的 decode 专家内核族（`ace_native_gu_kq`、`ace_native_down_kq`、
   `ace_native_down_multi_kq`、`ace_native_down_lds_*` 覆盖 Q4_K/Q5_K/Q6_K/IQ4_XS）、LDS 暂存
   多 token 路径、共享专家 combine（vec4）、`ace_native_swiglu_quantize_q8_1`（SwiGLU+q8_1）。
 - `ace_kernels_quant.c`：i8 预填充专家内核按 `(FT,GU,TM,NR)` 编译期特化（`STRATA_ACE_I8_DEFINE`），
   含 `ace_i8_tiles` 专家分组 tile 偏移计算。
-- `ace_kernels_moe.c` 还含 `ace_native_gu_q4k/q5k/q6k` 及 PLE/QSA norm 等辅助内核。
+- `engine/src/modules/mixture_of_experts/kernels/` 还含 `ace_native_gu_q4k/q5k/q6k` 及 PLE/QSA norm 等辅助内核。
 
 agierCompute 研究结论：
 
@@ -157,10 +158,10 @@ token 一致；prefill/decode 基准按格式记录有效带宽/GFLOPS。
 
 当前实现：
 
-- q4_lite 256/8 快速路径 `ace_route_topk_w64`（`ace_kernels_moe.c:893`）：64-lane wavefront/ token，
+- q4_lite 256/8 快速路径 `ace_route_topk_w64`（`mixture_of_experts/kernels/`）：64-lane wavefront/ token，
   每 lane 4 个 key，保序整数键（NaN→-FLT_MAX、-0 合并）做 8 轮 XOR 树 top-k，只对选中的 8 个 logit
-  做 expf 并归一化（两个 32-lane 子组归约）；由 `native_router_topk_logits` 启动（`ace_ops_native_router.cpp:101`）。
-- 通用回退 `ace_router_top10_wave`（`ace_kernels_router.c`）：全专家 softmax（double 串行求和）+
+  做 expf 并归一化（两个 32-lane 子组归约）；由 `native_router_topk_logits` 启动（`mixture_of_experts/kernels/ops/`）。
+- 通用回退 `ace_router_top10_wave`（`mixture_of_experts/kernels/ace_kernels_router.c`）：全专家 softmax（double 串行求和）+
   k 轮串行选择，每轮 2 次 `BARRIER()`；对 256/8 而言 exp 数量与 barrier 数明显偏多。
 - `ace_route_top8`（早期单 warp/token 版本）；`native_router_topk` 的通用 256/8 分支
   `route_topk` 仍是 `unsupported_kernel` 占位。
@@ -179,9 +180,9 @@ token 一致；prefill/decode 基准按格式记录有效带宽/GFLOPS。
 
 ## 6. Fused GR / norm / residual / PLE
 
-当前实现：`ace_kernels_gr.c` 提供 `gr_norm_split_fast`、`gr_up_fast`、`gr_down_split/staged/single`、
+当前实现：`engine/src/modules/hyper_connection/kernels/` 提供 `gr_norm_split_fast`、`gr_up_fast`、`gr_down_split/staged/single`、
 `gr_down_multi`、`gr_post_multi`、`gr_mix_r`、`gr_write_norm_rs`、`gr_pre_gated_*`、`to_bf16*` 等；
-`ace_ops_native_ple_postops.cpp` 提供 PLE 的 cast/gate/conv/norm 融合链。
+`per_layer_embedding/kernels/ops/ace_ops_native_ple_postops.cpp` 提供 PLE 的 cast/gate/conv/norm 融合链。
 
 优化建议：
 
@@ -197,7 +198,7 @@ token 一致；prefill/decode 基准按格式记录有效带宽/GFLOPS。
 
 ## 7. Prefill GEMM
 
-当前实现：`ace_kernels_gemm.c` 的 `ace_prefill_gemm` 为 32×32 tile、block=(16,16)、共享内存
+当前实现：`engine/src/modules/gemm/kernels/` 的 `ace_prefill_gemm` 为 32×32 tile、block=(16,16)、共享内存
 32×16 X/W、K 步长 16、每线程 2×2 累加器、标量读写与每 K 步 2 次 barrier；支持 X/W 的 F16/BF16
 标志。
 
@@ -215,8 +216,8 @@ token 一致；prefill/decode 基准按格式记录有效带宽/GFLOPS。
 
 ## 8. DFlash2 / draft 与 verify 窗口内核
 
-- `ace_ops_dflash2.cpp` 已有 conv+quant、conv+rms+quant、norm_rope_qk、kv_ring、swiglu_quant、
-  gemm_rows、topk_part/merge、select_pair_q4 等融合内核；`ace_ops_verify_kernels.cpp` 覆盖多 token
+- `speculative_decoding/kernels/ops/` 下的 dflash2 包装 已有 conv+quant、conv+rms+quant、norm_rope_qk、kv_ring、swiglu_quant、
+  gemm_rows、topk_part/merge、select_pair_q4 等融合内核；`speculative_decoding/kernels/ops/ace_ops_verify_kernels.cpp` 覆盖多 token
   GDN、resident plan、append/merge、logits 非有限检测。
 - 优化建议：draft head 的 GEMV 复用多行 R=2/4 变体；top-k/merge 的规约改为 warp 内完成并减少
   scratch 往返；verify 窗口按 `RoundPlan`（`rows=1+drafts`）批处理，commit 与状态写回融合；
@@ -232,7 +233,7 @@ token 一致；prefill/decode 基准按格式记录有效带宽/GFLOPS。
    与 `compute::ModelSpec`/`ModelTopology` 对齐：按模型几何编译期特化，保留通用运行时回退，
    支撑非 Qwen4 模型。
 3. **设备原语统一**：补 `k_ldcg`、half2/bf16x2 打包点积、16B 向量装载/存储、warp 归约等公共原语，
-   避免各 `ace_kernels_*.c` 重复实现标量转换（当前热点中仍可见逐元素 `k_f16_to_f32`）。
+   避免各 模块 `kernels/*.c` 重复实现标量转换（当前热点中仍可见逐元素 `k_f16_to_f32`）。
 4. **多请求/多设备**：内核启动形状应按 `compute::plan` 的 `RowSpan`/`DeviceTopology` 组织：
    同一 tick 同 kind 的多请求行合并为一次批处理启动；pipeline/expert-parallel 分片按设备展开，
    避免为每个请求/每层重复启动。
@@ -257,7 +258,7 @@ token 一致；prefill/decode 基准按格式记录有效带宽/GFLOPS。
 ## 11. 采样器路径（本轮运行时审计修复）
 
 **根因**：Web/API 请求默认走模型卡的非贪心采样（例如 instruct：temperature=0.7、top_p=0.8、
-top_k=20、presence_penalty=1.5；thinking：1.0/0.95/20）。`ace_ops_sampler.cpp` 中非贪心路径的
+top_k=20、presence_penalty=1.5；thinking：1.0/0.95/20）。`sampler/kernels/ops/` 中非贪心路径的
 `sampler_split_part_kernel`、`sampler_split_merge_kernel`、`sampler_one_block_kernel` 仍是
 `unsupported_kernel` 占位，ACE 启动空描述符返回 `Invalid argument`，引擎以退出码 1 结束，表现为
 “the engine stopped unexpectedly … sample_tokens launch: Invalid argument”。此前只测贪心（temperature=0）
@@ -265,7 +266,7 @@ top_k=20、presence_penalty=1.5；thinking：1.0/0.95/20）。`ace_ops_sampler.c
 
 **已修复**：
 
-- 新增 `ace_kernels_sampler.c`：移植 `ace_sampler_split_part`、`ace_sampler_split_merge`、
+- `sampler/kernels/`：移植 `ace_sampler_split_part`、`ace_sampler_split_merge`、
   `ace_sampler_one_block`，覆盖 penalties（bitmap+history）→ logits top-k（稳定平局）→ top_p →
   min_p → temperature → Philox/gumbel pick；warp 归约统一使用固定 32-lane
   `k_shuffle_xor_w/k_shuffle_down_w`，兼容 wave64；共享候选用分离的 id/value 数组，不依赖 `int2` 设备

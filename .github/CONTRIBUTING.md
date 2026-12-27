@@ -96,8 +96,8 @@ heading and write `n/a — <reason>` (never bare `n/a` or deleted headings).
   naming the exact baseline commit SHA and candidate commit SHA, exact commands, GPU/VRAM/OS, **both decode and prefill
   numbers**, and raw output/logs. Sanity-check results against GPU memory bandwidth and report run-to-run variance and
   any failed runs. One fast run does not justify changing a default or claiming a speedup for other hardware. Follow
-  [COMMUNITY_BENCHMARKS.md](../docs/COMMUNITY_BENCHMARKS.md) (and the draft
-  [BENCHMARK_PROTOCOL.md](../docs/BENCHMARK_PROTOCOL.md) once activated).
+  COMMUNITY_BENCHMARKS.md (and the draft
+  BENCHMARK_PROTOCOL.md once activated).
 - **Numerics and Quantization PRs (Golden-36 + parity required):** Any change affecting quantization, dequantization,
   kernels, sampling, or numerical precision requires full **Golden-36** KLD/top-1 results vs. BF16 plus greedy and
   speculative-drafting lossless parity checks — smoke tests alone are not sufficient. Anything that materially hurts
@@ -183,6 +183,6 @@ contribution with honest limits is far easier to review and merge.
 A results-only PR should contain the human report, raw measurements, sanitized configuration, and supporting
 logs. Keep it separate from engine changes and include poor results and failed requests.
 
-The [current community benchmark guide](../docs/COMMUNITY_BENCHMARKS.md) remains available for measurements made
-with today's tools. The [new protocol](../docs/BENCHMARK_PROTOCOL.md) defines the draft standard and future approval
+The current community benchmark guide remains available for measurements made
+with today's tools. The new protocol defines the draft standard and future approval
 workflow. Its draft status must remain visible: existing reports are not automatically standard or approved.

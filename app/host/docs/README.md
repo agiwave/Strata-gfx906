@@ -9,7 +9,7 @@ Current:
 
 ## How the host is organised
 
-This replaces the 14 October 2026 native-engine handover (kept in [history](../../../docs/history/apps/host/docs/native-engine-handover.md); it was written against engine 0.1.38).
+This replaces the 14 October 2026 native-engine handover (kept in history; it was written against engine 0.1.38).
 
 | Module | Responsibility |
 | --- | --- |
@@ -32,16 +32,16 @@ Contracts that still hold:
 
 ## Moved to history
 
-Pointer: [history/README.md](../../../docs/history/README.md). The files, unchanged:
+Pointer: history/README.md. The files, unchanged:
 
 | Was | Now |
 | --- | --- |
-| `audit-fixes/` (next to this folder) | [history/apps/host/audit-fixes](../../../docs/history/apps/host/audit-fixes/README.md) |
-| `README-historical.md` | [history/apps/host/docs/README-historical.md](../../../docs/history/apps/host/docs/README-historical.md) |
-| `native-engine-handover.md` | [history/apps/host/docs/native-engine-handover.md](../../../docs/history/apps/host/docs/native-engine-handover.md) |
-| `annotations-19-2026-10-09.md`, `annotations-32-2026-10-09.md`, `annotations-followup-2026-10-09.md` | [history/apps/host/docs/](../../../docs/history/apps/host/docs) |
-| `chat-shell-2026-10-06.md`, `ui-followup-2026-10-06.md` | [history/apps/host/docs/](../../../docs/history/apps/host/docs) |
-| `design-improvements-2026-10-05.md`, `dsh-recon.md`, `engine-models-onboarding-2026-10-05.md` | [history/apps/host/docs/](../../../docs/history/apps/host/docs) |
-| `user-feedback-2026-10-05.md`, `user-feedback-2026-10-06.md` | [history/apps/host/docs/](../../../docs/history/apps/host/docs) |
-| `persona-review-2026-10-05/` | [history/apps/host/docs/persona-review-2026-10-05](../../../docs/history/apps/host/docs/persona-review-2026-10-05/decision-report.md) |
-| `plans/` | [history/apps/host/docs/plans](../../../docs/history/apps/host/docs/plans/README.md) |
+| `audit-fixes/` (next to this folder) | history/apps/host/audit-fixes |
+| `README-historical.md` | history/apps/host/docs/README-historical.md |
+| `native-engine-handover.md` | history/apps/host/docs/native-engine-handover.md |
+| `annotations-19-2026-10-09.md`, `annotations-32-2026-10-09.md`, `annotations-followup-2026-10-09.md` | history/apps/host/docs/ |
+| `chat-shell-2026-10-06.md`, `ui-followup-2026-10-06.md` | history/apps/host/docs/ |
+| `design-improvements-2026-10-05.md`, `dsh-recon.md`, `engine-models-onboarding-2026-10-05.md` | history/apps/host/docs/ |
+| `user-feedback-2026-10-05.md`, `user-feedback-2026-10-06.md` | history/apps/host/docs/ |
+| `persona-review-2026-10-05/` | history/apps/host/docs/persona-review-2026-10-05 |
+| `plans/` | history/apps/host/docs/plans |

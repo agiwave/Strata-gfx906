@@ -39,16 +39,12 @@ public:
     bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const;
-    bool optimized_decode() const { return !peer_helper_ && remote_opt_ != nullptr; }
-    /// True when a HIP peer helper is the cold tier (cuda-hip): its table is fixed at open() and never swaps,
-    /// so a caller may rely on `holds()` for the whole session.  False for the CUDA1..3 caches, which the
-    /// adaptive tier swaps in and out and whose coverage must therefore be asked per expert, per request.
-    bool peer_helper() const { return peer_helper_; }
+    bool optimized_decode() const { return remote_opt_ != nullptr; }
     bool finish(float* out, std::string& err);
-    int64_t resident() const { return peer_helper_ ? peer_resident_ : cache_.resident(); }
+    int64_t resident() const { return cache_.resident(); }
     int64_t computed() const { return computed_; }
     int64_t launched_layers() const { return launched_layers_; }
-    double gib() const { return peer_helper_ ? peer_gib_ : cache_.gib(); }
+    double gib() const { return cache_.gib(); }
     uint64_t returned_bytes() const { return returned_bytes_; }
     uint64_t full_row_bytes() const { return full_row_bytes_; }
     /// host time spent in begin() (staging + launches) and in finish() (waiting for this GPU), cumulative
@@ -68,14 +64,6 @@ private:
     friend class RemoteExpertOpt;
     RemoteExpertOpt* remote_opt_ = nullptr;
     int device_ = -1;
-    bool peer_helper_ = false;   ///< cold experts and PLE live on the peer HIP helper device
-    int64_t peer_resident_ = 0;
-    double peer_gib_ = 0;
-    int64_t peer_n_ = 0;         ///< entries in the last peer request
-    bool peer_pending_ = false;  ///< a helper request is in flight until finish() waits for it
-    std::vector<uint8_t> peer_holds_;
-    std::vector<uint8_t> peer_owned_;
-    std::vector<float> peer_out_;
     int64_t n_expert_ = 0;
     int32_t groups_ = 0;
     int64_t computed_ = 0;

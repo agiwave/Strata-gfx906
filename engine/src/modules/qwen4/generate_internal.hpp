@@ -93,7 +93,6 @@
 #include "strata/core/remote_experts.hpp"
 #include "rules/device_policy.hpp"
 #include "rules/placement_table.hpp"
-#include "strata/core/peer_helper.hpp"
 #include "strata/core/on_device.hpp"
 #include "rules/peer_autonomous_policy.hpp"
 #include "../mixture_of_experts/peer_expert_tier.hpp"
@@ -267,13 +266,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
-#define PEER_HELPER_BIN_ENV "STRATA_CUDA_HELPER_BIN"
-#define PEER_HELPER_PACK_ENV "STRATA_CUDA_HELPER_PACK"
-#define PEER_HELPER_NATIVE_ENV "STRATA_CUDA_HELPER_NATIVE"
-#define PEER_HELPER_PLE_ENV "STRATA_CUDA_HELPER_PLE"
-#define PEER_HELPER_PLE_GGUF_ENV "STRATA_CUDA_HELPER_PLE_GGUF"
-#define PEER_HELPER_BINARY "strata-cuda-helper"
 
 namespace strata::program::generate_detail {
 using DraftControl = strata::spec::DraftController;
@@ -639,9 +631,9 @@ struct Options {
     std::string device_budget;      // --device-budget "cuda:0=...,hip:0=...,cpu=..." (exact bytes)
     std::string scheduler;          // --scheduler layered|parallel|hybrid (default layered)
     uint64_t hot_expert_budget_bytes = 0;  // budget for the hot device's expert cache (0 = auto)
-    uint64_t hip_budget_bytes = 0;         // budget for the HIP helper's PLE + cold experts (0 = auto)
+    uint64_t hip_budget_bytes = 0;         // budget for the cold device's PLE + cold experts (0 = auto)
     bool ple_auto = false;                 // PLE device is chosen by the engine from the device budgets
-    std::string cold_device;        // override the cold device role: cpu | ram | hip | cuda
+    std::string cold_device;        // override the cold device role: cpu | ram | hip | cuda (peer GPU needs --device-order)
     std::string ple_device;         // override the PLE device role: cpu | ram | hip | cuda
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
@@ -802,7 +794,8 @@ struct Options {
     /// to them.  Measured at 256 slots: **1781 of 60000 = 2.97%**, against **21.4%** for 8 slots per layer and
     /// **70.4%** for 64, from `Memory/cache_allocation.py` on the same run's routing.  Off by default.
     bool expert_cache_per_layer = false;
-    /// Multi-GPU: a second expert tier on CUDA device `peer_device` (-1 = off), `peer_reserve_mib` left free
+    /// Multi-device: in-process cold tier `peer_device` (-1 = off) via MoE PeerExpertTier + device PLE,
+    /// `peer_reserve_mib` left free
     /// there, `peer_slots` caps its size (0 = as many as fit), `peer_adapt_swaps` per adaptive round
     /// (-1 = adapt_swaps).
     int peer_device = -1;

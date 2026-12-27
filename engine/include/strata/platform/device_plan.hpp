@@ -3,7 +3,7 @@
 // 所有可放置资源（dense 层权重、专家权重、PLE 表、KV）都由同一套设备拓扑和预算求解：
 // 不存在为 PLE/专家/层单独写的 if-else 设备选择逻辑。调用方只提供设备能力/容量和资源字节数，
 // 求解器按设备优先级（hot -> warm -> cold -> host CPU/RAM）输出 owner 表；运行期执行器根据
-// owner 选择对应设备提供者（本机 GPU、peer GPU、CPU host、RAM/file tier）。
+// owner 选择对应设备提供者（本机 GPU、同进程 peer GPU、CPU host、RAM/file tier）。
 #pragma once
 
 #include <algorithm>
@@ -17,7 +17,7 @@ namespace strata::platform {
 
 enum class DeviceKind : std::uint8_t {
     Accelerator,       // 本机 ACE 加速器（GPU）
-    PeerAccelerator,   // 独立进程/PCIe peer 加速器（冷 GPU）
+    PeerAccelerator,   // 同进程/PCIe peer 加速器（冷 GPU，可由 ACE 跨后端执行）
     HostCpu,           // 宿主机 CPU（PLE 表读取/CPU 专家池）
     HostRam,           // 宿主机 RAM/文件回退层（不可计算，仅数据驻留）
 };

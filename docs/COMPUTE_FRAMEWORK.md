@@ -64,7 +64,7 @@ decode round（自回归循环）
 
 ## 2. 新框架：`strata::compute`
 
-头文件：`engine/include/strata/compute/plan.hpp`，实现：`engine/src/compute/plan.cpp`。纯宿主逻辑，
+头文件：`engine/include/strata/compute/plan.hpp`，实现：`engine/src/engine/scheduler/plan.cpp`。纯宿主逻辑，
 不调用设备、不启动内核。
 
 ### 2.1 模型描述（模型无关）
@@ -132,7 +132,7 @@ struct RoundPlan {
   `include/strata/scheduler/`，模型调优头位于 `src/modules/qwen4/include/strata/core/`。
 - **文件组织**：`qwen4` 模型编排（`layer`/`session`/`verify`/`dflash2`/`mtp`/`prefill`/`generate` 及规则头）位于
   `src/modules/qwen4/`（含 `prefill/`、`rules/`、私有 `include/`）；`verify.cpp` 拆出窗口/批量/流水线 TU 与内部头；
-  `prefill.cpp` 拆出初始化、layer-major/suffix-batch、顶层运行入口；`generate.cpp` 的 helper/类型/全局声明与实现
+  `prefill.cpp` 拆出初始化、layer-major/suffix-batch、顶层运行入口；`generate.cpp` 的辅助类型/全局声明与实现
   拆入内部头与 support TU。公共计算契约仅保留 `include/strata/module/module.hpp`。
 
 ### 2.5 多设备：`DeviceTopology`
@@ -167,13 +167,13 @@ TickPlan plan_tick(cursors, policy, devices);
 
 | 文件 | 改动 |
 | --- | --- |
-| `engine/include/strata/compute/plan.hpp`、`engine/src/compute/plan.cpp` | 新增通用调度规划层（模型描述、拓扑、阶段掩码、轮次/多设备/多请求规划） |
-| `engine/src/core/session.cpp` | `gdn_point_at`/capture/loop/token 与状态分配全部改用 `ModelTopology` 的 `StateKind`、`state_ord` 和前缀和；不再直接按 `qsa_interval` 推 QSA/GDN ordinal |
-| `engine/src/core/layer.cpp` | `block_layer_pre` 阶段开关改用 `pre_stage_mask`；QSA 判定与 PLE hook 改用 `LayerSlot` |
-| `engine/src/program/generate.cpp` | stage timing 名称由 `compute::stage_name` 统一提供 |
+| `engine/include/strata/compute/plan.hpp`、`engine/src/engine/scheduler/plan.cpp` | 新增通用调度规划层（模型描述、拓扑、阶段掩码、轮次/多设备/多请求规划） |
+| `engine/src/modules/qwen4/session.cpp` | `gdn_point_at`/capture/loop/token 与状态分配全部改用 `ModelTopology` 的 `StateKind`、`state_ord` 和前缀和；不再直接按 `qsa_interval` 推 QSA/GDN ordinal |
+| `engine/src/modules/qwen4/layer.cpp` | `block_layer_pre` 阶段开关改用 `pre_stage_mask`；QSA 判定与 PLE hook 改用 `LayerSlot` |
+| `engine/src/modules/qwen4/generate.cpp` | stage timing 名称由 `compute::stage_name` 统一提供 |
 | `engine/CMakeLists.txt` | 增加 `test_compute_plan` 目标与 CTest 注册 |
 
-内核（`engine/src/backends/ace/ace_kernels*.c`）未改动。
+内核（`engine/src/modules/*/kernels/ace_kernels*.c`）未改动。
 
 ## 4. 测试与验证
 
@@ -184,7 +184,7 @@ ctest --test-dir build-ace2 --output-on-failure
 bash /tmp/bisect_math.sh ""            # Qwen4 现有基线，期望 SKIP=[] -> '4' R ''
 ```
 
-`engine/tests/compute/test_compute_plan.cpp` 覆盖（当前 1011 项断言）：
+`engine/tests/compute/test_compute_plan.cpp` 覆盖（当前 4913 项断言）：
 
 - 通用 `ModelSpec`/`ModelTopology`：显式混合层、默认层回落、空模型、全局 state ordinal、hooks、元数据；
 - `model_spec_from_geometry` 适配：Qwen4 40 层 stride、48 层、全注意力、自定义 PLE 层；

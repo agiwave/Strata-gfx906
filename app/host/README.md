@@ -2,7 +2,7 @@
 
 This folder is the app's Node host (`server/`) and its web interface (`src/`, React and Vite). The desktop shell that wraps
 them is [`../desktop`](../desktop) (Tauri). The engine and Strata Control are Python and C++ and live elsewhere in the
-repository; see [docs/SOURCE_INSTALL.md](../../docs/SOURCE_INSTALL.md) and [packaging/README.md](../../tools/packaging/README.md).
+repository; see docs/SOURCE_INSTALL.md and [packaging/README.md](../../tools/packaging/README.md).
 
 ## Start from a fresh clone
 

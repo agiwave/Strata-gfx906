@@ -7,20 +7,18 @@
 #   - Anthropic 兼容 API： /v1/messages
 #   - 自带聊天网页：     http://127.0.0.1:8080/
 #
-# 默认配置：<仓库根>/strata-cuda-hip-qwen4.json
-#   - NVIDIA A3000 负责 dense 权重、KV cache 与热专家缓存，AMD MI50 (gfx906)
-#     通过 strata-hip-helper 负责冷专家与 PLE 表（--device-policy cuda-hip）
+# 默认配置：<仓库根>/strata-gfx906-qwen4.json（MI50 gfx906 + DFlash2 草稿器）
 #   - --max-context 262144   (256K 上下文)
 #   - --kv int8 --kv-resident 20480
 #   - --draft dflash2        (DFlash2 草稿器)
-#   纯 gfx906 配置：<仓库根>/strata-gfx906-qwen4.json（--no-dflash/--mtp 回退用
-#   strata-gfx906-qwen4-mtp.json）
-#   默认叠加 tuning/cuda-hip-best.json（cuda-hip 长上下文最优；--no-tuning 关闭）
-#   与 tuning/best.json（仅纯 gfx906 配置自动叠加）
+#   - 回退配置：strata-gfx906-qwen4-mtp.json（--no-dflash/--mtp）
+#   - 默认叠加 tuning/best.json（--no-tuning 关闭）
+#   - 多设备（如 CUDA 热设备 + HIP 冷/PLE 设备，无 helper 子进程）使用引擎
+#     --device-order cuda:0,hip:0,cpu 配置（见 docs/MULTI_DEVICE_ARCHITECTURE.md）
 #
 # 用法：
-#   <仓库根>/start-chat.sh              # 默认 cuda-hip 配置（不走 gfx906 调优）
-#   <仓库根>/start-chat.sh --no-dflash  # 纯 gfx906 的 DFlash2/MTP 回退配置
+#   <仓库根>/start-chat.sh              # 默认 gfx906 + DFlash2 配置
+#   <仓库根>/start-chat.sh --no-dflash  # gfx906 的 MTP 回退配置
 #   <仓库根>/start-chat.sh --no-tuning  # 不叠加任何调优（纯基线配置）
 #   <仓库根>/start-chat.sh --tuning tuning/<name>.json  # 显式叠加指定调优（env/user_args）
 #   STRATA_CONFIG=<其他配置.json> ./start-chat.sh
@@ -28,12 +26,8 @@
 #
 # 调优（A/B 对比）：tuning/ 下的 JSON 只写要覆盖的部分（env / user_args），
 # 由 bench/make_config.py 合并进生效配置；引擎计速日志落在 logs/engine.log。
-# 自动叠加：gfx906 配置叠加 tuning/best.json（gfx906 开关集合，含 STRATA_Q8_PACKED 等，
-# 套到 CUDA 热设备上会多占约 1.3 GiB 显存并挤压热专家缓存，所以不用于 cuda-hip）；
-# cuda-hip 配置叠加 tuning/cuda-hip-best.json（dense TC MIN_T=4 + exact bit-plane head +
-# --prefill auto；2026-12-18 16K prompt / 1000 decode 实测 decode +7.8%、prefill +28%）。
-# 需要显式其他调优用 --tuning；--no-tuning 关闭自动叠加。
-# 详见 bench/README.md 与 tuning/ 内各文件。
+# 自动叠加：gfx906 配置叠加 tuning/best.json；需要显式其他调优用 --tuning，
+# --no-tuning 关闭自动叠加。详见 bench/README.md 与 tuning/ 内各文件。
 
 set -uo pipefail
 
@@ -68,14 +62,6 @@ case "$(basename "$CFG")" in
     fi
     if [ "$NO_TUNING" = "0" ] && [ -n "${TUNING:-}" ] && [ -f "$ROOT/tuning/best.json" ]; then
       EXTRA_TUNING="$ROOT/tuning/best.json"
-    fi
-    ;;
-  strata-cuda-hip-*.json)
-    if [ "$NO_TUNING" = "0" ] && [ -z "${TUNING:-}" ] && [ -f "$ROOT/tuning/cuda-hip-best.json" ]; then
-      TUNING="$ROOT/tuning/cuda-hip-best.json"
-    fi
-    if [ "$NO_TUNING" = "0" ] && [ -n "${TUNING:-}" ] && [ -f "$ROOT/tuning/cuda-hip-best.json" ]; then
-      EXTRA_TUNING="$ROOT/tuning/cuda-hip-best.json"
     fi
     ;;
 esac

@@ -904,14 +904,6 @@ int strata_program_generate_main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: device policy: cold device %s is the hot device; use ram for the hot device's host RAM or cpu for the CPU pool\n", cold.c_str());
                 return 2;
             }
-#define PEER_HELPER_BIN_ENV "STRATA_CUDA_HELPER_BIN"
-#define PEER_HELPER_PACK_ENV "STRATA_CUDA_HELPER_PACK"
-#define PEER_HELPER_NATIVE_ENV "STRATA_CUDA_HELPER_NATIVE"
-#define PEER_HELPER_PLE_ENV "STRATA_CUDA_HELPER_PLE"
-#define PEER_HELPER_PLE_GGUF_ENV "STRATA_CUDA_HELPER_PLE_GGUF"
-#define PEER_HELPER_BINARY "strata-cuda-helper"
-#define PEER_HELPER_LABEL "cuda"
-            bool peer_helper = false;
             // --device-order 的冷加速器由本进程 ACE 运行时直接执行（MoE PeerExpertTier + 设备 PLE）。
             const bool inproc_peer = o.order_peer_inprocess && peer_on(o);
             bool ple_on_peer = (ple == (hot == "cuda" ? "hip" : "cuda"));
@@ -928,42 +920,16 @@ int strata_program_generate_main(int argc, char** argv) {
                     std::fprintf(stderr, "strata generate: device policy: cold device %s is not a peer device in this build\n", cold.c_str());
                     return 2;
                 }
-                if (inproc_peer) {
-                    // 同一进程内 ACE 运行时同时持有两个后端设备：主设备保留热专家缓存，冷设备由
-                    // PeerExpertTier 直接通过 ACE MoE 模块内核执行，无需 helper 子进程和共享内存协议。
-                    o.mmap_experts = true;
-                    o.resident_cpu_experts = o.resident_pin = o.resident_soft = false;
-                    policy_env("STRATA_PREFILL_CPU_SHARE", "0", 0);
-                    policy_env("STRATA_DISJOINT_ADAPT", "1", 0);
-                } else {
-                o.expert_cache_remote[0] = std::numeric_limits<int>::max();
-                o.expert_cache_remote_auto[0] = true;
-                peer_helper = true;
-                // The cold experts live in the helper's VRAM and the hot cache in the hot device's VRAM;
-                // copying the whole expert arena into host RAM (and pinning it) would duplicate them and
-                // leave nothing for the helper's load, so read through the mapped GGUF instead.
+                if (!inproc_peer) {
+                    std::fprintf(stderr, "strata generate: device policy %s: 冷加速器需要进程内 peer；请使用 --device-order 指定设备顺序（如 --device-order cuda:0,hip:0,cpu），helper 子进程方案已移除\n", hot.c_str());
+                    return 2;
+                }
+                // 同一进程内 ACE 运行时同时持有两个后端设备：主设备保留热专家缓存，冷设备由
+                // PeerExpertTier 直接通过 ACE MoE 模块内核执行，无需共享内存协议。
                 o.mmap_experts = true;
                 o.resident_cpu_experts = o.resident_pin = o.resident_soft = false;
                 policy_env("STRATA_PREFILL_CPU_SHARE", "0", 0);
-                policy_env("STRATA_DISJOINT_ADAPT", "1", 0);   // leave every helper-held expert to the helper
-                if (!std::getenv(PEER_HELPER_BIN_ENV)) {
-                    char exe[4096];
-                    const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-                    if (n > 0) {
-                        exe[n] = '\0';
-                        std::string path(exe);
-                        const size_t slash = path.find_last_of('/');
-                        path = (slash == std::string::npos ? std::string() : path.substr(0, slash + 1)) + PEER_HELPER_BINARY;
-                        if (access(path.c_str(), X_OK) == 0) policy_env(PEER_HELPER_BIN_ENV, path.c_str(), 0);
-                    }
-                }
-                if (!std::getenv(PEER_HELPER_BIN_ENV)) {
-                    std::fprintf(stderr, "strata generate: device policy %s: helper binary %s is not built beside this engine; build the target or set %s\n", hot.c_str(), PEER_HELPER_BINARY, PEER_HELPER_BIN_ENV);
-                    return 2;
-                }
-                policy_env(PEER_HELPER_PACK_ENV, o.pack.c_str(), 0);
-                if (!o.native_preset.empty()) policy_env(PEER_HELPER_NATIVE_ENV, o.native_preset.c_str(), 0);
-                }
+                policy_env("STRATA_DISJOINT_ADAPT", "1", 0);
             } else if (cold == "cuda") {
                 std::fprintf(stderr, "strata generate: device policy: cold device cuda needs a HIP build (this build's hot device is cuda); use a HIP build for hip+cuda\n");
                 return 2;
@@ -976,8 +942,8 @@ int strata_program_generate_main(int argc, char** argv) {
             } else if (ple == "ram") {
                 if (!o.ple_io_explicit) o.ple_io = "ram";
             } else if (ple == "hip" || (hot == "hip" && ple == "cuda")) {
-                if (!peer_helper && !inproc_peer) {
-                    std::fprintf(stderr, "strata generate: device policy: PLE on %s needs a peer cold device in this build\n", ple.c_str());
+                if (!inproc_peer) {
+                    std::fprintf(stderr, "strata generate: device policy: PLE on %s 需要进程内 peer；请使用 --device-order 指定热/冷设备（helper 子进程方案已移除）\n", ple.c_str());
                     return 2;
                 }
             } else if (ple == "cuda") {
@@ -986,41 +952,6 @@ int strata_program_generate_main(int argc, char** argv) {
             } else {
                 std::fprintf(stderr, "strata generate: unknown PLE device %.32s (use cpu, ram or hip)\n", ple.c_str());
                 return 2;
-            }
-            if (peer_helper && o.hip_budget_bytes > 0) {
-                const std::string b = std::to_string(o.hip_budget_bytes);
-                policy_env(
-                    "STRATA_CUDA_VRAM_BUDGET_BYTES"
-                    , b.c_str(), 1);
-                // PLE is one table used on every token; give it priority over cold experts.  When the budget
-                // cannot hold PLE, move PLE to the CPU unless the user explicitly asked for PLE on HIP.
-                if (ple_on_peer && !o.ple_gguf.empty()) {
-                    uint64_t ple_bytes = 0;
-                    try {
-                        strata::GgufFile pg(o.ple_gguf);
-                        if (const strata::TensorInfo* t = pg.find("per_layer_token_embd.weight"))
-                            ple_bytes = strata::tensor_payload_bytes(*t);
-                    } catch (...) {
-                        ple_bytes = 0;
-                    }
-                    if (ple_bytes > 0) {
-                        const strata::platform::DevicePlan plan =
-                            plan_qwen4_ple(true, o.hip_budget_bytes, ple_bytes, 0, true);
-                        if (plan.ple_owner != 0) {
-                            if (o.ple_device == "hip") {
-                                std::fprintf(stderr, "strata generate: device plan places PLE on %s; HIP budget %llu B is smaller than the PLE table (%llu B); raise the budget or use --ple-device cpu\n",
-                                             plan.describe().c_str(), (unsigned long long) o.hip_budget_bytes,
-                                             (unsigned long long) ple_bytes);
-                                return 2;
-                            }
-                            std::fprintf(stderr, "strata generate: device plan places PLE on host-cpu (%s); HIP budget %llu B vs PLE table %llu B\n",
-                                         plan.describe().c_str(), (unsigned long long) o.hip_budget_bytes,
-                                         (unsigned long long) ple_bytes);
-                            ple = "cpu";
-                            ple_on_peer = false;
-                        }
-                    }
-                }
             }
             if (inproc_peer && ple_on_peer && o.hip_budget_bytes > 0 && !o.ple_gguf.empty() &&
                 !o.ple_device.empty() && ple == o.ple_device) {
@@ -1043,10 +974,6 @@ int strata_program_generate_main(int argc, char** argv) {
                         return 2;
                     }
                 }
-            }
-            if (peer_helper) {
-                const bool ple_auto = o.ple_auto && ple_on_peer;
-                policy_env(PEER_HELPER_PLE_ENV, ple_auto ? "auto" : (ple_on_peer ? "1" : "0"), 1);
             }
             std::fprintf(stderr, "strata generate: device policy hot=%s cold=%s ple=%s%s\n", hot.c_str(), cold.c_str(), ple.c_str(),
                          inproc_peer ? " (in-process peer)" : "");
@@ -1923,14 +1850,6 @@ int strata_program_generate_main(int argc, char** argv) {
     if (!o.no_ple && o.ple_gguf.empty()) {
         std::fprintf(stderr, "strata generate: --ple-gguf is required; --no-ple explicitly enables a diagnostic ablation\n");
         return 2;
-    }
-    if (std::getenv(PEER_HELPER_BIN_ENV)) {
-        auto env_once = [](const char* n, const char* v) {
-            setenv(n, v, 0);
-        };
-        if (!o.ple_gguf.empty()) env_once(PEER_HELPER_PLE_GGUF_ENV, o.ple_gguf.c_str());
-        if (!o.native_preset.empty()) env_once(PEER_HELPER_NATIVE_ENV, o.native_preset.c_str());
-        env_once(PEER_HELPER_PACK_ENV, o.pack.c_str());
     }
     // P7 audit: positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
@@ -3151,7 +3070,6 @@ int strata_program_generate_main(int argc, char** argv) {
     bool peer_ple_inprocess = false;
     uint64_t peer_inprocess_slot_budget = 0;
     {
-        const char* hb = std::getenv(PEER_HELPER_BIN_ENV);
         if (o.order_peer_inprocess && peer_on(o)) {
             // 进程内多设备：PLE 与冷专家共享冷加速器容量，由通用放置求解器按预算决定 PLE 归属。
             uint64_t budget = o.hip_budget_bytes;
@@ -3218,62 +3136,6 @@ int strata_program_generate_main(int argc, char** argv) {
             if (o.hip_budget_bytes > 0) {
                 const uint64_t ple_use = peer_ple_inprocess ? ple_bytes : 0;
                 peer_inprocess_slot_budget = o.hip_budget_bytes > ple_use ? o.hip_budget_bytes - ple_use : 0;
-            }
-        } else if (hb != nullptr && hb[0] != '\0') {
-            const char* pp = std::getenv(PEER_HELPER_PLE_ENV);
-            if (pp != nullptr && std::strcmp(pp, "auto") == 0) {
-                // Qwen4 chooses the PLE device from the device budgets: PLE goes to the HIP helper only when
-                // the budget holds the PLE table AND every cold expert.  Otherwise PLE stays on the CPU so the
-                // HIP budget goes to cold experts (measured: PLE on CPU costs ~1-2% decode, while crowding out
-                // cold experts costs 25-60%).
-                uint64_t budget = o.hip_budget_bytes;
-                if (budget == 0) {
-                    if (const char* b = std::getenv(
-                        "STRATA_CUDA_VRAM_BUDGET_BYTES"
-                        ))
-                        budget = (uint64_t) std::strtoull(b, nullptr, 10);
-                }
-                uint64_t ple_bytes = 0;
-                if (!o.ple_gguf.empty()) {
-                    try {
-                        strata::GgufFile pg(o.ple_gguf);
-                        if (const strata::TensorInfo* t = pg.find("per_layer_token_embd.weight"))
-                            ple_bytes = strata::tensor_payload_bytes(*t);
-                    } catch (...) {
-                        ple_bytes = 0;
-                    }
-                }
-                const auto& lay = strata::kernels::cpu::expert_layout();
-                const uint64_t total_experts = lay.total;
-                const uint64_t n_pairs = (uint64_t) g.n_layers * (uint64_t) g.n_expert;
-                const uint64_t avg_blob = n_pairs > 0 ? total_experts / n_pairs : 0;
-                uint64_t hot_slots = o.expert_cache > 0 ? (uint64_t) o.expert_cache : 0;
-                if (hot_slots == 0) {
-                    size_t fb = 0, tb = 0;
-                    if (strata::rt::memory_info(&fb, &tb) == strata::rt::Ok) {
-                        const uint64_t reserve = (uint64_t) std::max(o.vram_reserve_mib, 0) << 20;
-                        const uint64_t session = strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers);
-                        const uint64_t drafter = (!o.mtp.empty() || o.draft == "dflash2")
-                                                     ? ((uint64_t) std::max<int64_t>(mtp_drafter_mib, 0) << 20) : 0;
-                        const uint64_t keep = reserve + session + drafter;
-                        const uint64_t hot_bytes = fb > keep ? (uint64_t) fb - keep : 0;
-                        const uint64_t max_blob = lay.max_blob > 0 ? lay.max_blob : 1;
-                        hot_slots = hot_bytes / max_blob;
-                    }
-                }
-                const uint64_t hot_bytes_est = std::min<uint64_t>(total_experts, hot_slots * avg_blob);
-                const uint64_t cold_bytes = total_experts > hot_bytes_est ? total_experts - hot_bytes_est : 0;
-                const strata::platform::DevicePlan plan =
-                    plan_qwen4_ple(true, budget, ple_bytes, cold_bytes, false);
-                const bool fits = plan.ple_owner == 0;
-                peer_ple_on = fits;
-                setenv(PEER_HELPER_PLE_ENV, fits ? "1" : "0", 1);
-                std::fprintf(stderr, "strata generate: PLE placement (device plan): budget %llu B, PLE %llu B, estimated cold experts %llu B (hot cache ~%llu slots) -> PLE on %s [%s]\n",
-                             (unsigned long long) budget, (unsigned long long) ple_bytes,
-                             (unsigned long long) cold_bytes, (unsigned long long) hot_slots,
-                             fits ? "peer helper" : "CPU", plan.describe().c_str());
-            } else {
-                peer_ple_on = !(pp != nullptr && pp[0] == '0');
             }
         }
     }
@@ -8232,7 +8094,7 @@ int strata_program_generate_main(int argc, char** argv) {
 
     std::array<strata::core::RemoteExperts, 3> remote_experts;
     std::unique_ptr<strata::core::RemoteExpertOpt> remote_opt;
-    if (o.remote_expert_opt && o.expert_cache_remote[0] > 0 && !strata::core::peer::enabled()) remote_opt = std::make_unique<strata::core::RemoteExpertOpt>();
+    if (o.remote_expert_opt && o.expert_cache_remote[0] > 0) remote_opt = std::make_unique<strata::core::RemoteExpertOpt>();
     const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
     if (o.expert_cache_remote[0] > 0) {
         if (o.expert_cache <= 0 || profile.empty() || o.no_pool) {
@@ -8377,37 +8239,15 @@ int strata_program_generate_main(int argc, char** argv) {
             const int64_t live = c.slots();
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const int32_t sl = c.slot_of(l, e);
-                held += sl != strata::core::kNotResident && sl < live;
+                const bool in_cache = sl != strata::core::kNotResident && sl < live;
+                const bool in_peer = peer.valid() && peer.has(l, e);
+                held += in_cache || in_peer;
             }
         }
         return held;
     };
-    // The helper tier's coverage is asked live, the way STRATA_DISJOINT_ADAPT asks it (RemoteExperts::holds): the
-    // adaptive tier can move an expert between CUDA0's cache and a helper later, and a snapshot taken here would be
-    // stale.  Only the pairs CUDA0 does not hold are scanned (a peer helper's table is fixed at open(), so those are
-    // the only ones whose answer can change).  With no helper configured this stays false and every policy below
-    // keeps the old Linux-file-tier behavior.
-    const char* io_pf_env = std::getenv("STRATA_IO_PREFETCH");
-    auto helper_held_now = [&]() -> int64_t {
-        int64_t held = 0;
-        for (int r = 0; r < 3; ++r)
-            if (o.expert_cache_remote[(size_t) r] > 0) held += remote_experts[(size_t) r].resident();
-        return held;
-    };
-    auto helpers_cover_cold = [&]() -> bool {
-        if (multi_remote) return false;
-        bool any = false;
-        for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0) any = true;
-        if (!any) return false;
-        const strata::core::RemoteExperts& helper = remote_experts[(size_t) 0];
-        if (!helper.peer_helper()) return false;   // a swappable CUDA1..3 cache: not the fixed cold tier
-        for (int64_t l = 0; l < g.n_layers; ++l)
-            for (int64_t e = 0; e < g.n_expert; ++e)
-                if (xcache.slot_of(l, e) < 0 && !helper.holds(l, (int32_t) e)) return false;
-        return true;
-    };
     // The full-VRAM check for the prompt loan (owner 2026-12-18): EVERY (layer, expert) of the model lives in a
-    // GPU tier - CUDA0's cache, the peer HIP helper's cold tier, or a layer split's stage caches.  When this holds,
+    // GPU tier - CUDA0's cache, the in-process peer cold tier, or a layer split's stage caches.  When this holds,
     // a prompt loan evicts resident experts only to re-read them from the file tier at the refill (the log showed
     // 2579 of 3192 CUDA0 experts resident between requests: the borrowed tail had just emptied), so the loan buys
     // nothing and costs the mmap's resident pages.  Called from the serve block below, once the caches and the
@@ -8416,7 +8256,7 @@ int strata_program_generate_main(int argc, char** argv) {
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 if (xcache.slot_of(l, e) != strata::core::kNotResident) continue;
-                bool held = false;
+                bool held = peer.valid() && peer.has(l, e);
                 for (int r = 0; r < 3 && !held; ++r)
                     if (o.expert_cache_remote[(size_t) r] > 0 && remote_experts[(size_t) r].holds(l, (int32_t) e)) held = true;
                 for (const auto& st : stages)
@@ -8425,22 +8265,6 @@ int strata_program_generate_main(int argc, char** argv) {
             }
         return true;
     };
-    // The helpers are the sole cold tier in cuda-hip: every expert is either in CUDA0's
-    // cache or in the HIP helper's VRAM.  Do not start the file tier's default read-ahead
-    // or routing predictor for experts whose host bytes are never consumed.  Explicit
-    // STRATA_IO_PREFETCH / STRATA_LOOKAHEAD values keep their old meaning, and any
-    // non-cuda-hip configuration with no remote experts reaches the unchanged Linux default.
-    if (srcp == &src && helpers_cover_cold() &&
-        !strata::core::file_tier_pf_auto_default(io_pf_env, g.n_layers * g.n_expert,
-                                                 xcache.slots(), helper_held_now())) {
-        src.set_io_prefetch(false, 0);
-        io_pf_by_default = false;
-        io_pf_suspended = false;
-        std::fprintf(stderr, "strata generate: file-tier read-ahead off (the helpers hold every non-resident expert: "
-                             "%lld CUDA0 + %lld HIP of %lld; STRATA_IO_PREFETCH=1 overrides)\n",
-                     (long long) xcache.slots(), (long long) helper_held_now(),
-                     (long long) (g.n_layers * g.n_expert));
-    }
     if (srcp == &src && file_tier_idle_ok) {
         gpu_held_now = count_gpu_held();
         gpu_holds_all = gpu_held_now == g.n_layers * g.n_expert;
@@ -8515,12 +8339,10 @@ int strata_program_generate_main(int argc, char** argv) {
             else if (srcp == &src && (src.io_prefetch() || o.ssd_experts))
                 lookahead.set_depth(2);
             la_started = true;
-            if (srcp == &src && (gpu_holds_all || helpers_cover_cold()) &&
+            if (srcp == &src && gpu_holds_all &&
                 !la_asked && !fs_ahead && !la_stats) {   // started, but not attached while nothing is read
                 drive.d.lookahead = nullptr;
-                std::fprintf(stderr, "strata generate: routing-aware prefetch off (%s; STRATA_LOOKAHEAD=1 runs it)\n",
-                             gpu_holds_all ? "every expert is in the GPU caches"
-                                           : "the helpers hold every non-resident expert");
+                std::fprintf(stderr, "strata generate: routing-aware prefetch off (every expert is in the GPU caches; STRATA_LOOKAHEAD=1 runs it)\n");
             } else
                 std::fprintf(stderr, "strata generate: routing-aware prefetch on (the next layer's router%s)\n",
                              fs_ahead ? ", feeding the Foresight swap space" : ", file tier");
@@ -8549,8 +8371,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 const char* sv = ::strata::program::RuntimeConfig::value("STRATA_IO_STATS");
                 src.set_io_stats(sv != nullptr && std::atoi(sv) != 0);
             }
-            if (la_started && !la_asked && !fs_ahead && !la_stats &&
-                helpers_cover_cold() && drive.d.lookahead != nullptr) {
+            if (la_started && !la_asked && !fs_ahead && !la_stats && drive.d.lookahead != nullptr) {
                 drive.d.lookahead = nullptr;
                 acted = true;
             }
@@ -8564,9 +8385,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 io_pf_suspended = !src.io_prefetch();
                 acted = true;
             }
-            // the helper tier's coverage is re-asked here too: this branch runs when the GPU caches stop holding
-            // everything, which is also when the adaptive tier may have taken an expert back from a helper
-            if (la_started && !helpers_cover_cold() && drive.d.lookahead == nullptr) {
+            if (la_started && drive.d.lookahead == nullptr) {
                 drive.d.lookahead = &lookahead;
                 if (!::strata::program::RuntimeConfig::value("STRATA_IO_PREFETCH_DEPTH") && src.io_prefetch()) lookahead.set_depth(2);
                 acted = true;
