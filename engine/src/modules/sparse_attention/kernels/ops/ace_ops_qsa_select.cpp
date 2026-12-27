@@ -424,7 +424,7 @@ bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead
     return true;
 }
 
-bool qsa_block_scores_slot_groups(const ::strata::operations::SelectorOp& dispatch_policy, const QsaScoreGroups& groups, const float* q_idx, const int32_t* steps,
+bool qsa_block_scores_slot_groups(const ::strata::scheduler::SelectorOp& dispatch_policy, const QsaScoreGroups& groups, const float* q_idx, const int32_t* steps,
                                   int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
     if (groups.ng <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) {
@@ -493,15 +493,15 @@ static SelectorDevice selector_device() {
     return facts;
 }
 
-bool scores_thread_on(const ::strata::operations::SelectorOp& op) {
+bool scores_thread_on(const ::strata::scheduler::SelectorOp& op) {
     return op.thread>=0 ? op.thread!=0 : op.score_defaults(selector_device().effective_cc);
 }
 
-bool scores_halve_on(const ::strata::operations::SelectorOp& op) {
+bool scores_halve_on(const ::strata::scheduler::SelectorOp& op) {
     return op.halve>=0 ? op.halve!=0 : op.score_defaults(selector_device().effective_cc);
 }
 
-void qsa_block_scores(const ::strata::operations::SelectorOp& dispatch_policy, const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+void qsa_block_scores(const ::strata::scheduler::SelectorOp& dispatch_policy, const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535) {
@@ -766,7 +766,7 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 
 
 
-void qsa_block_topk(const ::strata::operations::SelectorOp& dispatch_policy, const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+void qsa_block_topk(const ::strata::scheduler::SelectorOp& dispatch_policy, const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
@@ -869,7 +869,7 @@ int64_t qsa_two_pass_min_blocks() { return two_pass::kMinBlocksDefault; }
 uint64_t qsa_two_pass_scratch_bytes(int64_t nq_cap, int64_t max_blocks) { return two_pass::layout(nq_cap, max_blocks).total; }
 bool qsa_two_pass_keys(const float*, int64_t, int64_t, int64_t, void*, uint64_t, void*) { return false; }
 bool qsa_block_scores_two_pass(const float*, const float*, const float*, const int32_t*, int64_t, int64_t, int64_t,
-                               const QsaShapes&, float*, void*, uint64_t, void*, int64_t, const operations::SelectorOp&) { return false; }
+                               const QsaShapes&, float*, void*, uint64_t, void*, int64_t, const scheduler::SelectorOp&) { return false; }
 bool qsa_block_topk_two_pass(const float*, const int32_t*, int64_t, int64_t, int64_t, int64_t, const QsaShapes&,
                              int32_t*, void*, uint64_t, void*) { return false; }
 void qsa_two_pass_check(const float*, const int32_t*, const float*, const int32_t*, const int32_t*, int64_t, int64_t,
@@ -1308,12 +1308,12 @@ void* qsa_e12_decode_set_capture_key(void*) { return nullptr; }
 
 // ==== B2: STRATA_SHARED_IDX_POOL=1 (Pooled CoW Paged idx_pooled Readers & Prefill Gather, 0-ULP) ====
 void qsa_idx_gather_paged(float*, const float*, const int32_t*, int64_t, const float*, void*) {}
-void qsa_block_scores_paged(const ::strata::operations::SelectorOp& dispatch_policy, const float* pooled, const float* dead, const int32_t*, const float* q_idx,
+void qsa_block_scores_paged(const ::strata::scheduler::SelectorOp& dispatch_policy, const float* pooled, const float* dead, const int32_t*, const float* q_idx,
                             const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s,
                             float* scores, void* stream, int64_t active_blocks) {
     qsa_block_scores(dispatch_policy, pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
 }
-bool qsa_block_scores_slot_groups_paged(const ::strata::operations::SelectorOp& dispatch_policy, const QsaScoreGroups&, const QsaScorePageTables&, const float*,
+bool qsa_block_scores_slot_groups_paged(const ::strata::scheduler::SelectorOp& dispatch_policy, const QsaScoreGroups&, const QsaScorePageTables&, const float*,
                                         const int32_t*, int64_t, const QsaShapes&, float*, void*) { return false; }
 bool qsa_block_scores_slots_paged(const float* const*, const float* const*, const int32_t* const*, const float*,
                                   const int32_t*, int64_t, int64_t, const QsaShapes&, float*, void*) { return false; }

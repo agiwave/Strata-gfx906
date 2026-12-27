@@ -447,6 +447,12 @@ int main() {
     }
     CHECK(fs::exists(root / "src/modules/speculative_decoding/spec/controller.cpp"),
           "speculative drafting implementation owned by speculative_decoding module");
+    CHECK(!fs::exists(root / "include/strata/operations"),
+          "legacy operations policy directory removed");
+    for (const char* h : {"prefill.hpp", "prefill_schedule.hpp", "prepared_prefill.hpp", "selector.hpp"}) {
+        CHECK(fs::exists(root / "include/strata/scheduler" / std::string(h)),
+              "generic scheduling policy header consolidated into scheduler infrastructure");
+    }
     CHECK(!fs::exists(root / "src/backends/ace/ace_kernels_tq.c"),
           "TQ ACE kernel source removed from global backend kernels");
     for (const char* mod : {"gemm", "mixture_of_experts", "sparse_attention"}) {

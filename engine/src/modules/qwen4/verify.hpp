@@ -107,7 +107,7 @@ struct VerifyHits {
 };
 
 class Verifier {
-    const operations::SelectorOp selector_op_{};
+    const scheduler::SelectorOp selector_op_{};
 public:
     Verifier() = default;
     explicit Verifier(const execution::RuntimePolicy& policy):selector_op_(policy.selector){}

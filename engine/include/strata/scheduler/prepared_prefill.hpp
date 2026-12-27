@@ -5,7 +5,7 @@
 #include "strata/memory/kv_format.hpp"
 #include <cstdint>
 #include <string_view>
-namespace strata::operations {
+namespace strata::scheduler {
 struct DenseRoles {
     enum : unsigned { state_out=1, shared_gate=2, shared_up=4, mixer_qkv=8, mixer_gate=16, qsa=32, all=63 };
     unsigned mask=all;

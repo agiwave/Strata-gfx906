@@ -48,7 +48,7 @@ public:
     }
     std::optional<execution::RuntimePolicy> resolve(int width,const memory::Placement& facts,
               execution::ProjectionQualification qualification,int64_t block,int64_t fixed_chunk=0,
-              std::optional<operations::PreparedPrefill> prepared={}) const {
+              std::optional<scheduler::PreparedPrefill> prepared={}) const {
         const execution::PolicyPreset preset=execution::policy_preset_from(lookup("STRATA_DEFAULTS"));
         execution::RuntimePolicy p=execution::runtime_policy_preset(preset);
         bool malformed=false;

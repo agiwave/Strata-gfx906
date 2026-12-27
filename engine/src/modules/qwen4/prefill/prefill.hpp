@@ -60,10 +60,10 @@ void warm_gemm_libraries(int device);
 
 
 class Prefill {
-    operations::PrefillOp prefill_policy_{};
-    operations::PrefillSchedule schedule_{};
-    operations::PreparedPrefill prepared_;
-    operations::SelectorOp selector_op_{};
+    scheduler::PrefillOp prefill_policy_{};
+    scheduler::PrefillSchedule schedule_{};
+    scheduler::PreparedPrefill prepared_;
+    scheduler::SelectorOp selector_op_{};
 public:
     /// E-9: the draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
     /// (device) and `next_tokens` (host: the token at cell+1), in batches through this path's GEMMs and its idle

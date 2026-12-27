@@ -1,6 +1,6 @@
 #pragma once
 
-namespace strata::operations {
+namespace strata::scheduler {
 struct PrefillSchedule {
     bool routed_whole_stage = false;
     bool gdn_inline_double_stage = false;

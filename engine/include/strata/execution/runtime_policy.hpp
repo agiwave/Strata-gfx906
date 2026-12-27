@@ -2,10 +2,10 @@
 #include "strata/execution/numerical_contract.hpp"
 #include "strata/memory/placement.hpp"
 #include "strata/scheduler/admission.hpp"
-#include "strata/operations/selector.hpp"
-#include "strata/operations/prefill.hpp"
-#include "strata/operations/prepared_prefill.hpp"
-#include "strata/operations/prefill_schedule.hpp"
+#include "strata/scheduler/selector.hpp"
+#include "strata/scheduler/prefill.hpp"
+#include "strata/scheduler/prepared_prefill.hpp"
+#include "strata/scheduler/prefill_schedule.hpp"
 #include <memory>
 #include <optional>
 #include <atomic>
@@ -28,15 +28,15 @@ struct SpecPolicy {
     }
 };
 struct RuntimePolicy {
-    operations::SelectorOp selector;
-    operations::PrefillOp prefill;
-    operations::PreparedPrefill prepared;
+    scheduler::SelectorOp selector;
+    scheduler::PrefillOp prefill;
+    scheduler::PreparedPrefill prepared;
     memory::KvFormat kv_format() const noexcept { return prepared.kv; }
     memory::PlacementPolicy memory;
     scheduler::AdmissionPlan admission;
     SpecPolicy spec;
     bool dense_off=false;
-    operations::PrefillSchedule schedule{};
+    scheduler::PrefillSchedule schedule{};
     bool paired_q8=false;
     bool valid(Quality exact,int width,const memory::Placement& facts,int64_t fixed_chunk=0) const noexcept {
         if(width<=0 || !spec.valid() || !memory.valid(facts))return false;
@@ -64,9 +64,9 @@ inline PolicyPreset policy_preset_from(const char* defaults) noexcept {
 /// RuntimeConfig::resolve 只在 preset 之上叠加环境变量覆盖。
 struct PolicyPresetProfile {
     PolicyPreset kind = PolicyPreset::Default;
-    operations::SelectorOp selector{};
-    operations::PrefillOp prefill{};
-    operations::PrefillSchedule schedule{};
+    scheduler::SelectorOp selector{};
+    scheduler::PrefillOp prefill{};
+    scheduler::PrefillSchedule schedule{};
     memory::PlacementPolicy memory{};
     SpecPolicy spec{};
     bool dense_off = false;

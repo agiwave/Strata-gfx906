@@ -8,7 +8,7 @@
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/memory/kv_format.hpp"
-#include "strata/operations/selector.hpp"
+#include "strata/scheduler/selector.hpp"
 #include "strata/prefill/gemm.hpp"
 
 #include <cstdint>
@@ -61,7 +61,7 @@ struct QsaMixerArgs {
     int64_t attn_batch = 0;
     int64_t cap = 0;
     int64_t max_rows = 0;
-    strata::operations::SelectorOp selector_op{};
+    strata::scheduler::SelectorOp selector_op{};
     bool allow_shared_index = false;
     bool unstage_hybrid = false;
     bool mirror_exclude_dma = false;

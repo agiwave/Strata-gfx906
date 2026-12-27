@@ -1453,7 +1453,7 @@ struct PrefillWarmer {
 };
 
 struct Prefill::Impl {
-    operations::SelectorOp selector_op{};
+    scheduler::SelectorOp selector_op{};
     bool routed_upload=false;
     int upload_depth=0;
     const core::WeightTable* wt = nullptr;

@@ -755,7 +755,7 @@ void test_layer_boundaries() {
         ++model_headers;
         check_file(entry.path(),
                    {"strata/ace/", "strata/backends/", "strata/kernels/", "strata/platform/", "strata/core/",
-                    "strata/prefill/", "strata/operations/", "strata/execution/"},
+                    "strata/prefill/", "strata/scheduler/", "strata/execution/"},
                    {"getenv(", "std::getenv"});
     }
     CHECK(model_headers >= 2);
@@ -768,7 +768,7 @@ void test_layer_boundaries() {
         ++graph_headers;
         check_file(entry.path(),
                    {"strata/ace/", "strata/backends/", "strata/kernels/", "strata/platform/", "strata/core/",
-                    "strata/prefill/", "strata/operations/", "strata/execution/"},
+                    "strata/prefill/", "strata/scheduler/", "strata/execution/"},
                    {"getenv(", "std::getenv"});
     }
     CHECK(graph_headers >= 1);

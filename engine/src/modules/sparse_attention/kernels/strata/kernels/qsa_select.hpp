@@ -167,7 +167,7 @@ bool qsa_two_pass_keys(const float* pooled, int64_t n_blocks, int64_t nq_cap, in
 bool qsa_block_scores_two_pass(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
                                int64_t nq, int64_t nq_cap, int64_t max_blocks, const QsaShapes& s, float* scores,
                                void* scratch, uint64_t scratch_bytes, void* stream, int64_t active_blocks,
-                               const operations::SelectorOp& op = {});
+                               const scheduler::SelectorOp& op = {});
 /// STRATA_SELECT_F16_EXACT=2: exact top-k resolved over the persisted definite-winner + rescored-band lists (skipping
 /// qsa_block_topk's full-row scan, with exact inline wide_v2 fallback for any fallback query).  Returns false (nothing
 /// launched; caller invokes qsa_block_topk) for all other modes or unsupported geometry/scratch.
@@ -300,14 +300,14 @@ inline void qsa_block_scores_window_paged(int begin, int end, Keys keys, const f
 
 // The verifier supplies its own immutable choices before graph capture.
 namespace strata::kernels {
-void qsa_block_scores(const operations::SelectorOp&,const float*,const float*,const float*,const int32_t*,
+void qsa_block_scores(const scheduler::SelectorOp&,const float*,const float*,const float*,const int32_t*,
                       int64_t,int64_t,const QsaShapes&,float*,void*,int64_t=-1);
-void qsa_block_topk(const operations::SelectorOp&,const float*,const int32_t*,int64_t,int64_t,int64_t,
+void qsa_block_topk(const scheduler::SelectorOp&,const float*,const int32_t*,int64_t,int64_t,int64_t,
                     const QsaShapes&,int32_t*,void*,int64_t=-1);
-bool qsa_block_scores_slot_groups(const operations::SelectorOp&,const QsaScoreGroups&,const float*,
+bool qsa_block_scores_slot_groups(const scheduler::SelectorOp&,const QsaScoreGroups&,const float*,
                                   const int32_t*,int64_t,const QsaShapes&,float*,void*);
-void qsa_block_scores_paged(const operations::SelectorOp&,const float*,const float*,const int32_t*,
+void qsa_block_scores_paged(const scheduler::SelectorOp&,const float*,const float*,const int32_t*,
                             const float*,const int32_t*,int64_t,int64_t,const QsaShapes&,float*,void*,int64_t=-1);
-bool qsa_block_scores_slot_groups_paged(const operations::SelectorOp&,const QsaScoreGroups&,
+bool qsa_block_scores_slot_groups_paged(const scheduler::SelectorOp&,const QsaScoreGroups&,
     const QsaScorePageTables&,const float*,const int32_t*,int64_t,const QsaShapes&,float*,void*);
 }

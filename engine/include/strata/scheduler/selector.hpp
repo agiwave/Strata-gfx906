@@ -1,6 +1,6 @@
 #pragma once
 #include <cstdint>
-namespace strata::operations {
+namespace strata::scheduler {
 struct SelectorOp {
     bool rows=false;
     bool pack_prompt_keys=true;

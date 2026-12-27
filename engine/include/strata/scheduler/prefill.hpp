@@ -1,6 +1,6 @@
 #pragma once
 #include <cstdint>
-namespace strata::operations {
+namespace strata::scheduler {
 struct PrefillOp {
     bool routed=false;
     int depth=16;
