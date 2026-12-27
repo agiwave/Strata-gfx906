@@ -5,6 +5,7 @@
 # 也可非交互直接指定配置：
 #   ./tools/start.sh qwen4          # Qwen4 纯 gfx906（MI50+dflash2，默认）
 #   ./tools/start.sh qwen4-mtp      # Qwen4 纯 gfx906 MTP 回退
+#   ./tools/start.sh qwen4-cuda-hip # Qwen4 双卡（CUDA A3000 热/主设备 + HIP MI50 冷专家/PLE，同进程 peer）
 #   ./tools/start.sh qwen4-gfx906   # 兼容别名，等同 qwen4
 #   ./tools/start.sh --status       # 查看当前服务状态
 #   ./tools/start.sh --stop         # 停止服务（等同 tools/stop.sh）
@@ -29,12 +30,14 @@ mkdir -p "$LOG_DIR"
 CONFIGS=(
   "strata-gfx906-qwen4.json"
   "strata-gfx906-qwen4-mtp.json"
+  "strata-cuda-hip-qwen4.json"
 )
 LABELS=(
   "Qwen4-35B-A3B · 纯 gfx906（MI50+dflash2）[默认]"
   "Qwen4-35B-A3B · 纯 gfx906 MTP 回退（无 dflash2）"
+  "Qwen4-35B-A3B · 双卡 CUDA(A3000) 热/主设备 + HIP(MI50) 冷专家/PLE"
 )
-KEYS=(qwen4 qwen4-mtp)
+KEYS=(qwen4 qwen4-mtp qwen4-cuda-hip)
 
 port_in_use() { (exec 3<>/dev/tcp/127.0.0.1/"$1") >/dev/null 2>&1; }
 
@@ -52,6 +55,7 @@ current_config() {
   case "$cmd" in
     *strata-gfx906-qwen4-mtp*) echo 1 ;;
     *strata-gfx906-qwen4*) echo 0 ;;
+    *strata-cuda-hip-qwen4*) echo 2 ;;
     *) return 1 ;;
   esac
 }
@@ -213,7 +217,7 @@ case "${1:-}" in
   "" ) interactive_menu ;;
   --status) show_status ;;
   --stop) stop_service ;;
-  -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
   *)
     # 非交互：按 key 或编号选择
     local_idx=""

@@ -13,8 +13,9 @@
 #   - --draft dflash2        (DFlash2 草稿器)
 #   - 回退配置：strata-gfx906-qwen4-mtp.json（--no-dflash/--mtp）
 #   - 默认叠加 tuning/best.json（--no-tuning 关闭）
-#   - 多设备（如 CUDA 热设备 + HIP 冷/PLE 设备，无 helper 子进程）使用引擎
-#     --device-order cuda:0,hip:0,cpu 配置（见 docs/MULTI_DEVICE_ARCHITECTURE.md）
+#   - 多设备（如 CUDA 热/主设备 + HIP 冷/PLE 设备，无 helper 子进程）使用引擎
+#     --device-order cuda:0,hip:0,cpu 配置（见 docs/MULTI_DEVICE_ARCHITECTURE.md）。
+#     对应配置文件 strata-cuda-hip-qwen4.json（tools/start.sh qwen4-cuda-hip）。
 #
 # 用法：
 #   <仓库根>/start-chat.sh              # 默认 gfx906 + DFlash2 配置
