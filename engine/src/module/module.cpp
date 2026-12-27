@@ -52,7 +52,7 @@ std::uint32_t invoke(ModuleId id, const char* op, const void* args, void* stream
     const ModuleInterface* m = nullptr;
     OpId oid = 0;
     if (key_matches(ce, id, op)) {
-        if (ce.negative) return ce.oid == 0 ? kNotFound : kNotSupported;
+        if (ce.negative) return ce.module == nullptr ? kNotFound : kNotSupported;
         m = ce.module;
         oid = ce.oid;
     } else {
@@ -63,6 +63,7 @@ std::uint32_t invoke(ModuleId id, const char* op, const void* args, void* stream
             std::snprintf(ce.op, sizeof ce.op, "%s", op);
             ce.valid = true;
             ce.negative = true;
+            ce.module = nullptr;
             return kNotFound;
         }
         oid = op_id(m->describe(), op);
@@ -72,6 +73,7 @@ std::uint32_t invoke(ModuleId id, const char* op, const void* args, void* stream
         ce.valid = true;
         if (oid == 0) {
             ce.negative = true;
+            ce.module = m;
             return kNotSupported;
         }
         ce.module = m;
