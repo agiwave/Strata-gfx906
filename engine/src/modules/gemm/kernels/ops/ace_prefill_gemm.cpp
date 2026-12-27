@@ -171,6 +171,19 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldy <= 0) ldy = N;
     if (ldx <= 0) ldx = K;
     const int xf = (x_f16 || f16_io_) ? 1 : 0;
+    // prompt_f16 (STRATA_HIP_PROMPT_F16): X is the FP16 image; convert the BF16 weight to FP16 in the
+    // dequant scratch and take the packed FP16 GEMM (ace_prefill_gemm_f16) instead of the scalar mixed path.
+    if (f16_io_ && xf == 1 && scratch_ != nullptr && N > 0 && K > 0 && scratch_elems_ >= N * K) {
+        const long long elems = N * K;
+        const void* cvt = ::strata::ace::detail::lookup_cached("ace_bf16_to_f16", "");
+        if (cvt != nullptr) {
+            ::strata::rt::launch_kernel(cvt, ::strata::rt::Dim3((unsigned) ((elems + 255) / 256), 1, 1),
+                                        ::strata::rt::Dim3(256, 1, 1), 0, (::strata::rt::Stream) stream_,
+                                        W, scratch_, elems);
+            launch_prefill_gemm(X, scratch_, Y, T, N, K, ldx, ldy, beta, 3, stream_);
+            return;
+        }
+    }
     launch_prefill_gemm(X, W, Y, T, N, K, ldx, ldy, beta, xf, stream_);
 }
 

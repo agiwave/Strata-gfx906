@@ -315,5 +315,15 @@ ACE_KERNEL(ace_prefill_gemm_f16,
     }
 )
 
+/* BF16 -> FP16 转换：每个线程处理一个元素，FP16 图像供 ace_prefill_gemm_f16 使用。 */
+ACE_KERNEL(ace_bf16_to_f16,
+    void ace_bf16_to_f16(const unsigned short* in, unsigned short* out, long long n) {
+        const long long i = (long long)BID_X * BSIZE_X + LID_X;
+        if (i >= n) return;
+        out[i] = k_f32_to_f16(k_bf16_to_f32(in[i]));
+    }
+)
+
 ace_kernel_t strata_ace_get_ace_prefill_gemm(void) { return _ace_get_ace_prefill_gemm(); }
 ace_kernel_t strata_ace_get_ace_prefill_gemm_f16(void) { return _ace_get_ace_prefill_gemm_f16(); }
+ace_kernel_t strata_ace_get_ace_bf16_to_f16(void) { return _ace_get_ace_bf16_to_f16(); }

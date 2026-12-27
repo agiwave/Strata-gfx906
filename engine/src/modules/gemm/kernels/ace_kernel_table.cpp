@@ -40,6 +40,7 @@ ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt6(void);
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt8(void);
 ace_kernel_t strata_ace_get_ace_prefill_gemm(void);
 ace_kernel_t strata_ace_get_ace_prefill_gemm_f16(void);
+ace_kernel_t strata_ace_get_ace_bf16_to_f16(void);
 namespace strata { namespace ace { namespace {
 
 
@@ -112,6 +113,7 @@ int bf16_mmvf_multi256_nt8_filter(const void*, const size_t grid[3], const size_
 
 
 static const int prefill_gemm_args[10] = {0, 0, 0, (int)sizeof(long long), (int)sizeof(long long), (int)sizeof(long long), (int)sizeof(long long), (int)sizeof(long long), (int)sizeof(float), (int)sizeof(int)};
+static const int bf16_to_f16_args[3] = {0, 0, (int)sizeof(long long)};
 
 static const AceKernelDesc kDescs[] = {
     { strata_ace_get_bf16_mmvf256, ACE_DTYPE_FLOAT32, mmvf_args, 6, nullptr, bf16_mmvf256_filter, false },
@@ -123,6 +125,7 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_bf16_mmvf_multi256_nt8, ACE_DTYPE_FLOAT32, bf16_mmvf_multi256_nt8_args, 8, nullptr, bf16_mmvf_multi256_nt8_filter, false },
     { strata_ace_get_ace_prefill_gemm, ACE_DTYPE_FLOAT32, prefill_gemm_args, 10, nullptr, nullptr, false },
     { strata_ace_get_ace_prefill_gemm_f16, ACE_DTYPE_FLOAT32, prefill_gemm_args, 10, nullptr, nullptr, false },
+    { strata_ace_get_ace_bf16_to_f16, ACE_DTYPE_FLOAT32, bf16_to_f16_args, 3, nullptr, nullptr, false },
 };
 
 static const DescKey kKeys[] = {
@@ -135,6 +138,7 @@ static const DescKey kKeys[] = {
     { "bf16_f32_mmvf_multi_kernel", "256,8,0,0", 6 },
     { "ace_prefill_gemm", "", 7 },
     { "ace_prefill_gemm_f16", "", 8 },
+    { "ace_bf16_to_f16", "", 9 },
 };
 
 }  // namespace
