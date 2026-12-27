@@ -1341,6 +1341,15 @@ struct ace_kernref_sampler_greedy_merge_kernel_v0 {
 };
 inline constexpr ace_kernref_sampler_greedy_merge_kernel_v0 ace_kref_sampler_greedy_merge_kernel_v0{};
 
+struct ace_kernref_sampler_spec_verify_merge_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("sampler_spec_verify_merge_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_sampler_spec_verify_merge_kernel_v0 ace_kref_sampler_spec_verify_merge_kernel_v0{};
+
 struct ace_kernref_ple_postops_fused_kernel_v0 {
     operator const void*() const {
         static const void* const d = ::strata::ace::detail::lookup_cached("ple_postops_fused_kernel",

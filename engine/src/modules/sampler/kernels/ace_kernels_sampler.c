@@ -562,3 +562,229 @@ ACE_KERNEL(ace_sampler_greedy_merge,
 )
 
 ace_kernel_t strata_ace_get_sampler_greedy_merge(void) { return _ace_get_ace_sampler_greedy_merge(); }
+
+/* 非贪心投机验证窗口（sample_tokens_spec）：把 split top_k 的块候选合并成每行分布 p，
+ * 按 spec_prob.hpp 的拒绝采样规则对草稿逐行接受/拒绝并采样残差；最后一行做普通采样。
+ * 所有 double 运算顺序与原生 sampler 链一致，保证跨后端可复现。 */
+ACE_KERNEL(ace_sampler_spec_verify_merge,
+    typedef struct {
+        const int* cand;
+        int n_blocks;
+        int n_vocab;
+        float top_p;
+        float min_p;
+        float temperature;
+        int min_keep;
+        unsigned long long seed;
+        unsigned long long counter;
+        int k;
+        int n_tokens;
+        const int* dtok;
+        const int* qbuf;
+        int n_q;
+        int* out;
+    } strata_ace_sampler_spec_verify_merge_args_t;
+
+    void ace_sampler_spec_verify_merge(strata_ace_sampler_spec_verify_merge_args_t a) {
+        const int t = BID_X;
+        const int tid = LID_X;
+        const int wave = k_wave_size() > 0 ? k_wave_size() : 1;
+        const int lane = tid % wave;
+        const float NEG = __int_as_float((int) 0xff800000u);
+        ACE_SHARED(int, s_id, 4096);
+        ACE_SHARED(float, s_val, 4096);
+        ACE_SHARED(int, sel_ids, 64);
+        ACE_SHARED(float, sel_logit, 64);
+        ACE_SHARED(double, ex, 64);
+        ACE_SHARED(double, rw, 64);
+        ACE_SHARED(float, s_bcast, 8);
+        ACE_SHARED(double, s_d, 2);
+        ACE_SHARED(int, s_keep, 1);
+
+        const int* cid = a.cand;
+        const float* cv = (const float*) (cid + 1);
+        const size_t base = (size_t) t * (size_t) a.n_blocks * (size_t) a.k;
+        const int total = a.n_blocks * a.k;
+        for (int q = tid; q < total; q += (int) BSIZE_X) {
+            s_id[q] = cid[2 * (base + (size_t) q)];
+            s_val[q] = cv[2 * (base + (size_t) q)];
+        }
+        BARRIER();
+
+        if (tid < wave) {
+            const int nb = a.n_blocks;
+            const int kk = a.k;
+            float hv0 = NEG;
+            float hv1 = NEG;
+            int hi0 = a.n_vocab;
+            int hi1 = a.n_vocab;
+            int pos0 = 0;
+            int pos1 = 0;
+            if (lane < nb) { hi0 = s_id[lane * kk]; hv0 = s_val[lane * kk]; }
+            if (lane + wave < nb) { hi1 = s_id[(lane + wave) * kk]; hv1 = s_val[(lane + wave) * kk]; }
+            for (int r = 0; r < kk; ++r) {
+                float bv = hv0;
+                int bi = hi0;
+                if (hv1 > bv || (hv1 == bv && hi1 < bi)) { bv = hv1; bi = hi1; }
+                for (int off = wave >> 1; off > 0; off >>= 1) {
+                    const float ov = k_shuffle_xor(bv, off);
+                    const int oi = (int) k_shuffle_xor(bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) {
+                    sel_ids[r] = (bi < a.n_vocab) ? bi : 0;
+                    sel_logit[r] = bv;
+                }
+                if (bi < a.n_vocab) {
+                    if (hi0 == bi) {
+                        ++pos0;
+                        if (pos0 < kk && lane < nb) {
+                            hi0 = s_id[lane * kk + pos0];
+                            hv0 = s_val[lane * kk + pos0];
+                        } else { hi0 = a.n_vocab; hv0 = NEG; }
+                    }
+                    if (hi1 == bi) {
+                        ++pos1;
+                        if (pos1 < kk && lane + wave < nb) {
+                            hi1 = s_id[(lane + wave) * kk + pos1];
+                            hv1 = s_val[(lane + wave) * kk + pos1];
+                        } else { hi1 = a.n_vocab; hv1 = NEG; }
+                    }
+                }
+            }
+        }
+        BARRIER();
+
+        const int k = a.k;
+        const float inv_t = a.temperature > 0.0f ? 1.0f / a.temperature : 0.0f;
+        if (tid == 0) {
+            s_keep[0] = k;
+            if (a.top_p < 1.0f) {
+                float mx = sel_logit[0];
+                for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+                s_bcast[0] = mx;
+            }
+        }
+        BARRIER();
+        if (a.top_p < 1.0f) {
+            if (tid < k) ex[tid] = exp((double) sel_logit[tid] - (double) s_bcast[0]);
+            BARRIER();
+            if (tid == 0) {
+                double sum = 0.0;
+                for (int i = 0; i < k; ++i) sum += ex[i];
+                double cum = 0.0;
+                int cut = k;
+                for (int i = 0; i < k; ++i) {
+                    cum += ex[i] / sum;
+                    if (cum >= (double) a.top_p) { cut = i + 1; break; }
+                }
+                if (cut < a.min_keep) cut = a.min_keep < k ? a.min_keep : k;
+                s_keep[0] = cut;
+            }
+            BARRIER();
+        }
+        if (a.min_p > 0.0f) {
+            if (tid == 0) {
+                int nk = s_keep[0];
+                const float thresh = sel_logit[0] + klog(a.min_p);
+                for (int i = 0; i < nk; ++i) {
+                    if (sel_logit[i] < thresh) { nk = i; break; }
+                }
+                s_keep[0] = nk;
+            }
+            BARRIER();
+        }
+        if (tid == 0) {
+            const int nk = s_keep[0];
+            float smx = sel_logit[0] * inv_t;
+            for (int i = 1; i < nk; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+            s_bcast[1] = smx;
+        }
+        BARRIER();
+        const int n_keep = s_keep[0];
+        if (tid < n_keep) ex[tid] = exp((double) (sel_logit[tid] * inv_t) - (double) s_bcast[1]);
+        BARRIER();
+        if (tid == 0) {
+            double sum = 0.0;
+            for (int i = 0; i < n_keep; ++i) sum += ex[i];
+            s_d[0] = sum;
+        }
+        BARRIER();
+        if (tid < n_keep) ex[tid] = ex[tid] / s_d[0];
+        BARRIER();
+
+        if (tid != 0) return;
+        const unsigned long long pos = a.counter + (unsigned long long) t;
+        const int d = (t < a.n_tokens - 1 && a.dtok) ? a.dtok[t] : -1;
+        const int* qid = 0;
+        const float* qpr = 0;
+        if (a.qbuf && t < a.n_q) {
+            qid = a.qbuf + (size_t) t * 128;
+            qpr = (const float*) (qid + 64);
+        }
+        int dec = 0; /* 0=plain, 1=accept, 2=reject */
+        int point = 1;
+        if (d >= 0) {
+            double pd = 0.0;
+            for (int i = 0; i < n_keep; ++i)
+                if (sel_ids[i] == d) { pd = ex[i]; break; }
+            double qd = -1.0;
+            if (qid) {
+                for (int i = 0; i < 64 && qid[i] >= 0; ++i)
+                    if (qid[i] == d) { qd = (double) qpr[i]; break; }
+            }
+            point = qd > 0.0 ? 0 : 1;
+            const float u = strata_ace_sampler_philox_uniform(a.seed, pos | (1ull << 62));
+            dec = (pd > 0.0 && (point ? (double) u < pd : (double) u * qd < pd)) ? 1 : 2;
+        }
+        int tok = 0;
+        if (dec == 0) {
+            const float u = strata_ace_sampler_philox_uniform(a.seed, pos);
+            double cum = 0.0;
+            tok = sel_ids[n_keep > 0 ? n_keep - 1 : 0];
+            for (int i = 0; i < n_keep; ++i) {
+                cum += ex[i];
+                if ((double) u < cum) { tok = sel_ids[i]; break; }
+            }
+        } else if (dec == 1) {
+            tok = d;
+        } else {
+            double sum = 0.0;
+            for (int i = 0; i < n_keep; ++i) {
+                double wi;
+                if (point) {
+                    wi = sel_ids[i] == d ? 0.0 : ex[i];
+                } else {
+                    double qi = 0.0;
+                    if (qid) {
+                        for (int j = 0; j < 64 && qid[j] >= 0; ++j)
+                            if (qid[j] == sel_ids[i]) { qi = (double) qpr[j]; break; }
+                    }
+                    wi = ex[i] - qi;
+                    if (wi < 0.0) wi = 0.0;
+                }
+                rw[i] = wi;
+                sum += wi;
+            }
+            if (!(sum > 0.0)) {
+                tok = d;
+            } else {
+                const float u = strata_ace_sampler_philox_uniform(a.seed, pos | (1ull << 63));
+                double cum = 0.0;
+                int last = -1;
+                tok = sel_ids[0];
+                int done = 0;
+                for (int i = 0; i < n_keep; ++i) {
+                    if (!(rw[i] > 0.0)) continue;
+                    last = i;
+                    cum += rw[i] / sum;
+                    if ((double) u < cum) { tok = sel_ids[i]; done = 1; break; }
+                }
+                if (!done && last >= 0) tok = sel_ids[last];
+            }
+        }
+        a.out[t] = tok;
+    }
+)
+
+ace_kernel_t strata_ace_get_sampler_spec_verify_merge(void) { return _ace_get_ace_sampler_spec_verify_merge(); }

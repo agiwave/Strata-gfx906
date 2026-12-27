@@ -206,6 +206,7 @@ ace_kernel_t strata_ace_get_sampler_split_part(void);
 ace_kernel_t strata_ace_get_sampler_split_merge(void);
 ace_kernel_t strata_ace_get_sampler_one_block(void);
 ace_kernel_t strata_ace_get_sampler_greedy_merge(void);
+ace_kernel_t strata_ace_get_sampler_spec_verify_merge(void);
 ace_kernel_t strata_ace_get_i8_tiles(void);
 ace_kernel_t strata_ace_get_i8_quantize(void);
 ace_kernel_t strata_ace_get_select_walk(void);
@@ -1883,6 +1884,26 @@ struct AceSamplerOneBlockArgs {
 };
 static_assert(sizeof(AceSamplerOneBlockArgs) <= sizeof(AceGrArgs), "sampler one block packed args fit scratch");
 
+struct AceSamplerSpecVerifyMergeArgs {
+    const int* cand;
+    int n_blocks;
+    int n_vocab;
+    float top_p;
+    float min_p;
+    float temperature;
+    int min_keep;
+    unsigned long long seed;
+    unsigned long long counter;
+    int k;
+    int n_tokens;
+    const int* dtok;
+    const int* qbuf;
+    int n_q;
+    int* out;
+};
+static_assert(sizeof(AceSamplerSpecVerifyMergeArgs) <= sizeof(AceGrArgs),
+              "sampler spec verify merge packed args fit scratch");
+
 struct AceAppendLayersArgs {
     const float* raw0;
     long long raw_stride;
@@ -2030,6 +2051,27 @@ void adapt_sampler_one_block(void** args, void* scratch) {
     d->logit_bias = pp->logit_bias;
     d->gumbel = pp->gumbel ? 1 : 0;
     d->out = *(int* const*)args[5];
+    args[0] = scratch;
+}
+
+void adapt_sampler_spec_verify_merge(void** args, void* scratch) {
+    AceSamplerSpecVerifyMergeArgs* d = (AceSamplerSpecVerifyMergeArgs*)scratch;
+    d->cand = *(const int* const*)args[0];
+    d->n_blocks = *(const int*)args[1];
+    d->n_vocab = *(const int*)args[2];
+    const strata::kernels::SamplerParams* pp = (const strata::kernels::SamplerParams*)args[3];
+    d->top_p = pp->top_p;
+    d->min_p = pp->min_p;
+    d->temperature = pp->temperature;
+    d->min_keep = pp->min_keep;
+    d->seed = pp->seed;
+    d->counter = pp->counter;
+    d->k = *(const int*)args[4];
+    d->n_tokens = *(const int*)args[5];
+    d->dtok = *(const int* const*)args[6];
+    d->qbuf = *(const int* const*)args[7];
+    d->n_q = *(const int*)args[8];
+    d->out = *(int* const*)args[9];
     args[0] = scratch;
 }
 
@@ -3564,6 +3606,7 @@ int df2_rms_quant_filter(const void*, const size_t grid[3], const size_t block[3
     static const int sampler_split_part_args[1] = {(int)sizeof(AceSamplerSplitPartArgs)};
     static const int sampler_split_merge_args[1] = {(int)sizeof(AceSamplerSplitMergeArgs)};
     static const int sampler_one_block_args[1] = {(int)sizeof(AceSamplerOneBlockArgs)};
+    static const int sampler_spec_verify_merge_args[1] = {(int)sizeof(AceSamplerSpecVerifyMergeArgs)};
     static const int sampler_greedy_merge_args[4] = {0, (int)sizeof(int), (int)sizeof(int), 0};
     static const int i8_tiles_args[4] = {0, 0, (int)sizeof(int), 0};
     static const int i8_quantize_args[3] = {0, 0, (int)sizeof(long long)};
@@ -3881,6 +3924,7 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_sampler_greedy_merge, ACE_DTYPE_FLOAT32, sampler_greedy_merge_args, 4, nullptr, nullptr, false },
     { strata_ace_get_ple_postops_fused, ACE_DTYPE_FLOAT32, ple_postops_fused_args, 18, nullptr, ple_postops_fused_filter, false },
     { strata_ace_get_ace_prefill_gemm_f16, ACE_DTYPE_FLOAT32, prefill_gemm_args, 10, nullptr, nullptr, false },
+    { strata_ace_get_sampler_spec_verify_merge, ACE_DTYPE_FLOAT32, sampler_spec_verify_merge_args, 1, adapt_sampler_spec_verify_merge, nullptr, true },
 };
 static const int kDescCount = (int)(sizeof(kDescs) / sizeof(kDescs[0]));
 
@@ -4159,6 +4203,7 @@ static const DescKey kKeys[] = {
     { "ace_prefill_gemm", "", 261 },
     { "ace_router_top10_wave", "", 262 },
     { "ace_prefill_gemm_f16", "", 268 },
+    { "sampler_spec_verify_merge_kernel", "", 269 },
 };
 static const int kKeyCount = (int)(sizeof(kKeys) / sizeof(kKeys[0]));
 

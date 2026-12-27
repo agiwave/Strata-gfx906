@@ -67,8 +67,9 @@
 `TensorPort` 传递设备缓冲区、`kind` 选择子类型。模块只声明当前 ACE 后端确实有 `ACE_KERNEL` 实现的 op，
 不桥接空描述符遗留封装，避免运行期致命失败。`speculative_decoding` 的 `draft` 在贪心模式下按 logits 逐行 argmax
 生成草稿；`verify` 在贪心目标下使用逐行 argmax 等价快速路径（目标分布为 argmax 点质量，拒绝残差仍只落在
-argmax；proposal gated measure 不走该捷径）。非贪心耦合草稿采样与随机拒绝采样仍返回 `kNotSupported`/
-`kRuntimeError`，由调用方回退标准路径。
+argmax；proposal gated measure 不走该捷径），非贪心 verify（`kind=0`）走 ACE `sampler_spec_verify_merge`
+拒绝采样内核，支持点质量草稿与 q 列表。非贪心耦合草稿采样与 proposal gated measure 仍返回
+`kNotSupported`/`kRuntimeError`，由调用方按错误契约处理。
 
 ## 多设备支持
 
@@ -83,4 +84,4 @@ argmax；proposal gated measure 不走该捷径）。非贪心耦合草稿采样
 
 - `test_modules`：自动发现、schema 完整性、平级目录/统一入口边界、基础设施不混入模块、多分片 placement/shard 实例创建销毁测试。
 - `test_module_kernels`：有可用设备时在真实设备上验证 `elementwise`/`quantization`/`gemm`/`sampler` 的 compute op，无设备时打印跳过并返回成功。
-- `test_compute_plan` 4913 项、`test_modules` 759 项、`test_module_kernels` 69 项（覆盖 `speculative_decoding` 贪心验证窗口与贪心草稿逐行 argmax 设备测试）全部通过；Qwen4 块级 golden 41 项通过；多轮 smoke 输出 `MULTI_TURN_OK`；重构后 8K prefill 复测 8084 fresh tokens 为 1041.4 tok/s（不低于约 1040 tok/s 基线），decode 107 tok/s。
+- `test_compute_plan` 4913 项、`test_modules` 776 项、`test_module_kernels` 75 项（覆盖 `speculative_decoding` 贪心验证窗口、非贪心拒绝采样 verify 与贪心草稿逐行 argmax 设备测试）全部通过；Qwen4 块级 golden 41 项通过；多轮 smoke 输出 `MULTI_TURN_OK`；重构后 8K prefill 复测 8084 fresh tokens 为 1041.4 tok/s（不低于约 1040 tok/s 基线），decode 107 tok/s。
