@@ -75,7 +75,8 @@ ACE_KERNEL(ace_sampler_split_part,
                 const int v = lo + wave * j + lane;
                 const int b = v - blo;
                 if (v < a.n_vocab && (bits[b >> 5] & (1u << (b & 31)))) {
-                    const int cnt = strata_ace_sampler_hist_count(hrow, hlen, v);
+                    int cnt = 0;
+                    for (int hist_i = 0; hist_i < hlen; ++hist_i) if (hrow[hist_i] == v) ++cnt;
                     if (cnt > 0) {
                         float x = s[j];
                         if (x <= 0.0f) x *= a.penalty_repeat;
@@ -453,7 +454,8 @@ ACE_KERNEL(ace_sampler_one_block,
             for (int v = LID_X; v < a.n_vocab; v += BSIZE_X) {
                 float s = a.logit_bias ? l[v] + a.logit_bias[v] : l[v];
                 if (use_bits && (penal_bits[v >> 5] & (1u << (v & 31)))) {
-                    const int cnt = strata_ace_sampler_hist_count(hrow, hlen, v);
+                    int cnt = 0;
+                    for (int hist_i = 0; hist_i < hlen; ++hist_i) if (hrow[hist_i] == v) ++cnt;
                     if (cnt > 0) {
                         if (s <= 0.0f) s *= a.penalty_repeat;
                         else           s /= a.penalty_repeat;
@@ -853,7 +855,8 @@ ACE_KERNEL(ace_sampler_coupled_penalize,
             if (w >= 8192) continue;
             const unsigned int bit = 1u << (s & 31);
             if (atomic_or(&seen[w], bit) & bit) continue;
-            const int cnt = strata_ace_sampler_hist_count(hrow, h, v);
+            int cnt = 0;
+            for (int hist_i = 0; hist_i < h; ++hist_i) if (hrow[hist_i] == v) ++cnt;
             if (cnt > 0) {
                 float x = logits[s];
                 if (x <= 0.0f) x *= rep;

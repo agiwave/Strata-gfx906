@@ -22,12 +22,6 @@
         int* out;
     } strata_ace_sampler_greedy_args_t;
 
-    static int strata_ace_sampler_hist_count(const int* h, int n, int v) {
-        int c = 0;
-        for (int i = 0; i < n; ++i) if (h[i] == v) ++c;
-        return c;
-    }
-
     static unsigned int strata_ace_sampler_umulhi(unsigned int a, unsigned int b) {
         unsigned long long p = (unsigned long long) a * (unsigned long long) b;
         return (unsigned int) (p >> 32);
