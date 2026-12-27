@@ -30,7 +30,7 @@
 | `sparse_attention` | Block | Sparse Attention（当前 QSA 实现） |
 | `mixture_of_experts` | Block | Mixture-of-Experts（MoE） |
 | `shared_expert` | Block | Shared Expert |
-| `per_layer_embedding` | Block | Per-Layer Embedding（PLE） |
+| `per_layer_embedding` | Block | Per-Layer Embedding（PLE）；自有 ACE 内核、n-gram 哈希/PLE 表（`PleTable`）、SSD/设备表读取与 PLE RAM 驻留策略 |
 | `feed_forward` | Block | Dense FFN |
 | `gemm` | Kernel | native 量化权重 MMVQ（FP32 激活先量化 Q8_1），`gemm`/`gemv` 真实执行 |
 | `quantization` | Kernel | Q8_1 激活量化（`quantize`，kind 0/1）真实执行 |
@@ -44,6 +44,7 @@
 - 计算块模块、`memory`/`session` 宿主基础设施与 qwen4 共用的纯数据结构（`GdnBuffers`/`MoEBuffers`/`QsaState`/`QsaBuffers`/`BlockBuffers`/`PleRun` 与 `qsa_kv_format`/`qsa_attn_pools`/`qsa_kv_resolve`）统一放在框架头 `include/strata/core/block_types.hpp` + `src/engine/scheduler/block_types.cpp`。
 - 共享分页 KV 池的数据结构定义统一在 `include/strata/core/block_types.hpp`，池操作接口与实现归入 qwen4 模块 `shared_kv_pool.hpp` / `shared_kv_pool.cpp`，不再从公共 include 暴露 qwen4 池 API。
 - `artifact`/`platform`/`memory`/`runtime`/`policy` 等基础设施头继续留在 `include/strata/` 下，由框架通过 `HostServices` 提供给计算模块。
+- PLE/ngram 专属宿主实现（`ngram.cpp`、`ple_reader.cpp`、`ple_reader.hpp`、`ple_residency.hpp`）归属 `src/modules/per_layer_embedding/`；通用专家 arena/RAM 策略保留在 `include/strata/core/arena_ram_policy.hpp`，通用 GGUF/量化读取仍在 `src/engine/artifact/`。
 - Qwen4 专属的 DFlash2 pipeline tap 转发规划头 `split_dflash2.hpp` 已从通用 `src/comm/` 迁入 `src/modules/qwen4/rules/`；`src/engine/runtime/uniep.hpp` 作为通用专家并行通信规划保留在运行时基础设施中。
 - Qwen4 调优/几何头（`q4_opt.hpp`、`q4_arch_switch.hpp`、`halo_q4.hpp`、`r9700_q4*.hpp`、`xtx_q4.hpp`、`tap_plan.hpp`）从公共 `include/strata/core/` 迁入 `src/modules/qwen4/include/strata/core/`；投机概率契约头（`coupled_draft.hpp`、`spec_prob.hpp`、`spec_proposal.hpp`）迁入 `src/modules/speculative_decoding/include/strata/core/`。两者通过模块私有 include 根保持虚拟路径，但不再属于公共框架头。
 - 预填充 GEMM / 本地量化权重反量化的 ACE 宿主包装 `ace_prefill_gemm.cpp` 从 `src/engine/ace_backend/` 迁入 `src/modules/gemm/kernels/ops/`，由模块自动发现编译，后端目录仅保留通用设备/流/描述符/内存/launch 基础设施。

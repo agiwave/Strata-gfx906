@@ -11,7 +11,7 @@
 #include "strata/core/kqp_switches.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/page_cache_drop.hpp"
-#include "strata/core/ple_residency.hpp"
+#include "strata/core/arena_ram_policy.hpp"
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"

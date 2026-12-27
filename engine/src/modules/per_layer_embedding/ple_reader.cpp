@@ -1,5 +1,5 @@
-// src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
-#include "strata/ngram/ple_reader.hpp"
+// per_layer_embedding/ple_reader.cpp - see include/strata/per_layer_embedding/ple_reader.hpp.
+#include "strata/per_layer_embedding/ple_reader.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/progress.hpp"   // #4682: a completed table read is progress for the serve watchdog
 
@@ -13,7 +13,7 @@
 #include <thread>
 #include <unordered_map>
 
-namespace strata::ngram {
+namespace strata::per_layer_embedding {
 
 using platform::Completion;
 using platform::DirectFile;
@@ -665,4 +665,4 @@ void PleReader::reset_stats() {
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const { return impl_->cache.used; }
 
-}  // namespace strata::ngram
+}  // namespace strata::per_layer_embedding

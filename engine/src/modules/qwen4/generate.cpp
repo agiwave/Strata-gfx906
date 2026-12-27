@@ -3329,7 +3329,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // table itself; the policy needs 8 GiB of headroom on top of it (available_host_bytes accounts for
         // cgroups and --memory-limit-mib), an explicit --ple-io always wins, and STRATA_PLE_AUTO_RAM=0 turns it off.
         // The expert arena is filled AFTER this point and wants its own RAM (51 GiB for IQ3_S), so the table is admitted
-        // only when RAM holds table + arena + headroom (strata/core/ple_residency.hpp).  Measured on the 64 GB RTX 5070 PC
+        // only when RAM holds table + arena + headroom (strata/per_layer_embedding/ple_residency.hpp).  Measured on the 64 GB RTX 5070 PC
         // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
         // died with error 1453 (ERROR_WORKING_SET_QUOTA).
         bool ple_auto_ram = false;
@@ -3342,7 +3342,7 @@ int strata_program_generate_main(int argc, char** argv) {
         if (!peer_ple_on && pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
             const strata::kernels::PleIoOptions direct_pio = pio;
             const char* auto_ram = ::strata::program::RuntimeConfig::value("STRATA_PLE_AUTO_RAM");
-            bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
+            bool allowed = strata::per_layer_embedding::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
             const uint64_t need = ple_table.table_bytes();
             const auto available = strata::core::available_host_bytes();
             uint64_t experts_ram = 0;   // every routed expert's blob, the arena the engine copies into RAM at start
@@ -3398,7 +3398,7 @@ int strata_program_generate_main(int argc, char** argv) {
                         }
                     }
                 }
-            } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+            } else if (allowed && need > 0 && strata::per_layer_embedding::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
                 pio.lock = !halo_ple_unlocked_mmap;
@@ -6520,7 +6520,7 @@ int strata_program_generate_main(int argc, char** argv) {
     bool ram_fallback_taken = false, ram_fallback_failed = false, ram_fallback_resident = false;
     const bool ram_fallback_resident_off = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_ARENA_FALLBACK_RESIDENT"); return v != nullptr && v[0] == '0'; }();
     // The RAM-copy fallback leaves max(--ram-keep-gib, the safety headroom: 8 GiB on Windows, where the page trim of the copy needs the
-    // room, 4 GiB elsewhere) free; STRATA_RESIDENT_HEADROOM_GIB, when set, decides instead.  ple_residency.hpp.
+    // room, 4 GiB elsewhere) free; STRATA_RESIDENT_HEADROOM_GIB, when set, decides instead.  arena_ram_policy.hpp.
     constexpr bool kWindowsHost = false;
     const uint64_t ram_fallback_headroom = [&] {
         std::optional<uint64_t> env_headroom;
@@ -12594,7 +12594,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 // leaves the automatic cache too little (or none), the lock is given back (the pages stay cached, the OS may reclaim them)
                 // and the cache is sized again.  --ple-io ram asked for by hand and --conversation-cache-mib N are never touched.
                 if (ple_lock_by_policy && ple_table.locked() &&
-                    strata::core::ple_lock_blocks_cache(cache_room, ple_table.table_bytes(), o.conversation_cache_min_free_mib)) {
+                    strata::per_layer_embedding::ple_lock_blocks_cache(cache_room, ple_table.table_bytes(), o.conversation_cache_min_free_mib)) {
                     const auto before = cache_room;
                     if (ple_table.unlock()) {
                         strata::core::set_locked_own_file_bytes(0);

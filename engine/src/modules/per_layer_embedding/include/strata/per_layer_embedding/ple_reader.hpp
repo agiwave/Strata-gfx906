@@ -1,4 +1,4 @@
-// include/strata/ngram/ple_reader.hpp - plan v0.3 P2: the n-gram table read straight from the SSD.
+// per_layer_embedding/ple_reader.hpp - plan v0.3 P2: the n-gram table read straight from the SSD.
 //
 // The table is 320,001,536 rows of 90 bytes (IQ4_NL, 26.8 GiB) or 160 (FP8 E4M3, 51.2 GB) and is never held in RAM: every row comes from an
 // unbuffered 4 KiB read (platform::DirectFile). A token needs 16 rows on 16 different pages, and all 16 depend
@@ -22,7 +22,7 @@
 #include <string>
 #include <vector>
 
-namespace strata::ngram {
+namespace strata::per_layer_embedding {
 
 inline constexpr uint32_t ROW_BYTES = 90;          ///< an IQ4_NL row; `open` takes the table's own size
 inline constexpr uint32_t PAGE = 4096;
@@ -97,4 +97,4 @@ private:
     Impl* impl_ = nullptr;
 };
 
-}  // namespace strata::ngram
+}  // namespace strata::per_layer_embedding
