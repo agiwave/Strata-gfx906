@@ -805,3 +805,220 @@ ACE_KERNEL(ace_sampler_spec_verify_merge,
 )
 
 ace_kernel_t strata_ace_get_sampler_spec_verify_merge(void) { return _ace_get_ace_sampler_spec_verify_merge(); }
+
+/* COUPLED DRAFT SAMPLING（STRATA_SPEC_COUPLED / STRATA_SPEC_PROB）：
+ * stage 把映射宿主内存里的 SamplerParams/历史基座拷入设备；penalize 在原 logits 上按草稿链
+ * 施加 penalties；merge 合并 split top_k 候选，按与验证行共享的 Philox counter 抽样，输出
+ * id/prob（prob 模式同时写出 q 列表）。SamplerParams 设备布局与主机一致（80 字节）。 */
+ACE_KERNEL(ace_sampler_coupled_stage,
+    void ace_sampler_coupled_stage(const int* mapped_params, const int* mapped_hist,
+                                   int* params, int* ring, int cap, int gumbel) {
+        const volatile int* s = (const volatile int*) mapped_params;
+        int* d = (int*) params;
+        for (int i = (int) LID_X; i < 20; i += (int) BSIZE_X) d[i] = s[i];
+        if (gumbel) ((unsigned char*) d)[72] = 1;
+        const int plen = s[5];
+        int h = 0;
+        if (plen > 0) h = plen < cap ? plen : cap;
+        const volatile int* vh = (const volatile int*) mapped_hist;
+        int* r = (int*) ring;
+        for (int i = cap - h + (int) LID_X; i < cap; i += (int) BSIZE_X) r[i] = vh[i];
+    }
+)
+
+ace_kernel_t strata_ace_get_sampler_coupled_stage(void) { return _ace_get_ace_sampler_coupled_stage(); }
+
+ACE_KERNEL(ace_sampler_coupled_penalize,
+    void ace_sampler_coupled_penalize(float* logits, int nv, const int* id_to_sub, int id_vocab,
+                                      const int* params, const int* ring, int cap, int j) {
+        const int* pb = (const int*) params;
+        const int plen = pb[5];
+        int h = 0;
+        if (plen > 0) h = plen < cap ? plen : cap;
+        if (h <= 0) return;
+        const float rep = ((const float*) pb)[6];
+        const float freq = ((const float*) pb)[7];
+        const float pres = ((const float*) pb)[8];
+        const int* hrow = ring + cap + j - h;
+        ACE_SHARED(unsigned int, seen, 8192);
+        const int words = nv > 0 ? (nv + 31) / 32 : 0;
+        for (int w = (int) LID_X; w < words; w += (int) BSIZE_X) seen[w] = 0u;
+        BARRIER();
+        for (int i = (int) LID_X; i < h; i += (int) BSIZE_X) {
+            const int v = hrow[i];
+            if (v < 0 || v >= id_vocab) continue;
+            const int s = id_to_sub ? id_to_sub[v] : v;
+            if (s < 0 || s >= nv) continue;
+            const int w = s >> 5;
+            if (w >= 8192) continue;
+            const unsigned int bit = 1u << (s & 31);
+            if (atomicOr(&seen[w], bit) & bit) continue;
+            const int cnt = strata_ace_sampler_hist_count(hrow, h, v);
+            if (cnt > 0) {
+                float x = logits[s];
+                if (x <= 0.0f) x *= rep;
+                else x /= rep;
+                x -= (float) cnt * freq + pres;
+                logits[s] = x;
+            }
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_sampler_coupled_penalize(void) { return _ace_get_ace_sampler_coupled_penalize(); }
+
+ACE_KERNEL(ace_sampler_coupled_merge,
+    void ace_sampler_coupled_merge(const int* cand, int n_blocks, int nv, int kpart,
+                                   const int* params, const int* step_rec, const int* sub_to_id,
+                                   int* ring, int cap, int j, int* out_id, float* out_prob,
+                                   int prob_mode, int gate_pick, float tscale, int* qrow) {
+        const int tid = (int) LID_X;
+        const int wave = k_wave_size() > 0 ? k_wave_size() : 1;
+        const int lane = tid % wave;
+        const float NEG = __int_as_float((int) 0xff800000u);
+        const int* pb = (const int*) params;
+        const int top_k = pb[0];
+        int k = (top_k > 0 && top_k < 64) ? top_k : 64;
+        if (k > nv) k = nv;
+        ACE_SHARED(int, s_id, 4096);
+        ACE_SHARED(float, s_val, 4096);
+        ACE_SHARED(int, sel_ids, 64);
+        ACE_SHARED(float, sel_logit, 64);
+        ACE_SHARED(double, ex, 64);
+
+        const int* cid = cand;
+        const float* cv = (const float*) (cid + 1);
+        const int total = n_blocks * kpart;
+        for (int q = tid; q < total; q += (int) BSIZE_X) {
+            s_id[q] = cid[2 * q];
+            s_val[q] = cv[2 * q];
+        }
+        BARRIER();
+
+        if (tid < wave) {
+            float hv0 = NEG;
+            float hv1 = NEG;
+            int hi0 = nv;
+            int hi1 = nv;
+            int pos0 = 0;
+            int pos1 = 0;
+            if (lane < n_blocks) { hi0 = s_id[lane * kpart]; hv0 = s_val[lane * kpart]; }
+            if (lane + wave < n_blocks) { hi1 = s_id[(lane + wave) * kpart]; hv1 = s_val[(lane + wave) * kpart]; }
+            for (int r = 0; r < k; ++r) {
+                float bv = hv0;
+                int bi = hi0;
+                if (hv1 > bv || (hv1 == bv && hi1 < bi)) { bv = hv1; bi = hi1; }
+                for (int off = wave >> 1; off > 0; off >>= 1) {
+                    const float ov = k_shuffle_xor(bv, off);
+                    const int oi = (int) k_shuffle_xor(bi, off);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) {
+                    sel_ids[r] = (bi < nv) ? bi : 0;
+                    sel_logit[r] = bv;
+                }
+                if (bi < nv) {
+                    if (hi0 == bi) {
+                        ++pos0;
+                        if (pos0 < kpart && lane < n_blocks) {
+                            hi0 = s_id[lane * kpart + pos0];
+                            hv0 = s_val[lane * kpart + pos0];
+                        } else { hi0 = nv; hv0 = NEG; }
+                    }
+                    if (hi1 == bi) {
+                        ++pos1;
+                        if (pos1 < kpart && lane + wave < n_blocks) {
+                            hi1 = s_id[(lane + wave) * kpart + pos1];
+                            hv1 = s_val[(lane + wave) * kpart + pos1];
+                        } else { hi1 = nv; hv1 = NEG; }
+                    }
+                }
+            }
+        }
+        BARRIER();
+        if (tid != 0) return;
+
+        const float top_p = ((const float*) pb)[1];
+        const float min_p = ((const float*) pb)[2];
+        float temperature = ((const float*) pb)[3];
+        const int min_keep = pb[4];
+        const unsigned long long seed = *(const unsigned long long*) ((const char*) pb + 40);
+        const int greedy = (int) ((const unsigned char*) pb)[56];
+        if (prob_mode) temperature *= tscale;
+        const int use_greedy = greedy != 0 || temperature <= 0.0f;
+        const float inv_t = temperature > 0.0f ? 1.0f / temperature : 0.0f;
+        int n_keep = k;
+        int pi = 0;
+        int tok_sub = sel_ids[0];
+        float prob = 1.0f;
+        if (use_greedy) {
+            ex[0] = 1.0;
+            n_keep = 1;
+        } else {
+            float mx = sel_logit[0];
+            for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+            if (top_p < 1.0f) {
+                double sum = 0.0;
+                for (int i = 0; i < k; ++i) {
+                    ex[i] = exp((double) sel_logit[i] - (double) mx);
+                    sum += ex[i];
+                }
+                double cum = 0.0;
+                int cut = k;
+                for (int i = 0; i < k; ++i) {
+                    if (sum > 0.0) cum += ex[i] / sum;
+                    if (cum >= (double) top_p) { cut = i + 1; break; }
+                }
+                if (cut < min_keep) cut = min_keep < k ? min_keep : k;
+                n_keep = cut;
+            }
+            if (min_p > 0.0f) {
+                const float thresh = sel_logit[0] + klog(min_p);
+                for (int i = 0; i < n_keep; ++i) {
+                    if (sel_logit[i] < thresh) { n_keep = i; break; }
+                }
+            }
+            float smx = sel_logit[0] * inv_t;
+            for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
+            double sum = 0.0;
+            for (int i = 0; i < n_keep; ++i) {
+                ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
+                sum += ex[i];
+            }
+            if (sum > 0.0) {
+                for (int i = 0; i < n_keep; ++i) ex[i] = ex[i] / sum;
+            }
+            unsigned long long pos = (unsigned long long) step_rec[0] + 1ull;
+            if (prob_mode) pos |= (1ull << 61);
+            const float u = strata_ace_sampler_philox_uniform(seed, pos);
+            double cum = 0.0;
+            pi = n_keep > 0 ? n_keep - 1 : 0;
+            tok_sub = sel_ids[pi];
+            for (int i = 0; i < n_keep; ++i) {
+                cum += ex[i];
+                if ((double) u < cum) { tok_sub = sel_ids[i]; pi = i; break; }
+            }
+            prob = n_keep > 0 ? (float) ex[pi] : 1.0f;
+        }
+        if (prob_mode && !gate_pick) prob = n_keep > 0 ? (float) ex[0] : 1.0f;
+        const int tok_id = sub_to_id ? sub_to_id[tok_sub] : tok_sub;
+        out_id[0] = tok_id;
+        out_prob[0] = prob;
+        ring[cap + j] = tok_id;
+        if (prob_mode && qrow) {
+            float* qpr = (float*) (qrow + 64);
+            for (int i = 0; i < 64; ++i) {
+                if (i < n_keep) {
+                    const int s = sel_ids[i];
+                    qrow[i] = sub_to_id ? sub_to_id[s] : s;
+                    qpr[i] = (float) ex[i];
+                } else {
+                    qrow[i] = -1;
+                    qpr[i] = 0.0f;
+                }
+            }
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_sampler_coupled_merge(void) { return _ace_get_ace_sampler_coupled_merge(); }

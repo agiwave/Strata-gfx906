@@ -1,7 +1,7 @@
 // Speculative Decoding 计算功能模块（DFlash2/MTP 为内部实现变体；对外唯一入口 strata_module_entry_speculative_decoding）。
 // 贪心采样下 verify 使用逐行 argmax 等价快速路径；非贪心 verify（kind 0）与 proposal 门控
 // measure（kind 1）走 ACE spec_verify_merge 内核（支持点质量草稿、q/mu 列表、NULL tail 与错误包契约）。
-// draft 的贪心路径可用，非贪心耦合草稿采样仍返回 kNotSupported。
+// draft 贪心走逐行 argmax；非贪心走 ACE coupled draft 采样（与验证共享 Philox counter / 惩罚窗口）。
 #include "strata/module/module.hpp"
 
 #include "strata/kernels/sampler.hpp"
@@ -28,7 +28,7 @@ const PortDesc kVerifyIn[] = {
 };
 const PortDesc kVerifyOut[] = {{"tokens", "i32", 0}};
 const OpDesc kOps[] = {
-    // 贪心草稿：逐行 argmax 快速路径；非贪心耦合草稿采样待内核移植。
+    // 贪心草稿：逐行 argmax 快速路径；非贪心：耦合草稿采样。
     {1, "draft", kDraftIn, 2, kVerifyOut, 1, nullptr, 0, kOpStateful | kOpDeviceLocal},
     // kind: 0=sample_tokens_spec, 1=sample_tokens_proposal
     {2, "verify", kVerifyIn, 4, kVerifyOut, 1, nullptr, 0, kOpStateful | kOpDeviceLocal},
@@ -95,14 +95,16 @@ std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
         const int n_vocab = static_cast<int>(a->n_out);
         if (n_tokens <= 0 || n_vocab <= 0) return kInvalidArgument;
         const strata::kernels::SamplerParams p = make_params(*a);
-        if (!(p.greedy || strata::kernels::sampler_temperature_greedy(p.temperature)))
-            return kNotSupported;  // 耦合草稿采样内核尚未移植到 ACE
         if (p.penalty_last_n > 0 && (history == nullptr || a->history_len <= 0))
             return kInvalidArgument;
         auto* out = static_cast<int*>(call.outputs[0].data);
-        strata::kernels::sample_tokens(logits, n_tokens, n_vocab, history, a->history_len, p,
-                                      out, call.stream);
-        return kOk;
+        if (p.greedy || strata::kernels::sampler_temperature_greedy(p.temperature)) {
+            strata::kernels::sample_tokens(logits, n_tokens, n_vocab, history, a->history_len, p,
+                                          out, call.stream);
+            return kOk;
+        }
+        return strata::kernels::coupled_draft_sample_host(logits, n_tokens, n_vocab, history, a->history_len,
+                                                          p, out, call.stream) ? kOk : kRuntimeError;
     }
     case 2: {
         if (!call.args) return kInvalidArgument;

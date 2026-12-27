@@ -36,7 +36,7 @@
 | `quantization` | Kernel | Q8_1 激活量化（`quantize`，kind 0/1）真实执行 |
 | `elementwise` | Kernel | ACE 已移植的 `cast_bf16`/`rms_norm`/`gate_apply` 真实执行 |
 | `sampler` | Compute | `sample` 真实执行；`verify_sample` 在投机内核缺失时安全返回错误 |
-| `speculative_decoding` | Compute | `verify` 安全桥接；`draft` 暂返回 `kNotSupported`（ACE 耦合草稿内核待移植） |
+| `speculative_decoding` | Compute | `verify` 贪心快速路径 / 非贪心拒绝采样 / proposal 门控 measure；`draft` 贪心 argmax 与非贪心耦合草稿采样 |
 
 ### qwen4 模型私有头与共享宿主类型
 
@@ -69,7 +69,7 @@
 生成草稿；`verify` 在贪心目标下使用逐行 argmax 等价快速路径（目标分布为 argmax 点质量，拒绝残差仍只落在
 argmax；proposal gated measure 不走该捷径），非贪心 verify（`kind=0`）走 ACE `sampler_spec_verify_merge`
 拒绝采样内核，支持点质量草稿、q/mu 列表、proposal 的 NULL tail 与错误包契约；proposal gated measure（`kind=1`）
-同样复用该 ACE 内核。非贪心耦合草稿采样仍返回 `kNotSupported`，由调用方按错误契约处理。
+同样复用该 ACE 内核。非贪心 `draft` 走 ACE coupled draft 采样链路（stage/penalize/split/merge，共享验证 Philox counter 与惩罚窗口）。
 
 ## 多设备支持
 
@@ -84,4 +84,4 @@ argmax；proposal gated measure 不走该捷径），非贪心 verify（`kind=0`
 
 - `test_modules`：自动发现、schema 完整性、平级目录/统一入口边界、基础设施不混入模块、多分片 placement/shard 实例创建销毁测试。
 - `test_module_kernels`：有可用设备时在真实设备上验证 `elementwise`/`quantization`/`gemm`/`sampler` 的 compute op，无设备时打印跳过并返回成功。
-- `test_compute_plan` 4913 项、`test_modules` 776 项、`test_module_kernels` 86 项（覆盖 `speculative_decoding` 贪心验证窗口、非贪心拒绝采样 verify、proposal mu/NULL tail/error 与贪心草稿逐行 argmax 设备测试）全部通过；Qwen4 块级 golden 41 项通过；多轮 smoke 输出 `MULTI_TURN_OK`；重构后 8K prefill 复测 8084 fresh tokens 为 1041.4 tok/s（不低于约 1040 tok/s 基线），decode 107 tok/s。
+- `test_compute_plan` 4913 项、`test_modules` 776 项、`test_module_kernels` 91 项（覆盖 `speculative_decoding` 贪心验证窗口、非贪心拒绝采样 verify、proposal mu/NULL tail/error、贪心草稿逐行 argmax 与非贪心耦合草稿采样设备测试）全部通过；Qwen4 块级 golden 41 项通过；多轮 smoke 输出 `MULTI_TURN_OK`；重构后 8K prefill 复测 8084 fresh tokens 为 1041.4 tok/s（不低于约 1040 tok/s 基线），decode 107 tok/s。

@@ -89,6 +89,11 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
                           const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                           void* scratch, int32_t* out_id, float* out_prob, void* stream);
 
+// Host-parameter batch facade (module compute entry): copies logits/params/history into temporary device buffers,
+// runs coupled_draft_sample per row with draw counter p.counter + row, and writes token ids to device `out`.
+bool coupled_draft_sample_host(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                               const SamplerParams& p, int* out, void* stream);
+
 // ---- PROBABILISTIC DRAFT ACCEPTANCE (include/strata/core/spec_prob.hpp, STRATA_SPEC_PROB=1).  Device pointers.
 // The drafter's last step in this mode: as coupled_draft_sample, but the draft is drawn from the chain's distribution
 // q with the drafter's own Philox stream, and q's (id, probability) list goes to qrows + j * kSpecQStride (the

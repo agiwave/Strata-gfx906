@@ -602,6 +602,60 @@ int main() {
         }
     }
 
+    // ---- speculative_decoding: 非贪心耦合草稿采样（ACE coupled draft 链路） ----
+    {
+        const ModuleInterface* sd = get("speculative_decoding");
+        if (sd) {
+            constexpr int rows = 2;
+            constexpr int vocab = 4;
+            const std::vector<float> logits = {
+                0.0f, 0.0f, 50.0f, 0.0f,
+                50.0f, 0.0f, 0.0f, 0.0f,
+            };
+            void* ld = dev_alloc(logits.size() * sizeof(float));
+            void* od = dev_alloc(rows * sizeof(int32_t));
+            CHECK(ld && od, "alloc spec coupled draft buffers");
+            if (ld && od && h2d(ld, logits.data(), logits.size() * sizeof(float))) {
+                CreateArgs ca;
+                CreateResult cr = sd->create(ca);
+                if (cr.instance) {
+                    TensorPort in[2] = {{{ld}, logits.size() * sizeof(float)}, {{nullptr}, 0}};
+                    TensorPort out{{od}, rows * sizeof(int32_t)};
+                    KernelOpArgs ka;
+                    ka.rows = rows;
+                    ka.n_out = vocab;
+                    ka.greedy = 0;
+                    ka.temperature = 1.0f;
+                    ka.top_k = 4;
+                    ka.top_p = 1.0f;
+                    ka.min_p = 0.0f;
+                    ka.min_keep = 1;
+                    ka.seed = 1;
+                    ka.counter = 0;
+                    ka.penalty_last_n = 0;
+                    ComputeCall call;
+                    call.op = op_id(sd->describe(), "draft");
+                    call.inputs = in;
+                    call.input_count = 2;
+                    call.outputs = &out;
+                    call.output_count = 1;
+                    call.args = &ka;
+                    call.stream = stream;
+                    CHECK(sd->compute(cr.instance, call) == kOk, "coupled draft computes");
+                    CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "coupled draft stream sync");
+                    std::vector<int32_t> toks(rows, -1);
+                    if (d2h(toks.data(), od, rows * sizeof(int32_t))) {
+                        CHECK(toks[0] == 2, "coupled draft row 0");
+                        CHECK(toks[1] == 0, "coupled draft row 1");
+                    }
+                    sd->destroy(cr.instance);
+                }
+            }
+            if (ld) strata::rt::free(ld);
+            if (od) strata::rt::free(od);
+        }
+    }
+
     strata::rt::stream_destroy(stream);
     if (g_failures == 0) {
         std::printf("MODULE_KERNELS_TEST_OK checks=%d\n", g_checks);

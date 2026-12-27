@@ -468,8 +468,10 @@ size_t coupled_draft_scratch_bytes(int nv) {
 
 void coupled_draft_stage(const SamplerParams* mapped_params, const int32_t* mapped_hist, SamplerParams* params,
                          int32_t* ring, int cap, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("coupled_stage_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), mapped_params, mapped_hist, params, ring, cap,
-                                                               gumbel_env() ? 1 : 0);
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_coupled_stage_kernel_v0),
+                                ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((256)), (size_t)(0),
+                                (::strata::rt::Stream) stream, (const int*) mapped_params, mapped_hist,
+                                (int*) params, ring, cap, gumbel_env() ? 1 : 0);
     coupled_check("coupled_draft_stage");
 }
 
@@ -482,15 +484,29 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
         std::fprintf(stderr, "coupled_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
         std::exit(1);
     }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("coupled_penalize_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)), (size_t)((unsigned) ((nv + 31) / 32) * sizeof(unsigned)), (::strata::rt::Stream)(s), logits, nv, id_to_sub,
-                                                                                           id_vocab, params, ring, cap, j);
+    const SamplerDevShape sd = sampler_dev_shape();
+    if (sd.wave < 32 || sd.wave > sd.max_threads) {
+        std::fprintf(stderr, "coupled_draft_sample: unsupported wave %d max_threads %d\n", sd.wave, sd.max_threads);
+        std::exit(1);
+    }
+    int pblock = sd.max_threads >= 512 ? 512 : (sd.max_threads > 0 ? sd.max_threads : 256);
+    if (pblock > 1024) pblock = 1024;
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_coupled_penalize_kernel_v0),
+                                ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((unsigned) pblock), (size_t)(0), s,
+                                logits, nv, id_to_sub, id_vocab, (const int*) params, ring, cap, j);
     coupled_check("coupled_penalize");
     // the selection of the split sampler, unchanged: every 4,096-logit block's first `kpart` (the widest list,
     // since the request's top_k is only known on the device), penalties already applied above
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("sampler_split_part_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, 1u))), ::strata::rt::to_dim3((kSplitWarps * 32)), (size_t)(0), (::strata::rt::Stream)(s), logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
+    SamplerParams empty{};
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_part_kernel_v0),
+                                ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, 1u))),
+                                ::strata::rt::to_dim3((unsigned) kSplitPartThreads), (size_t)(0), s, logits, nv,
+                                (const int*) nullptr, 0, empty, kpart, n_blocks, (int2*) scratch);
     coupled_check("coupled_draft split part");
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("coupled_merge_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)(s), (const int2*) scratch, n_blocks, nv, kpart, params, step_rec, sub_to_id, ring,
-                                          cap, j, out_id, out_prob);
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_coupled_merge_kernel_v0),
+                                ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((unsigned) sd.wave), (size_t)(0), s,
+                                (const int*) scratch, n_blocks, nv, kpart, (const int*) params, step_rec, sub_to_id,
+                                ring, cap, j, out_id, out_prob, 0, 0, 1.0f, (int*) nullptr);
     coupled_check("coupled_draft merge");
 }
 
@@ -557,6 +573,70 @@ bool sample_tokens_proposal(const float* logits, int n_tokens, int n_vocab, cons
     return sample_tokens_spec_impl<true>(logits, n_tokens, n_vocab, history, history_len, p, dtok, qbuf, n_q, out, stream);
 }
 
+bool coupled_draft_sample_host(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                               const SamplerParams& p_in, int* out, void* stream) {
+    if (logits == nullptr || out == nullptr || n_tokens <= 0 || n_vocab <= 0) return false;
+    if (n_tokens > kSplitMaxRows) return false;
+    const int plen = p_in.penalty_last_n > 0 ? p_in.penalty_last_n : 0;
+    if (plen > 0 && (history == nullptr || history_len <= 0)) return false;
+    const int cap = plen > 0 ? (history_len < plen ? history_len : plen) : 0;
+    const size_t scratch_bytes = coupled_draft_scratch_bytes(n_vocab);
+    if (scratch_bytes == 0) return false;
+    const strata::rt::Stream s = (strata::rt::Stream) stream;
+    float* logits_d = nullptr;
+    void* params_d = nullptr;
+    int32_t* ring_d = nullptr;
+    int32_t* step_d = nullptr;
+    int32_t* out_id_d = nullptr;
+    float* out_prob_d = nullptr;
+    void* scratch_d = nullptr;
+    bool ok = false;
+    do {
+        if (strata::rt::malloc(&logits_d, (size_t) n_vocab * sizeof(float)) != strata::rt::Ok) break;
+        if (strata::rt::malloc(&params_d, sizeof(SamplerParams)) != strata::rt::Ok) break;
+        if (strata::rt::malloc(&ring_d, (size_t) (cap + n_tokens) * sizeof(int32_t)) != strata::rt::Ok) break;
+        if (strata::rt::malloc(&step_d, (size_t) n_tokens * sizeof(int32_t)) != strata::rt::Ok) break;
+        if (strata::rt::malloc(&out_id_d, (size_t) n_tokens * sizeof(int32_t)) != strata::rt::Ok) break;
+        if (strata::rt::malloc(&out_prob_d, (size_t) n_tokens * sizeof(float)) != strata::rt::Ok) break;
+        if (strata::rt::malloc(&scratch_d, scratch_bytes) != strata::rt::Ok) break;
+        SamplerParams pc = p_in;
+        pc.gumbel = p_in.gumbel || gumbel_env();
+        std::vector<int32_t> ring_host((size_t) (cap + n_tokens), -1);
+        if (cap > 0) {
+            for (int i = 0; i < cap; ++i)
+                ring_host[(size_t) i] = history[(size_t) (history_len - cap + i)];
+        }
+        std::vector<int32_t> step_host((size_t) n_tokens);
+        for (int r = 0; r < n_tokens; ++r)
+            step_host[(size_t) r] = (int32_t) (p_in.counter + (unsigned long long) r - 1ull);
+        if (strata::rt::memcpy_async(params_d, &pc, sizeof(SamplerParams), strata::rt::CopyHostToDevice, s) != strata::rt::Ok) break;
+        if (strata::rt::memcpy_async(ring_d, ring_host.data(), ring_host.size() * sizeof(int32_t),
+                                     strata::rt::CopyHostToDevice, s) != strata::rt::Ok) break;
+        if (strata::rt::memcpy_async(step_d, step_host.data(), step_host.size() * sizeof(int32_t),
+                                     strata::rt::CopyHostToDevice, s) != strata::rt::Ok) break;
+        for (int r = 0; r < n_tokens; ++r) {
+            const float* src = logits + (size_t) r * (size_t) n_vocab;
+            if (strata::rt::memcpy_async(logits_d, src, (size_t) n_vocab * sizeof(float),
+                                         strata::rt::CopyDeviceToDevice, s) != strata::rt::Ok) break;
+            coupled_draft_sample(logits_d, n_vocab, nullptr, nullptr, n_vocab, (const SamplerParams*) params_d,
+                                 ring_d, cap, r, step_d + r, scratch_d, out_id_d + r, out_prob_d + r, stream);
+        }
+        if (strata::rt::memcpy_async(out, out_id_d, (size_t) n_tokens * sizeof(int32_t),
+                                     strata::rt::CopyDeviceToDevice, s) != strata::rt::Ok) break;
+        if (s == nullptr) strata::rt::device_sync();
+        else strata::rt::stream_sync(s);
+        ok = strata::rt::last_error() == strata::rt::Ok;
+    } while (false);
+    if (logits_d) strata::rt::free(logits_d);
+    if (params_d) strata::rt::free(params_d);
+    if (ring_d) strata::rt::free(ring_d);
+    if (step_d) strata::rt::free(step_d);
+    if (out_id_d) strata::rt::free(out_id_d);
+    if (out_prob_d) strata::rt::free(out_prob_d);
+    if (scratch_d) strata::rt::free(scratch_d);
+    return ok;
+}
+
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                        void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale, void* stream) {
@@ -566,14 +646,28 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
         std::fprintf(stderr, "spec_draft_sample: %d logits need scratch and at most %d blocks\n", nv, kSplitMaxBlocks);
         std::exit(1);
     }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("coupled_penalize_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)), (size_t)((unsigned) ((nv + 31) / 32) * sizeof(unsigned)), (::strata::rt::Stream)(s), logits, nv, id_to_sub,
-                                                                                           id_vocab, params, ring, cap, j);
+    const SamplerDevShape sd = sampler_dev_shape();
+    if (sd.wave < 32 || sd.wave > sd.max_threads) {
+        std::fprintf(stderr, "spec_draft_sample: unsupported wave %d max_threads %d\n", sd.wave, sd.max_threads);
+        std::exit(1);
+    }
+    int pblock = sd.max_threads >= 512 ? 512 : (sd.max_threads > 0 ? sd.max_threads : 256);
+    if (pblock > 1024) pblock = 1024;
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_coupled_penalize_kernel_v0),
+                                ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((unsigned) pblock), (size_t)(0), s,
+                                logits, nv, id_to_sub, id_vocab, (const int*) params, ring, cap, j);
     coupled_check("spec_penalize");
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("sampler_split_part_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, 1u))), ::strata::rt::to_dim3((kSplitWarps * 32)), (size_t)(0), (::strata::rt::Stream)(s), logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
+    SamplerParams empty{};
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_part_kernel_v0),
+                                ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, 1u))),
+                                ::strata::rt::to_dim3((unsigned) kSplitPartThreads), (size_t)(0), s, logits, nv,
+                                (const int*) nullptr, 0, empty, kpart, n_blocks, (int2*) scratch);
     coupled_check("spec_draft split part");
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("spec_draft_merge_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)(s), (const int2*) scratch, n_blocks, nv, kpart, params, step_rec, sub_to_id,
-                                             ring, cap, j, out_id, out_prob,
-                                             qrows + (size_t) j * strata::core::kSpecQStride, gate_pick, tscale);
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_coupled_merge_kernel_v0),
+                                ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((unsigned) sd.wave), (size_t)(0), s,
+                                (const int*) scratch, n_blocks, nv, kpart, (const int*) params, step_rec, sub_to_id,
+                                ring, cap, j, out_id, out_prob, 1, gate_pick, tscale,
+                                qrows + (size_t) j * strata::core::kSpecQStride);
     coupled_check("spec_draft merge");
 }
 

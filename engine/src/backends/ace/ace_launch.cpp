@@ -207,6 +207,9 @@ ace_kernel_t strata_ace_get_sampler_split_merge(void);
 ace_kernel_t strata_ace_get_sampler_one_block(void);
 ace_kernel_t strata_ace_get_sampler_greedy_merge(void);
 ace_kernel_t strata_ace_get_sampler_spec_verify_merge(void);
+ace_kernel_t strata_ace_get_sampler_coupled_stage(void);
+ace_kernel_t strata_ace_get_sampler_coupled_penalize(void);
+ace_kernel_t strata_ace_get_sampler_coupled_merge(void);
 ace_kernel_t strata_ace_get_i8_tiles(void);
 ace_kernel_t strata_ace_get_i8_quantize(void);
 ace_kernel_t strata_ace_get_select_walk(void);
@@ -3609,6 +3612,9 @@ int df2_rms_quant_filter(const void*, const size_t grid[3], const size_t block[3
     static const int sampler_split_merge_args[1] = {(int)sizeof(AceSamplerSplitMergeArgs)};
     static const int sampler_one_block_args[1] = {(int)sizeof(AceSamplerOneBlockArgs)};
     static const int sampler_spec_verify_merge_args[1] = {(int)sizeof(AceSamplerSpecVerifyMergeArgs)};
+    static const int sampler_coupled_stage_args[6] = {0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int)};
+    static const int sampler_coupled_penalize_args[8] = {0, (int)sizeof(int), 0, (int)sizeof(int), 0, 0, (int)sizeof(int), (int)sizeof(int)};
+    static const int sampler_coupled_merge_args[16] = {0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int), 0, 0, 0, 0, (int)sizeof(int), (int)sizeof(int), 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(float), 0};
     static const int sampler_greedy_merge_args[4] = {0, (int)sizeof(int), (int)sizeof(int), 0};
     static const int i8_tiles_args[4] = {0, 0, (int)sizeof(int), 0};
     static const int i8_quantize_args[3] = {0, 0, (int)sizeof(long long)};
@@ -3927,6 +3933,9 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_ple_postops_fused, ACE_DTYPE_FLOAT32, ple_postops_fused_args, 18, nullptr, ple_postops_fused_filter, false },
     { strata_ace_get_ace_prefill_gemm_f16, ACE_DTYPE_FLOAT32, prefill_gemm_args, 10, nullptr, nullptr, false },
     { strata_ace_get_sampler_spec_verify_merge, ACE_DTYPE_FLOAT32, sampler_spec_verify_merge_args, 1, adapt_sampler_spec_verify_merge, nullptr, true },
+    { strata_ace_get_sampler_coupled_stage, ACE_DTYPE_FLOAT32, sampler_coupled_stage_args, 6, nullptr, nullptr, false },
+    { strata_ace_get_sampler_coupled_penalize, ACE_DTYPE_FLOAT32, sampler_coupled_penalize_args, 8, nullptr, nullptr, false },
+    { strata_ace_get_sampler_coupled_merge, ACE_DTYPE_FLOAT32, sampler_coupled_merge_args, 16, nullptr, nullptr, false },
 };
 static const int kDescCount = (int)(sizeof(kDescs) / sizeof(kDescs[0]));
 
@@ -4206,6 +4215,9 @@ static const DescKey kKeys[] = {
     { "ace_router_top10_wave", "", 262 },
     { "ace_prefill_gemm_f16", "", 268 },
     { "sampler_spec_verify_merge_kernel", "", 269 },
+    { "sampler_coupled_stage_kernel", "", 270 },
+    { "sampler_coupled_penalize_kernel", "", 271 },
+    { "sampler_coupled_merge_kernel", "", 272 },
 };
 static const int kKeyCount = (int)(sizeof(kKeys) / sizeof(kKeys[0]));
 
