@@ -115,18 +115,25 @@ struct RoundPlan {
 
 ### 2.4 运行时分层（当前实现）
 
-- **模型/图/块**：`strata::model` 为单一模型描述源；`strata::graph` 提供整模型规范图与张量槽校验；
-  `blocks/<kind>/` 为平级计算块（含 `blocks/moe/experts` 的专家分组/流式批量入口）；`blocks/op_binding`
-  把每个 `OpKind` 静态绑定到计算块与 pre/external/post 位置。
-- **执行器**：`exec::BlockRunner` 构造时构建并校验模型图与绑定，按层扫描 `OpNode` 推导 `LayerStagePlan`
-  （pre/post 阶段掩码、PLE、外部专家），`pre/post/block` 由该图计划驱动并跳过空阶段；`core::block_layer_pre/post`
-  接受显式阶段掩码，兼容原有 `half/stage_prefix` 调用。
+- **模型/图/计算模块**：`strata::model` 为单一模型描述源；`strata::graph` 提供整模型规范图与张量槽校验；
+  计算块已统一迁入平级计算模块 `engine/src/modules/<id>/`（`gated_deltanet`、`sparse_attention`、
+  `mixture_of_experts`、`shared_expert`、`hyper_connection`、`per_layer_embedding`、`feed_forward`、`gemm`、
+  `quantization`、`elementwise`、`sampler`、`speculative_decoding`、`qwen4`），层编排由 `qwen4` 模型模块内部管理；
+  `strata::compute::op_binding` 把每个 `OpKind` 静态绑定到模块/计算块与 pre/external/post 位置。
+- **执行器**：`qwen4` 模块私有的 `exec::BlockRunner` 构造时构建并校验模型图与绑定，按层扫描 `OpNode` 推导
+  `LayerStagePlan`（pre/post 阶段掩码、PLE、外部专家），`pre/post/block` 由该图计划驱动并跳过空阶段；
+  `qwen4` 的 `block_layer_pre/post` 接受显式阶段掩码，兼容原有 `half/stage_prefix` 调用；块调用经统一模块接口
+  `strata::module::invoke` 路由到对应模块 `compute`。
 - **内存所有权**：`memory::WeightStore`、`memory::KvStore`、`memory::Workspace`（owner）与 `WorkspaceView`（view）
-  表达独占/借用生命周期；`SessionState` 保存其切分 arena 的视图，`generate.cpp` 会话 arena 由 `Workspace` 持有。
-- **策略**：`RuntimeConfig::resolve` 从命名 preset（`PolicyPresetProfile`，覆盖 selector/prefill/schedule/
-  memory/spec）取默认规则表，再由环境变量逐项覆盖。
-- **文件组织**：`verify.cpp` 拆出窗口/批量/流水线 TU 与内部头；`prefill.cpp` 拆出初始化、layer-major/suffix-batch、
-  顶层运行入口；`generate.cpp` 的 helper/类型/全局声明与实现拆入内部头与 support TU。
+  表达独占/借用生命周期；`SessionState` 保存其切分 arena 的视图，`qwen4` 的 `generate.cpp` 会话 arena 由
+  `Workspace` 持有。
+- **策略**：`qwen4` 模块私有的 `RuntimeConfig::resolve` 从命名 preset（`PolicyPresetProfile`，覆盖 selector/prefill/
+  schedule/memory/spec）取默认规则表，再由环境变量逐项覆盖；通用 prefill/selector 调度策略位于
+  `include/strata/scheduler/`，模型调优头位于 `src/modules/qwen4/include/strata/core/`。
+- **文件组织**：`qwen4` 模型编排（`layer`/`session`/`verify`/`dflash2`/`mtp`/`prefill`/`generate` 及规则头）位于
+  `src/modules/qwen4/`（含 `prefill/`、`rules/`、私有 `include/`）；`verify.cpp` 拆出窗口/批量/流水线 TU 与内部头；
+  `prefill.cpp` 拆出初始化、layer-major/suffix-batch、顶层运行入口；`generate.cpp` 的 helper/类型/全局声明与实现
+  拆入内部头与 support TU。公共计算契约仅保留 `include/strata/module/module.hpp`。
 
 ### 2.5 多设备：`DeviceTopology`
 
