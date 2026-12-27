@@ -1,5 +1,6 @@
 // tests/module/test_modules.cpp - 模块框架、自动发现、平级目录边界与多设备字段测试。
 #include "strata/module/module.hpp"
+#include "strata/platform/device_plan.hpp"
 #include "../../src/modules/qwen4/model_session.hpp"
 
 #include <cstdio>
@@ -618,6 +619,134 @@ int main() {
         CHECK((blk->describe().parallelism & kParallelShardableState) != 0,
               "block declares shardable state capability");
         CHECK(blk->describe().policy_count > 0, "block declares policy fields");
+    }
+
+
+    // 通用多设备放置：单设备/分层/张量分片/专家冷热/混合，以及 PLE 作为普通资源的统一放置
+    {
+        using namespace strata::platform;
+        constexpr uint64_t GiB = 1024ull * 1024ull * 1024ull;
+        auto accel = [](const char* name, uint64_t gib, bool ple = true, bool coll = true) {
+            DeviceCapabilities d;
+            d.name = name;
+            d.kind = DeviceKind::Accelerator;
+            d.holds_layers = d.holds_experts = d.holds_kv = true;
+            d.holds_ple = ple;
+            d.supports_collective = coll;
+            d.total_bytes = gib * GiB;
+            return d;
+        };
+        DeviceCapabilities peer;
+        peer.name = "peer";
+        peer.kind = DeviceKind::PeerAccelerator;
+        peer.holds_layers = false;
+        peer.holds_experts = true;
+        peer.holds_ple = true;
+        peer.holds_kv = false;
+        peer.supports_collective = false;
+        DeviceCapabilities cpu;
+        cpu.name = "cpu";
+        cpu.kind = DeviceKind::HostCpu;
+        cpu.holds_layers = false;
+        cpu.holds_experts = true;
+        cpu.holds_ple = true;
+        cpu.holds_kv = false;
+        cpu.supports_collective = false;
+        cpu.total_bytes = UINT64_MAX / 4;
+
+        // 单设备
+        {
+            DevicePlanRequest q;
+            q.mode = PlacementMode::Single;
+            q.n_layers = 2; q.n_experts = 2;
+            q.dense_layer_bytes = GiB; q.expert_blob_bytes = {GiB / 10};
+            q.ple_bytes = GiB / 20; q.kv_bytes = GiB;
+            q.allow_ssd_fallback = false;
+            DevicePlan p; std::string e;
+            CHECK(solve_device_plan(q, {accel("gpu0", 10)}, p, e), "single device plan solves");
+            CHECK(p.mode == PlacementMode::Single, "single mode kept");
+            CHECK(p.layer_owner.size() == 2 && p.layer_owner[0] == 0 && p.layer_owner[1] == 0,
+                  "single owner holds all layers");
+            CHECK(p.ple_owner == 0 && p.kv_owner == 0, "single owner holds PLE and KV");
+            CHECK(p.fallback_bytes == 0 && p.unplaced_dense_bytes == 0, "single device plan has no fallback");
+        }
+        // PLE 能力决定归属：加速器不提供 PLE 时自动落到宿主 CPU
+        {
+            DevicePlanRequest q;
+            q.mode = PlacementMode::ExpertHotCold;
+            q.n_layers = 2; q.n_experts = 1; q.dense_layer_bytes = GiB;
+            q.expert_blob_bytes = {GiB / 2}; q.ple_bytes = GiB / 2; q.kv_bytes = GiB / 2;
+            q.allow_ssd_fallback = false;
+            DevicePlan p; std::string e;
+            CHECK(solve_device_plan(q, {accel("gpu0", 8, false), cpu}, p, e),
+                  "capability-routed PLE plan solves");
+            CHECK(p.ple_owner == 1 && p.devices[(size_t) p.ple_owner].kind == DeviceKind::HostCpu,
+                  "PLE follows device capability, not GPU special-case");
+            CHECK(p.layer_owner[0] == 0 && p.layer_owner[1] == 0, "dense layers stay on accelerator");
+        }
+        // 冷专家 + PLE：预算能同时容纳冷专家和 PLE 才放 peer，否则推回 CPU
+        for (int variant = 0; variant < 3; ++variant) {
+            peer.total_bytes = (variant == 0 ? 3 : variant == 1 ? 5 : 4) * GiB + (variant == 2 ? GiB / 5 : 0);
+            DevicePlanRequest q;
+            q.mode = PlacementMode::ExpertHotCold;
+            q.n_layers = 1; q.n_experts = 1; q.expert_blob_bytes = {4 * GiB};
+            q.ple_bytes = GiB; q.ple_policy = PlePlacementPolicy::HostOnExpertSpill;
+            q.allow_ssd_fallback = false;
+            DevicePlan p; std::string e;
+            CHECK(solve_device_plan(q, {peer, cpu}, p, e), "hot-cold PLE plan solves");
+            const bool expect_peer = (variant == 1);
+            CHECK((p.ple_owner == 0) == expect_peer, "PLE goes peer only when cold experts+PLE fit");
+            CHECK(p.expert_owner[0] == (variant == 0 ? 1 : 0), "cold aggregate expert placed by budget");
+        }
+        // 分层切分
+        {
+            DevicePlanRequest q;
+            q.mode = PlacementMode::Auto;
+            q.n_layers = 4; q.dense_layer_bytes = 3 * GiB; q.kv_bytes = GiB; q.ple_bytes = GiB / 10;
+            q.allow_ssd_fallback = false;
+            DevicePlan p; std::string e;
+            CHECK(solve_device_plan(q, {accel("gpu0", 8), accel("gpu1", 8)}, p, e),
+                  "layer split plan solves");
+            CHECK(p.mode == PlacementMode::LayerSplit, "auto chooses layer split when one card cannot hold all layers");
+            CHECK(p.layer_owner[0] >= 0 && p.layer_owner[0] == p.layer_owner[1] &&
+                  p.layer_owner[2] >= 0 && p.layer_owner[2] == p.layer_owner[3] &&
+                  p.layer_owner[0] != p.layer_owner[2], "layer split assigns contiguous stages");
+            CHECK(p.ple_owner >= 0, "PLE placed in layer split plan");
+        }
+        // 张量分片
+        {
+            DeviceCapabilities c0 = accel("gpu0", 8), c1 = accel("gpu1", 8);
+            DevicePlanRequest q;
+            q.mode = PlacementMode::TensorShard;
+            q.n_layers = 2; q.dense_layer_bytes = 2 * GiB; q.ple_bytes = GiB / 2; q.kv_bytes = GiB / 2;
+            q.tensor_axis_extent = 4096; q.tensor_shard_count = 2;
+            q.allow_ssd_fallback = false;
+            DevicePlan p; std::string e;
+            CHECK(solve_device_plan(q, {c0, c1}, p, e), "tensor shard plan solves");
+            CHECK(p.mode == PlacementMode::TensorShard && p.shard_devices.size() == 2,
+                  "tensor shard uses two devices");
+            CHECK(p.shard_ranges.size() == 2 && p.shard_ranges[0].first == 0 &&
+                  p.shard_ranges[0].second == 2048 && p.shard_ranges[1].first == 2048 &&
+                  p.shard_ranges[1].second == 4096, "tensor shard ranges split hidden axis");
+            c1.supports_collective = false;
+            std::string e2;
+            CHECK(!solve_device_plan(q, {c0, c1}, p, e2),
+                  "tensor shard rejects devices without collective support");
+        }
+        // 混合模式（层切分 + 专家冷热）
+        {
+            DevicePlanRequest q;
+            q.mode = PlacementMode::Auto;
+            q.n_layers = 4; q.n_experts = 2; q.dense_layer_bytes = 3 * GiB;
+            q.expert_blob_bytes = {2 * GiB}; q.kv_bytes = 0; q.ple_bytes = GiB / 4;
+            q.allow_ssd_fallback = false;
+            DevicePlan p; std::string e;
+            CHECK(solve_device_plan(q, {accel("gpu0", 8), accel("gpu1", 8)}, p, e),
+                  "hybrid plan solves");
+            CHECK(p.mode == PlacementMode::Hybrid, "auto chooses hybrid for large dense+experts");
+            CHECK(p.layer_owner[0] != p.layer_owner[3], "hybrid still splits layers across devices");
+            CHECK(p.expert_owner.size() == 8 && p.expert_owner[0] >= 0, "hybrid assigns expert owners");
+        }
     }
 
     if (g_failures == 0) {

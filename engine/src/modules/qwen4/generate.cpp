@@ -1,7 +1,61 @@
 // src/program/generate.cpp - see include/strata/program/generate.hpp.
 #include "generate_internal.hpp"
+#include "strata/platform/device_plan.hpp"
 
 using namespace strata::program::generate_detail;
+
+namespace {
+// 多设备通用放置：将冷专家与 PLE 作为普通资源交给同一套 DevicePlan 求解器，
+// 不再在 qwen4 中手写 budget/冷专家/PLE 的专属判断。
+strata::platform::DevicePlan plan_qwen4_ple(bool has_peer, uint64_t peer_budget, uint64_t ple_bytes,
+                                            uint64_t cold_expert_bytes, bool prefer_peer) {
+    using namespace strata::platform;
+    std::vector<DeviceCapabilities> topo;
+    if (has_peer) {
+        DeviceCapabilities peer;
+        peer.name = "peer";
+        peer.kind = DeviceKind::PeerAccelerator;
+        peer.holds_layers = false;
+        peer.holds_experts = true;
+        peer.holds_ple = true;
+        peer.holds_kv = false;
+        peer.supports_collective = false;
+        peer.total_bytes = peer_budget;
+        topo.push_back(peer);
+    }
+    DeviceCapabilities cpu;
+    cpu.name = "host-cpu";
+    cpu.kind = DeviceKind::HostCpu;
+    cpu.compute = true;
+    cpu.holds_layers = false;
+    cpu.holds_experts = true;
+    cpu.holds_ple = true;
+    cpu.holds_kv = false;
+    cpu.supports_collective = false;
+    // Host CPU 资源层可回退到 CPU pool/mmap 文件层，故容量按可用内存不计入硬上限。
+    cpu.total_bytes = UINT64_MAX / 4;
+    topo.push_back(cpu);
+
+    DevicePlanRequest req;
+    req.mode = PlacementMode::ExpertHotCold;
+    req.n_layers = 1;
+    req.n_experts = 1;
+    req.expert_blob_bytes = {cold_expert_bytes};
+    req.ple_bytes = ple_bytes;
+    req.ple_policy = PlePlacementPolicy::HostOnExpertSpill;
+    req.allow_cpu_fallback = true;
+    req.allow_ssd_fallback = false;
+    if (prefer_peer && has_peer) req.preferred_ple_device = 0;
+    DevicePlan plan;
+    std::string err;
+    if (!solve_device_plan(req, topo, plan, err)) {
+        std::fprintf(stderr, "strata generate: device plan error: %s\n", err.c_str());
+        plan.ple_owner = -1;
+    }
+    return plan;
+}
+}  // namespace
+
 
 int strata_program_generate_main(int argc, char** argv) {
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
@@ -885,16 +939,22 @@ int strata_program_generate_main(int argc, char** argv) {
                     } catch (...) {
                         ple_bytes = 0;
                     }
-                    if (ple_bytes > 0 && o.hip_budget_bytes < ple_bytes) {
-                        if (o.ple_device == "hip") {
-                            std::fprintf(stderr, "strata generate: HIP budget %llu B is smaller than the PLE table (%llu B); raise the budget or use --ple-device cpu\n",
-                                         (unsigned long long) o.hip_budget_bytes, (unsigned long long) ple_bytes);
-                            return 2;
+                    if (ple_bytes > 0) {
+                        const strata::platform::DevicePlan plan =
+                            plan_qwen4_ple(true, o.hip_budget_bytes, ple_bytes, 0, true);
+                        if (plan.ple_owner != 0) {
+                            if (o.ple_device == "hip") {
+                                std::fprintf(stderr, "strata generate: device plan places PLE on %s; HIP budget %llu B is smaller than the PLE table (%llu B); raise the budget or use --ple-device cpu\n",
+                                             plan.describe().c_str(), (unsigned long long) o.hip_budget_bytes,
+                                             (unsigned long long) ple_bytes);
+                                return 2;
+                            }
+                            std::fprintf(stderr, "strata generate: device plan places PLE on host-cpu (%s); HIP budget %llu B vs PLE table %llu B\n",
+                                         plan.describe().c_str(), (unsigned long long) o.hip_budget_bytes,
+                                         (unsigned long long) ple_bytes);
+                            ple = "cpu";
+                            ple_on_peer = false;
                         }
-                        std::fprintf(stderr, "strata generate: HIP budget %llu B < PLE table %llu B: PLE moves to the CPU; the budget now holds cold experts only\n",
-                                     (unsigned long long) o.hip_budget_bytes, (unsigned long long) ple_bytes);
-                        ple = "cpu";
-                        ple_on_peer = false;
                     }
                 }
             }
@@ -3045,13 +3105,15 @@ int strata_program_generate_main(int argc, char** argv) {
                 }
                 const uint64_t hot_bytes_est = std::min<uint64_t>(total_experts, hot_slots * avg_blob);
                 const uint64_t cold_bytes = total_experts > hot_bytes_est ? total_experts - hot_bytes_est : 0;
-                const bool fits = budget > 0 && budget >= ple_bytes + cold_bytes;
+                const strata::platform::DevicePlan plan =
+                    plan_qwen4_ple(true, budget, ple_bytes, cold_bytes, false);
+                const bool fits = plan.ple_owner == 0;
                 peer_ple_on = fits;
                 setenv(PEER_HELPER_PLE_ENV, fits ? "1" : "0", 1);
-                std::fprintf(stderr, "strata generate: PLE placement (auto): budget %llu B, PLE %llu B, estimated cold experts %llu B (hot cache ~%llu slots) -> PLE on %s\n",
+                std::fprintf(stderr, "strata generate: PLE placement (device plan): budget %llu B, PLE %llu B, estimated cold experts %llu B (hot cache ~%llu slots) -> PLE on %s [%s]\n",
                              (unsigned long long) budget, (unsigned long long) ple_bytes,
                              (unsigned long long) cold_bytes, (unsigned long long) hot_slots,
-                             fits ? "peer helper" : "CPU");
+                             fits ? "peer helper" : "CPU", plan.describe().c_str());
             } else {
                 peer_ple_on = !(pp != nullptr && pp[0] == '0');
             }
