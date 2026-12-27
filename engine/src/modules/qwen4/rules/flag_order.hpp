@@ -31,9 +31,6 @@ struct FlagRaise {
     uint32_t value;
 };
 
-inline bool flag_b_memop_enabled() {
-    return false;
-}
 
 
 /// Raise `flag` to `value` once every copy queued so far on `copy` has landed.  `copies_queued` is false when nothing was

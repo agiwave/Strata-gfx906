@@ -404,7 +404,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
-    if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
+    
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
     const char* tap_path = std::getenv("STRATA_TAP_FILE");
     if (tap_path != nullptr && tap_path[0] == '\0') tap_path = nullptr;
@@ -501,7 +501,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     // | pad | dst2(staging_blobs_ u64)
     {
-        staging_blobs_ = (strata::core::kqp_spill_enabled() && strata::core::kqp_spill_exact()) ? 64 : kStagingBlobs;
+        staging_blobs_ =kStagingBlobs      ;
         const int64_t cap = (int64_t) (T * K);
         const int64_t i32 = 4 + (cap + 1) + cap + cap;
         const int64_t ptr_off = (i32 + 1) & ~1ll;
@@ -710,11 +710,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // indexer branch (side_) at the device's highest, cs_ and side2_ in the middle, the shared expert (sh_cs_) at the
     // lowest (= the default).  The indexer chain's 1-block kernels are then dispatched ahead of the q GEMV's queued
     // blocks, and the shared expert behind the experts.  Unset: every stream at the default priority, as before.
-    int gp_lo = 0, gp_hi = 0;
-    const bool gprio = false;   // (HIP: the default priority, as make_stream's below)
-    const int gp_mid = gprio ? (gp_lo + gp_hi) / 2 : 0;
-    if (gprio) std::fprintf(stderr, "strata verify: STRATA_GRAPH_PRIO: stream priorities side %d, cs / side2 %d, shared expert %d\n",
-                            gp_hi, gp_mid, gp_lo);
+    int gp_lo = 0, gp_hi = 0;   // (HIP: the default priority, as make_stream's below)
+    const int gp_mid =0        ;
+    
     // STRATA_PIPED_CONCURRENT=1 (opt-in): a prompt can run on the same GPU while the batch windows run, so the windows'
     // streams get the device's highest priority (HIP: the default priority, as the drafter's)
     auto make_stream = [&](strata::rt::Stream* s, int gp = 0) -> strata::rt::Error {
@@ -804,10 +802,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
     }
     if (g_side_mixer() > 0 &&
-        (((gprio || (green_ != nullptr && green_->active())) ? make_stream(&side_, gp_hi) : strata::rt::stream_create(&side_, strata::rt::StreamNonBlocking)) != strata::rt::Ok ||
+        (((green_ != nullptr && green_->active()) ? make_stream(&side_, gp_hi) : strata::rt::stream_create(&side_, strata::rt::StreamNonBlocking)) != strata::rt::Ok ||
         strata::rt::event_create_with_flags(&mfork_, strata::rt::EventDisableTiming) != strata::rt::Ok ||
         strata::rt::event_create_with_flags(&mjoin_, strata::rt::EventDisableTiming) != strata::rt::Ok ||
-        ((gprio || (green_ != nullptr && green_->active())) ? make_stream(&side2_, gp_mid) : strata::rt::stream_create(&side2_, strata::rt::StreamNonBlocking)) != strata::rt::Ok ||
+        ((green_ != nullptr && green_->active()) ? make_stream(&side2_, gp_mid) : strata::rt::stream_create(&side2_, strata::rt::StreamNonBlocking)) != strata::rt::Ok ||
         strata::rt::event_create_with_flags(&pfork_, strata::rt::EventDisableTiming) != strata::rt::Ok ||
         strata::rt::event_create_with_flags(&pjoin_, strata::rt::EventDisableTiming) != strata::rt::Ok)) {
         err = "verify: the mixer branch's stream / events could not be created";
@@ -834,7 +832,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (device_hits_) device_plan_ = false;
     }
     // (halo's STRATA_VERIFY_RESIDENT=1 is this window's all_resident_ graph above, which 0.1.39 has on by default)
-    if (g_qfuse() || g_qfuse_hc()) {   // S26: the HC read's q8_1 group counters, zeroed once (each launch leaves them zero)
+    if (g_qfuse()   ) {   // S26: the HC read's q8_1 group counters, zeroed once (each launch leaves them zero)
         if (strata::rt::malloc((void**) &qcnt_, sizeof(unsigned) * (size_t) (g.n_embd / 32)) != strata::rt::Ok ||
             strata::rt::memset(qcnt_, 0, sizeof(unsigned) * (size_t) (g.n_embd / 32)) != strata::rt::Ok) {
             strata::rt::last_error();
@@ -1113,7 +1111,7 @@ void Verifier::refresh_ar() {
     const bool layer_ar_cyc = cyclic();
     const int64_t le_eff = le_ < 0 ? g_->n_layers : le_;
     const bool elig = strata::core::layer_ar_eligible(
-        layer_ar_env_on_, layer_ar_metal, ar_on(), always_publish_, peer_autonomous_,
+        layer_ar_env_on_, false, ar_on(), always_publish_, peer_autonomous_,
         remote_opt_ != nullptr, m_bal_ != nullptr, layer_ar_loop, layer_ar_cyc,
         h_res_ != nullptr, hits_.d_res != nullptr, hits_.cache_base != nullptr,
         lb_, le_eff, g_->n_expert);
@@ -2522,9 +2520,7 @@ bool Verifier::capture_commit_tree(std::string& err) {
         if (ok && tap_dev_ != nullptr && !tap_layers_.empty()) {
             tap_tree_compact(tap_dev_, (int64_t) tap_layers_.size() * N, d_tree_commit_, cs_);
         }
-        if (ok && R_ != nullptr && strata::core::r9700_q4_draft_active()) {
-            tap_tree_compact(R_, (int64_t) g.hc * N, d_tree_commit_, cs_);
-        }
+        
     } catch (const std::exception& e) {
         err = std::string("verify tree commit: ") + e.what();
         ok = false;
@@ -2547,7 +2543,7 @@ bool Verifier::capture_commit_tree(std::string& err) {
 
 bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t pos0, PoolMultiFn pool, void* user,
                           int32_t* out, std::string& err) {
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
+    {
         err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
         return false;
     }
@@ -2571,7 +2567,7 @@ bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t p
 
 bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) {
     const OnDevice on_device(device_);
-    if (!strata::core::r9700_q4_active() && !strata::core::kqp_draft_active()) {
+    {
         err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
         return false;
     }

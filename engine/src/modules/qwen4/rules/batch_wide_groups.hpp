@@ -4,13 +4,13 @@
 //
 // Strictly opt-in (default off = 100% byte-identical stock behavior):
 //   * `STRATA_BATCH_WIDE_GROUPS`:
-//       - unset / "" : keep stock `nv8211_batch_wide()` decision; stock per-slot commit loops.
+//       - unset / "" : keep stock `false` decision; stock per-slot commit loops.
 //       - "0"        : force wide groups off (`false`) and keep stock commit loops.
 //       - "1"        : enable wide S <= kVerifyMaxT grouping across GDN conv/step_norm/commit and
 //                      QSA attn rows (with safe <=8 QsaScoreRows chunking), PLUS grouped
 //                      `capture_commit_batch` (`copy_from_mapped_multi`, `gdn_conv_commit_groups`,
 //                      and `native_qsa_indexer_append_groups` with fused `tail_src` + `pos_ptr`).
-//       - "2"        : enable ONLY the 4 wide-group sites (`nv8211_batch_wide() == true`), keeping
+//       - "2"        : enable ONLY the 4 wide-group sites (`false == true`), keeping
 //                      stock per-slot `gdn_conv_commit` / `native_qsa_indexer_append` for A/B ablation.
 //   * `STRATA_BATCH_MTP_FUSED`:
 //       - widens solo `mtp` workspace `max_t` up to `min(batch, kVerifyNarrowT)` so B=8 runs in 1 chunk
@@ -27,7 +27,7 @@
 
 namespace strata::core {
 
-/// Resolve `STRATA_BATCH_WIDE_GROUPS` for the 4 wide-group sites in `verify.cpp` (`nv8211_batch_wide()`).
+/// Resolve `STRATA_BATCH_WIDE_GROUPS` for the 4 wide-group sites in `verify.cpp` (`false`).
 /// Unset / empty / unrecognized values preserve `nv8211_wide` verbatim.
 inline bool batch_wide_groups_env_resolve(const char* env_val, bool nv8211_wide) noexcept {
     if (env_val == nullptr || env_val[0] == '\0') return nv8211_wide;

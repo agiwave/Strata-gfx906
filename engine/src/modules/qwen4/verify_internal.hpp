@@ -17,11 +17,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "verify.hpp"
 #include "strata/model/model.hpp"
-#include "strata/core/r9700_q4.hpp"
-#include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
-#include "strata/core/kqp_amd.hpp"
-#include "strata/core/kqp_switches.hpp"
 #include "strata/core/p2p_safe.hpp"
 #include "rules/pending_cuda_error.hpp"
 #include "rules/window_evict.hpp"
@@ -38,7 +34,6 @@
 
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
-#include "strata/core/kqp_cuda.hpp"
 #include "../mixture_of_experts/peer_expert_tier.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/host/expert_layout.hpp"
@@ -51,9 +46,7 @@
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/emulate.hpp"
 #include "rules/batch_wide_groups.hpp"
-#include "strata/core/kqp_parallel.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
-#include "strata/core/halo_q4.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/host/expert.hpp"
@@ -115,13 +108,6 @@
 
 namespace strata::core {
 namespace verify_detail {
-// REVIEW-NV M3: the #8211 batch-window widths (grouped GDN recurrences of any width up to kVerifyMaxT slot runs, attention rows up to
-// kAttnRowsMax = 16 in one launch) default to the strata/core/nv8211.hpp table on CUDA, with opt-in override
-// STRATA_BATCH_WIDE_GROUPS=1 (all wide groups + grouped commit) / =2 (wide-group sites only) / =0 (force off).
-// HIP, Metal and SYCL keep the 0.1.75.1 limits (8 rows; the commit groups one-row runs only).
-inline bool nv8211_batch_wide() {
-    return false;
-}
 
 constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
@@ -193,9 +179,6 @@ inline RouteResidentCfg& route_resident_cfg() {
 inline bool g_lfuse_gate() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_GATE"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_lfuse_pair() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_PAIR"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv("STRATA_VERIFY_QDEDUP"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
-inline bool g_sh_q8_reuse() {
-    return false;
-}
 // S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
 // outputs); STRATA_MMVQ_IL=0 keeps native_mmvq's multi-column kernels
@@ -240,10 +223,6 @@ inline bool trace_topk_split() {
         return v && v[0] == '1';
     }();
     return on;
-}
-// 143-amdk: STRATA_QFUSE_HC - only the hyper-connection read writes its consumer's q8_1 image (not the GDN recurrence): gfx12 default (=0 / 1 forces off / on)
-inline bool g_qfuse_hc() {
-    return false;
 }
 // STRATA_GRAPH_PRIO=1 (opt-in): the window graph's kernel nodes keep their capturing stream's
 // priority (side_ high, sh_cs_ low).  Unset / 0: every node at the launch stream's priority, as before.
@@ -291,7 +270,7 @@ inline bool route_window_on() {
 }
 inline bool g_qfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_QFUSE"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 // qwen4-opt (alesha-pro/Strata 0d42d69f1a): on the q4_lite shape a STRATA_QFUSE one-token window self-commits like the others (#6583: it did not, and cost sm_86 partial-VRAM decode ~5%)
-#define STRATA_QFUSE_BLOCKS_SELF_COMMIT() (g_qfuse() && !strata::core::q4_opt_enabled())
+#define STRATA_QFUSE_BLOCKS_SELF_COMMIT() (g_qfuse() )
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
 struct Bump {
@@ -327,7 +306,7 @@ inline const bool g_no_batch_kv = env_on("STRATA_NO_BATCH_KV_STEP");   // #783 P
 inline bool r9700_batch_env(const char* name) {
     const char* v = std::getenv(name);
     if (v != nullptr && v[0] != '\0') return v[0] != '0';
-    return strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch();
+    return false;
 }
 inline bool batch_self_commit_on() { static const bool v = r9700_batch_env("STRATA_BATCH_SELF_COMMIT"); return v; }
 #define g_batch_self_commit (batch_self_commit_on())
@@ -348,7 +327,7 @@ inline bool batch_side_mixer_on() {
     static const bool v = [] {
         const char* e = std::getenv("STRATA_BATCH_SIDE_MIXER");
         if (e != nullptr && e[0] != '\0') return e[0] != '0';
-        return strata::core::kqp_parallel_or_amd_batch();
+        return false;
     }();
     return v;
 }
@@ -359,14 +338,11 @@ inline bool env_nonzero(const char* name) {
     return v != nullptr && std::atoi(v) != 0;
 }
 inline std::atomic<bool> g_mk_off{false};
-inline bool g_megakernel() {
-    return false;
-}
 inline bool batch_attn_rows_on() {
     static const bool v = [] {
         const char* e = std::getenv("STRATA_BATCH_ATTN_ROWS");
         if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
-        return strata::core::kqp_amd_batch();
+        return false;
     }();
     return v;
 }
@@ -464,15 +440,6 @@ inline bool fuse_rows_on() {
     return on;
 }
 
-// 143-amdk: STRATA_FUSE_CONVAB=1 - the GDN conv and the a/b projections in one launch.  Opt-in: measured -0.3% on gfx1201 (the a/b dot chain is the longer one).
-inline bool fuse_convab_on() {
-    return false;
-}
-
-// 143-amdk: STRATA_FUSE_HITS - moe_hit_add folded into the combine (gfx12 default; =0 / 1 forces off / on)
-inline bool fuse_hits_on() {
-    return false;
-}
 
 inline bool zero_copy_combine_on() {
     static const bool on = [] {

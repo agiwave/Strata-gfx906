@@ -204,12 +204,7 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
         per_layer_bytes += align256((uint64_t) total_pages * (uint64_t) arena->array_page_bytes[a]);
 
     (void) enable_idx_pool;
-    const bool want_idx = false;
-    if (want_idx) {
-        arena->idx_pooled_enabled = true;
-        arena->idx_page_bytes = (size_t) s.idx_dim * sizeof(float);
-        per_layer_bytes += align256((uint64_t) total_pages * (uint64_t) arena->idx_page_bytes);
-    }
+    
     const uint64_t total_bytes = per_layer_bytes * (uint64_t) n_qsa_layers;
 
     const ScopedDevice on(device);

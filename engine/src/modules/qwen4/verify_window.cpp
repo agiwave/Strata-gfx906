@@ -67,7 +67,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
     const int sh_w64_min_t =
         0;
     auto lfuse_on = [&](int n) {
-        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && (n > 1 || strata::core::q4_opt_enabled()) && n <= lfuse_max_n &&
+        return g_lfuse() && ar_on() && native_moe_combine_enabled() && dec_batch && (n > 1 ) && n <= lfuse_max_n &&
                !strata::core::wide_lfuse_16_blocked_by_sh_w64_tc(n, sh_w64_min_t) &&
                shared_expert_native_bf16_enabled();
     };
@@ -87,17 +87,15 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
         : 0;
     constexpr bool pcie_ov_metal = false;
     const bool pcie_fetch_ov = strata::core::pcie_fetch_overlap_active(
-        pcie_fetch_overlap_, pcie_ov_metal, ar_on(), dev_hits, sink_.pcie_mode,
+        pcie_fetch_overlap_, false, ar_on(), dev_hits, sink_.pcie_mode,
         pcie_cs_ != nullptr && pcie_fork_ != nullptr && pcie_join_ != nullptr,
         m_bal_ != nullptr, prof_on_);
     const int pcie_fetch_ctas = pcie_fetch_ov
         ? strata::core::pcie_fetch_overlap_ctas_env(std::getenv("STRATA_PCIE_OVERLAP_CTAS"))
         : 0;
     static const bool tail_renorm_env = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
-    const bool batch_pdl =
-        batch_rec_ && strata::core::q4_opt_enabled() && (ar_on() || device_hits_active());
     const bool pdl_on = G == 1 && pdl_supported() &&
-        (std::getenv("STRATA_DF_PDL") != nullptr || ((ar_on() || dev_hits) && !batch_rec_) || batch_pdl);
+        (std::getenv("STRATA_DF_PDL") != nullptr ||((ar_on() ||dev_hits)&&!batch_rec_));
     struct PdlScope {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
@@ -118,7 +116,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
     strata::dispatch::notef("win df_branch=%ld sh_stream=%ld prof=%ld", (long) (df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer), (long) sh_stream_on(), (long) prof_on_);
     if (pcie_fetch_ov)
         strata::dispatch::notef("win pcie_fetch_overlap=1 ctas=%ld", (long) pcie_fetch_ctas);
-    strata::dispatch::notef("win flagb_memop=%ld", (long) strata::core::flag_b_memop_enabled());
+    strata::dispatch::notef("win flagb_memop=%ld", (long) false);
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input runs on a side stream inside the graph.  fork(i)
     // makes side i depend on everything captured on `cs` so far, join(i) makes `cs` depend on everything captured on
     // side i: a branch never races with what came before its fork or after its join.  Not in a split or batch window,
@@ -349,11 +347,8 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 const char* e = std::getenv("STRATA_DF_PLE");
                 return e != nullptr && std::atoi(e) != 0;
             }();
-            const bool ple_r97 = (strata::core::r9700_q4_active() &&
-                                  strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_PLE_POST", true)) ||
-                                 strata::core::kqp_amd_dec();
             const bool ple_post = (ple_batch_kv || (batched && (ple_native_postops_enabled() || tree_rec_))) &&
-                                  (ple_post_env || ple_r97 || tree_rec_) && (!batch_rec_ || (slot_runs && !keep_rows));
+                                  (ple_post_env ||tree_rec_) && (!batch_rec_ || (slot_runs && !keep_rows));
             if (tree_rec_ && !ple_post) {
                 err = "verify: tree PLE requires BF16 or native key and BF16 value projections";
                 return false;
@@ -515,29 +510,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 const bool gdn_sidem = sidem && !has_gdn_l;
                 const bool gdn_side_proj = side_proj && !has_gdn_l;
                 const bool gdn_br = br && !has_gdn_l;
-                const bool use_mk = !has_gdn_l && g_megakernel() && mk_counters_ != nullptr && lb_ == 0 && le_ == g.n_layers &&
-                                    next_ == nullptr && !gdn_br && !gdn_sidem && !gdn_side_proj && !batch_rec_ && !self_commit &&
-                                    tb == 0 && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8 &&
-                                    wout->native_type == 8 &&
-                                    // the megakernel reads the GGUF blocks: none left in a STRATA_Q8_INPLACE=1 matrix
-                                    !strata::kernels::native_q8_0_is_inplace(wqkv->native_data) &&
-                                    !strata::kernels::native_q8_0_is_inplace(wg->native_data) &&
-                                    !strata::kernels::native_q8_0_is_inplace(wout->native_data);
-                if (use_mk) {
-                    mk_in_graph_ = true;
-                    strata::kernels::MkGdnArgs mka;
-                    mka.x = xm; mka.xq = xq_; mka.w_qkv = wqkv->native_data; mka.w_z = wg->native_data; mka.w_out = wout->native_data;
-                    mka.qkv = qkv; mka.z = z_; mka.hist = conv; mka.w_conv = (const float*) wc->data; mka.h = hb;
-                    mka.w_alpha = (const uint16_t*) wa->data; mka.w_beta = (const uint16_t*) wb->data;
-                    mka.dt = (const float*) wdt->data; mka.ssm_a = (const float*) wsa->data; mka.gate = gate; mka.beta = beta;
-                    mka.state = state; mka.gamma = (const float*) wnm->data; mka.y = y_; mka.yq = xq_; mka.bo = bo_;
-                    mka.n_embd = (int) N; mka.conv_channels = (int) C; mka.value_dim = (int) ZV; mka.h_k = (int) HK; mka.h_v = (int) HV;
-                    mka.eps = EPS; mka.counters = mk_counters_; mka.stall = m_mk_stall_;
-                    if (q8_attn) mka.diag |= 32;
-                    strata::kernels::mk_gdn_dense(mka, n, cs);
-                    stamp(l, 2, grp); stamp(l, 3, grp); stamp(l, 4, grp); stamp(l, 5, grp); stamp(l, 6, grp);
-                    il_ready = false;
-                } else {
+                  {
                 if (gdn_sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
                     if (!branch(mfork_, cs, side_, "fork")) return false;
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
@@ -548,8 +521,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
                 bool gdn_qkvz_fused = false;
-                const bool gdn_can_fuse_qkvz = false;
-                if (!gdn_qkvz_fused && !gdn_can_fuse_qkvz && gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+                if (!gdn_qkvz_fused &&gdn_side_proj    ) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
                     // conv / recurrence that wait for it start sooner (z is read only after the recurrence)
@@ -570,15 +542,14 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                  (int) HV, n, df_side_[0]);
-                    if (!gdn_qkvz_fused && !gdn_can_fuse_qkvz) {
+                    if (!gdn_qkvz_fused   ) {
                         fork(1);
                         native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
                                     df_side_[1]);
                     }
                 }
-                const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !tree_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) gdn_sidem, (long) gdn_side_proj, (long) gdn_br);
-                strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
+                strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) false, (long) batch_rec_);
                 bool gdn_z_fused = false;
                 if (!gdn_side_proj && !gdn_qkvz_fused) {   // with side_proj: above, first
                     if (!gdn_z_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
@@ -586,11 +557,11 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
                 stamp(l, 2, grp);
                 bool gdn_q_done = false;
-                const bool gdn_qfuse = g_qfuse() || ((strata::core::r9700_q4_gdn_fuse_q8() || strata::core::kqp_amd_dec()) && !self_commit && !batch_rec_);
+                const bool gdn_qfuse = g_qfuse() ;
                 bool gdn_coop_done = false;
                 if (!gdn_coop_done) {
                 if (batch_rec_ && g_batch_gdn_groups &&
-                    te - tb <= (nv8211_batch_wide() ? (int) strata::kernels::kVerifyMaxT : 8)) {
+                    te - tb <= 8) {
                     strata::kernels::GdnConvGroups cg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -624,12 +595,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 if (tree_rec_) {
                     gdn_conv_l2_tree(conv, qkv + (size_t) tb * C, (const float*) wc->data,
                                      hb + (size_t) tb * C, (int) C, (int) (2 * HK), EPS, n, d_tree_parent_, cs);
-                } else
-                if (fuse_ab)   // 143-amdk: the conv and the a/b projections in one launch
-                    gdn_conv_ab_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, tb, self_commit,
-                                      xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                                      (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
-                                      (int) HV, cs);
+                } 
                 else
                 gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
                                   self_commit);
@@ -646,7 +612,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                     loop_gdn_ab_epilogue(ab_alpha_ + (size_t) tb * HV, ab_beta_ + (size_t) tb * HV,
                                          (const float*) wdt->data, (const float*) wsa->data,
                                          gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) HV, n, cs);
-                } else if (!fuse_ab && !gdn_sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
+                } else if (!gdn_sidem)   // the gates: the HIP fused conv kernel (143-amdk) or the side mixer's branch, else here
                 gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                              (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N, (int) HV,
                              n, cs);
@@ -673,7 +639,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                     }
                 }
                 if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 &&
-                    (nv8211_batch_wide() ? n_gdn_grp <= (int) strata::kernels::kGdnGroupsMax : te - tb <= 8)) {   // 0.1.75.1: te - tb <= 8
+                    (te - tb <= 8)) {   // 0.1.75.1: te - tb <= 8
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -775,15 +741,11 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                     if (native_rope_enabled()) native_rope_apply(data, data, rows, cols, (int) s.n_rot, rope_scaling(), pos, sx);
                     else rope_neox_apply(data, data, rows, cols, (int) s.n_rot, st.cos_tab, st.sin_tab, pos, sx);
                 };
-                // #783 PR-f (stuchapin909): the per-head RMSNorm and the rope in one launch, bit-identical to the pair
-                // (rope_parity check 6); STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes
-                const bool r97_nr =
-                    false;
                 const bool fuse_nr = native_qsa_enabled() && native_rope_enabled() &&
-                                     (r97_nr || native_norm_rope_usable((int) HD, (int) s.n_rot));
+                                     (native_norm_rope_usable((int) HD, (int) s.n_rot));
                 auto norm_rope = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos) {
-                    if (fuse_nr && ((r97_nr && (cols == 128 || cols == 256) && (int) s.n_rot == 64) ||
-                                    native_norm_rope_usable(cols, (int) s.n_rot))) {
+                    if (fuse_nr &&(native_norm_rope_usable(cols, (int) s.n_rot))                
+                                      ) {
                         native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols, (int) s.n_rot, EPS,
                                                  rope_scaling(), pos, cs);
                         return;
@@ -813,21 +775,8 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 };
                 if (qbr) {
                     try_fuse_qsa_qkv();
-                    const bool qsa_can_fuse_qkv = false;
-                    if (qsa_can_fuse_qkv) {
-                        fork(1);
-                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
-                                                  IQ * ID, N, IQ * ID, n, df_side_[1]);
-                        norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
-                        if (qsa_qkv_fused) {
-                            fork(0);
-                            copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
-                                              df_side_[0]);
-                            norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
-                            if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);
-                        }
-                    }
-                    if (!qsa_can_fuse_qkv || !qsa_qkv_fused) {
+                    
+                    {
                         fork(0);
                         if (!qsa_qkv_fused)
                             native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -836,7 +785,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                                           df_side_[0]);
                         norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
                         if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
-                        if (!qsa_can_fuse_qkv) {
+                        {
                             fork(1);
                             bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
                                                       IQ * ID, N, IQ * ID, n, df_side_[1]);
@@ -851,8 +800,8 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 // the in-line code with its stream as a parameter; with the switch off they run on cs in the same order
                 // as before (STRATA_DF_BRANCH, the same idea for fewer of these steps, is off whenever this is on).
                 auto norm_rope_s = [&](float* data, const WeightRef* norm, int rows, int cols, const int32_t* pos, strata::rt::Stream ns) {
-                    if (fuse_nr && ((r97_nr && (cols == 128 || cols == 256) && (int) s.n_rot == 64) ||
-                                    native_norm_rope_usable(cols, (int) s.n_rot))) {
+                    if (fuse_nr &&(native_norm_rope_usable(cols, (int) s.n_rot))                
+                                      ) {
                         native_qsa_rms_norm_rope(data, cols, (const float*) norm->data, data, rows, cols, (int) s.n_rot, EPS,
                                                  rope_scaling(), pos, ns);
                         return;
@@ -881,9 +830,10 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                                                ? sx.shared_kv->arena->total_pages : 0;
                         return QsaIndexerBuffers{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos, pt, pp};
                     };
-                    if (batch_rec_ && !g_no_batch_kv
-                        && (strata::program::batch_window_planner::qsa_append_groups_allowed(te - tb, QsaIndexerAppendGroups::kMax, strata::program::batch_window_planner::planner_enabled()) ||
-                            strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch())) {
+                    if (batch_rec_ &&!g_no_batch_kv
+                        &&(strata::program::batch_window_planner::qsa_append_groups_allowed(te - tb, QsaIndexerAppendGroups::kMax, strata::program::batch_window_planner::planner_enabled()) )  
+                              
+                                ) {
                         // Validate distinct slots & non-aliasing buffers across all runs in [tb, te), then launch in chunks of kMax (16).
                         int run_first[strata::kernels::kWindowMaxT];
                         int run_ntok[strata::kernels::kWindowMaxT];
@@ -1041,8 +991,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 static const bool split_attn_env = [] { const char* ev = std::getenv("STRATA_QSA_SPLIT_ATTN"); return ev != nullptr && std::atoi(ev) != 0; }();
                 const bool prefer_slot_split = batch_rec_ && slot_runs && split_attn_env && !stream_opt_ok;
                 bool rows_ok = batch_rec_ && !stream_opt_ok && !prefer_slot_split && g_batch_attn_rows &&
-                               te - tb <= (nv8211_batch_wide() ? (strata::core::kqp_parallel_or_amd_batch() ? strata::kernels::kVerifyMaxT : strata::kernels::kAttnRowsMax)   // the full window is the KQP switches'; off: 16 rows as in 0.2.33
-                                                         : std::min(8, strata::kernels::kAttnRowsMax));
+                               te - tb <= std::min(8, strata::kernels::kAttnRowsMax);
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 auto idx_select = [&](strata::rt::Stream ns) {
                     if (batch_rec_) {
@@ -1093,7 +1042,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                             return;
                         }
                         if (g_qsa_slots && !streamed) {
-                            const int chunk_m = strata::core::kqp_parallel_active() ? kQsaAttnMaxSlots : 8;
+                            const int chunk_m =8    ;
                             for (int t0 = tb; t0 < te; t0 += chunk_m) {
                                 const int m = std::min(te - t0, chunk_m);
                                 const float* pooled[kQsaAttnMaxSlots];
@@ -1124,13 +1073,10 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                                                              step_ + t * kStepCount, 1, max_blocks_, s,
                                                              scores_ + (size_t) t * max_blocks_, ns);
                                     }
-                                if (!strata::core::kqp_parallel_active())
-                                    qsa_block_topk(selector_op_, scores_ + (size_t) t0 * max_blocks_, step_ + t0 * kStepCount, m,
+                                qsa_block_topk(selector_op_, scores_ + (size_t) t0 * max_blocks_, step_ + t0 * kStepCount, m,
                                                    max_blocks_, cap_, s, sel_ + (size_t) t0 * cap_, ns);
                             }
-                            if (strata::core::kqp_parallel_active())
-                                qsa_block_topk(selector_op_, scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n_rows,
-                                               max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, ns);
+                            
                             return;
                         }
                         for (int t = tb; t < te;) {
@@ -1151,34 +1097,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                         }
                         return;
                     }
-                    if (tree_rec_ && (strata::core::r9700_q4_tree_exact() || strata::core::kqp_draft_exact())) {
-                        // Exact per-node intra-window QSA block scoring & remapping along each node's ancestor path:
-                        // fixes pos0 > 2048 divergence where newly completed 4-token blocks inside the tree window
-                        // were previously unscored. Leaves st.idx_tail and st.idx_pooled untouched.
-                        int32_t* const st_sel = step_tree_attn_ + tb * kStepCount;
-                        qsa_tree_fill_sel_steps(step_ + tb * kStepCount, st_sel, d_tree_anc_, n, s, ns);
-                        if (sel_long_) {
-                            qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, st_sel, n,
-                                                  max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
-                        } else {
-                            qsa_block_scores(selector_op_, st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, st_sel, n,
-                                             max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns);
-                        }
-                        native_qsa_tree_intra_block_scores(st.idx_tail, idx_raw + tb * ID, (const float*) wikn->data,
-                                                           EPS, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, st_sel,
-                                                           d_tree_anc_, n, max_blocks_, s, rope_scaling(),
-                                                           scores_ + (size_t) tb * max_blocks_, ns);
-                        if (sel_long_) {
-                            qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, st_sel, n, max_blocks_,
-                                                cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
-                        } else {
-                            qsa_block_topk(selector_op_, scores_ + (size_t) tb * max_blocks_, st_sel, n, max_blocks_, cap_, s,
-                                           sel_ + (size_t) tb * cap_, ns);
-                        }
-                        qsa_tree_remap_sel_ids(sel_ + (size_t) tb * cap_, step_ + tb * kStepCount, st_sel,
-                                               d_tree_anc_, n, cap_, ns);
-                        return;
-                    }
+                    
                     if (sel_long_ && !split_topk_at_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
                         if (st.idx_pooled_shared)
                             qsa_block_scores_paged(selector_op_, st.idx_pooled, st.idx_dead, st.page_table, qidx_ + tb * IQ * ID,
@@ -1298,9 +1217,10 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 if (!sidem) idx_snap(cs);
                 // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
                 bool appended_q8_groups = false;
-                if (batch_rec_ && !g_no_batch_kv
-                    && (strata::program::batch_window_planner::qsa_append_groups_allowed(te - tb, kKvAppendMaxGroups, strata::program::batch_window_planner::planner_enabled()) ||
-                        strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch())) {
+                if (batch_rec_ &&!g_no_batch_kv
+                    &&(strata::program::batch_window_planner::qsa_append_groups_allowed(te - tb, kKvAppendMaxGroups, strata::program::batch_window_planner::planner_enabled()) )  
+                          
+                            ) {
                     int run_first[strata::kernels::kWindowMaxT];
                     int run_ntok[strata::kernels::kWindowMaxT];
                     int n_runs = 0;
@@ -1533,7 +1453,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                         static const bool wide_attn_on = [] {
                             const char* v = std::getenv("STRATA_QSA_ATTN_BATCH64");
                             if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
-                            return strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch();
+                            return false;
                         }();
                         const int attn_group = strata::program::batch_window_planner::qsa_attn_batch64_wanted(
                             wide_attn_on, strata::program::batch_window_planner::planner_enabled()) ? kQsaAttnMaxSlots : 8;
@@ -1734,7 +1654,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
         const bool route_native_multi = dec_batch && w_router != nullptr &&
                                         w_router->kind == WeightKind::Bf16InF32 && w_router->data != nullptr &&
                                         native_router_enabled() &&
-                                        ((n > 1 && NE == 512 && K == 10) || (n >= 1 && strata::core::q4_router_fast(NE, K)));
+                                        ((n > 1 &&NE == 512 &&K == 10));
         if (rsh_coop_done) {
             // Router + ScalarGate + VRAM-sorted RoutePlan + SharedGU + SwiGLU+Q8 + SharedDown already done in 1 coop launch!
         } else
@@ -1795,7 +1715,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                                                              logits_ + tb * NE, NE, N, NE, n,
                                                              (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
                     if (sg_ready && wide_lfuse && n > 8) {
-                        strata::core::wide_lfuse_16_log_once(strata::kernels::kVerifyMaxT, true, sh_w64_min_t, fuse_hits_on());
+                        strata::core::wide_lfuse_16_log_once(strata::kernels::kVerifyMaxT, true, sh_w64_min_t, false);
                         strata::dispatch::Stats::get().note("wide_lfuse_16_gate");
                     }
                 }
@@ -1929,17 +1849,8 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
             // native_quantize_q8_1 write the same bytes)
             qdedup = g_qdedup() && !sh_fork && strata::kernels::cpu::expert_layout().native;
             if (qdedup && !q8_ffn) quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
-            // Wide-64 (T>=9) zero-copy Q8_1 reuse: when gr_read_group(1) already wrote nat_xq_ on cs before ev_fork_
-            // and this layer has no Hadamard rotation (f.had_gu == false), nat_xq_ is read-only for the entire layer
-            // on both sh_stream and cs (eliminates 40 redundant native_quantize_q8_1 launches per verify step!).
-            const bool sh_reuse_q8 =
-                false;
-            // Opt-in STRATA_SH_Q8_REUSE=1 (default 0=OFF, 0-ULP, +0 MiB): reuse nat_xq_ written by gr_read_group(1)
-            // before ev_fork_ across all n=1..kVerifyMaxT and both sh_fork modes without requiring #8211 w64_tc.
-            const bool sh_reuse_opt =
-                false;
-            if (sh_reuse_opt && !qdedup && !sh_reuse_q8) strata::dispatch::Stats::get().note("sh_q8_reuse");
-            const bool sh_q8_ready = strata::core::sh_q8_reuse_effective(qdedup, sh_reuse_q8, sh_reuse_opt);
+            
+            const bool sh_q8_ready = strata::core::sh_q8_reuse_effective(qdedup, false, false);
             if (!shared_expert_native_bf16_enabled()) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
@@ -2063,9 +1974,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr && !fuse_rows &&
                                  native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            hits_in_combine = zc_here ||
-                              (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
-                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
+            hits_in_combine = zc_here ;
             if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
             stamp(l, 23, grp);
             if (zc_here) {
@@ -2188,9 +2097,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr &&
                                  !(use_skip && !peer_autonomous_) && !fuse_rows &&
                                  native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            hits_in_combine = zc_here ||
-                              (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
-                               native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
+            hits_in_combine = zc_here ;
             if (use_skip && !peer_autonomous_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
                 copy_or_zero_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (long long) n * K * N,
@@ -2357,32 +2264,11 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
-        const bool kqp_on = strata::core::kqp_cuda_active();
-        // Early head demand classification (STRATA_KQP_CUDA=1 / STRATA_KQP_R9700=1 / STRATA_KQP_STRIX=1):
-        // when sampling/penalties/bias require full logits, skip the bitplane argmax pass up front.
-        const bool kqp_demand_full = kqp_on && !batch_rec_ && head_sampling_ &&
-                                     ((!sampling_.greedy && sampling_.temperature > 0.0f) ||
-                                      hist_d_ != nullptr || sampling_.logit_bias != nullptr);
         const bool bitplane_type_ok = head_ != nullptr &&
                                       (head_->type() == 8 || head_->type() == 14 ||
-                                       (kqp_on && head_->type() == 13 && T >= 2) || T >= 4);
-        bool need_full_logits = logits_dump || kqp_demand_full;
-        if (!need_full_logits && strata::core::kqp_amd_head()) {
-            auto sp_needs_logits = [](const strata::kernels::SamplerParams& s) {
-                const bool pen = s.penalty_last_n > 0 &&
-                    (s.penalty_repeat != 1.0f || s.penalty_freq != 0.0f || s.penalty_present != 0.0f);
-                return (!s.greedy && s.temperature > 0.0f) || pen || s.logit_bias != nullptr;
-            };
-            if (batch_rec_) {
-                for (int t = 0; t < T && !need_full_logits; ++t) {
-                    const int sl = brow_[t];
-                    if (sl >= 0 && (size_t) sl < slot_sp_.size() && sp_needs_logits(slot_sp_[(size_t) sl]))
-                        need_full_logits = true;
-                }
-            } else if (head_sampling_ && sp_needs_logits(sampling_)) {
-                need_full_logits = true;
-            }
-        }
+                                       T >= 4);
+        bool need_full_logits = logits_dump ;
+        
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
                                   T <= kVerifyMaxT && bitplane_type_ok && !need_full_logits;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!

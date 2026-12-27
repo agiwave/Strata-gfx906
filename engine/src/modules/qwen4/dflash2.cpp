@@ -6,7 +6,6 @@
 #include "strata/kernels/window_limits.hpp"
 #include "rules/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
-#include "strata/core/kqp_amd.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dequant.hpp"
@@ -148,7 +147,7 @@ void Dflash2Drafter::free_ctx_batch() {
 
 bool Dflash2Drafter::ensure_ctx_batch(std::string& err) {
     if (ctx_batch_) return true;
-    const int try_b[2] = { r9700_q4_draft_active() ? 1024 : CtxBatch::kB, CtxBatch::kB };
+    const int try_b[2] = {CtxBatch::kB    , CtxBatch::kB };
     const int n_try = (try_b[0] != try_b[1]) ? 2 : 1;
     const size_t tap_n = taps_.size() * (size_t) N_;
     for (int t = 0; t < n_try; ++t) {
@@ -499,11 +498,10 @@ bool Dflash2Drafter::alloc(std::string& err) {
         return true;
     };
     const bool block8 = block_rows_ == kRows;
-    const bool r97_2br = block8 && r9700_q4_draft_active() && !strata::core::kqp_strix_active();
     const int nsplit = block_rows_ / 8;
     const size_t B = (size_t) block_rows_;
-    const size_t B_blk = r97_2br ? (2u * B) : B;
-    const size_t D_blk = r97_2br ? (2u * (size_t) drafts_) : (size_t) drafts_;
+    const size_t B_blk =B      ;
+    const size_t D_blk =(size_t)drafts_        ;
     const size_t context_width = taps_.size() * N_;
     const size_t block_width = std::max({N_, NH_ * HD_, I_});
     // Q8_1 column bytes for one activation row (native_q8_1_bytes validates ncols <= STRATA_VERIFY_MAX_T; a 16-row block
@@ -516,14 +514,13 @@ bool Dflash2Drafter::alloc(std::string& err) {
               dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) && dev(&h_, B_blk * N_) && dev(&xn_, B_blk * N_) &&
               dev(&xc_, B_blk * N_) && dev(&dyn_, B_blk * conv_stride()) && dev(&q_, B_blk * NH_ * HD_) && dev(&qn_, B_blk * NH_ * HD_) && dev(&k_, B_blk * NKV_ * HD_) && dev(&v_, B_blk * NKV_ * HD_) &&
               dev(&kblk_, B_blk * NKV_ * HD_) && dev(&ao_, B_blk * NH_ * HD_) && dev(&o_, B_blk * N_) && dev(&gate_, B_blk * I_) && dev(&up_, B_blk * I_) && dev(&mlp_, B_blk * N_) &&
-              dev(&part_, (size_t) (r97_2br ? 2u : 1u) * (size_t) attn_chunks_ * (size_t) (NH_ / 4) * (size_t) nsplit * 32 * 130) && dev(&fn_, B_blk * N_) && dev(&topval_, D_blk * 16) && dev(&toptok_, D_blk * 16) &&
+              dev(&part_, (size_t) 1u * (size_t) attn_chunks_ * (size_t) (NH_ / 4) * (size_t) nsplit * 32 * 130) && dev(&fn_, B_blk * N_) && dev(&topval_, D_blk * 16) && dev(&toptok_, D_blk * 16) &&
               dev(&hsel_, D_blk * rank_) && dev(&topscratch_, D_blk * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
-    if (ok && r97_2br) ok = dev(&fn_2br_, D_blk * N_);
+    
     ok = ok && dev(&landing_, (size_t) std::max<int>(kMaxRows, strata::kernels::kVerifyLongT) * std::max<size_t>(taps_.size(), 1) * (size_t) N_);
     // The BF16 TC ring, the sparse KV pool and the Eagle-3 adapter are 8-row kernels; a 16-row block uses the FP32 ring and
     // the shared attention path.
-    ring_bf16_ = block8 && (kernels::df2_bf16_ring_supported() ||
-                 (!strata::core::kqp_strix_active() && r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true)));
+    ring_bf16_ = block8 && (kernels::df2_bf16_ring_supported() );
     const size_t ring_bytes = (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * (ring_bf16_ ? sizeof(uint16_t) : sizeof(float));
     for (int l = 0; ok && l < L_; ++l) {
         ok = strata::rt::malloc(&kring_[l], ring_bytes) == strata::rt::Ok && strata::rt::malloc(&vring_[l], ring_bytes) == strata::rt::Ok;
@@ -535,7 +532,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!mapped(kMetaWords * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped((r97_2br ? 1024 : 512) * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
+    if (!mapped((false ? 1024 : 512) * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
@@ -613,7 +610,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     // R9700 / CUDA KQP Addition 1: 128K QSA-sparse BF16 drafter KV pool (strictly gated on active draft switch;
     // solo drafter only - batch slot clones never receive QSA selection rows and copy_state_from only copies kring/vring/tag;
     // gfx906 local: also gated on block8).
-    sparse_kv_on_ = !blob_shared_ && block8 && ring_bf16_ && r9700_q4_draft_part("STRATA_R9700_Q4_DF2_SPARSE_KV", true);
+    sparse_kv_on_ = false;
     if (sparse_kv_on_) {
         int def_long_cap = 24576;
         const char* ce = std::getenv("STRATA_R9700_Q4_DF2_LONG_CAP");
@@ -652,18 +649,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
             long_cap_ = 0;
         }
     }
-    if (block8 && has_eagle_proj_ && !blob_shared_ && r9700_q4_draft_active()) {
-        bool eok = dev(&fn_save_, B * (size_t) N_) && dev(&eagle_feat_, 4 * (size_t) N_);
-        for (int l = 0; eok && l < L_; ++l) {
-            eok = dev(&kdraft_[l], B * (size_t) NKV_ * (size_t) HD_) && dev(&vdraft_[l], B * (size_t) NKV_ * (size_t) HD_);
-        }
-        if (eok) {
-            std::fprintf(stderr, "strata dflash2: R9700 Eagle-3 feature-conditioned adapter active (eagle_proj.weight + drafted KV)\n");
-        } else {
-            (void) strata::rt::last_error();
-            has_eagle_proj_ = false;
-        }
-    } else if (!block8) {
+      if (!block8) {
         has_eagle_proj_ = false;
     }
     return strata::rt::device_sync() == strata::rt::Ok;
@@ -686,7 +672,7 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
         }
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
-    const size_t logits_rows = (block_rows_ == kRows && r9700_q4_draft_active()) ? (size_t) (2 * drafts_) : (size_t) drafts_;
+    const size_t logits_rows =(size_t)drafts_            ;
     if (!logits_ && strata::rt::malloc((void**) &logits_, logits_rows * (size_t) n_dvocab_ * 4) != strata::rt::Ok) { err = "dflash2: the draft logits do not fit"; return false; }
     vram_ += (uint64_t) drafts_ * (uint64_t) n_dvocab_ * 4;
     bound_ = true;
@@ -726,18 +712,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         }
         // R9700 L3-resident Q4_0 draft head vocab cap (default 49152 + specials ~= 55.1 MiB fits in 64 MiB L3,
         // halving native_mmvq 0.340->0.169ms and accelerating all 4 classes incl. multilingual; set =0 for full vocab).
-        if (!vocab.empty() && !strata::core::kqp_strix_active() && (r9700_q4_draft_active() || strata::core::kqp_r9700_active())) {
-            const char* ve = std::getenv("STRATA_R9700_Q4_DF2_VOCAB");
-            const int cap = (ve && ve[0]) ? std::atoi(ve) : 49152;
-            if (cap >= 8192 && (size_t) cap < vocab.size()) {
-                std::vector<int32_t> pruned;
-                pruned.reserve((size_t) cap + 512);
-                for (int32_t id : vocab) {
-                    if ((int) pruned.size() < cap || id >= 247000) pruned.push_back(id);
-                }
-                vocab.swap(pruned);
-            }
-        }
+        
     }
     const void* hw = head->weights();
     const int64_t row_bytes = (int64_t) head->row_bytes();
@@ -817,7 +792,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     int eff_head_type = head->type();
     int64_t eff_row_bytes = row_bytes;
     if (!vocab.empty() && dhead_ != nullptr && !dhead_shared_ && eff_head_type != GGML_Q4_0 && (N_ % 32) == 0 &&
-        (r9700_q4_draft_part("STRATA_R9700_Q4_DF2_HEAD_Q4", true) || strata::core::kqp_amd_active())) {
+        (false)) {
         const size_t in_rb = (size_t) row_bytes;
         const size_t out_rb = (size_t) (N_ / 32) * 18;
         if (out_rb < in_rb) {
@@ -1161,7 +1136,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
         // measured: -0.3 ms a round on an RTX 3060, +0.0..0.7 on a Strix Halo (gfx1151), so the HIP builds keep one stream (STRATA_DF2_FORK=1 / 0 overrides)
         static const bool fork_default = true;
-        static const bool fork_on = [] { const char* e = std::getenv("STRATA_DF2_FORK"); return e && e[0] ? e[0] == '1' : fork_default; }();
+        static const bool fork_on = [] { const char* e = std::getenv("STRATA_DF2_FORK"); return e && e[0] ? e[0] == '1' : true; }();
         const bool context_only = split_block_ && !tree_mode_;
         fork_ = !context_only && fork_on && prof_ == nullptr && cs2_ != nullptr;
         if (fork_) {
@@ -1224,7 +1199,7 @@ bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) 
             short_scratch_ = nullptr;
         }
     }
-    const size_t logits_rows = (block_rows_ == kRows && r9700_q4_draft_active()) ? (size_t) (2 * drafts_) : (size_t) drafts_;
+    const size_t logits_rows =(size_t)drafts_            ;
     if (strata::rt::malloc((void**) &logits_, logits_rows * (size_t) n_dvocab_ * 4) != strata::rt::Ok) { err = "dflash2: the slot drafter's draft logits do not fit"; return false; }
     vram_ += (uint64_t) logits_rows * (uint64_t) n_dvocab_ * 4;
     bound_ = true;
@@ -2658,7 +2633,7 @@ bool Dflash2Drafter::draft_block_2branch(int64_t s0, const int32_t* pfx0, int64_
                                          strata::spec::TreePlan16& out0, strata::spec::TreePlan16& out1, std::string& err,
                                          bool refresh_sparse_kv, bool use_eagle, int src_row0, int n_draft_kv) {
     out0 = {}; out1 = {};
-    if (!bound_ || block_rows_ != kRows || fn_2br_ == nullptr || !r9700_q4_draft_active()) { err = "dflash2: 2br not enabled"; return false; }
+    { err = "dflash2: 2br not enabled"; return false; }
     if (!context_wait(err)) return false;
     if (pfx0 == nullptr || pfx1 == nullptr || n_prefix < 1 || n_prefix > 4) { err = "dflash2: invalid 2br prefix"; return false; }
     const bool eff_eagle = use_eagle && has_eagle_proj_ && fn_save_ != nullptr && eagle_feat_ != nullptr;

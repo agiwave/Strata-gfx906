@@ -1528,7 +1528,7 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
 bool pcie_auto_split_ok() {
     static const bool on = [] {
         const bool hip = true;
-        return strata::pcie_auto_split_default(hip, spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_AUTO_SPLIT"));
+        return strata::pcie_auto_split_default(true, spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_AUTO_SPLIT"));
     }();
     return on;
 }
@@ -1936,12 +1936,11 @@ void exit_if_gpu_fatal(const std::string& err) {
 void peer_autonomous_guard(strata::mixture_of_experts::PeerExpertTier& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) {
     if (!peer.valid() || !peer.autonomous()) return;
     const auto env_on = [](const char* name) { const char* e = ::strata::program::RuntimeConfig::value(name); return e != nullptr && std::atoi(e) != 0; };
-    bool sm120 = false;
     const bool overlap = adapt_overlap();
     const bool force = env_on("STRATA_PEER_AUTONOMOUS_FORCE");
     const bool lossy = env_on("STRATA_PEER_AUTONOMOUS_LOSSY");
     int64_t uncovered = 0;   // only counted when the verdict can depend on it
-    if (!overlap && (sm120 || force) && !lossy) {
+    if (!overlap &&(force)&&!lossy      ) {
         if (host_res.size() != (size_t) (n_layers * n_expert)) uncovered = -1;   // the primary's table is not per layer here: not judged
         else
             for (int64_t l = 0; l < n_layers; ++l)
@@ -1949,7 +1948,7 @@ void peer_autonomous_guard(strata::mixture_of_experts::PeerExpertTier& peer, con
                     if (host_res[(size_t) (l * n_expert + e)] < 0 && !peer.has(l, e)) ++uncovered;
     }
     using strata::core::PeerAutoVerdict;
-    const PeerAutoVerdict v = strata::core::peer_autonomous_decide(overlap, sm120, force, lossy, uncovered);
+    const PeerAutoVerdict v = strata::core::peer_autonomous_decide(overlap, false, force, lossy, uncovered);
     if (strata::core::peer_autonomous_on(v)) {
         if (v == PeerAutoVerdict::OnForced)
             std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_FORCE=1: the autonomous window runs on a main card that is not sm_120 "

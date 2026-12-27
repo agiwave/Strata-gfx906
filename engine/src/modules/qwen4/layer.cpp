@@ -242,9 +242,7 @@ bool moe_route(const WeightTable& tables, const ModelGeometry& g, int64_t layer,
 bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t layer, int64_t k, const MoEBuffers& b,
                       const float* x, float* logits, int32_t* ids, float* weights, int n, void* stream, std::string& err) {
     using namespace strata::kernels;
-    const bool batched = native_bf16_projections && !(native_router_enabled() && g.n_expert == 512 && k == 10) &&
-                         !(native_router_enabled() && strata::core::q4_router_fast(g.n_expert, k)) &&
-                         !std::getenv("STRATA_ROUTE_PER_TOKEN");
+    const bool batched = native_bf16_projections &&!(native_router_enabled() &&g.n_expert == 512 &&k == 10)&&!std::getenv("STRATA_ROUTE_PER_TOKEN");
     if (!batched || n == 1) {
         for (int t = 0; t < n; ++t) {
             MoEBuffers mb = b;

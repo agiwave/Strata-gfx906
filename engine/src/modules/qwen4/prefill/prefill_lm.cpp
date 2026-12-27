@@ -113,7 +113,6 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     // (an explicit STRATA_PREFILL_LM_TOKENS may be one chunk: the A/B against the default path, experts aside)
     const int64_t min_s = (lm_force_ || lm_force_env()) ? 1 : (lm_tokens_env() > 0 ? m.T : 2 * m.T);   // (lm_force_: run_multi - several prompts, however short)
     if (n < min_s) { why = "a short prompt"; return 0; }
-    const bool rtx30_lm = false;
     const int64_t want = lm_tokens_env() > 0 ? lm_tokens_env() : (lm_by_default_ ? kLmDefaultOnTokens : kLmDefaultTokens);
     int64_t S = std::max<int64_t>(min_s, want / m.T * m.T);
     S = std::min<int64_t>(S, (n + m.T - 1) / m.T * m.T);
@@ -125,16 +124,15 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     const int64_t G = m.group_cap > 0 ? std::min(m.T * K, m.group_cap) : m.T * K;
     const bool fz = n_fz > 0;
     const bool q4s = n_q4s > 0;
-    const bool q4s_tc_prep = false;
     const auto q4s_prep_bytes = [&](int64_t s) -> uint64_t {
-        return q4s_tc_prep ? (uint64_t) s * (uint64_t) N * 4u + (4ULL << 20) : 0ULL;
+        return 0ULL;
     };
     const auto dev_bytes = [&](int64_t s, bool r_dev) {
         return lm_dev_bytes_calc(s, m.T, G, r_dev, fz, q4s);
     };
     size_t free_b = 0, total_b = 0;
     strata::rt::memory_info(&free_b, &total_b);
-    const int64_t margin_use = lm_margin_bytes(lm_by_default_ && !rtx30_lm);
+    const int64_t margin_use = lm_margin_bytes(lm_by_default_ );
     const int64_t room = (int64_t) free_b - margin_use;
     m.lm.free_mib = (int64_t) (free_b >> 20);
     auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room`
@@ -168,7 +166,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
         if (mode != 2) {
             int64_t sb = S;
             while (sb >= min_s && (dev_bytes(sb, true) > btail || (int64_t) q4s_prep_bytes(sb) > room)) sb -= m.T;
-            if (sb >= min_s && (sb > s_use || (rtx30_lm && sb == S && s_use < S))) {
+            if (sb >= min_s &&(sb > s_use )                ) {
                 s_use = sb;
                 r_dev = true;
                 use_borrow_tail = true;
@@ -402,8 +400,8 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
     if (kva_config().on) return decline("STRATA_KVA active");
     if (m.pp || helper_ != nullptr || strata::mixture_of_experts::peer_portable()) return decline("peer GPU active");
     if (pf_r16() || pf_dm16() || strata::kernels::cvec().n_embd != 0) return decline("r16/dm16/cvec active");
-    if (!staged_group_entry_on() || !staged_group_gather() || pf_wmma() || cpu_pool_ != nullptr ||
-        ws::mode() != 0 || fused::p1a_wanted() || fused::h11p_wanted())
+    if (!staged_group_entry_on() ||!staged_group_gather() ||cpu_pool_ != nullptr ||ws::mode() != 0 ||fused::p1a_wanted() ||fused::h11p_wanted()         
+              )
         return decline("non-fused expert mode active");
     if (strata::kernels::pattn_mode() != 0) return decline("STRATA_PATTN_SM60 active");
     if (std::getenv("STRATA_DBG_FEAT") || std::getenv("STRATA_DBG_ROUTE_OVERRIDE") ||
@@ -580,7 +578,7 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
         ha.pf_hcdown = pf_hcdown();
         ha.hc_upmix = hc_upmix();
         ha.switch_min_t = pf_switch_min_t();
-        ha.hc_upmix_min_t = hc_upmix_min_t();
+        ha.hc_upmix_min_t = 0;
         ha.stream = cs;
         ha.err = &err;
         return strata::module::invoke("hyper_connection", "prefill_read", &ha) == strata::module::kOk;
@@ -1029,12 +1027,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     auto lm_prefetch = [&](int64_t l) -> bool {
         std::fill(pf_job.begin(), pf_job.end(), -1);
         if (m.src == nullptr || !pf_on) return true;
-        std::vector<Stager::Job> js;
-        const bool pdirect = false;   // (STRATA_PREFILL_DIRECT, #1670's other commit, is not ported)
+        std::vector<Stager::Job> js;   // (STRATA_PREFILL_DIRECT, #1670's other commit, is not ported)
         for (const int32_t e : strata::prefill::lm_streamed_experts(l, NEr, m.cache ? m.host_res : nullptr, [&](int64_t ll, int32_t ee) { return m.src->pinned(ll, ee); })) {
             const size_t bb = expert_blob_bytes(l, e);
             pf_job[(size_t) e] = (int) js.size();
-            if (pdirect || m.src->transient(l, e)) {
+            if (m.src->transient(l, e)   ) {
                 js.push_back({nullptr, bb, m.src, (int32_t) l, e});
                 continue;
             }
@@ -1084,12 +1081,11 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (on_routes) on_routes(l, ids_h, rows);
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-        const bool q4s_l = false;
-        const bool fz_l = !q4s_l && lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0);
+        const bool fz_l = lb.xa != nullptr &&lm_fused_layer(l, m.group_cap > 0);
         // a layer MMQ does not take runs run_impl's FP16 path (port, 2026-10-24): each expert dequantized to FP16 once
         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path
-        const bool fp16_l = !q4s_l && !mmq_plan().layer[(size_t) l] && !fz_l;   // (fz_l without an MMQ layer: a build without MMQ, a layer of the plan's `fo` set)
+        const bool fp16_l = !mmq_plan().layer[(size_t) l] &&!fz_l;   // (fz_l without an MMQ layer: a build without MMQ, a layer of the plan's `fo` set)
         for (int32_t e = 0; e < NEr; ++e) off[(size_t) e + 1] = off[(size_t) e] + cnt[(size_t) e];
         // ---- the routed experts: partition by readiness tier (Tier 0 VRAM resident -> Tier 1 pinned host RAM ->
         // Tier 2 unpinned/file stager) so all VRAM-resident experts compute immediately while `m.copy` double-buffers
@@ -1099,7 +1095,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             if (cnt[(size_t) e] > 0) uniq.push_back(e);
         auto resident = [&](int32_t e) { return m.host_res && m.cache && m.host_res[(size_t) l * NEr + e] >= 0; };
         const int32_t* layer_res = m.host_res && m.cache ? m.host_res + (size_t) l * NEr : nullptr;
-        if (!fp16_l && !fz_l && !q4s_l && detail::mmq_tier_sort_requested()) {
+        if (!fp16_l &&!fz_l &&detail::mmq_tier_sort_requested()      ) {
             std::vector<char> layer_pin;
             if (m.src != nullptr) {
                 layer_pin.assign((size_t) NEr, 0);
@@ -1142,14 +1138,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         for (int32_t e = 0; e < NEr; ++e)   // prefetched but not routed: not read, if not started yet
             if (cnt[(size_t) e] == 0 && pf_job[(size_t) e] >= 0) m.stager->skip(pf_job[(size_t) e]);
         if (!pf_on && m.src != nullptr) {   // STRATA_LM_PREFETCH=0: the routed experts only, started now
-            std::vector<Stager::Job> js;
-            const bool pdirect = false;   // (STRATA_PREFILL_DIRECT, #1670's other commit, is not ported)
+            std::vector<Stager::Job> js;   // (STRATA_PREFILL_DIRECT, #1670's other commit, is not ported)
             for (size_t u = 0; u < uniq.size(); ++u) {
                 const int32_t e = uniq[u];
                 if (resident(e) || m.src->pinned(l, e)) continue;
                 const size_t bb = expert_blob_bytes(l, e);
                 job_of[u] = (int) js.size();
-                if (pdirect || m.src->transient(l, e)) {
+                if (m.src->transient(l, e)   ) {
                     js.push_back({nullptr, bb, m.src, (int32_t) l, e});
                     continue;
                 }
@@ -1188,12 +1183,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             return v == nullptr || std::atoi(v) != 0;
         }();
         constexpr int kQ4sLmGroupMax = 64;
-        const bool group_lm = lm_group_env && !q4s_l && !fz_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
-        const bool need_grp = q4s_l || fz_l || group_lm;
-        const int want_stage = q4s_l ? std::max(stage_grp(), 128)
-                                     : (need_grp ? std::max(stage_grp(), 64) : std::max(STAGE, 32));
+        const bool group_lm = lm_group_env &&!fz_l &&!fp16_l &&lay.native &&MMQ_GROUP <= mmq::kGatherGroupMax;
+        const bool need_grp = fz_l ||group_lm;
+        const int want_stage =(need_grp?std::max(stage_grp(),64):std::max(STAGE,32))   
+                                            ;
         const int stage_n = m.ring > 0 ? std::min(m.ring, want_stage) : (need_grp ? STAGE_GRP : STAGE);
-        const int max_grp_exps = q4s_l ? kQ4sLmGroupMax : MMQ_GROUP;
+        const int max_grp_exps =MMQ_GROUP    ;
         const int max_grp_staged = strata::core::lm_max_grp_staged(max_grp_exps, stage_n);
         struct Entry { int32_t e, r0, nr; };
         std::vector<Entry> ents;
@@ -1317,8 +1312,8 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             lm_bytes += (uint64_t) bb;
             return true;
         };
-        const size_t mmq_gub = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N);
-        const size_t mmq_db = (fp16_l || q4s_l) ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
+        const size_t mmq_gub = (fp16_l ) ? 0 : mmq::matrix_bytes(mmq_gt, kFF2, N);
+        const size_t mmq_db = (fp16_l ) ? 0 : mmq::matrix_bytes(mmq_dt, N, kFF);
         const bool stream_ahead = stream_ahead_enabled();
         const size_t lookahead = (size_t) strata::core::lm_lookahead(need_grp, stage_n, max_grp_staged);
         const size_t max_pending = (size_t) stage_n;

@@ -105,9 +105,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     // the CPU share's staged-chunk limit, before the ring is sized below (a caller that sizes loans first armed it)
     arm_cpu_share(cpu_pool_ != nullptr);
-    if (strata::core::rdna23_active() && m.cpu_layers == 0 && !m.cpu_pend && m.cpu_c_ms == 0 && m.cpu_g_ms == 0) {
-        m.cpu_share_now = strata::core::rdna23_rx6700xt() ? 0.55 : 0.45;
-    }
+    
     // a cyclic split: a stage hands rows on from each visit but the final one (and relays m_prev where one says so)
     bool cyc_writes = false, cyc_relays = false;
     if (cyc_ != nullptr)
@@ -258,8 +256,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     // STRATA_PLE_COPY_STREAM: a stream of its own, not the expert copy stream - that one may hold a ring of blobs and
     // waits on their slots' release, so a wait on it could idle the compute stream for longer than the DMA itself
-    const bool want_ple_copy = (ple_copy_stream_on() && m.ple_raw_dev != nullptr) ||
-                               (strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_ASYNC", true));
+    const bool want_ple_copy = (ple_copy_stream_on() &&m.ple_raw_dev != nullptr);
     if (want_ple_copy &&
         ((!m.ple_copy && strata::rt::stream_create(&m.ple_copy, strata::rt::StreamNonBlocking) != strata::rt::Ok) ||
          (!m.ple_raw_free && strata::rt::event_create_with_flags(&m.ple_raw_free, strata::rt::EventDisableTiming) != strata::rt::Ok))) {
@@ -409,7 +406,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     strata::kernels::QsaShapes s = core::qsa_shapes(g);
     m.cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
     m.max_blocks = strata::kernels::tilecert_qsa::align_max_blocks(
-        ss.qsa_states[ss.qsa_primary()].max_cells, s.idx_block, tilecert_qsa_on());
+        ss.qsa_states[ss.qsa_primary()].max_cells, s.idx_block, false);
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);

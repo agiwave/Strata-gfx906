@@ -38,10 +38,7 @@
 #include "stream_floor_rule.hpp"
 #include "switch_point_rule.hpp"
 #include "strata/kernels/gfx_arch.hpp"
-#include "strata/core/r9700_q4_pf.hpp"
 #include "strata/core/per_device_scratch.hpp"
-#include "strata/core/kqp_amd.hpp"
-#include "strata/core/kqp_switches.hpp"
 #include "strata/kernels/tilecert_qsa_contract.hpp"
 #include "strata/quant/types.hpp"
 #include "fewrows.hpp"
@@ -54,7 +51,6 @@
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "../rules/kfd_quiet.hpp"   // LOAD: the first prompt's buffers at init (integrated gfx11, Linux HIP)
-#include "strata/core/rdna23_opt.hpp"
 #include "../rules/pf_alias.hpp"
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
@@ -208,7 +204,7 @@ inline bool ple_compact_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PLE_COMPACT");
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
-        return strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_COMPACT", true);
+        return false;
     }();
     return on;
 }
@@ -218,7 +214,7 @@ inline bool ple_copy_stream_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PLE_COPY_STREAM");
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
-        return strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_COMPACT", true);
+        return false;
     }();
     return on;
 }
@@ -252,9 +248,6 @@ using strata::sparse_attention::qsa_fuse_gate;
 using strata::sparse_attention::qsa_fuse_nr;
 namespace prefill_detail {
 
-inline bool tilecert_qsa_on() {
-    return false;
-}
 
 // Only CUDA builds can select the Blackwell MXFP8 expert path.
 inline bool fp8_mxf_prefill_wanted(int gu, int down) {
@@ -368,10 +361,6 @@ inline bool layers_all_fused_only() {
     }
     return true;
 }
-// The device class the lower floor was measured on: Windows, one visible card, gfx1151 (Strix Halo).  Not cached before a card answers.
-inline bool stream_floor_class_measured() {
-    return false;
-}
 // The staged walk's group entry (fz_staged) also takes a layer with no MMQ tile that the fused kernels cover (mmq_plan().fo), routed experts only, so a prompt chunk below the long-prompt
 // floor does not run each routed expert on the dequantize + FP16 GEMM path (staged_fo_rule.hpp).  STRATA_PF_STAGED_FO=1 asks for it on any card (research), 0 turns it off; unset: in a build without MMQ on every class for the layers the fused kernels cover; in a build with MMQ on where it was
 // measured (Windows gfx1151 with a layer set that is fused-only on every layer, and the entry's own prerequisites: the staged walk's resident-group gather and its group entry).  Decided once when
@@ -383,9 +372,8 @@ inline bool staged_fo_on() {
     const char* env = std::getenv("STRATA_PF_STAGED_FO");
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.fmt.empty()) return strata::prefill::staged_fo_switch(env);
-    const bool cls = stream_floor_class_measured();
     constexpr bool own_only = true;    // a build without MMQ: the fused staged entry on every class, for every layer the fused kernels cover (staged_fo_rule.hpp)
-    const bool v = strata::prefill::staged_fo_decide(env, strata::prefill::staged_fo_class_default(own_only, cls && layers_all_fused_only(), staged_group_gather() && staged_group_entry_on()));
+    const bool v = strata::prefill::staged_fo_decide(env, strata::prefill::staged_fo_class_default(own_only, false, staged_group_gather() && staged_group_entry_on()));
     cached.store(v ? 1 : 0, std::memory_order_release);
     return v;
 }
@@ -431,9 +419,6 @@ inline int link_rule_env() {
     static const int env = [] { const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_AUTO"); return strata::prefill::share_rules::env_state(v); }();
     return env;
 }
-inline bool link_rule_on() {
-    return false;
-}
 // A build without MMQ (STRATA_PF_OWN_ONLY) loading a pack that is not a native one (the AVX-512 Q2_0 pack) whose layers the plan marks fused (mmq_plan(): `!lay.native && fused::enabled()`).
 // The staged fused entry (fz_staged) and the int8 kernels (i8_l) read the native layout only, so below the floor each routed expert of such a layer runs on the dequantize + FP16 path.
 // False without a loaded layout (the caller does not cache then) and in a build with MMQ.
@@ -442,12 +427,6 @@ inline bool plain_pack_all_fused() {
     if (lay.native || lay.n_layers <= 0) return false;
     if (const char* e = std::getenv("STRATA_PREFILL_MMQ"); e != nullptr && std::atoi(e) == 0) return false;   // mmq_plan(): no plan, no fused layers
     return fused::built() && fused::enabled();
-}
-// A build without MMQ (STRATA_PF_OWN_ONLY) on a gfx12 card (R9700, RX 9070 / 9060) loading a native pack whose every layer is a trellis pair (Gyro-S TQK6 / TQK7 and the other trellis types) that the fused kernels
-// take (layers_all_fused_only(): no layer on MMQ or on the FP16 path).  Below the floor the staged fused entry reads these layers about twice as slowly as MMQ did (R9700, Gyro-S, 128 to 1,000 tokens: 542 to 1,241 ms
-// against 252 to 659 ms), the streamed walk is faster than MMQ at every size (167 to 415 ms).  False in a build with MMQ, on every other card, and without a loaded layout.
-inline bool trellis_gfx12_all_fused() {
-    return false;
 }
 // The same layer set on a CUDA card (a build without MMQ, STRATA_PF_OWN_ONLY, not HIP): a native pack whose every layer is a trellis pair (Gyro-S TQK6 / TQK7) that the fused kernels take (layers_all_fused_only()).
 // No card query here: on CUDA fused::native_supported takes the trellis pair only where the kernels are set up (the sm_86 class, compute capability 8.0 / 8.6 / 8.9, with 80 or more SMs by default; any
@@ -458,13 +437,6 @@ inline bool trellis_cuda_all_fused() {
     for (const auto& f : lay.fmt)
         if (f.gu_type < (int) strata::quant::Type::TQ2_T || f.gu_type > (int) strata::quant::Type::TQP7) return false;   // not a trellis gate/up
     return layers_all_fused_only();
-}
-// The gfx12 set on Windows gfx1151 (one card, stream_floor_class_measured()): a build without MMQ (STRATA_PF_OWN_ONLY) loading a native pack whose every layer is a trellis pair that the fused kernels
-// take (layers_all_fused_only()).  On gfx1151 the fused kernels take the trellis pair only where fused_tq_hip.hpp device_on says so (STRATA_PF_TQ_G1151), so with the switch off this is false.  Below the
-// 1,024 floor the staged fused entry does not take Gyro-S's Hadamard-folded layers and every chunk ran on the FP16 path (256 tokens 1,914 ms against 726 ms in 0.2.13): the floor goes to 64
-// (stream_floor_rule.hpp) and --short-read keeps 64 (staged_fo_rule.hpp).  False in a build with MMQ, on Linux, on every other card, and without a loaded layout.
-inline bool trellis_g1151_all_fused() {
-    return false;
 }
 // a layer of the loaded native pack is Hadamard-folded (its gate/up or its down): the staged fused entry (fz_staged) does not take such a layer
 inline bool layers_any_folded() {
@@ -489,8 +461,7 @@ inline int64_t default_stream_floor() {
     const auto& lay = strata::kernels::cpu::expert_layout();
     const bool plain = plain_pack_all_fused();   // a build without MMQ and a non-native pack on the fused kernels: no staged entry or int8 path exists for its layout (stream_floor_rule.hpp)
     if ((!lay.native || lay.fmt.empty()) && !plain) return strata::prefill::kStreamFloorDefault;
-    const bool cls = !plain && stream_floor_class_measured();
-    int64_t v = strata::prefill::stream_floor_default(cls, cls && layers_all_fused_only(), staged_fo_on(), plain, trellis_gfx12_all_fused(), trellis_cuda_all_fused(), !plain && trellis_g1151_all_fused());
+    int64_t v = strata::prefill::stream_floor_default(false, false, staged_fo_on(), plain, false, trellis_cuda_all_fused(), false);
     if (v == strata::prefill::kStreamFloorDefault && switch_point_on()) {
         const int64_t res = g_sp_resident.load(std::memory_order_acquire), tot = g_sp_total.load(std::memory_order_acquire);
         const auto card = sp_card();
@@ -512,25 +483,16 @@ inline int64_t default_stream_floor() {
     }
     return v;
 }
-// The plain pack in a build without MMQ on a DISCRETE CUDA card takes strata::prefill::kPlainDiscreteFloor, with or without the CPU share (plain_floor_rule.hpp: the share's limit would replace the
-// floor although it takes nothing of that pack, and the plain pack's own 64 was measured on an integrated GPU).  The card must have answered (set_card_expert_share ran: one card, no batch slots) and
-// the expert layout be loaded; before that the old rule answers and nothing is cached.  Integrated cards, HIP builds and a build with MMQ never take it.  STRATA_PF_PLAIN_FLOOR=0 is the way back.
-inline bool plain_discrete_floor_now() {
-    return false;
-}
 inline double cpu_share_explicit();
 inline bool fused_ring();
 inline int64_t stream_all_min() {
     static const int64_t env = [] { const char* e = std::getenv("STRATA_PREFILL_STREAM_MIN"); return e ? (int64_t) std::atoll(e) : (int64_t) -1; }();
     if (env >= 0) return env;
-    if (strata::core::rdna23_active() && cpu_share_explicit() == -2.0 && fused_ring())
-        return default_stream_floor();
-    const bool discrete = plain_discrete_floor_now();
     // (default_stream_floor() prints its line once and caches: only asked when its answer can be the result, as before)
     // C1-21 (#7642, #8429, #8546): preserve #10198 default g_stream_min_share unless explicitly opted in
     // (STRATA_PREFILL_STREAM_MIN=N overrides unconditionally above; no unregistered env var added here).
     constexpr bool trellis_floor_opt_in = false;
-    if (!discrete && g_stream_min_share > 0 && trellis_cuda_all_fused() && trellis_floor_opt_in) {
+    if (g_stream_min_share > 0 &&trellis_cuda_all_fused() &&trellis_floor_opt_in        ) {
         const int64_t floor_tokens = strata::prefill::stream_floor_with_share(true, default_stream_floor(), g_stream_min_share, trellis_floor_opt_in);
         static std::atomic<int> said{0};
         if (said.exchange(1, std::memory_order_acq_rel) == 0)
@@ -538,7 +500,7 @@ inline int64_t stream_all_min() {
                          (long long) g_stream_min_share, (long long) floor_tokens);
         return floor_tokens;
     }
-    return strata::prefill::floor_with_share(discrete, g_stream_min_share, discrete || g_stream_min_share <= 0 ? default_stream_floor() : 0);
+    return strata::prefill::floor_with_share(false, g_stream_min_share, g_stream_min_share <= 0 ? default_stream_floor() : 0);
 }
 inline void own_only_line_flush() {
     {
@@ -604,15 +566,14 @@ inline int cpu_share_nt() {
         const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE_NT");
         return e ? std::atoi(e) : 0;
     }();
-    const bool rdna23 = strata::core::rdna23_active();
-    const int max_nt = rdna23 ? 384 : 256;
+    const int max_nt =256    ;
     int n = (!explicit_nt && g_share_nt_arch > 0 && g_share_default && cpu_share_explicit() == -2.0) ? g_share_nt_arch : env_n;
-    if (!explicit_nt && rdna23 && n <= strata::kernels::cpu::MAXT) n = 384;
+    
     return n <= strata::kernels::cpu::MAXT ? (int) strata::kernels::cpu::MAXT : std::min(n, max_nt);
 }
 constexpr int64_t kShareRowsMax = 16384;   // the CPU share's rows a layer may take (wide groups): 16384 x 2560 floats = 160 MiB of pinned rows
 inline int64_t share_rows_max() {
-    return strata::core::rdna23_active() ? int64_t(49152) : kShareRowsMax;
+    return kShareRowsMax;
 }
 // STRATA_PREFILL_CPU_SHARE_MAX (default 3072, at least 1024): with the share on, chunks below it are staged after their
 // routing - so they can hand the CPU its share - instead of streaming every expert the cards do not hold.  The share pays
@@ -850,7 +811,7 @@ inline int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the roun
 inline bool pf_dm16() {
     static const int env = [] { const char* e = std::getenv("STRATA_PF_DM16"); return e == nullptr || e[0] == '\0' ? -1 : (e[0] == '1' ? 1 : 0); }();
     if (env >= 0) return env == 1;
-    return strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_DM16", true);
+    return false;
 }
 // STRATA_PF_R16 (CUDA opt-in =1, default 0): keep the 4-stream hyper-connection residual R in scaled FP16 (R * 0.25f)
 // across layers 1..L-1, halving all 78 HC read+write DRAM hops (clean-room MIT).
@@ -875,12 +836,7 @@ inline bool pf_dm16() {
 inline bool hc_upmix() {
     static const int env = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1; }();
     if (env >= 0) return env == 1;
-    return (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_UPMIX", true)) || (strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_UPMIX", false));
-}
-// CUDA: the fused read only on chunks of 33+ tokens - below that cuBLAS's up GEMM takes another kernel, rounding-level
-// apart, so short chunks keep the default pair
-inline int64_t hc_upmix_min_t() {
-    return 0;
+    return false;
 }
 inline bool bf16x2_hc(bool f16_io) { return bf16x2_mode(f16_io) == 1; }
 // S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write + control vector + the next half's norm in one pass
@@ -920,7 +876,7 @@ inline bool pf_pad() {
         // The padded stride pays only for strata_pf_gemm_f16_ld, which is built for the gfx11 matrix cores.  On another
         // card nothing takes a padded X (it used to end the engine: "a padded X ... needs STRATA_PF_PAD's path", #1237):
         // do not pad, and say so once.
-        if (!strata_pf_padded_gemm_available()) {
+        {
             std::fprintf(stderr, "prefill gemm: STRATA_PF_PAD needs the padded gfx11 product, which this card does not run; "
                                  "not padding\n");
             return false;
@@ -1842,15 +1798,6 @@ struct MmqPlan {
     // launches run whole tiles on every visible GPU (mmq::whole_tiles), so its full groups may be taken in row-count order
     std::vector<char> group_sort;
 };
-// Volta (sm_70): MMQ runs on dp4a there (no int8 tensor cores).  pf_wmma(): the layers MMQ would take, and the IQ1_M
-// ones the FP16 path would, run as one launch per expert group on FP16 tensor-core tiles instead
-// (strata::kernels::gemm_iq_f16_grouped: each weight superblock dequantized once into shared memory by the FP16 path's
-// own formulas, FP16 activations, FP32 sums).  OPT-IN: STRATA_PF_WMMA=1 (the activations are FP16 rather than MMQ's
-// q8_1, so the answers differ from the default).  Only when EVERY visible CUDA card is compute capability 7.0 or
-// newer: the tiles need tensor cores, and a Volta + Pascal rig (one process, one decision) keeps MMQ.
-inline bool pf_wmma() {
-    return false;
-}
 // The down formats gemm_iq_f16_grouped's tiles read: Q2_0 (42) and IQ4_NL (20) at K % 128 == 0,
 // plus Q4_K (12), Q5_K (13), Q6_K (14, when STRATA_Q6K_EXPERTS is built), IQ3_S (21), and IQ4_XS (23)
 // when K % 256 == 0 (e.g. Qwen4 q4_lite kFF = 512).
@@ -1885,8 +1832,7 @@ inline const MmqPlan& mmq_plan() {
     const MmqPlan& plan = plans.get(dev, [] {
         MmqPlan p;
         const auto& lay = strata::kernels::cpu::expert_layout();
-        const char* env = std::getenv("STRATA_PREFILL_MMQ");
-        const bool gp100 = false;   // no MMQ in this build: the FP16 path is not a default of the P100 rule here
+        const char* env = std::getenv("STRATA_PREFILL_MMQ");   // no MMQ in this build: the FP16 path is not a default of the P100 rule here
         const bool on = fused::built() && (env == nullptr || std::atoi(env) != 0);   // P4-SPLIT: no MMQ tile anywhere, the fused-only layers below
         const int64_t layers = lay.native ? (int64_t) lay.fmt.size() : lay.n_layers;
         p.layer.assign((size_t) std::max<int64_t>(layers, 0), 0);
@@ -1903,15 +1849,7 @@ inline const MmqPlan& mmq_plan() {
             // #420: a tile on every GPU for these shapes (gate+up: 1280 rows, down: N rows), else the FP16 path
             if (!mmq::fits(gt, kFF2) || !mmq::fits(dt, N)) {
                 // pf_wmma: a format dq_dispatch takes (IQ1_M, Q4_K/Q5_K/Q6_K/IQ3_S/IQ4_XS/IQ4_NL down) rides the MMQ grouping, computed by the WMMA tiles only
-                if (pf_wmma() && lay.native && wmma_down_type(dt, kFF) && strata::kernels::iq_row_bytes(gt, N) > 0) {
-                    p.layer[(size_t) l] = 1;
-                    p.wmma_only[(size_t) l] = 1;
-                    p.any = true;
-                    p.gu_max = std::max(p.gu_max, mmq::matrix_bytes(gt, kFF2, N));
-                    p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, kFF));
-                    mf_note("mmq-grouping, FP16 WMMA tiles", "MMQ has no tile for these formats; STRATA_PF_WMMA=1 computes them on FP16 tensor cores", gt, dt);
-                    continue;
-                }
+                
                 p.fallback = true;
                 // the fused path's buffers (Xq, H) exist for it; a chunk it does not take (a small one) keeps the FP16 path
                 if (on && lay.native && (fused::native_supported(gt, dt) ||
@@ -1937,8 +1875,7 @@ inline const MmqPlan& mmq_plan() {
             if (!on) {
                 strata::core::manifest::instance().path("prefill", "experts", false,
                     !mmq::built() ? "this build has no MMQ (ggml sources were not available)"
-                    : gp100 ? "Tesla P100 (compute capability 6.0): the FP16 path is the default there"
-                            : "STRATA_PREFILL_MMQ=0",
+                    : "STRATA_PREFILL_MMQ=0",
                     "the expert products take the FP16 path");
             } else if (layers <= 0) {
                 strata::core::manifest::instance().path("prefill", "experts", false, "no expert layout loaded", "");
@@ -2044,7 +1981,7 @@ inline const MmqPlan& mmq_plan() {
     return *last_plan;
 }
 // the FP16 buffers (Xs, Hh): the FP16 path's, or pf_wmma's activations and down input
-inline bool fp16_bufs(const MmqPlan& mp) { return mp.fallback || pf_wmma(); }
+inline bool fp16_bufs(const MmqPlan& mp) { return mp.fallback ; }
 // OWN-I8: does a layer of this layout take the int8 expert groups on this device (the class rule or STRATA_EXPERT_I8=1, and the formats)?  A build without MMQ
 // has no MMQ buffers when no layer takes the fused kernels (mmq_plan().any is false); the int8 groups need one row table of theirs (the identity ids_identity),
 // which carve and bytes_needed then take on their own.

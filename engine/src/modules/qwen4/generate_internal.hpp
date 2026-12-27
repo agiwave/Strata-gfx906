@@ -34,7 +34,6 @@
 #include "rules/async_promo.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
-#include "strata/core/kqp_parallel.hpp"
 #include "rules/prompt_checkpoint_grid.hpp"
 #include "rules/reader_room.hpp"
 #include "rules/residency_trim.hpp"
@@ -46,7 +45,6 @@
 #include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/gfx11_extra.hpp"
-#include "strata/core/rdna23_opt.hpp"
 #include "strata/core/gfx12_chunk.hpp"
 #include "rules/nv_chunk.hpp"
 #include "rules/device_hits_plan.hpp"
@@ -55,7 +53,6 @@
 #include "rules/adapt_coverage_rules.hpp"
 #include "rules/low_vram_rules.hpp"
 #include "strata/core/cpu_moe_pool.hpp"
-#include "strata/core/kqp_switches.hpp"
 #include "rules/slot_drafter_fit.hpp"
 #include "rules/repeatable_mode.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -100,8 +97,6 @@
 #include "layer.hpp"
 #include "qwen4_blocks.hpp"
 #include "strata/core/q4_opt.hpp"
-#include "strata/core/halo_q4.hpp"
-#include "strata/core/kqp_amd.hpp"
 #include "rules/kv_grow_rules.hpp"
 #include "rules/slot_gdn_vmm.hpp"
 #include "rules/slot_kv_vmm.hpp"
@@ -145,7 +140,6 @@
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/pcie_share_rule.hpp"
 #include "verify.hpp"
-#include "strata/core/r9700_q4.hpp"
 #include "mtp.hpp"
 #include "mtp_indirect_contract.hpp"
 #include "rules/gated_proposal.hpp"
@@ -274,7 +268,6 @@ using DraftReady = DraftControl::Readiness;
 // REVIEW-NV M3: the engine's main card takes the #8211 drafting / batching defaults (a CUDA card of the strata/core/nv8211.hpp table).  Set once at
 // start; false on HIP, Metal and SYCL, which keep the 0.1.75.1 defaults (STRATA_SUFFIX_SHADOW, STRATA_BATCH_WIDE_DF2, STRATA_BATCH_ASYNC_COMMIT,
 // STRATA_SOLO_DF2_DEFER, the pipelined-groups MTP rows and the suffix index; each switch still wins in both directions).
-inline bool g_nv8211_main = false;
 
 // STRATA_DF2_TAP_DUMP=FILE (research, off by default): every prompt tap batch the DFlash2 context takes is appended to FILE as
 // int64 pos0, int64 rows, then rows x floats_per_row float32 (the tap rows [rows][taps][n_embd]), for the layer-major / chunk-major
@@ -878,8 +871,6 @@ struct Options {
     /// parsing, so it also appeared on the Strix Halo (gfx1151), where 8192 and 16384 are the measured default and a bare auto no longer stops at 6144.
     std::string prefill_cap_warn;
     bool prefill_cap_warn_skip = false;   ///< set by the gfx1151 rule below: that card is not the 7900 XTX of #1630
-    bool prefill_gfx12_16k = false;   ///< a default (gfx12 Linux: 32768, 0.2.10.1; NVIDIA cc 8.0+: 32768, round 0212) raised the auto chunk ceiling (a layer split takes 8192 back, 0.1.44)
-    const char* prefill_raise_who = "gfx12";   ///< who raised it, for the log lines ("gfx12" or "NVIDIA")
     /// --prefill-pipe (opt-in): a layer split's prompt chunks sized for its pipeline (Prefill::pipeline_chunk): 0 off,
     /// 1 today's chunk count evened out, a number > 1 the rig's b/a in tokens (setup's --calibrate measures it).
     /// < 0: not given - STRATA_PREFILL_PIPE, else off.

@@ -420,9 +420,9 @@ int parse_generate_options(int argc, char** argv, Options& o, bool& have_tokens,
                 constexpr bool win_hip = false;
                 const bool bare_auto = v == "auto" && !(o.prefill_auto && env_max != nullptr);
                 o.prefill_auto_bare = bare_auto && o.prefill_auto;
-                o.prefill_auto_cap = strata::platform::host_limits::auto_chunk_cap(win_hip, bare_auto && o.prefill_auto);
+                o.prefill_auto_cap = strata::platform::host_limits::auto_chunk_cap(false, bare_auto && o.prefill_auto);
                 if (o.prefill_auto_cap > 0) o.prefill_chunk = std::min(o.prefill_chunk, o.prefill_auto_cap);
-                if (strata::platform::host_limits::warn_user_chunk(win_hip, bare_auto, o.prefill_chunk))
+                if (strata::platform::host_limits::warn_user_chunk(false, bare_auto, o.prefill_chunk))
                     o.prefill_cap_warn = v;   // printed once the device is known (gfx1151 does not print it)
             }
             // #2743: the prompt path launches kernels with one grid row per token of the chunk (the token embedding,

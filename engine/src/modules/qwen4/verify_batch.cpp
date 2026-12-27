@@ -221,12 +221,10 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, stra
                 }
                 bool grp_commit = g_batch_gdn_groups && commit_slots_unique && n_gdn_grp > 0 &&
                                   n_gdn_grp <= strata::kernels::kGdnGroupsMax;
-                if (grp_commit && !nv8211_batch_wide()) {   // REVIEW-NV M3: 0.1.75.1 grouped only one-row runs, at most 8
+                if (grp_commit   ) {   // REVIEW-NV M3: 0.1.75.1 grouped only one-row runs, at most 8
                     grp_commit = S <= 8;
                     for (int t = 1; grp_commit && t < S; ++t) grp_commit = rows[t] != rows[t - 1];
                 }
-                // the one-launch conv commit (gdn_conv_commit_groups) is the KQP parallel / AMD batch switches'; off: STRATA_BATCH_WIDE_GROUPS=1 or one gdn_conv_commit per slot
-                const bool kqp_conv_grp = grp_commit && strata::core::kqp_parallel_or_amd_batch();
                 constexpr bool grp_conv_commit = false;
                 strata::kernels::GdnGroups gg;
                 strata::kernels::GdnConvCommitGroups ccg;
@@ -238,12 +236,7 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, stra
                     sx.flush_gdn_deferred_layer(gdn_index, cs_);
                     float* state = sx.gdn_state + (size_t) (gdn_index - sx.gdn_ord0) * gdn_floats;
                     float* conv = state + gdn_conv_off;
-                    if (kqp_conv_grp) {
-                        ccg.conv[ccg.n] = conv;
-                        ccg.keep[ccg.n] = keep;
-                        ccg.first[ccg.n] = first;
-                        ++ccg.n;
-                    } else if (!grp_conv_commit) {
+                      {
                         gdn_conv_commit(conv, qkv_L_ + (size_t) gdn_index * MT * C + (size_t) first * C,
                                         (int) C, keep, cs_);
                     }
@@ -276,39 +269,7 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, stra
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wikn) { ok = false; break; }
                 bool qsa_commit_grouped = false;
-                if (g_batch_gdn_groups && nv8211_batch_wide() && strata::core::kqp_parallel_or_amd_batch() &&
-                    !strata::kernels::e12_decode::e12_decode_enabled()) {   // the grouped indexer commit is the KQP switches' (disabled under E12 so shadows stay in sync); off: the per-slot appends of 0.2.33
-                    bool any_paged = false;
-                    for (int t = 0; t < S && !any_paged;) {
-                        const int first = t;
-                        while (t < S && rows[t] == rows[first]) ++t;
-                        any_paged = slots_[(size_t) rows[first]]->qsa_states[qsa_index].idx_pooled_shared;
-                    }
-                    if (!any_paged) {
-                        strata::kernels::QsaIndexerCommitGroups cg{};
-                        for (int t = 0; t < S;) {
-                            const int first = t;
-                            while (t < S && rows[t] == rows[first]) ++t;
-                            const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
-                            auto& gr = cg.group[cg.ng++];
-                            gr.buffers = QsaIndexerBuffers{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-                            gr.tail_src = tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS;
-                            gr.pos = commitb_ + (size_t) rows[first] * CB + 2;
-                            gr.first = first;
-                            gr.ntok = t - first;
-                            gr.max_cells = (int) st.max_cells;
-                            if (cg.ng == strata::kernels::QsaIndexerCommitGroups::kMax) {
-                                native_qsa_indexer_commit_groups(idx_raw_L_ + (size_t) qsa_index * MT * ID,
-                                                                 (const float*) wikn->data, EPS, cg, s, rope_scaling(), cs_);
-                                cg = strata::kernels::QsaIndexerCommitGroups{};
-                            }
-                        }
-                        if (cg.ng > 0)
-                            native_qsa_indexer_commit_groups(idx_raw_L_ + (size_t) qsa_index * MT * ID,
-                                                             (const float*) wikn->data, EPS, cg, s, rope_scaling(), cs_);
-                        qsa_commit_grouped = true;
-                    }
-                }
+                
                 if (!qsa_commit_grouped)
                 for (int t = 0; t < S;) {
                     const int first = t;
@@ -1350,20 +1311,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
         }
         const size_t need = (size_t) S * (size_t) max_hlen;
         int32_t* hbuf = nullptr;
-        if (strata::core::kqp_amd_sampler()) {
-            if (slot_hist_h_cap_ < need) {
-                if (slot_hist_h_) { strata::rt::free_host(slot_hist_h_); slot_hist_h_ = nullptr; slot_hist_h_cap_ = 0; }
-                if (strata::rt::host_alloc((void**) &slot_hist_h_, need * sizeof(int32_t), strata::rt::HostAllocDefault) == strata::rt::Ok) {
-                    slot_hist_h_cap_ = need;
-                } else {
-                    (void) strata::rt::last_error();
-                }
-            }
-            if (slot_hist_h_ != nullptr && slot_hist_h_cap_ >= need) {
-                std::fill_n(slot_hist_h_, need, -1);
-                hbuf = slot_hist_h_;
-            }
-        }
+        
         if (hbuf == nullptr) {
             hrows_fallback.assign(need, -1);
             hbuf = hrows_fallback.data();

@@ -35,15 +35,11 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
-#include "strata/core/halo_q4.hpp"
-#include "strata/core/kqp_parallel.hpp"
-#include "strata/core/r9700_q4.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/q4_opt.hpp"
-#include "strata/core/rdna23_opt.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -328,9 +324,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     max_t_ = max_t;
     rt_dir_ = rt_dir;
     // (the draft layer's kernels - the resident grouping, the grouped experts, the fused reads - are built for the narrow window)
-    const int max_t_lim = strata::core::kqp_parallel_or_amd_batch()
-                              ? strata::kernels::kQsaAttnMaxSlots
-                              : strata::kernels::kVerifyNarrowT;
+    const int max_t_lim =strata::kernels::kVerifyNarrowT
+                               
+                               ;
     if (max_t < 1 || max_t > max_t_lim) { err = "mtp: max_t out of range"; return false; }
     bm_work_t_ = strata::core::mtp_indirect::resolve_work_t(
         max_t, bm_req_cap_, shared != nullptr, (int) strata::kernels::kVerifyMaxT);
@@ -366,31 +362,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             tensors_.push_back(t);
         }
         uint64_t dense_trim = 0;
-        if (strata::core::halo_q4_active()) {
-            // MtpDrafter reads token_embd.weight and output.weight from the main model's WeightTable/NativeHead,
-            // never from dense.bin: skip any unused tail copies to save ~1,037 MiB of VRAM/MALL and load time.
-            uint64_t used_end = 0;
-            bool has_unused_tail = false;
-            for (const auto& t : tensors_) {
-                if (t.name != "token_embd.weight" && t.name != "output.weight")
-                    used_end = std::max<uint64_t>(used_end, t.off + t.bytes);
-            }
-            if (used_end > 0) {
-                for (const auto& t : tensors_) {
-                    if ((t.name == "token_embd.weight" || t.name == "output.weight") && t.off >= used_end)
-                        has_unused_tail = true;
-                }
-                if (has_unused_tail) {
-                    dense_trim = used_end;
-                    tensors_.erase(std::remove_if(tensors_.begin(), tensors_.end(),
-                                                  [used_end](const Tensor& t) {
-                                                      return (t.name == "token_embd.weight" || t.name == "output.weight") &&
-                                                             t.off >= used_end;
-                                                  }),
-                                   tensors_.end());
-                }
-            }
-        }
+        
         std::vector<uint8_t> blob;
         if (!read_file(rt_dir + "/dense.bin", blob, dense_trim)) { err = "mtp: cannot read dense.bin"; return false; }
         const strata::rt::Error alloc = strata::rt::malloc((void**) &dense_, blob.size());
@@ -509,7 +481,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
     // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
     // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
-    if (strata::core::halo_q4_fast() && window <= 0 && max_cells > 4096) window = 4096;
+    
     const bool slim = strata::core::mtp_slim_enabled();
     int64_t ring = strata::core::mtp_slim_ring_arg(slim, window, max_cells, max_t);
     // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
@@ -791,19 +763,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         std::fprintf(stderr, "strata mtp: STRATA_MTP_DUAL_STREAM=1 active (CUDA%d side-stream overlap; single-card opt-in)\n",
                      device_);
     }
-    if (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_SPARSE_KV", true)) {
-        void *hqf = nullptr, *mqf = nullptr;
-        if (strata::rt::malloc((void**) &d_qsa_sel_, 2064 * sizeof(int32_t)) == strata::rt::Ok && mapped(sizeof(int32_t), &hqf, &mqf)) {
-            h_qsa_floor_ = (int32_t*) hqf;
-            m_qsa_floor_ = (int32_t*) mqf;
-            *h_qsa_floor_ = 0;
-            strata::rt::memset(d_qsa_sel_, 0, 2064 * sizeof(int32_t));
-            mtp_sparse_kv_on_ = true;
-            if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_SPARSE_K"); e && e[0]) mtp_sparse_k_ = std::clamp(std::atoi(e), 32, 1024);
-            if (const char* e = std::getenv("STRATA_R9700_Q4_MTP_LOCAL_WIN"); e && e[0]) mtp_local_win_ = std::clamp(std::atoi(e), 64, 2048);
-            std::fprintf(stderr, "strata mtp: R9700 QSA-sparse attention active (sparse<=%d + local=%d cells)\n", mtp_sparse_k_, mtp_local_win_);
-        }
-    }
+    
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     if (shared != nullptr) {
         std::fprintf(stderr, "strata mtp: shared draft weights%s, %.0f MiB of private state and buffers\n",
@@ -1128,51 +1088,10 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         bool have_vocab = read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0;
         const bool force_mtp_sub = std::getenv("STRATA_RDNA23_MTP_SUB") != nullptr &&
                                    std::getenv("STRATA_RDNA23_MTP_SUB")[0] == '1';
-        if (!have_vocab && n_vocab_ >= 200000 &&
-            strata::core::rdna23_active_for(device_) && (!strata::core::rdna23_exact() || force_mtp_sub) &&
-            std::getenv("STRATA_RDNA23_NO_MTP_SUB") == nullptr) {
-            size_t free_b = 0, total_b = 0;
-            if (strata::rt::memory_info(&free_b, &total_b) == strata::rt::Ok && free_b >= (1600ull << 20)) {
-                const int64_t prefix_n = strata::core::rdna23_is_navi31(strata::core::rdna23_device_card(device_))
-                    ? int64_t(49152) : int64_t(32768);
-                const int64_t tail_start = std::min<int64_t>(248000, n_vocab_);
-                const int64_t p_end = std::min<int64_t>(prefix_n, tail_start);
-                const int64_t n_tok = p_end + (n_vocab_ - tail_start);
-                const int64_t row_bytes = (int64_t) head->row_bytes();
-                const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
-                const uint64_t need_bytes = (uint64_t) n_tok * ((uint64_t) head_cap + 4ull);
-                if (n_tok > 0 && free_b > need_bytes + (1536ull << 20)) {
-                    std::vector<int32_t> v_ids;
-                    v_ids.reserve((size_t) n_tok);
-                    for (int32_t i = 0; i < (int32_t) p_end; ++i) v_ids.push_back(i);
-                    for (int32_t i = (int32_t) tail_start; i < (int32_t) n_vocab_; ++i) v_ids.push_back(i);
-                    raw.resize(v_ids.size() * sizeof(int32_t));
-                    std::memcpy(raw.data(), v_ids.data(), raw.size());
-                    have_vocab = true;
-                    std::fprintf(stderr, "strata mtp: STRATA_RDNA23=1 BPE prefix draft head (%lld tokens, %.1f MiB)\n",
-                                 (long long) n_tok, (double) need_bytes / 1048576.0);
-                }
-            } else {
-                (void) strata::rt::last_error();
-            }
-        }
+        
         if (have_vocab) {
             // R9700 L3-resident draft vocab cap (49152 Q4_0 = 54.0 MiB, fits in 64 MiB Infinity Cache!)
-            if (strata::core::r9700_q4_draft_active()) {
-                const char* ve = std::getenv("STRATA_R9700_Q4_MTP_VOCAB");
-                const int64_t vcap = (ve && ve[0]) ? std::atoll(ve) : 49152LL;
-                const size_t n_all = raw.size() / 4;
-                if (vcap > 0 && (int64_t) n_all > vcap) {
-                    const int32_t* ids_all = reinterpret_cast<const int32_t*>(raw.data());
-                    std::vector<int32_t> pruned;
-                    pruned.reserve((size_t) vcap + 512);
-                    for (size_t i = 0; i < n_all; ++i) {
-                        if ((int64_t) pruned.size() < vcap || ids_all[i] >= 247000) pruned.push_back(ids_all[i]);
-                    }
-                    raw.resize(pruned.size() * 4);
-                    std::memcpy(raw.data(), pruned.data(), raw.size());
-                }
-            }
+            
             n_dvocab_ = (int64_t) (raw.size() / 4);
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
             // #5841: --mtp-q4 head/all rewrites the subset as Q4_0 rows in place; a head in IQ4_XS has the narrower row, so the buffer takes the wider one
@@ -1372,7 +1291,7 @@ bool mtp_fuse_head_gr_on() {
     static const bool on = [] {
         if (const char* v = std::getenv("STRATA_MTP_FUSE_HEAD_GR")) return std::atoi(v) != 0;
         if (const char* v = std::getenv("STRATA_FUSE_HEAD_GR")) return std::atoi(v) != 0;
-        return strata::core::q4_opt_enabled();
+        return false;
     }();
     return on;
 }
@@ -1622,7 +1541,7 @@ bool MtpDrafter::record_rest(int step_row, strata::rt::Stream cs, std::string& e
         static const bool split_attn = [] {
             const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN");
             if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
-            return strata::core::r9700_q4_draft_active();
+            return false;
         }();
         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
@@ -1696,10 +1615,7 @@ bool MtpDrafter::record_rest(int step_row, strata::rt::Stream cs, std::string& e
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
         }
-        else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, K)) {
-            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
-            native_router_topk_logits(logits_, ids_, w_, T, cs);
-        }
+        
         else {
         for (int t = 0; t < T; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
@@ -1967,11 +1883,7 @@ bool MtpDrafter::record_round_body(int T, bool coupled, strata::rt::Stream cs, s
         coupled_rec_ = false;
         select_j_ = -1;
     }
-    if (ok && m_top4_tok_ != nullptr && !coupled && strata::core::r9700_q4_draft_active()) {
-        const bool sub_t4 = dhead_ != nullptr;
-        mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
-                      m_top4_tok_, m_top4_prob_, cs, top4_scratch_);
-    }
+    
     if (ok && !fused_select_done_) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs, probs_, m_prob_);
     fused_select_done_ = false;
     if (ok) g_mp.stamp(16, cs);
@@ -2013,11 +1925,7 @@ bool MtpDrafter::record_step_body(int j, bool coupled, strata::rt::Stream cs, st
     kv_defer_rec_ = false;
     coupled_rec_ = false;
     select_j_ = -1;
-    if (ok && m_top4_tok_ != nullptr && !coupled && j >= 0 && j < kTop4MaxSteps && strata::core::r9700_q4_draft_active()) {
-        const bool sub_t4 = dhead_ != nullptr;
-        mtp_top4_prob(head_logits_, (int) (sub_t4 ? n_dvocab_ : n_vocab_), sub_t4 ? dvocab_ : nullptr,
-                      m_top4_tok_ + j * 4, m_top4_prob_ + j * 4, cs, top4_scratch_);
-    }
+    
     if (ok && !fused_select_done_) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs, probs_, m_prob_);
     fused_select_done_ = false;
     if (ok) g_mp.stamp(16, cs);
@@ -2089,7 +1997,6 @@ bool MtpDrafter::prepare_prefill(std::string& err) {
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
-    const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     const int64_t per_row = 1 + 4 + g_->n_head;
     if (pf_cap_ < (int64_t) max_t_ * per_row) {
@@ -2120,7 +2027,6 @@ bool MtpDrafter::reserve_prefill(int64_t n, std::string& err) {
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
-    const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     if (prefill_per_group_sync()) {
         for (int T = 1; T <= max_t_; ++T)
@@ -2152,7 +2058,6 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
-    const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     vocab_tier_.note_prefill(next_tokens, n, cell0);
     if (n > 0 && st_.shared_kv && !shared_kv_prepare_write(*st_.shared_kv, cell0, n, cs_, err)) return false;
@@ -2299,7 +2204,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (!decode_ready(err)) return false;   // the steps read the 512 experts (record_rest)
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
-    const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
     if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
@@ -2408,10 +2312,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     };
 
     int n = 0;
-    const bool r97_true_early = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_EARLY_STOP", true);
-    const bool halo_pipe_minp = (strata::core::halo_q4_active() || (strata::core::r9700_q4_draft_active() && !r97_true_early)) &&
-                                min_p > 0.0f && eff_tau <= 0.0f && !cp &&
-                                !chain_rule_ && max_steps > 0 && !g_dt.on && !g_mp.on;
     if (cond_exec != nullptr && max_steps > 0) {
         if (strata::rt::graph_launch(cond_exec, cs_) != strata::rt::Ok) {
             err = std::string("mtp draft (cond): ") + strata::rt::error_string(strata::rt::last_error());
@@ -2451,7 +2351,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             // while any skipped conditional IF nodes drain asynchronously on cs_.
             cs_busy_ = true;
         }
-    } else if (((min_p <= 0.0f && eff_tau <= 0.0f) || halo_pipe_minp) && !chain_rule_ && max_steps > 0) {
+    } else if (((min_p <= 0.0f &&eff_tau <= 0.0f)) && !chain_rule_ && max_steps > 0) {
         if (strata::rt::graph_launch(cp ? round_exec_c_[tier][T] : round_exec_[tier][T], cs_) != strata::rt::Ok) {
             err = std::string("mtp draft: ") + strata::rt::error_string(strata::rt::last_error());
             return false;
@@ -2479,10 +2379,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             if (probs) probs[j] = pj;
             n = j + 1;
             prefetch_ple(dj);
-            if (halo_pipe_minp && pj < min_p) {
-                stopped = true;
-                break;
-            }
+            
         }
         if (strata::rt::stream_sync(cs_) != strata::rt::Ok) {
             err = std::string("mtp draft: ") + strata::rt::error_string(strata::rt::last_error());
@@ -2625,7 +2522,6 @@ bool MtpDrafter::prepare_chain(std::string& err) {
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
-    const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     if (!force_on_ || h_force_ == nullptr) { err = "mtp: chains need set_force_capture before load"; return false; }
     if (!owns_arena_) { err = "mtp: async chains require a private scratch arena"; return false; }
@@ -2653,7 +2549,6 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
     if (kv_skipped_) { err = "mtp: this drafter owns shared weights only (no private K/V)"; return false; }
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
-    const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     if (!decode_ready(err)) return false;   // the chain's step graphs read the 512 experts
     if (chain_live_) { err = "mtp: a chain is already in flight"; return false; }
@@ -2717,7 +2612,6 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
 bool MtpDrafter::chain_extend(int n_out, std::string& err) {
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
-    const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     if (chain_n_ < 1 || n_out <= chain_n_) return true;
     if (!decode_ready(err)) return false;
@@ -2777,7 +2671,6 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
     if (!decode_ready(err)) return false;   // the first round's steps read the 512 experts
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
-    const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     if (cell == 0) vocab_tier_.note_prefill(&token, 1, 0);
     // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
@@ -2837,32 +2730,25 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
     if (bm_ready_) return true;
     static const int imode = strata::core::mtp_indirect::parse_mode(std::getenv("STRATA_BATCH_MTP_INDIRECT"));
     const int work_t = bm_work_t_ > 0 ? bm_work_t_ : max_t_;
-    const int cap_m = strata::core::kqp_parallel_or_amd_batch()
-        ? std::min(max_t_, strata::kernels::kQsaAttnMaxSlots)
-        : strata::core::r9700_q4_active()
-        ? std::min(max_t_, std::min(strata::kernels::kQsaAttnMaxSlots, 32))
-        : imode >= 1
-        ? strata::core::mtp_indirect::chunk_cap(
-              work_t, imode, (int) strata::kernels::kVerifyMaxT, strata::kernels::kQsaAttnMaxSlots,
-              ss_ != nullptr ? ss_->k : 1)
-        : strata::core::batch_mtp_fused_chunk_cap(
-              max_t_, strata::kernels::kFusedGrMaxT, strata::kernels::kQsaAttnMaxSlots,
-              ss_ != nullptr ? ss_->k : 1);
+    const int cap_m =imode>=1?strata::core::mtp_indirect::chunk_cap(work_t,imode,(int)strata::kernels::kVerifyMaxT,strata::kernels::kQsaAttnMaxSlots,ss_!=nullptr?ss_->k:1):strata::core::batch_mtp_fused_chunk_cap(max_t_,strata::kernels::kFusedGrMaxT,strata::kernels::kQsaAttnMaxSlots,ss_!=nullptr?ss_->k:1)
+          
+         
+           
+           
+         
+                  
+                    
+         
+                
+                    ;
     if (cap_m < 2) { err = "mtp batch: max_t < 2"; return false; }
     const ModelGeometry& g = *g_;
     const uint64_t M = (uint64_t) cap_m, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc;
     const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv, FF = (uint64_t) g.n_ff;
     const uint64_t D = HC * N, LR = (uint64_t) g.hc_lr;
-    const bool want_hc_q8 = strata::core::kqp_parallel_or_amd_batch() && (D % 32) == 0 && (LR % 32) == 0 &&
-                            bf16("attn_hyper_connection.input_mix_weight_down.weight") != nullptr &&
-                            bf16("attn_hyper_connection.input_mix_weight_up.weight") != nullptr &&
-                            bf16("mlp_hyper_connection.input_mix_weight_down.weight") != nullptr &&
-                            bf16("mlp_hyper_connection.input_mix_weight_up.weight") != nullptr &&
-                            bf16("hyper_connection_mixer.input_mix_weight_down.weight") != nullptr &&
-                            bf16("hyper_connection_mixer.input_mix_weight_up.weight") != nullptr;
-    const uint64_t hc_q8_down_bytes = want_hc_q8 ? (LR * (D / 32) * 34u) : 0;
-    const uint64_t hc_q8_up_bytes = want_hc_q8 ? (D * (LR / 32) * 34u) : 0;
-    const uint64_t hc_q8_inj_bytes = want_hc_q8 ? (HC * (D / 32) * 34u) : 0;
+    const uint64_t hc_q8_down_bytes =0          ;
+    const uint64_t hc_q8_up_bytes =0          ;
+    const uint64_t hc_q8_inj_bytes =0          ;
     const int64_t use_sc_cap = (slot_cap_hint > 0 && slot_cap_hint < cap_) ? slot_cap_hint : cap_;
     const int64_t sc_floats = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(use_sc_cap, shapes_of(g));
     const uint64_t attn_bytes = M * (uint64_t) sc_floats * sizeof(float);
@@ -2870,9 +2756,9 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
         const char* v = std::getenv("STRATA_BATCH_MTP_ATTN_SLOTS");
         return v == nullptr || v[0] == '\0' ? -1 : (std::atoi(v) != 0 ? 1 : 0);
     }();
-    const uint64_t attn_budget = strata::core::kqp_parallel_or_amd_batch()
-        ? (192ull * 1024ull * 1024ull)
-        : (strata::core::r9700_q4_active() ? (96ull << 20) : strata::core::mtp_indirect::attn_slots_budget_bytes(imode));
+    const uint64_t attn_budget =(false?(96ull<<20):strata::core::mtp_indirect::attn_slots_budget_bytes(imode))
+             
+               ;
     const bool want_attn_slots = attn_slots_env > 0 || (attn_slots_env < 0 && attn_bytes <= attn_budget);
     const bool want_cascade = mtp_prefix_cascade_env();
     const int cascade_slots = want_cascade ? mtp_cascade_scratch_slots(cap_m, sc_floats, want_attn_slots) : 0;
@@ -2944,19 +2830,10 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
         bm_x_bf16_ = b.take<uint16_t>(M * N);
         bm_dummy_inj_ = b.take<float>(M * HC);
         bm_attn_scratch_ = want_attn_slots ? b.take<float>(M * (uint64_t) sc_floats) : nullptr;
-        bm_xq_ = ((strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch()) && cap_m > 8)
-                     ? b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) std::max<int64_t>(NH * g.head_dim, std::max<int64_t>(N, FF)), cap_m))
-                     : nullptr;
-        if (want_hc_q8) {
-            bm_q8_adown_ = b.take<uint8_t>(hc_q8_down_bytes);
-            bm_q8_aup_ = b.take<uint8_t>(hc_q8_up_bytes);
-            bm_q8_ainj_ = bf16("attn_hyper_connection.block_inject_weight.weight") ? b.take<uint8_t>(hc_q8_inj_bytes) : nullptr;
-            bm_q8_mdown_ = b.take<uint8_t>(hc_q8_down_bytes);
-            bm_q8_mup_ = b.take<uint8_t>(hc_q8_up_bytes);
-            bm_q8_minj_ = bf16("mlp_hyper_connection.block_inject_weight.weight") ? b.take<uint8_t>(hc_q8_inj_bytes) : nullptr;
-            bm_q8_hdown_ = b.take<uint8_t>(hc_q8_down_bytes);
-            bm_q8_hup_ = b.take<uint8_t>(hc_q8_up_bytes);
-        }
+        bm_xq_ =nullptr      
+                            
+                      ;
+        
         bm_cascade_scratch_ = want_attn_slots
                                   ? (cascade_slots >= 2 ? bm_attn_scratch_ : nullptr)
                                   : (cascade_slots >= 2 ? b.take<float>((uint64_t) cascade_slots * (uint64_t) sc_floats) : nullptr);
@@ -2974,22 +2851,7 @@ bool MtpDrafter::ensure_batch_mtp_buffers(std::string& err, int64_t slot_cap_hin
     Bump real;
     real.base = (uint8_t*) bm_arena_;
     carve(real);
-    if (want_hc_q8) {
-        const int64_t nb_down = (int64_t) (LR * (D / 32));
-        const int64_t nb_up = (int64_t) (D * (LR / 32));
-        const int64_t nb_inj = (int64_t) (HC * (D / 32));
-        strata::kernels::fused_gr_quantize_q8_0(bf16("attn_hyper_connection.input_mix_weight_down.weight"), bm_q8_adown_, nb_down, cs_);
-        strata::kernels::fused_gr_quantize_q8_0(bf16("attn_hyper_connection.input_mix_weight_up.weight"), bm_q8_aup_, nb_up, cs_);
-        if (bm_q8_ainj_)
-            strata::kernels::fused_gr_quantize_q8_0(bf16("attn_hyper_connection.block_inject_weight.weight"), bm_q8_ainj_, nb_inj, cs_);
-        strata::kernels::fused_gr_quantize_q8_0(bf16("mlp_hyper_connection.input_mix_weight_down.weight"), bm_q8_mdown_, nb_down, cs_);
-        strata::kernels::fused_gr_quantize_q8_0(bf16("mlp_hyper_connection.input_mix_weight_up.weight"), bm_q8_mup_, nb_up, cs_);
-        if (bm_q8_minj_)
-            strata::kernels::fused_gr_quantize_q8_0(bf16("mlp_hyper_connection.block_inject_weight.weight"), bm_q8_minj_, nb_inj, cs_);
-        strata::kernels::fused_gr_quantize_q8_0(bf16("hyper_connection_mixer.input_mix_weight_down.weight"), bm_q8_hdown_, nb_down, cs_);
-        strata::kernels::fused_gr_quantize_q8_0(bf16("hyper_connection_mixer.input_mix_weight_up.weight"), bm_q8_hup_, nb_up, cs_);
-        strata::rt::stream_sync(cs_);
-    }
+    
     vram_ += count.used;
     bm_max_t_ = cap_m;
     bm_attn_cap_ = want_attn_slots ? use_sc_cap : 0;
@@ -3109,7 +2971,7 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
                 kv_append_q8_indirect(pools_d, step_d, 4, kcur_, vcur_, cur_stride, T, s, cs);
             else
                 kv_append_fp16_indirect(pools_d, step_d, 4, kcur_, vcur_, cur_stride, T, s, cs);
-        } else if ((strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch()) && T >= 2 &&
+        } else if ((false) && T >= 2 &&
                    std::all_of(states, states + T, [](const QsaState* st) { return !st->kv_q4 && st->kv_int8; })) {
             for (int t0 = 0; t0 < T; t0 += kKvAppendMaxGroups) {
                 const int m = std::min(T - t0, kKvAppendMaxGroups);
@@ -3307,10 +3169,7 @@ bool MtpDrafter::record_rest_slots(int T, int32_t* step_d, const int32_t* pos_d,
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
         }
-        else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, K)) {
-            bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
-            native_router_topk_logits(logits_, ids_, w_, T, cs);
-        }
+        
         else {
             for (int t = 0; t < T; ++t) {
                 bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
@@ -3555,7 +3414,6 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
     }
     const OnDevice on_device(device_);
     // Pure drafter: Verifier checks every draft token at 0-ULP exact, so running MTP in fast TC mode is 100% lossless.
-    const strata::core::KqpFastDraftScope kqp_fast_draft(strata::core::kqp_parallel_active());
     if (!drain_pending(err)) return false;
     if (!ensure_batch_mtp_buffers(err, items[0].slot->cap_)) return false;
 
@@ -3578,8 +3436,6 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
         for (int64_t h = 0; h < NH; ++h) h_bm_pos_[row * NH + h] = (int32_t) cell;
         for (int64_t h = 0; h < NKV; ++h) h_bm_pos_kv_[row * NKV + h] = (int32_t) cell;
     };
-
-    static const bool direct_r97 = strata::core::r9700_q4_env_sub("STRATA_BATCH_MTP_NOGRAPH", true);
     static const int imode = strata::core::mtp_indirect::parse_mode(std::getenv("STRATA_BATCH_MTP_INDIRECT"));
     for (int base = 0; base < n_items; base += M) {
         const int chunk = std::min(M, n_items - base);
@@ -3615,9 +3471,8 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 }
             }
         }
-        const bool multi_mode = (n_drafts > 1) || (max_keep > 2) || (sl_win != window_) || (sl_cap != cap_) ||
-                                strata::core::kqp_parallel_or_amd_batch();
-        const bool use_direct = multi_mode || (strata::core::r9700_q4_active() && direct_r97);
+        const bool multi_mode = (n_drafts > 1)||(max_keep > 2)||(sl_win != window_)||(sl_cap != cap_);
+        const bool use_direct = multi_mode ;
         static const bool split_attn_on = [] {
             const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN");
             return v != nullptr && std::atoi(v) != 0;
@@ -3626,7 +3481,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
             imode, bm_pools_ != nullptr && bm_R_src_ != nullptr, any_host_spill, any_kv_hybrid, all_same_kv,
             strata::kernels::native_rope_enabled(), split_attn_on, bm_indirect_disabled_, any_kv_fp8);
         int n_cu = 0;
-        if (use_indirect || strata::core::r9700_q4_active() || multi_mode) {
+        if (use_indirect ||multi_mode    ) {
             for (int i = 0; i < chunk; ++i) {
                 const int idx = order[(size_t) (base + i)];
                 if (items[idx].keep == 2) {
@@ -3789,7 +3644,7 @@ bool MtpDrafter::draft_slots(const BatchSlotDraft* items, int n_items, std::stri
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
             const bool chunk_pow2 = (chunk == 16 || chunk == 32 || chunk == 64 || chunk == bm_max_t_);
-            const bool use_multi_graph = !multi_nograph && !strata::core::r9700_q4_active() && chunk_pow2;
+            const bool use_multi_graph = !multi_nograph &&chunk_pow2;
             if (use_multi_graph) {
                 std::vector<uintptr_t> gkey;
                 gkey.reserve((size_t) (5 + chunk));
