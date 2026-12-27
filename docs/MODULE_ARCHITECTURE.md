@@ -62,7 +62,9 @@
 
 无状态内核模块的 `compute` 通过 `ComputeCall::args` 接收统一 POD `KernelOpArgs`（定义在 `module.hpp`），使用
 `TensorPort` 传递设备缓冲区、`kind` 选择子类型。模块只声明当前 ACE 后端确实有 `ACE_KERNEL` 实现的 op，
-不桥接空描述符遗留封装，避免运行期致命失败。
+不桥接空描述符遗留封装，避免运行期致命失败。`speculative_decoding` 的 `verify` 在贪心目标下使用逐行 argmax
+等价快速路径（目标分布为 argmax 点质量，拒绝残差仍只落在 argmax；proposal gated measure 不走该捷径）；
+非贪心随机拒绝采样仍返回 `kRuntimeError` 由调用方回退标准采样，`draft` 返回 `kNotSupported`。
 
 ## 多设备支持
 

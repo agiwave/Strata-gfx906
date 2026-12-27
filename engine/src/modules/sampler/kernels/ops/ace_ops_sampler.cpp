@@ -497,9 +497,20 @@ template<bool Augmented>
 static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
                         void* stream) {
+    // 贪心目标的验证窗口退化为逐行 argmax：目标分布 p 是 argmax 处的点质量，
+    // 草稿等于 argmax 时接受并输出该 token，否则拒绝后的残差分布 (p-q)+ 仍只落在 argmax；
+    // 最后一行是普通贪心 bonus。因此 sample_tokens_spec 与标准贪心 sample_tokens 逐位一致。
+    // Proposal（MuOffer gated measure）在贪心目标下仍需 mu 归一化与零残差错误契约，不走此捷径。
+    if constexpr (!Augmented) {
+        if (p.greedy || sampler_temperature_greedy(p.temperature)) {
+            if (logits == nullptr || out == nullptr || n_tokens <= 0 || n_vocab <= 0) return false;
+            sample_tokens(logits, n_tokens, n_vocab, history, history_len, p, out, stream);
+            return true;
+        }
+    }
     (void) logits; (void) n_tokens; (void) n_vocab; (void) history; (void) history_len;
     (void) p; (void) dtok; (void) qbuf; (void) n_q; (void) out; (void) stream;
-    // ACE 后端尚未移植 spec_verify_merge_kernel：返回 false 让正常推理回退到标准 sample_tokens，
+    // 非贪心随机拒绝采样仍需 spec_verify_merge_kernel：返回 false 让正常推理回退到标准 sample_tokens，
     // measure 模式由调用方报清楚的错误，而不是启动空描述符。
     return false;
 }
