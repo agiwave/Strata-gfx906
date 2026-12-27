@@ -100,7 +100,7 @@ void launch_prefill_gemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t
         return;
     }
     const unsigned gx = (unsigned) ((N + 63) / 64);
-    const unsigned gy = (unsigned) ((T + 63) / 64);
+    const unsigned gy = (unsigned) ((T + 127) / 128);
     ::strata::rt::launch_kernel(desc, ::strata::rt::Dim3(gx, gy, 1), ::strata::rt::Dim3(16, 16, 1), 0,
                                 (::strata::rt::Stream) stream, X, W, Y, ldx, ldy, T, N, K, beta, flags);
 }
