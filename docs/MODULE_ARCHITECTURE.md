@@ -49,7 +49,8 @@
 
 - 67 个模块专属内核头已迁入各模块 `src/modules/<id>/kernels/strata/kernels/`（QSA/KV、GDN、MoE/共享专家、GR、PLE、GEMM/量化、采样、DFlash2/验证等），59 个对应 ACE 启动封装 `.cpp` 迁入 `src/modules/<id>/kernels/ops/`；采样、GDN、GEMM、Router 四个纯 `ACE_KERNEL` C 源迁入对应模块 `kernels/`。
 - CMake 在内部构建时把各模块 `kernels/` 根目录加入 include path，保持 `strata/kernels/...` 虚拟路径兼容，不向公共 `include/strata/kernels` 暴露模块专属头。
-- 公共 `include/strata/kernels` 目录已完全移除；剩余 16 个跨模块共享基础头（位运算、架构、RoPE、公共启动封装等）与 4 个通用启动封装 `.cpp` 位于 `src/backends/ace/kernels/` 后端内部目录，不对模块公共接口暴露。`src/backends/ace` 中仍有混合了多个模块核函数的 ACE C 编译单元，后续按模块拆分。
+- 公共 `include/strata/kernels` 与 `include/strata/ace` 目录已完全移除；剩余跨模块共享基础头（位运算、架构、RoPE、`kernel_refs.hpp`、公共启动封装等）与 4 个通用启动封装 `.cpp` 位于 `src/backends/ace/kernels/` 后端内部目录，不对模块公共接口暴露。
+- 9 个模块专属 prefill 支持头迁入 `src/modules/<id>/kernels/strata/prefill/`（MoE 融合/量化/MoE MMQ 与 GDN chunk 布局）；公共 `include/strata/prefill` 仅保留跨模块共享头。`src/backends/ace` 中仍有混合了多个模块核函数的 ACE C 编译单元，后续按模块拆分。
 
 ### 热路径与符号可见性
 

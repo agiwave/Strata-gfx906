@@ -406,6 +406,25 @@ int main() {
         CHECK(kernel_headers >= 67, "modules own migrated kernel headers under private kernels/");
         CHECK(kernel_ops >= 59, "modules own migrated ACE op wrappers under private kernels/ops/");
     }
+    {
+        int kernel_prefill = 0;
+        for (const auto& mod_dir : fs::directory_iterator(root / "src/modules")) {
+            if (!mod_dir.is_directory()) continue;
+            const fs::path ph = mod_dir.path() / "kernels/strata/prefill";
+            if (!fs::exists(ph)) continue;
+            for (const auto& entry : fs::directory_iterator(ph)) {
+                if (!entry.is_regular_file() || entry.path().extension() != ".hpp") continue;
+                ++kernel_prefill;
+                CHECK(!fs::exists(root / "include/strata/prefill" / entry.path().filename()),
+                      "module-owned prefill support header removed from public include");
+            }
+        }
+        CHECK(kernel_prefill >= 9, "modules own migrated prefill support headers");
+    }
+    CHECK(!fs::exists(root / "include/strata/ace"),
+          "ACE kernel_refs removed from public include/strata/ace");
+    CHECK(fs::exists(root / "src/backends/ace/kernels/strata/ace/kernel_refs.hpp"),
+          "ACE kernel_refs lives in backend internal include root");
     CHECK(!fs::exists(root / "include/strata/kernels"),
           "no public strata/kernels header directory remains");
     CHECK(!fs::exists(root / "src/backends/ace/ops"),
