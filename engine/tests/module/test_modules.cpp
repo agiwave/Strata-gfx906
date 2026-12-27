@@ -453,6 +453,17 @@ int main() {
           "Qwen4-specific DFlash2 pipeline planner removed from generic comm directory");
     CHECK(fs::exists(root / "src/modules/qwen4/rules/split_dflash2.hpp"),
           "Qwen4 DFlash2 pipeline planner owned by qwen4 module");
+    for (const char* h : {"q4_opt.hpp", "q4_arch_switch.hpp", "halo_q4.hpp", "r9700_q4.hpp",
+                          "r9700_q4_draft.hpp", "r9700_q4_pf.hpp", "xtx_q4.hpp", "tap_plan.hpp"}) {
+        CHECK(!fs::exists(root / "include/strata/core" / std::string(h)) &&
+                  fs::exists(root / "src/modules/qwen4/include/strata/core" / std::string(h)),
+              "Qwen4 tuning/geometry header owned by qwen4 module private include root");
+    }
+    for (const char* h : {"coupled_draft.hpp", "spec_prob.hpp", "spec_proposal.hpp"}) {
+        CHECK(!fs::exists(root / "include/strata/core" / std::string(h)) &&
+                  fs::exists(root / "src/modules/speculative_decoding/include/strata/core" / std::string(h)),
+              "speculative probability contract header owned by speculative_decoding module");
+    }
     for (const char* h : {"prefill.hpp", "prefill_schedule.hpp", "prepared_prefill.hpp", "selector.hpp"}) {
         CHECK(fs::exists(root / "include/strata/scheduler" / std::string(h)),
               "generic scheduling policy header consolidated into scheduler infrastructure");
