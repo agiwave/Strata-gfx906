@@ -514,9 +514,35 @@ ACE_KERNEL(ace_rebase_ptrs,
     }
 )
 
+ACE_KERNEL(ace_gpu_stamp,
+    void ace_gpu_stamp(unsigned long long* buf, int i) {
+        buf[i] = k_clock_ns();
+    }
+)
+
+ACE_KERNEL(ace_gpu_noop,
+    void ace_gpu_noop() {
+    }
+)
+
+ACE_KERNEL(ace_wait_flag_ge_stamped,
+    void ace_wait_flag_ge_stamped(const volatile unsigned int* flag, unsigned int value,
+                                  unsigned long long* t_in, unsigned long long* t_out) {
+        if (t_in != 0) *t_in = k_clock_ns();
+        while (*flag < value) {
+        }
+        k_threadfence_system();
+        if (t_out != 0) *t_out = k_clock_ns();
+    }
+)
+
 ace_kernel_t strata_ace_get_fetch_blobs(void) { return _ace_get_ace_fetch_blobs(); }
 ace_kernel_t strata_ace_get_res_patch(void) { return _ace_get_ace_res_patch(); }
 ace_kernel_t strata_ace_get_rebase_ptrs(void) { return _ace_get_ace_rebase_ptrs(); }
+
+ace_kernel_t strata_ace_get_gpu_stamp(void) { return _ace_get_ace_gpu_stamp(); }
+ace_kernel_t strata_ace_get_gpu_noop(void) { return _ace_get_ace_gpu_noop(); }
+ace_kernel_t strata_ace_get_wait_flag_ge_stamped(void) { return _ace_get_ace_wait_flag_ge_stamped(); }
 
 ace_kernel_t strata_ace_get_row_top_prob(void) { return _ace_get_ace_row_top_prob(); }
 ace_kernel_t strata_ace_get_copy_row_to_first(void) { return _ace_get_ace_copy_row_to_first(); }

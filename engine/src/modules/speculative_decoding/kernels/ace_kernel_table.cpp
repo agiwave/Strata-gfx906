@@ -57,6 +57,9 @@ ace_kernel_t strata_ace_get_or_u32_rows(void);
 ace_kernel_t strata_ace_get_fetch_blobs(void);
 ace_kernel_t strata_ace_get_res_patch(void);
 ace_kernel_t strata_ace_get_rebase_ptrs(void);
+ace_kernel_t strata_ace_get_gpu_stamp(void);
+ace_kernel_t strata_ace_get_gpu_noop(void);
+ace_kernel_t strata_ace_get_wait_flag_ge_stamped(void);
 namespace strata { namespace ace { namespace {
 
 
@@ -255,6 +258,11 @@ int df2_rms_quant_filter(const void*, const size_t grid[3], const size_t block[3
                                                 (int)sizeof(int), (int)sizeof(int),
                                                 (int)sizeof(float), 0, 0, (int)sizeof(int)};
 
+    /* verify profiler / 同步辅助直通 ABI */
+    static const int gpu_stamp_args[2] = {0, (int)sizeof(int)};
+
+    static const int wait_flag_ge_stamped_args[4] = {0, (int)sizeof(unsigned int), 0, 0};
+
 static const AceKernelDesc kDescs[] = {
     { strata_ace_get_df2_gemm_rows_r1, ACE_DTYPE_FLOAT32, df2_gemm_args, 5, nullptr, df2_gemm_rows_filter, false },
     { strata_ace_get_df2_gemm_rows_r4, ACE_DTYPE_FLOAT32, df2_gemm_args, 5, nullptr, df2_gemm_rows_filter, false },
@@ -282,6 +290,9 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_fetch_blobs, ACE_DTYPE_FLOAT32, fetch_blobs_args, 5, nullptr, nullptr, false },
     { strata_ace_get_res_patch, ACE_DTYPE_FLOAT32, res_patch_args, 3, nullptr, nullptr, false },
     { strata_ace_get_rebase_ptrs, ACE_DTYPE_FLOAT32, rebase_ptrs_args, 5, nullptr, nullptr, false },
+    { strata_ace_get_gpu_stamp, ACE_DTYPE_FLOAT32, gpu_stamp_args, 2, nullptr, nullptr, false },
+    { strata_ace_get_gpu_noop, ACE_DTYPE_FLOAT32, nullptr, 0, nullptr, nullptr, false },
+    { strata_ace_get_wait_flag_ge_stamped, ACE_DTYPE_FLOAT32, wait_flag_ge_stamped_args, 4, nullptr, nullptr, false },
 };
 
 static const DescKey kKeys[] = {
@@ -311,6 +322,9 @@ static const DescKey kKeys[] = {
     { "fetch_blobs_kernel", "", 23 },
     { "res_patch_kernel", "", 24 },
     { "rebase_ptrs_kernel", "", 25 },
+    { "gpu_stamp_kernel", "", 26 },
+    { "noop_kernel", "", 27 },
+    { "wait_flag_ge_stamped_kernel", "", 28 },
 };
 
 }  // namespace

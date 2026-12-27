@@ -937,7 +937,7 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
 
 void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
                           void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("wait_flag_ge_stamped_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), flag, value, t_in, t_out);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_wait_flag_ge_stamped_kernel_v0), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), flag, value, t_in, t_out);
     check("wait_flag_ge_stamped");
 }
 
@@ -978,10 +978,10 @@ namespace {
 namespace {
 
 }  // namespace
-void gpu_noop(void* stream) {  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("noop_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream)); }
+void gpu_noop(void* stream) {  ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_noop_kernel_v0), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream)); }
 void gpu_stamp(unsigned long long* buf, int i, void* stream) {
-    if (pdl_scope()) ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gpu_stamp_kernel"), strata::rt::Dim3(1), strata::rt::Dim3(1), 0, (strata::rt::Stream) stream, buf, i);
-    else  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gpu_stamp_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), buf, i);
+    if (pdl_scope()) ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gpu_stamp_kernel_v0), strata::rt::Dim3(1), strata::rt::Dim3(1), 0, (strata::rt::Stream) stream, buf, i);
+    else  ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gpu_stamp_kernel_v0), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), buf, i);
 }
 
 namespace {

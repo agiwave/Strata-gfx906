@@ -1685,4 +1685,31 @@ struct ace_kernref_copy_from_mapped_multi_kernel_v0 {
 };
 inline constexpr ace_kernref_copy_from_mapped_multi_kernel_v0 ace_kref_copy_from_mapped_multi_kernel_v0{};
 
+struct ace_kernref_gpu_stamp_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("gpu_stamp_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_gpu_stamp_kernel_v0 ace_kref_gpu_stamp_kernel_v0{};
+
+struct ace_kernref_noop_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("noop_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_noop_kernel_v0 ace_kref_noop_kernel_v0{};
+
+struct ace_kernref_wait_flag_ge_stamped_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("wait_flag_ge_stamped_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_wait_flag_ge_stamped_kernel_v0 ace_kref_wait_flag_ge_stamped_kernel_v0{};
+
 } // namespace strata::ace
