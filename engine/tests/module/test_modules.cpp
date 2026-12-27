@@ -447,6 +447,14 @@ int main() {
           "quant ACE kernel source removed from global backend kernels");
     CHECK(fs::exists(root / "src/modules/quantization/kernels/ace_kernels_quant.c"),
           "quantization module owns quant ACE kernel source");
+    CHECK(!fs::exists(root / "include/strata/prefill"),
+          "shared prefill helpers removed from public include tree");
+    for (const char* h : {"fused_tile_rule.hpp", "gdn_chunk.hpp", "gdn_probe.hpp", "gemm.hpp",
+                          "kernels.hpp", "mmq_ids_margin.hpp", "moe_fused.hpp", "moe_fused_iq.hpp",
+                          "qsa_query_rows.hpp"}) {
+        CHECK(fs::exists(root / "src/backends/ace/kernels/strata/prefill" / std::string(h)),
+              "shared prefill helper lives in backend internal include root");
+    }
     CHECK(!fs::exists(root / "include/strata/kernels"),
           "no public strata/kernels header directory remains");
     CHECK(!fs::exists(root / "src/backends/ace/ops"),
