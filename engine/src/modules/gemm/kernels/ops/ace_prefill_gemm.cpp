@@ -1,4 +1,4 @@
-// src/backends/ace/ace_prefill_gemm.cpp - Strata 预填充 GEMM / 本地量化权重反量化的 ACE 宿主实现。
+// src/modules/gemm/kernels/ops/ace_prefill_gemm.cpp - Strata 预填充 GEMM / 本地量化权重反量化的 ACE 宿主实现。
 //
 // 计算全部在 ACE 内核（ace_kernels_gemm.c 的 ace_prefill_gemm、ace_kernels_quant.c 的
 // ace_dequant_flat_h16）里完成；本文件只负责缓冲区、流与参数调度。

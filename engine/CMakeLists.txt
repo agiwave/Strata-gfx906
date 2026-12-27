@@ -109,7 +109,6 @@ set(STRATA_HOST_SOURCES
     src/artifact/strata_reader.cpp
     src/q4lite/q4_file.cpp
     src/backends/ace/ace_launch.cpp
-    src/backends/ace/ace_prefill_gemm.cpp
     src/host/loop_adapter_stub.cpp
 )
 

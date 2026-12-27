@@ -451,6 +451,9 @@ int main() {
           "legacy operations policy directory removed");
     CHECK(!fs::exists(root / "src/comm/split_dflash2.hpp"),
           "Qwen4-specific DFlash2 pipeline planner removed from generic comm directory");
+    CHECK(!fs::exists(root / "src/backends/ace/ace_prefill_gemm.cpp") &&
+              fs::exists(root / "src/modules/gemm/kernels/ops/ace_prefill_gemm.cpp"),
+          "prefill GEMM ACE host wrapper owned by gemm module");
     CHECK(fs::exists(root / "src/modules/qwen4/rules/split_dflash2.hpp"),
           "Qwen4 DFlash2 pipeline planner owned by qwen4 module");
     for (const char* h : {"q4_opt.hpp", "q4_arch_switch.hpp", "halo_q4.hpp", "r9700_q4.hpp",

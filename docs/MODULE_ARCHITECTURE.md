@@ -46,6 +46,7 @@
 - `artifact`/`platform`/`memory`/`runtime`/`policy` 等基础设施头继续留在 `include/strata/` 下，由框架通过 `HostServices` 提供给计算模块。
 - Qwen4 专属的 DFlash2 pipeline tap 转发规划头 `split_dflash2.hpp` 已从通用 `src/comm/` 迁入 `src/modules/qwen4/rules/`；`src/comm/uniep.hpp` 作为通用专家并行通信规划保留在通信基础设施中。
 - Qwen4 调优/几何头（`q4_opt.hpp`、`q4_arch_switch.hpp`、`halo_q4.hpp`、`r9700_q4*.hpp`、`xtx_q4.hpp`、`tap_plan.hpp`）从公共 `include/strata/core/` 迁入 `src/modules/qwen4/include/strata/core/`；投机概率契约头（`coupled_draft.hpp`、`spec_prob.hpp`、`spec_proposal.hpp`）迁入 `src/modules/speculative_decoding/include/strata/core/`。两者通过模块私有 include 根保持虚拟路径，但不再属于公共框架头。
+- 预填充 GEMM / 本地量化权重反量化的 ACE 宿主包装 `ace_prefill_gemm.cpp` 从 `src/backends/ace/` 迁入 `src/modules/gemm/kernels/ops/`，由模块自动发现编译，后端目录仅保留通用设备/流/描述符/内存/launch 基础设施。
 
 ### 模块私有内核与 ACE 启动封装
 
