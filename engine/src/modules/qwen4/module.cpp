@@ -73,6 +73,11 @@ const ModuleSchema& describe() noexcept { return kSchema; }
 
 CreateResult create(const CreateArgs& args) noexcept {
     CreateResult r{};
+    if (args.host != nullptr && args.host->api_version != kHostServicesApiVersion) {
+        r.status = kInvalidArgument;
+        std::snprintf(r.error, sizeof r.error, "qwen4: unsupported host services api_version");
+        return r;
+    }
     if (args.placement != nullptr && !valid_placement(*args.placement)) {
         r.status = kInvalidArgument;
         std::snprintf(r.error, sizeof r.error, "qwen4: invalid device placement/shard rank");

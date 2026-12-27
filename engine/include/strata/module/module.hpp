@@ -148,8 +148,10 @@ inline ShardSpec make_shard(const char* axis, std::uint64_t range_begin, std::ui
 
 // 基础设施服务表（runtime/设备拓扑/流/通信、memory、policy、artifact、ace_backend、诊断）。
 // 由框架实现并注入；不属于模块接口，不注册 module id。
+inline constexpr std::uint32_t kHostServicesApiVersion = 1;
+
 struct HostServices {
-    std::uint32_t api_version = 1;
+    std::uint32_t api_version = kHostServicesApiVersion;
     void* runtime = nullptr;
     void* memory = nullptr;
     void* policy = nullptr;

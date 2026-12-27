@@ -521,6 +521,16 @@ int main() {
         CHECK(s.child_count >= 3, "model declares nested child slots");
         CHECK(op_id(s, "prefill") != 0 && op_id(s, "decode") != 0 && op_id(s, "run_cli") != 0,
               "model declares high-level ops");
+        HostServices host;
+        CreateArgs ca;
+        ca.host = &host;
+        CreateResult cr = qwen->create(ca);
+        CHECK(cr.status == kOk && cr.instance != nullptr, "model accepts current host services version");
+        if (cr.instance) qwen->destroy(cr.instance);
+        host.api_version = kHostServicesApiVersion + 1;
+        CreateResult bad = qwen->create(ca);
+        CHECK(bad.status == kInvalidArgument && bad.instance == nullptr,
+              "model rejects unsupported host services version");
     }
     const ModuleInterface* blk = get("gated_deltanet");
     if (blk) {
