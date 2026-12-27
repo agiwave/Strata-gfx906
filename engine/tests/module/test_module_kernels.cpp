@@ -2,6 +2,7 @@
 // 有可用设备时验证 elementwise/quantization/gemm/sampler 的 compute op 真实执行；
 // 无设备环境（纯宿主 CI）打印跳过并返回 0。
 #include "strata/module/module.hpp"
+#include "strata/kernels/sampler.hpp"
 #include "strata/platform/runtime.hpp"
 
 #include <cmath>
@@ -780,6 +781,104 @@ int main() {
             if (hd) strata::rt::free(hd);
             if (od) strata::rt::free(od);
         }
+    }
+
+    // ---- sampler: coupled_draft_stage 映射宿主内存拷贝 ----
+    {
+        strata::kernels::SamplerParams* mapped_params = nullptr;
+        int32_t* mapped_hist = nullptr;
+        void* params_d = dev_alloc(sizeof(strata::kernels::SamplerParams));
+        void* ring_d = dev_alloc(8 * sizeof(int32_t));
+        CHECK(mapped_params == nullptr && strata::rt::malloc_host(&mapped_params, sizeof(strata::kernels::SamplerParams)) == strata::rt::Ok &&
+              mapped_hist == nullptr && strata::rt::malloc_host(&mapped_hist, 4 * sizeof(int32_t)) == strata::rt::Ok,
+              "alloc mapped coupled stage inputs");
+        CHECK(params_d && ring_d, "alloc coupled stage device outputs");
+        if (mapped_params && mapped_hist && params_d && ring_d) {
+            *mapped_params = strata::kernels::SamplerParams{};
+            mapped_params->penalty_last_n = 2;
+            mapped_hist[2] = 7;
+            mapped_hist[3] = 8;
+            strata::kernels::coupled_draft_stage(mapped_params, mapped_hist,
+                                                 static_cast<strata::kernels::SamplerParams*>(params_d),
+                                                 static_cast<int32_t*>(ring_d), 4, stream);
+            CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "coupled stage stream sync");
+            strata::kernels::SamplerParams out_p{};
+            std::vector<int32_t> ring(8, 0);
+            if (d2h(&out_p, params_d, sizeof(out_p)) && d2h(ring.data(), ring_d, ring.size() * sizeof(int32_t))) {
+                CHECK(out_p.penalty_last_n == 2, "coupled stage copies params");
+                CHECK(ring[2] == 7 && ring[3] == 8, "coupled stage copies mapped history tail");
+            }
+        }
+        if (mapped_params) strata::rt::free_host(mapped_params);
+        if (mapped_hist) strata::rt::free_host(mapped_hist);
+        if (params_d) strata::rt::free(params_d);
+        if (ring_d) strata::rt::free(ring_d);
+    }
+
+    // ---- sampler: spec_draft_sample prob 模式写出 q 列表 ----
+    {
+        constexpr int nv = 4;
+        constexpr int cap = 4;
+        const std::vector<float> logits = {0.0f, 0.0f, 50.0f, 0.0f};
+        strata::kernels::SamplerParams p{};
+        p.top_k = 4;
+        p.top_p = 1.0f;
+        p.min_p = 0.0f;
+        p.temperature = 1.0f;
+        p.min_keep = 1;
+        p.penalty_last_n = 0;
+        p.seed = 1;
+        p.counter = 0;
+        p.greedy = false;
+        p.logit_bias = nullptr;
+        p.gumbel = false;
+        std::vector<int32_t> ring_init(cap + 1, -1);
+        std::vector<int32_t> qrow_init(128, -1);
+        void* logits_d = dev_alloc(logits.size() * sizeof(float));
+        void* params_d = dev_alloc(sizeof(p));
+        void* ring_d = dev_alloc(ring_init.size() * sizeof(int32_t));
+        void* step_d = dev_alloc(sizeof(int32_t));
+        void* scratch_d = dev_alloc(strata::kernels::coupled_draft_scratch_bytes(nv));
+        void* out_id_d = dev_alloc(sizeof(int32_t));
+        void* out_prob_d = dev_alloc(sizeof(float));
+        void* qrows_d = dev_alloc(qrow_init.size() * sizeof(int32_t));
+        CHECK(logits_d && params_d && ring_d && step_d && scratch_d && out_id_d && out_prob_d && qrows_d,
+              "alloc spec draft sample buffers");
+        int32_t step = 0;
+        if (logits_d && params_d && ring_d && step_d && scratch_d && out_id_d && out_prob_d && qrows_d &&
+            h2d(logits_d, logits.data(), logits.size() * sizeof(float)) && h2d(params_d, &p, sizeof(p)) &&
+            h2d(ring_d, ring_init.data(), ring_init.size() * sizeof(int32_t)) &&
+            h2d(step_d, &step, sizeof(step)) &&
+            h2d(qrows_d, qrow_init.data(), qrow_init.size() * sizeof(int32_t))) {
+            strata::kernels::spec_draft_sample(static_cast<float*>(logits_d), nv, nullptr, nullptr, nv,
+                                               static_cast<const strata::kernels::SamplerParams*>(params_d),
+                                               static_cast<int32_t*>(ring_d), cap, 0,
+                                               static_cast<const int32_t*>(step_d), scratch_d,
+                                               static_cast<int32_t*>(out_id_d), static_cast<float*>(out_prob_d),
+                                               static_cast<int32_t*>(qrows_d), 1, 1.0f, stream);
+            CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "spec draft sample sync");
+            int32_t out_id = -1;
+            float out_prob = 0.0f;
+            std::vector<int32_t> ring(cap + 1, 0);
+            std::vector<int32_t> qrow(128, 0);
+            if (d2h(&out_id, out_id_d, sizeof(out_id)) && d2h(&out_prob, out_prob_d, sizeof(out_prob)) &&
+                d2h(ring.data(), ring_d, ring.size() * sizeof(int32_t)) &&
+                d2h(qrow.data(), qrows_d, qrow.size() * sizeof(int32_t))) {
+                const float qtop = *reinterpret_cast<float*>(qrow.data() + 64);
+                CHECK(out_id == 2, "spec draft sample picks token");
+                CHECK(out_prob > 0.9f, "spec draft sample reported prob");
+                CHECK(ring[cap] == 2, "spec draft sample writes ring");
+                CHECK(qrow[0] == 2 && qtop > 0.9f && qrow[4] == -1, "spec draft sample writes q list");
+            }
+        }
+        if (logits_d) strata::rt::free(logits_d);
+        if (params_d) strata::rt::free(params_d);
+        if (ring_d) strata::rt::free(ring_d);
+        if (step_d) strata::rt::free(step_d);
+        if (scratch_d) strata::rt::free(scratch_d);
+        if (out_id_d) strata::rt::free(out_id_d);
+        if (out_prob_d) strata::rt::free(out_prob_d);
+        if (qrows_d) strata::rt::free(qrows_d);
     }
 
     strata::rt::stream_destroy(stream);

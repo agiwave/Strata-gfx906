@@ -273,9 +273,9 @@ top_k=20、presence_penalty=1.5；thinking：1.0/0.95/20）。`ace_ops_sampler.c
 - 注册三个内核描述符与 `kernel_refs`；sampler 内核改为静态共享内存并设置 `drop_shared=true`，
   避免与宿主传入的动态 `shmem` 重复占用 LDS（贪心内核同步修改）。
 - `sample_tokens_slots` 在 ACE 后端按行回退到标准 `sample_tokens`（多请求批路径不再启动空描述符）。
-- `sample_tokens_spec_impl` 未移植 `spec_verify_merge_kernel` 时返回 false，让普通推理回退标准采样，
-  measure 模式由调用方报明确错误（不再退出码 1）。`coupled_*`/`spec_draft_*` 等 opt-in 实验路径仍未移植，
-  不应在默认配置启用。
+- `sample_tokens_spec_impl` 曾未移植 `spec_verify_merge_kernel` 时返回 false；后续已移植 ACE
+  `spec_verify_merge` 与 `coupled_*`/`spec_draft_*` 内核，并补齐 proposal/耦合草稿设备测试。
+  `sample_tokens_slots` 仍按行回退标准 `sample_tokens`。
 
 **验证**：400 token 流式短篇小说生成成功（content 624 字，DFlash2 drafts accepted 132/368，
 KV streaming 99.71% VRAM 命中）；非贪心 160 token 流式、并发请求、带 presence_penalty 的贪心请求

@@ -84,4 +84,4 @@ argmax；proposal gated measure 不走该捷径），非贪心 verify（`kind=0`
 
 - `test_modules`：自动发现、schema 完整性、平级目录/统一入口边界、基础设施不混入模块、多分片 placement/shard 实例创建销毁测试。
 - `test_module_kernels`：有可用设备时在真实设备上验证 `elementwise`/`quantization`/`gemm`/`sampler` 的 compute op，无设备时打印跳过并返回成功。
-- `test_compute_plan` 4913 项、`test_modules` 776 项、`test_module_kernels` 100 项（覆盖 `speculative_decoding` 贪心验证窗口、非贪心拒绝采样 verify、q 列表接受、proposal mu/NULL tail/error、贪心草稿逐行 argmax、非贪心耦合草稿采样与历史惩罚窗口设备测试）全部通过；Qwen4 块级 golden 41 项通过；多轮 smoke 输出 `MULTI_TURN_OK`；重构后 8K prefill 复测 8084 fresh tokens 为 1041.4 tok/s（不低于约 1040 tok/s 基线），decode 107 tok/s。
+- `test_compute_plan` 4913 项、`test_modules` 776 项、`test_module_kernels` 111 项（覆盖 `speculative_decoding` 贪心验证窗口、非贪心拒绝采样 verify、q 列表接受、proposal mu/NULL tail/error、贪心草稿逐行 argmax、非贪心耦合草稿采样与历史惩罚窗口，以及 `coupled_draft_stage` 映射拷贝与 `spec_draft_sample` q 列表设备测试）全部通过；Qwen4 块级 golden 41 项通过；多轮 smoke 输出 `MULTI_TURN_OK`；重构后 8K prefill 复测 8084 fresh tokens 为 1041.4 tok/s（不低于约 1040 tok/s 基线），decode 107 tok/s。
