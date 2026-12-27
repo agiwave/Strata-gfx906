@@ -46,7 +46,7 @@
 #include <functional>
 
 #include "strata/core/vmm.hpp"
-#include "strata/core/shared_kv_pool.hpp"
+#include "shared_kv_pool.hpp"
 #include "strata/core/block_types.hpp"
 #include <cstdlib>
 #include <cstddef>

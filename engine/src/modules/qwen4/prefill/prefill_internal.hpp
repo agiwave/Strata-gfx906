@@ -16,7 +16,7 @@
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/core/env_flag.hpp"
-#include "strata/core/shared_kv_pool.hpp"
+#include "../shared_kv_pool.hpp"
 #include "../rules/lm_stage_plan.hpp"
 #include "lm_walk_rule.hpp"
 #include "copy_events.hpp"

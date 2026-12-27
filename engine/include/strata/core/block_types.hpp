@@ -2,17 +2,115 @@
 // 模型模块、计算块模块与 memory/session 基础设施共用这些纯数据结构；模型层编排声明保留在 qwen4 模块私有 layer.hpp。
 #pragma once
 #include "strata/memory/kv_format.hpp"
+#include "strata/core/geometry.hpp"
+#include "strata/core/shared_kv_plan.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
-#include "strata/core/shared_kv_pool.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
 namespace strata::core {
 struct Doorbell;
 struct ModelGeometry;
+struct QsaState;
+struct SessionState;
+
+struct SharedKvStats {
+    int64_t total_pages = 0;
+    int64_t used_pages = 0;
+    int64_t peak_used_pages = 0;
+    int64_t page_size = 4;
+    uint64_t pool_bytes = 0;
+    uint64_t alloc_ops = 0;
+    uint64_t free_ops = 0;
+    uint64_t cow_page_copies = 0;
+    uint64_t prefix_share_calls = 0;
+    uint64_t prefix_shared_pages = 0;
+    uint64_t evict_ops = 0;
+    uint64_t evicted_pages = 0;
+};
+
+struct SharedKvLayer {
+    uint16_t* k_pool = nullptr;
+    uint16_t* v_pool = nullptr;
+    int8_t*   k_q = nullptr;
+    int8_t*   v_q = nullptr;
+    uint16_t* k_scale = nullptr;
+    uint16_t* v_scale = nullptr;
+    uint8_t*  k_q4 = nullptr;
+    uint8_t*  v_q4 = nullptr;
+};
+
+struct SharedKvArena {
+    int device = 0;
+    int kv_format = strata::kernels::kKvInt8;
+    bool kv_rot = false;
+    int64_t n_qsa_layers = 0;
+    int64_t qsa_ord0 = 0;
+    int64_t total_pages = 0;
+    int64_t page_size = 4;
+    int64_t n_head_kv = 2;
+    int64_t head_dim = 256;
+
+    void* device_buf = nullptr;
+    uint64_t device_bytes = 0;
+    std::vector<SharedKvLayer> layers;
+
+    // Per-page byte strides for each active pool array (up to 4: k, v, k_scale, v_scale)
+    int n_arrays = 0;
+    size_t array_page_bytes[4] = {};
+
+    // B2 (STRATA_SHARED_IDX_POOL=1): pooled CoW FP32 idx_pooled plane carved inside device_buf
+    // (1:1 bijection with KV pages: logical block b == logical KV page b -> phys page via page_table).
+    bool idx_pooled_enabled = false;
+    size_t idx_page_bytes = 0;
+    std::vector<float*> idx_pooled;
+
+    std::mutex mu;
+    SharedKvPageCore core;
+
+    SharedKvArena() = default;
+    SharedKvArena(const SharedKvArena&) = delete;
+    SharedKvArena& operator=(const SharedKvArena&) = delete;
+    ~SharedKvArena();
+
+    SharedKvStats stats();
+    int64_t free_pages();
+    void note_eviction(int64_t pages_freed);
+    void* layer_array_ptr(int64_t local_layer, int array_idx) const;
+    float* layer_idx_pooled_ptr(int64_t local_layer) const;
+};
+
+struct SharedKvBinding {
+    std::shared_ptr<SharedKvArena> arena;
+    int32_t* host_page_table = nullptr;  // pinned if possible, else heap
+    bool host_pinned = false;
+    int32_t* dev_page_table = nullptr;   // owned by SessionState arena (fixed address)
+    int64_t max_pages = 0;
+    int64_t active_pages = 0;
+
+    SharedKvBinding() = default;
+    SharedKvBinding(const SharedKvBinding&) = delete;
+    SharedKvBinding& operator=(const SharedKvBinding&) = delete;
+    ~SharedKvBinding();
+};
+
+/// Configuration passed optionally to session_bytes / session_init for shared paged KV and/or slim batch slots.
+/// When `arena` is null and `borrow_scratch` is true (STRATA_SLOT_SLIM), the session borrows `share_rope_from`
+/// and omits unused single-token scratch arenas (0-ULP).
+struct SharedKvSessionConfig {
+    std::shared_ptr<SharedKvArena> arena;
+    const QsaState* share_rope_from = nullptr;
+    bool borrow_scratch = false;
+    const SessionState* scratch_owner = nullptr;
+};
+
 struct GdnBuffers {
     // the activation, in the formats the contract asks for.  BOTH quantized images are produced for every
     // layer, because WHICH ONE A WEIGHT WANTS IS A PROPERTY OF THE WEIGHT and the pack mixes them by layer -

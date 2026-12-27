@@ -1,29 +1,8 @@
-// include/strata/core/shared_kv_pool.hpp - S10 Shared Paged KV Pool & Cross-Slot Prefix CoW (#9057).
-//
-// Clean-room refcounted physical page allocator for mode-0 VRAM QSA KV pools, inspired by
-// vLLM Automatic Prefix Caching (APC), SGLang RadixAttention, and MIT PcificLtd/perence.
-//
-// Design:
-//   - One SharedKvArena per GPU stage owns a single physical KV buffer for all QSA layers on that
-//     device (`total_pages` physical pages, each `page_size` cells).
-//   - Every SessionState (main session + all --batch slots) binds to the same SharedKvArena via its
-//     own SharedKvBinding (distinct host_page_table + fixed-address device page_table).
-//   - Because all QSA layers in a stage advance in lockstep per sequence, one refcount table and
-//     one page_table per SessionState drive all QSA layers of that stage.
-//   - Prefix sharing (STRATA_PREFIX_COW=1): copy_to_slot / copy_from_slot share physical page IDs
-//     O(1) by incrementing refcount[phys]++ and uploading only the int32 page_table slice (0 KV
-//     bytes copied, 0 duplicate VRAM pages).
-//   - Write safety (0-ULP): before any prefill or decode write to [pos0, pos0 + n), prepare_write
-//     ensures every target logical page is mapped with refcount == 1 (allocating unmapped pages and
-//     Copy-on-Writing any shared page with refcount > 1, copying 4,224 B on partial-page boundaries).
-//   - Captured CUDA graphs stay 100% valid because every QsaState's pool pointers and page_table
-//     device address remain fixed for the lifetime of the process.
+// src/modules/qwen4/shared_kv_pool.hpp - qwen4 私有共享分页 KV 池接口（类型在 strata/core/block_types.hpp）。
 #pragma once
-
 #include "strata/core/geometry.hpp"
 #include "strata/core/shared_kv_plan.hpp"
-#include "strata/kernels/kv_stream.hpp"
-
+#include "strata/core/block_types.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -43,96 +22,6 @@ bool shared_kv_pool_enabled();
 bool prefix_cow_enabled();
 /// Optional pool size override in cells: STRATA_SHARED_KV_CELLS=N (0 = auto).
 int64_t shared_kv_pool_cells_env();
-
-struct SharedKvStats {
-    int64_t total_pages = 0;
-    int64_t used_pages = 0;
-    int64_t peak_used_pages = 0;
-    int64_t page_size = 4;
-    uint64_t pool_bytes = 0;
-    uint64_t alloc_ops = 0;
-    uint64_t free_ops = 0;
-    uint64_t cow_page_copies = 0;
-    uint64_t prefix_share_calls = 0;
-    uint64_t prefix_shared_pages = 0;
-    uint64_t evict_ops = 0;
-    uint64_t evicted_pages = 0;
-};
-
-struct SharedKvLayer {
-    uint16_t* k_pool = nullptr;
-    uint16_t* v_pool = nullptr;
-    int8_t*   k_q = nullptr;
-    int8_t*   v_q = nullptr;
-    uint16_t* k_scale = nullptr;
-    uint16_t* v_scale = nullptr;
-    uint8_t*  k_q4 = nullptr;
-    uint8_t*  v_q4 = nullptr;
-};
-
-struct SharedKvArena {
-    int device = 0;
-    int kv_format = strata::kernels::kKvInt8;
-    bool kv_rot = false;
-    int64_t n_qsa_layers = 0;
-    int64_t qsa_ord0 = 0;
-    int64_t total_pages = 0;
-    int64_t page_size = 4;
-    int64_t n_head_kv = 2;
-    int64_t head_dim = 256;
-
-    void* device_buf = nullptr;
-    uint64_t device_bytes = 0;
-    std::vector<SharedKvLayer> layers;
-
-    // Per-page byte strides for each active pool array (up to 4: k, v, k_scale, v_scale)
-    int n_arrays = 0;
-    size_t array_page_bytes[4] = {};
-
-    // B2 (STRATA_SHARED_IDX_POOL=1): pooled CoW FP32 idx_pooled plane carved inside device_buf
-    // (1:1 bijection with KV pages: logical block b == logical KV page b -> phys page via page_table).
-    bool idx_pooled_enabled = false;
-    size_t idx_page_bytes = 0;
-    std::vector<float*> idx_pooled;
-
-    std::mutex mu;
-    SharedKvPageCore core;
-
-    SharedKvArena() = default;
-    SharedKvArena(const SharedKvArena&) = delete;
-    SharedKvArena& operator=(const SharedKvArena&) = delete;
-    ~SharedKvArena();
-
-    SharedKvStats stats();
-    int64_t free_pages();
-    void note_eviction(int64_t pages_freed);
-    void* layer_array_ptr(int64_t local_layer, int array_idx) const;
-    float* layer_idx_pooled_ptr(int64_t local_layer) const;
-};
-
-struct SharedKvBinding {
-    std::shared_ptr<SharedKvArena> arena;
-    int32_t* host_page_table = nullptr;  // pinned if possible, else heap
-    bool host_pinned = false;
-    int32_t* dev_page_table = nullptr;   // owned by SessionState arena (fixed address)
-    int64_t max_pages = 0;
-    int64_t active_pages = 0;
-
-    SharedKvBinding() = default;
-    SharedKvBinding(const SharedKvBinding&) = delete;
-    SharedKvBinding& operator=(const SharedKvBinding&) = delete;
-    ~SharedKvBinding();
-};
-
-/// Configuration passed optionally to session_bytes / session_init for shared paged KV and/or slim batch slots.
-/// When `arena` is null and `borrow_scratch` is true (STRATA_SLOT_SLIM), the session borrows `share_rope_from`
-/// and omits unused single-token scratch arenas (0-ULP).
-struct SharedKvSessionConfig {
-    std::shared_ptr<SharedKvArena> arena;
-    const QsaState* share_rope_from = nullptr;
-    bool borrow_scratch = false;
-    const SessionState* scratch_owner = nullptr;
-};
 
 /// Allocate a SharedKvArena on `device` for `n_qsa_layers` layers holding `total_cells` pooled cells.
 /// `enable_idx_pool`: allows STRATA_SHARED_IDX_POOL=1 to carve pooled CoW idx_pooled inside this arena

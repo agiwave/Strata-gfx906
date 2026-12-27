@@ -24,7 +24,7 @@
 #include "mtp_head_rule.hpp"
 #include "rules/pinned_ring.hpp"
 #include "session.hpp"
-#include "strata/core/shared_kv_pool.hpp"
+#include "shared_kv_pool.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/sampler.hpp"

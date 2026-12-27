@@ -2,7 +2,7 @@
 #include "strata/platform/runtime.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
-#include "strata/core/shared_kv_pool.hpp"
+#include "shared_kv_pool.hpp"
 
 #include "strata/core/device.hpp"
 #include "strata/core/block_types.hpp"

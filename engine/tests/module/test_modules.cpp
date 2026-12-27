@@ -356,7 +356,7 @@ int main() {
     CHECK(!fs::exists(root / "include/strata/exec/block_runner.hpp"), "qwen4 block_runner removed from public include");
     CHECK(fs::exists(root / "src/modules/qwen4/block_runner.hpp"), "qwen4 owns block_runner.hpp");
     CHECK(fs::exists(root / "include/strata/core/block_types.hpp"), "shared host block_types header present");
-    for (const char* h : {"session.hpp", "conversation_snapshot.hpp"}) {
+    for (const char* h : {"session.hpp", "conversation_snapshot.hpp", "shared_kv_pool.hpp"}) {
         CHECK(!fs::exists(root / "include/strata/core" / h),
               "qwen4 session/conversation header removed from public include");
         CHECK(fs::exists(root / "src/modules/qwen4" / h), "qwen4 owns moved session/conversation header");
