@@ -656,6 +656,132 @@ int main() {
         }
     }
 
+    // ---- speculative_decoding: 非贪心 verify 带 q 列表接受路径 ----
+    {
+        const ModuleInterface* sd = get("speculative_decoding");
+        if (sd) {
+            constexpr int rows = 2;
+            constexpr int vocab = 4;
+            const std::vector<float> logits = {
+                0.0f, 10.0f, 0.0f, 0.0f,
+                10.0f, 0.0f, 0.0f, 0.0f,
+            };
+            const std::vector<int32_t> drafts = {1};
+            std::vector<int32_t> qhost(128, -1);
+            qhost[0] = 1;
+            reinterpret_cast<float*>(qhost.data() + 64)[0] = 0.5f;
+            void* ld = dev_alloc(logits.size() * sizeof(float));
+            void* dd = dev_alloc(drafts.size() * sizeof(int32_t));
+            void* qd = dev_alloc(qhost.size() * sizeof(int32_t));
+            void* od = dev_alloc(rows * sizeof(int32_t));
+            CHECK(ld && dd && qd && od, "alloc spec q verify buffers");
+            if (ld && dd && qd && od && h2d(ld, logits.data(), logits.size() * sizeof(float)) &&
+                h2d(dd, drafts.data(), drafts.size() * sizeof(int32_t)) &&
+                h2d(qd, qhost.data(), qhost.size() * sizeof(int32_t))) {
+                CreateArgs ca;
+                CreateResult cr = sd->create(ca);
+                if (cr.instance) {
+                    TensorPort in[4] = {{{ld}, logits.size() * sizeof(float)},
+                                         {{nullptr}, 0},
+                                         {{dd}, drafts.size() * sizeof(int32_t)},
+                                         {{qd}, qhost.size() * sizeof(int32_t)}};
+                    TensorPort out{{od}, rows * sizeof(int32_t)};
+                    KernelOpArgs ka;
+                    ka.kind = 0;
+                    ka.rows = rows;
+                    ka.n_out = vocab;
+                    ka.greedy = 0;
+                    ka.temperature = 1.0f;
+                    ka.top_k = 4;
+                    ka.top_p = 1.0f;
+                    ka.min_p = 0.0f;
+                    ka.min_keep = 1;
+                    ka.seed = 1;
+                    ka.counter = 0;
+                    ka.penalty_last_n = 0;
+                    ka.n_q = 1;
+                    ComputeCall call;
+                    call.op = op_id(sd->describe(), "verify");
+                    call.inputs = in;
+                    call.input_count = 4;
+                    call.outputs = &out;
+                    call.output_count = 1;
+                    call.args = &ka;
+                    call.stream = stream;
+                    CHECK(sd->compute(cr.instance, call) == kOk, "q verify computes");
+                    CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "q verify stream sync");
+                    std::vector<int32_t> toks(rows, -1);
+                    if (d2h(toks.data(), od, rows * sizeof(int32_t))) {
+                        CHECK(toks[0] == 1, "q verify accepts draft through q list");
+                        CHECK(toks[1] == 0, "q verify bonus row");
+                    }
+                    sd->destroy(cr.instance);
+                }
+            }
+            if (ld) strata::rt::free(ld);
+            if (dd) strata::rt::free(dd);
+            if (qd) strata::rt::free(qd);
+            if (od) strata::rt::free(od);
+        }
+    }
+
+    // ---- speculative_decoding: 非贪心耦合草稿施加历史惩罚 ----
+    {
+        const ModuleInterface* sd = get("speculative_decoding");
+        if (sd) {
+            constexpr int rows = 1;
+            constexpr int vocab = 4;
+            const std::vector<float> logits = {3.0f, 0.0f, 0.0f, 0.0f};
+            const std::vector<int32_t> history = {0};
+            void* ld = dev_alloc(logits.size() * sizeof(float));
+            void* hd = dev_alloc(history.size() * sizeof(int32_t));
+            void* od = dev_alloc(rows * sizeof(int32_t));
+            CHECK(ld && hd && od, "alloc coupled penalty buffers");
+            if (ld && hd && od && h2d(ld, logits.data(), logits.size() * sizeof(float)) &&
+                h2d(hd, history.data(), history.size() * sizeof(int32_t))) {
+                CreateArgs ca;
+                CreateResult cr = sd->create(ca);
+                if (cr.instance) {
+                    TensorPort in[2] = {{{ld}, logits.size() * sizeof(float)},
+                                         {{hd}, history.size() * sizeof(int32_t)}};
+                    TensorPort out{{od}, rows * sizeof(int32_t)};
+                    KernelOpArgs ka;
+                    ka.rows = rows;
+                    ka.n_out = vocab;
+                    ka.greedy = 0;
+                    ka.temperature = 1.0f;
+                    ka.top_k = 1;
+                    ka.top_p = 1.0f;
+                    ka.min_p = 0.0f;
+                    ka.min_keep = 1;
+                    ka.seed = 1;
+                    ka.counter = 0;
+                    ka.penalty_last_n = 4;
+                    ka.penalty_present = 5.0f;
+                    ka.history_len = 1;
+                    ComputeCall call;
+                    call.op = op_id(sd->describe(), "draft");
+                    call.inputs = in;
+                    call.input_count = 2;
+                    call.outputs = &out;
+                    call.output_count = 1;
+                    call.args = &ka;
+                    call.stream = stream;
+                    CHECK(sd->compute(cr.instance, call) == kOk, "coupled penalty draft computes");
+                    CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "coupled penalty draft sync");
+                    std::vector<int32_t> toks(rows, -1);
+                    if (d2h(toks.data(), od, rows * sizeof(int32_t))) {
+                        CHECK(toks[0] == 1, "coupled penalty shifts draft away from history token");
+                    }
+                    sd->destroy(cr.instance);
+                }
+            }
+            if (ld) strata::rt::free(ld);
+            if (hd) strata::rt::free(hd);
+            if (od) strata::rt::free(od);
+        }
+    }
+
     strata::rt::stream_destroy(stream);
     if (g_failures == 0) {
         std::printf("MODULE_KERNELS_TEST_OK checks=%d\n", g_checks);

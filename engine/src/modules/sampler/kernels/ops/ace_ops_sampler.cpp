@@ -602,16 +602,15 @@ bool coupled_draft_sample_host(const float* logits, int n_tokens, int n_vocab, c
         SamplerParams pc = p_in;
         pc.gumbel = p_in.gumbel || gumbel_env();
         std::vector<int32_t> ring_host((size_t) (cap + n_tokens), -1);
-        if (cap > 0) {
-            for (int i = 0; i < cap; ++i)
-                ring_host[(size_t) i] = history[(size_t) (history_len - cap + i)];
-        }
         std::vector<int32_t> step_host((size_t) n_tokens);
         for (int r = 0; r < n_tokens; ++r)
             step_host[(size_t) r] = (int32_t) (p_in.counter + (unsigned long long) r - 1ull);
         if (strata::rt::memcpy_async(params_d, &pc, sizeof(SamplerParams), strata::rt::CopyHostToDevice, s) != strata::rt::Ok) break;
         if (strata::rt::memcpy_async(ring_d, ring_host.data(), ring_host.size() * sizeof(int32_t),
                                      strata::rt::CopyHostToDevice, s) != strata::rt::Ok) break;
+        if (cap > 0 && strata::rt::memcpy_async(ring_d, history + (size_t) (history_len - cap),
+                                                 (size_t) cap * sizeof(int32_t),
+                                                 strata::rt::CopyDeviceToDevice, s) != strata::rt::Ok) break;
         if (strata::rt::memcpy_async(step_d, step_host.data(), step_host.size() * sizeof(int32_t),
                                      strata::rt::CopyHostToDevice, s) != strata::rt::Ok) break;
         for (int r = 0; r < n_tokens; ++r) {
