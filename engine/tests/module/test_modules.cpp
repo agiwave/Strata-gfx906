@@ -437,6 +437,16 @@ int main() {
     }
     CHECK(fs::exists(root / "src/backends/ace/kernels/ace_kernels_generic.c"),
           "generic ACE kernels live in backend internal kernels directory");
+    CHECK(!fs::exists(root / "src/backends/ace/ace_kernels_tq.c"),
+          "TQ ACE kernel source removed from global backend kernels");
+    for (const char* mod : {"gemm", "mixture_of_experts", "sparse_attention"}) {
+        CHECK(fs::exists(root / "src/modules" / mod / "kernels/ace_kernels_tq_module.c"),
+              "module owns split TQ ACE kernel source");
+    }
+    CHECK(!fs::exists(root / "src/backends/ace/ace_kernels_quant.c"),
+          "quant ACE kernel source removed from global backend kernels");
+    CHECK(fs::exists(root / "src/modules/quantization/kernels/ace_kernels_quant.c"),
+          "quantization module owns quant ACE kernel source");
     CHECK(!fs::exists(root / "include/strata/kernels"),
           "no public strata/kernels header directory remains");
     CHECK(!fs::exists(root / "src/backends/ace/ops"),

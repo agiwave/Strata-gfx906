@@ -55,8 +55,6 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/kernels)
 
 set(STRATA_ACE_KERNEL_SOURCES
     src/backends/ace/ace_kernels.c
-    src/backends/ace/ace_kernels_quant.c
-    src/backends/ace/ace_kernels_tq.c
     src/backends/ace/kernels/ace_kernels_generic.c
 )
 # 各计算模块私有 ACE_KERNEL C 源文件自动发现。

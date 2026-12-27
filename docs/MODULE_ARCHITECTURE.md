@@ -51,7 +51,7 @@
 - CMake 在内部构建时把各模块 `kernels/` 根目录加入 include path，保持 `strata/kernels/...` 虚拟路径兼容，不向公共 `include/strata/kernels` 暴露模块专属头。
 - 公共 `include/strata/kernels` 与 `include/strata/ace` 目录已完全移除；剩余跨模块共享基础头（位运算、架构、RoPE、`kernel_refs.hpp`、公共启动封装等）与 4 个通用启动封装 `.cpp` 位于 `src/backends/ace/kernels/` 后端内部目录，不对模块公共接口暴露。
 - 9 个模块专属 prefill 支持头迁入 `src/modules/<id>/kernels/strata/prefill/`（MoE 融合/量化/MoE MMQ 与 GDN chunk 布局）；公共 `include/strata/prefill` 仅保留跨模块共享头。
-- `ace_kernels_attn/gemv/gr/moe.c` 四个混合 ACE C 编译单元已按模块拆分为各模块 `kernels/ace_kernels_split_module.c`（103 个 ACE_KERNEL 及 getter）：GDN 2、GEMM 2、HyperConnection 21、MoE 19、PLE 4、qwen4 4、sampler 1、sparse_attention 17、speculative_decoding 11，其余 22 个通用内核归入后端内部 `ace_kernels_generic.c`；CMake 自动发现各模块 `kernels/*.c`。后端仍保留共享设备库 `ace_kernels.c` 以及量化/转置量化公共编译单元 `ace_kernels_quant.c`、`ace_kernels_tq.c`。
+- `ace_kernels_attn/gemv/gr/moe.c` 四个混合 ACE C 编译单元已按模块拆分为各模块 `kernels/ace_kernels_split_module.c`（103 个 ACE_KERNEL 及 getter）：GDN 2、GEMM 2、HyperConnection 21、MoE 19、PLE 4、qwen4 4、sampler 1、sparse_attention 17、speculative_decoding 11，其余 22 个通用内核归入后端内部 `ace_kernels_generic.c`；CMake 自动发现各模块 `kernels/*.c`。`ace_kernels_tq.c` 按模块拆分为 gemm（bf16 MMVF NT 变体）、mixture_of_experts（TQ down/record）、sparse_attention（block score/topk）三个模块的 `kernels/ace_kernels_tq_module.c`；`ace_kernels_quant.c` 整体归入 quantization 模块 `kernels/`。后端全局仅保留共享设备库 `ace_kernels.c` 与通用 `ace_kernels_generic.c`。
 
 ### 热路径与符号可见性
 
