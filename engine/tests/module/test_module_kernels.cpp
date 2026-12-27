@@ -881,6 +881,63 @@ int main() {
         if (qrows_d) strata::rt::free(qrows_d);
     }
 
+    // ---- 多设备：在其余可见 ACE 设备上创建设备放置实例并执行 elementwise ----
+    {
+        const int n_devices = strata::rt::device_count();
+        if (n_devices > 1) {
+            std::vector<int> ids((size_t) n_devices);
+            for (int i = 0; i < n_devices; ++i) ids[(size_t) i] = i;
+            for (int dev = 1; dev < n_devices; ++dev) {
+                const strata::rt::Error sel = strata::rt::set_device(dev);
+                CHECK(sel == strata::rt::Ok, "select extra device");
+                if (sel != strata::rt::Ok) break;
+                strata::rt::Stream ds = nullptr;
+                if (strata::rt::stream_create(&ds) == strata::rt::Ok) {
+                    constexpr int64_t n = 4;
+                    const std::vector<float> x = {1.0f, 2.0f, -1.0f, 0.5f};
+                    const std::vector<uint16_t> want = {0x3f80u, 0x4000u, 0xbf80u, 0x3f00u};
+                    void* xd = dev_alloc(n * sizeof(float));
+                    void* yd = dev_alloc(n * sizeof(uint16_t));
+                    const ModuleInterface* el = get("elementwise");
+                    CHECK(el != nullptr, "elementwise module on extra device");
+                    if (el && xd && yd && h2d(xd, x.data(), n * sizeof(float))) {
+                        const DevicePlacement pl = make_placement(ids.data(), (uint32_t) ids.size(),
+                                                                  (uint32_t) dev, 0, 1);
+                        CreateArgs ca;
+                        ca.placement = &pl;
+                        CreateResult cr = el->create(ca);
+                        CHECK(cr.status == kOk && cr.instance != nullptr, "create module on extra device");
+                        if (cr.instance) {
+                            TensorPort in{{xd}, n * sizeof(float)};
+                            TensorPort out{{yd}, n * sizeof(uint16_t)};
+                            KernelOpArgs ka;
+                            ka.n = n;
+                            ComputeCall call;
+                            call.op = op_id(el->describe(), "cast_bf16");
+                            call.inputs = &in;
+                            call.input_count = 1;
+                            call.outputs = &out;
+                            call.output_count = 1;
+                            call.args = &ka;
+                            call.stream = ds;
+                            CHECK(el->compute(cr.instance, call) == kOk, "extra device cast computes");
+                            CHECK(strata::rt::stream_sync(ds) == strata::rt::Ok, "extra device cast sync");
+                            std::vector<uint16_t> got((size_t) n, 0);
+                            if (d2h(got.data(), yd, n * sizeof(uint16_t))) {
+                                CHECK(got == want, "extra device cast values");
+                            }
+                            el->destroy(cr.instance);
+                        }
+                    }
+                    if (xd) strata::rt::free(xd);
+                    if (yd) strata::rt::free(yd);
+                    strata::rt::stream_destroy(ds);
+                }
+            }
+            CHECK(strata::rt::set_device(0) == strata::rt::Ok, "restore device 0");
+        }
+    }
+
     strata::rt::stream_destroy(stream);
     if (g_failures == 0) {
         std::printf("MODULE_KERNELS_TEST_OK checks=%d\n", g_checks);
