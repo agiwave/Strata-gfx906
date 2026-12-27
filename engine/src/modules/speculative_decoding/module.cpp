@@ -16,6 +16,10 @@ struct InstanceData {
     CreateArgs create{};
 };
 
+const PortDesc kDraftIn[] = {
+    {"logits", "f32", 0},
+    {"history", "i32", 1},
+};
 const PortDesc kVerifyIn[] = {
     {"logits", "f32", 0},
     {"history", "i32", 1},
@@ -24,7 +28,8 @@ const PortDesc kVerifyIn[] = {
 };
 const PortDesc kVerifyOut[] = {{"tokens", "i32", 0}};
 const OpDesc kOps[] = {
-    {1, "draft", nullptr, 0, nullptr, 0, nullptr, 0, kOpStateful | kOpDeviceLocal},
+    // 贪心草稿：逐行 argmax 快速路径；非贪心耦合草稿采样待内核移植。
+    {1, "draft", kDraftIn, 2, kVerifyOut, 1, nullptr, 0, kOpStateful | kOpDeviceLocal},
     // kind: 0=sample_tokens_spec, 1=sample_tokens_proposal
     {2, "verify", kVerifyIn, 4, kVerifyOut, 1, nullptr, 0, kOpStateful | kOpDeviceLocal},
 };
@@ -79,8 +84,26 @@ strata::kernels::SamplerParams make_params(const KernelOpArgs& a) {
 std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
     if (!call.args) return kInvalidArgument;
     switch (call.op) {
-    case 1:
-        return kNotSupported;  // 耦合草稿采样内核尚未移植到 ACE
+    case 1: {
+        const auto* a = static_cast<const KernelOpArgs*>(call.args);
+        const auto* logits = static_cast<const float*>(in_ptr(call, 0));
+        const auto* history = static_cast<const int*>(in_ptr(call, 1));
+        if (!logits || call.outputs == nullptr || call.output_count == 0 ||
+            call.outputs[0].data == nullptr)
+            return kInvalidArgument;
+        const int n_tokens = static_cast<int>(a->rows > 0 ? a->rows : a->n);
+        const int n_vocab = static_cast<int>(a->n_out);
+        if (n_tokens <= 0 || n_vocab <= 0) return kInvalidArgument;
+        const strata::kernels::SamplerParams p = make_params(*a);
+        if (!(p.greedy || strata::kernels::sampler_temperature_greedy(p.temperature)))
+            return kNotSupported;  // 耦合草稿采样内核尚未移植到 ACE
+        if (p.penalty_last_n > 0 && (history == nullptr || a->history_len <= 0))
+            return kInvalidArgument;
+        auto* out = static_cast<int*>(call.outputs[0].data);
+        strata::kernels::sample_tokens(logits, n_tokens, n_vocab, history, a->history_len, p,
+                                      out, call.stream);
+        return kOk;
+    }
     case 2: {
         if (!call.args) return kInvalidArgument;
         const auto* a = static_cast<const KernelOpArgs*>(call.args);

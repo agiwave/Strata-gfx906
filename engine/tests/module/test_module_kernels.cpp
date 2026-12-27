@@ -340,6 +340,53 @@ int main() {
         }
     }
 
+    // ---- speculative_decoding: 贪心草稿逐行 argmax ----
+    {
+        const ModuleInterface* sd = get("speculative_decoding");
+        if (sd) {
+            constexpr int rows = 2;
+            constexpr int vocab = 4;
+            const std::vector<float> logits = {
+                0.0f, 2.0f, 5.0f, 1.0f,
+                7.0f, 3.0f, 0.0f, 2.0f,
+            };
+            void* ld = dev_alloc(logits.size() * sizeof(float));
+            void* od = dev_alloc(rows * sizeof(int32_t));
+            CHECK(ld && od, "alloc draft buffers");
+            if (ld && od && h2d(ld, logits.data(), logits.size() * sizeof(float))) {
+                CreateArgs ca;
+                CreateResult cr = sd->create(ca);
+                if (cr.instance) {
+                    TensorPort in[2] = {{{ld}, logits.size() * sizeof(float)}, {{nullptr}, 0}};
+                    TensorPort out{{od}, rows * sizeof(int32_t)};
+                    KernelOpArgs ka;
+                    ka.rows = rows;
+                    ka.n_out = vocab;
+                    ka.greedy = 1;
+                    ka.temperature = 0.0f;
+                    ComputeCall call;
+                    call.op = op_id(sd->describe(), "draft");
+                    call.inputs = in;
+                    call.input_count = 2;
+                    call.outputs = &out;
+                    call.output_count = 1;
+                    call.args = &ka;
+                    call.stream = stream;
+                    CHECK(sd->compute(cr.instance, call) == kOk, "greedy draft computes");
+                    CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "greedy draft stream sync");
+                    std::vector<int32_t> toks(rows, -1);
+                    if (d2h(toks.data(), od, rows * sizeof(int32_t))) {
+                        CHECK(toks[0] == 2, "greedy draft row0 argmax");
+                        CHECK(toks[1] == 0, "greedy draft row1 argmax");
+                    }
+                    sd->destroy(cr.instance);
+                }
+            }
+            if (ld) strata::rt::free(ld);
+            if (od) strata::rt::free(od);
+        }
+    }
+
     strata::rt::stream_destroy(stream);
     if (g_failures == 0) {
         std::printf("MODULE_KERNELS_TEST_OK checks=%d\n", g_checks);
