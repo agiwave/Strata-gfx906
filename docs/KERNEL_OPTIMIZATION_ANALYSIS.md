@@ -1,3 +1,9 @@
+---
+title: 逐类内核优化分析与优先级
+status: current
+updated: 2026-12-27
+---
+
 # 内核优化分析
 
 参考来源：`agierCompute/include/ace_qwen4_kernels.h`、`agierCompute/tests/test_qwen4_kernels.c`、

@@ -67,9 +67,14 @@ std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
     const size_t need = strata::kernels::native_q8_1_bytes(static_cast<int>(a->n_in), ncols);
     if (call.inputs[2].bytes != 0 && call.inputs[2].bytes < need) return kInvalidArgument;
     auto* y = static_cast<float*>(call.outputs[0].data);
-    strata::kernels::native_quantize_q8_1(x, scratch, static_cast<int>(a->n_in), ncols, call.stream);
-    strata::kernels::native_mmvq(a->kind, weights, scratch, y, static_cast<int>(a->n_in),
-                                 static_cast<int>(a->n_out), ncols, call.stream);
+    // 内核层对不支持的形状/类型抛异常；compute 是 noexcept 契约，必须转成错误码而不是穿透崩溃。
+    try {
+        strata::kernels::native_quantize_q8_1(x, scratch, static_cast<int>(a->n_in), ncols, call.stream);
+        strata::kernels::native_mmvq(a->kind, weights, scratch, y, static_cast<int>(a->n_in),
+                                     static_cast<int>(a->n_out), ncols, call.stream);
+    } catch (...) {
+        return kRuntimeError;
+    }
     return kOk;
 }
 

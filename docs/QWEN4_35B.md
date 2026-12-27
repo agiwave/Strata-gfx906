@@ -1,3 +1,9 @@
+---
+title: Qwen4 模型资产、配置与运行
+status: current
+updated: 2026-12-27
+---
+
 # Qwen4-35B-A3B（q4_lite / ACE-only）
 
 ## 引擎架构

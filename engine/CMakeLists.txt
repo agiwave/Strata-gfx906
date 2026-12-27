@@ -280,4 +280,17 @@ if(STRATA_BUILD_TESTS)
         INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
     )
     add_test(NAME module_kernels COMMAND test_module_kernels)
+
+    add_executable(test_module_bitwise
+        tests/module/test_module_bitwise.cpp
+        $<TARGET_OBJECTS:strata_objs>
+    )
+    target_include_directories(test_module_bitwise PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/speculative_decoding/include ${CMAKE_BINARY_DIR}/strata_geometry)
+    target_compile_options(test_module_bitwise PRIVATE -O2)
+    target_link_libraries(test_module_bitwise PRIVATE ${STRATA_ACE_CORE} dl pthread)
+    set_target_properties(test_module_bitwise PROPERTIES
+        BUILD_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
+        INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
+    )
+    add_test(NAME module_bitwise COMMAND test_module_bitwise)
 endif()

@@ -489,11 +489,11 @@ int main() {
           "prefill GEMM ACE host wrapper owned by gemm module");
     CHECK(fs::exists(root / "src/modules/qwen4/rules/split_dflash2.hpp"),
           "Qwen4 DFlash2 pipeline planner owned by qwen4 module");
+    // 设备调优/几何头被多个模块共享，已移到公共 core include（消除反向依赖）。
     for (const char* h : {"q4_opt.hpp", "q4_arch_switch.hpp", "halo_q4.hpp", "r9700_q4.hpp",
                           "r9700_q4_draft.hpp", "r9700_q4_pf.hpp", "xtx_q4.hpp", "tap_plan.hpp"}) {
-        CHECK(!fs::exists(root / "include/strata/core" / std::string(h)) &&
-                  fs::exists(root / "src/modules/qwen4/include/strata/core" / std::string(h)),
-              "Qwen4 tuning/geometry header owned by qwen4 module private include root");
+        CHECK(fs::exists(root / "include/strata/core" / std::string(h)),
+              "shared device tuning/geometry header owned by public core include");
     }
     for (const char* h : {"coupled_draft.hpp", "spec_prob.hpp", "spec_proposal.hpp"}) {
         CHECK(!fs::exists(root / "include/strata/core" / std::string(h)) &&

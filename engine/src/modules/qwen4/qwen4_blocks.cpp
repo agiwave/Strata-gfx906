@@ -1420,6 +1420,176 @@ void register_df2_cases() {
     });
 }
 
+// ---- 14. shared_expert native 投影（位级） ----
+//
+// 共享专家的三条 native 投影（gate/up/down）走与生产一致的 shared_expert_multi；权重为合成
+// Q8_0 块（ACE 后端 MMVQ 唯一有内核映射的类型），scale/d 修补到合法小正数。哈希 gate/up
+// 中间量、门控标量与最终输出。
+
+void register_shared_expert_cases() {
+    const int64_t N = geom().n_embd;
+    const int64_t NF = geom().n_ff_shexp;
+    for (int T : {1, 3}) {
+        const std::string name = "shared_expert/native_q80_t" + std::to_string(T);
+        add_case(name, "shared_expert", [=]() -> TestCase {
+            auto arena = make_arena();
+            Rng r(0x1E00u + static_cast<uint64_t>(T));
+            // MMVQ 权重为 [n_out 行][n_in 列]：gate/up 是 [n_ff][n_embd]，down 是 [n_embd][n_ff]。
+            const size_t gu_rb = native_mmvq_weight_bytes(8, static_cast<int>(N), 1);
+            const size_t dn_rb = native_mmvq_weight_bytes(8, static_cast<int>(NF), 1);
+            std::vector<uint8_t> wgate(gu_rb * static_cast<size_t>(NF));
+            std::vector<uint8_t> wup(gu_rb * static_cast<size_t>(NF));
+            std::vector<uint8_t> wdown(dn_rb * static_cast<size_t>(N));
+            fill_bits(wgate, r);
+            fill_bits(wup, r);
+            fill_bits(wdown, r);
+            patch_matrix_rows(wgate.data(), gu_rb, static_cast<int>(NF), 8, 0.002f);
+            patch_matrix_rows(wup.data(), gu_rb, static_cast<int>(NF), 8, 0.002f);
+            patch_matrix_rows(wdown.data(), dn_rb, static_cast<int>(N), 8, 0.002f);
+            NativeSharedWeights nw;
+            nw.gate_type = nw.up_type = nw.down_type = 8;
+            nw.gate_data = arena->upload_bytes(wgate);
+            nw.up_data = arena->upload_bytes(wup);
+            nw.down_data = arena->upload_bytes(wdown);
+            nw.q8_1 = arena->arr<uint8_t>(native_q8_1_bytes(static_cast<int>(N), T), true);
+
+            std::vector<float> x(static_cast<size_t>(T) * N);
+            fill_f(x, r, 0.3f);
+            float* dx = arena->upload(x);
+            std::vector<uint16_t> gin(static_cast<size_t>(N), 0);   // native BF16 门控开启时不读取
+            const uint16_t* dgin = arena->upload(gin);
+            float* dgate = arena->arr<float>(static_cast<size_t>(T) * NF, true);
+            float* dup = arena->arr<float>(static_cast<size_t>(T) * NF, true);
+            float* dg = arena->arr<float>(T, true);
+            float* dout = arena->arr<float>(static_cast<size_t>(T) * N, true);
+            const uint64_t scratch_bytes = shared_expert_scratch_bytes(NF);
+            float* dscratch = scratch_bytes ? arena->arr<float>(scratch_bytes / sizeof(float) + 1, true)
+                                            : nullptr;
+            TestCase c;
+            c.name = name;
+            c.block = "shared_expert";
+            c.run = [=]() {
+                shared_expert_multi(T, dx, nullptr, nw, dgin, dgate, dup, dg, dout, N, NF, g_stream);
+            };
+            c.hash = [=]() {
+                return hash_regions({
+                    {dgate, static_cast<size_t>(T) * NF * 4},
+                    {dup, static_cast<size_t>(T) * NF * 4},
+                    {dg, static_cast<size_t>(T) * 4},
+                    {dout, static_cast<size_t>(T) * N * 4},
+                });
+            };
+            return c;
+        });
+    }
+}
+
+// ---- 15. 单层 Qwen4 GDN 前向（无 PLE，位级） ----
+//
+// 随机构造的单层模型前向：不加载任何真实权重、不运行完整模型。链路覆盖该层的全部生产内核：
+//   x → Q8_0 合成权重 MMVQ qkv/z 投影 → conv1d → ab(gate/beta) → recurrent step(rms_norm)
+//     → Q8_0 合成权重 MMVQ 输出投影
+// 哈希全部中间量与最终输出；state 更新语义由 gdn 用例覆盖（verify 模式不提交），此处只哈希
+// 前向可见输出。
+
+void register_model_cases() {
+    const int N = static_cast<int>(geom().n_embd);
+    const int C = static_cast<int>(geom().ssm_conv_channels);
+    const int HK = static_cast<int>(geom().ssm_k_heads);
+    const int HV = static_cast<int>(geom().ssm_v_heads);
+    const int S = static_cast<int>(geom().ssm_state_size);
+    const int ZN = HV * S;
+    for (int T : {1, 3}) {
+        const std::string name = "model/one_layer_gdn_t" + std::to_string(T);
+        add_case(name, "model", [=]() -> TestCase {
+            auto arena = make_arena();
+            Rng r(0x1F00u + static_cast<uint64_t>(T));
+            // 投影权重：Q8_0 合成量化块（[n_out 行][n_in 列]，行主序，块内 scale 已修补）。
+            const size_t proj_rb = native_mmvq_weight_bytes(8, N, 1);
+            const size_t out_rb = native_mmvq_weight_bytes(8, ZN, 1);
+            std::vector<uint8_t> wqkv(proj_rb * static_cast<size_t>(C));
+            std::vector<uint8_t> wz(proj_rb * static_cast<size_t>(ZN));
+            std::vector<uint8_t> wout(out_rb * static_cast<size_t>(N));
+            fill_bits(wqkv, r);
+            fill_bits(wz, r);
+            fill_bits(wout, r);
+            patch_matrix_rows(wqkv.data(), proj_rb, C, 8, 0.002f);
+            patch_matrix_rows(wz.data(), proj_rb, ZN, 8, 0.002f);
+            patch_matrix_rows(wout.data(), out_rb, N, 8, 0.002f);
+            const void* dqkv_w = arena->upload_bytes(wqkv);
+            const void* dz_w = arena->upload_bytes(wz);
+            const void* dout_w = arena->upload_bytes(wout);
+
+            std::vector<float> x(static_cast<size_t>(T) * N);
+            fill_f(x, r, 0.3f);
+            const float* dx = arena->upload(x);
+            std::vector<float> convw(static_cast<size_t>(C) * 4);
+            fill_f(convw, r, 0.05f);
+            const float* dconvw = arena->upload(convw);
+            std::vector<float> hist(static_cast<size_t>(C) * 3);
+            fill_f(hist, r, 0.2f);
+            float* dhist = arena->upload(hist);
+            float* dstate = arena->arr<float>(static_cast<size_t>(ZN) * C, true);
+            std::vector<uint16_t> wa(static_cast<size_t>(HV) * N), wb(static_cast<size_t>(HV) * N);
+            fill_bf16(wa, r, 0.002f);
+            fill_bf16(wb, r, 0.002f);
+            const uint16_t* dwa = arena->upload(wa);
+            const uint16_t* dwb = arena->upload(wb);
+            std::vector<float> dt(HV), ssm_a(HV);
+            fill_f_add(dt, 0.9f, r, 0.05f);
+            fill_f_add(ssm_a, 0.5f, r, 0.05f);
+            const float* ddt = arena->upload(dt);
+            const float* dssm_a = arena->upload(ssm_a);
+            std::vector<float> gamma(ZN);
+            fill_f_add(gamma, 1.0f, r, 0.05f);
+            const float* dgamma = arena->upload(gamma);
+
+            float* dqkv = arena->arr<float>(static_cast<size_t>(T) * C, true);
+            float* dz = arena->arr<float>(static_cast<size_t>(T) * ZN, true);
+            float* dh = arena->arr<float>(static_cast<size_t>(T) * C, true);
+            float* dgate = arena->arr<float>(static_cast<size_t>(T) * HV, true);
+            float* dbeta = arena->arr<float>(static_cast<size_t>(T) * HV, true);
+            float* dy = arena->arr<float>(static_cast<size_t>(T) * ZN, true);
+            float* dout = arena->arr<float>(static_cast<size_t>(T) * N, true);
+            const size_t q8a = native_q8_1_bytes(N, T);
+            const size_t q8b = native_q8_1_bytes(ZN, T);
+            uint8_t* dq8a = arena->arr<uint8_t>(q8a, true);
+            uint8_t* dq8b = arena->arr<uint8_t>(q8b, true);
+
+            TestCase c;
+            c.name = name;
+            c.block = "model";
+            c.run = [=]() {
+                // qkv / z 投影共用同一份 x 的 Q8_1 量化。
+                native_quantize_q8_1(dx, dq8a, N, T, g_stream);
+                native_mmvq(8, dqkv_w, dq8a, dqkv, N, C, T, g_stream);
+                native_mmvq(8, dz_w, dq8a, dz, N, ZN, T, g_stream);
+                // conv1d（verify 模式：不提交 conv 历史）。
+                gdn_conv_l2_multi(dhist, dqkv, dconvw, dh, C, 2 * HK, 1e-6f, T, g_stream, 0, false);
+                // gate/beta（bf16 权重，输入为原始 f32 激活）。
+                gdn_ab_multi(dx, dwa, dwb, ddt, dssm_a, dgate, dbeta, N, HV, T, g_stream);
+                // recurrent step + rms_norm（verify 模式：state 不提交）。
+                gdn_step_norm_multi(dstate, dh, C, dgate, dbeta, dz, dgamma, 1e-6f, dy,
+                                    HK, HV, T, nullptr, g_stream, 0, nullptr);
+                // 输出投影。
+                native_quantize_q8_1(dy, dq8b, ZN, T, g_stream);
+                native_mmvq(8, dout_w, dq8b, dout, ZN, N, T, g_stream);
+            };
+            c.hash = [=]() {
+                return hash_regions({
+                    {dqkv, static_cast<size_t>(T) * C * 4},
+                    {dh, static_cast<size_t>(T) * C * 4},
+                    {dgate, static_cast<size_t>(T) * HV * 4},
+                    {dbeta, static_cast<size_t>(T) * HV * 4},
+                    {dy, static_cast<size_t>(T) * ZN * 4},
+                    {dout, static_cast<size_t>(T) * N * 4},
+                });
+            };
+            return c;
+        });
+    }
+}
+
 // ---- 执行框架 ----
 
 std::string default_golden() { return "engine/tests/qwen4/block_golden.txt"; }
@@ -1611,6 +1781,8 @@ int qwen4_block_main(int argc, char** argv) {
     register_ple_cases();
     register_head_sampler_cases();
     register_df2_cases();
+    register_shared_expert_cases();
+    register_model_cases();
 
     const auto& list = specs();
     if (mode_list) {
