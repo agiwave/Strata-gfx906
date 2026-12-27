@@ -128,6 +128,7 @@ set(STRATA_HOST_SOURCES
     src/engine/runtime/vmm.cpp
     src/engine/memory/weights.cpp
     src/engine/scheduler/plan.cpp
+    src/engine/scheduler/prefill_plan.cpp
     src/engine/scheduler/model.cpp
     src/engine/scheduler/graph.cpp
     src/engine/scheduler/op_binding.cpp

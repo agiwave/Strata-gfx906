@@ -753,42 +753,14 @@ void Prefill::set_card_expert_share(int64_t resident_slots, int64_t total_pairs,
     g_sp_total.store(total_pairs, std::memory_order_release);
     g_sp_resident.store(resident_slots, std::memory_order_release);
 }
-void Prefill::set_pipe(double value) { g_pipe = value; }
-void Prefill::set_pipe_request(double value) { g_pipe_req = value; }
-double Prefill::pipe_setting() { return pipe_value(); }
-int64_t Prefill::pipe_key(double value) { return !(value > 0.0) ? -1 : value <= 1.0 ? 0 : ratio_tokens(value); }
-// In whole tokens (r rounded): integer sums and a 97/100 test, so a near-tie cannot fall one way in one build and the
-// other way in another (the same chunks as the double version for every whole r: an exact 97% is not better).
+void Prefill::set_pipe(double value) { scheduler::g_prefill_pipe = value; }
+void Prefill::set_pipe_request(double value) { scheduler::g_prefill_pipe_request = value; }
+double Prefill::pipe_setting() { return scheduler::prefill_pipe_value(); }
+int64_t Prefill::pipe_key(double value) {
+    return !(value > 0.0) ? -1 : value <= 1.0 ? 0 : scheduler::prefill_ratio_tokens(value);
+}
 int64_t Prefill::pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio) {
-    if (stages < 2 || n <= 0 || cap <= 0) return cap;
-    const int64_t r = ratio_tokens(ratio), S1 = stages - 1;
-    if (r == 0) {
-        // `--prefill-pipe 1`: STRATA_PREFILL_EQUAL's rule (#693, generate.cpp equal_chunk) - today's chunk count, evened
-        // out on the 256-token grid, only when today's last chunk streams every expert anyway (stream_all_min tokens or
-        // more): evening a short tail out would add a full pass over the experts (two RTX 4090: 25% slower)
-        const int64_t k = (n + cap - 1) / cap;
-        const int64_t last = n - (k - 1) * cap;
-        if (k <= 1 || last < stream_all_min()) return cap;
-        const int64_t per = (n + k - 1) / k;
-        return std::min(cap, ((per + 255) / 256) * 256);
-    }
-    auto cost = [&](int64_t c) {   // chunks of c tokens, the last the rest
-        const int64_t k = (n + c - 1) / c;
-        return k * r + n + S1 * (r + std::min(c, n));
-    };
-    const int64_t today = std::min(n, cap);
-    const int64_t today_cost = cost(today);
-    const int64_t k_min = (n + cap - 1) / cap;
-    const int64_t lo = pipe_floor();
-    const int64_t k_max = ratio > 0.0 ? std::max<int64_t>(k_min, std::min<int64_t>(64, (n + lo - 1) / lo)) : k_min;
-    int64_t best = today;
-    int64_t best_cost = today_cost;
-    for (int64_t k = k_min; k <= k_max; ++k) {
-        const int64_t c = std::min(cap, std::max<int64_t>(lo, (((n + k - 1) / k + 255) / 256) * 256));
-        const int64_t v = cost(c);
-        if (v < best_cost) { best_cost = v; best = c; }
-    }
-    return (best < today && 100 * best_cost < 97 * today_cost) ? best : cap;
+    return scheduler::prefill_pipeline_chunk(n, cap, stages, ratio, stream_all_min(), scheduler::prefill_pipe_floor());
 }
 int Prefill::stage_count() const {
     int stages = 1;
@@ -796,7 +768,7 @@ int Prefill::stage_count() const {
     return stages;
 }
 int64_t Prefill::plan_chunk(int64_t n) const {
-    const double pipe = pipe_value();
+    const double pipe = scheduler::prefill_pipe_value();
     const int stages = stage_count();
     if (pipe <= 0.0 || hand_in_ != nullptr || stages < 2) return 0;
     return pipeline_chunk(n, impl_->T, stages, pipe > 1.0 ? pipe : 0.0);
@@ -807,10 +779,10 @@ void Prefill::force_chunk(int64_t chunk, bool single, bool planned) {
     force_planned_ = planned;
 }
 void Prefill::log_plan(int64_t n, int64_t chunk, int stages) {
-    const double pipe = pipe_value();
+    const double pipe = scheduler::prefill_pipe_value();
     std::fprintf(stderr, "strata prefill: %lld tokens in %lld-token chunks over %d stages (--prefill-pipe %s)\n",
                  (long long) n, (long long) chunk, stages,
-                 pipe > 1.0 ? (std::to_string((long long) ratio_tokens(pipe)) + ": b/a").c_str()
+                 pipe > 1.0 ? (std::to_string((long long) scheduler::prefill_ratio_tokens(pipe)) + ": b/a").c_str()
                             : "1: today's chunk count, evened out");
 }
 int64_t Prefill::chain_experts_streamed() const {

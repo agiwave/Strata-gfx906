@@ -3,6 +3,7 @@
 #include "strata/graph/graph.hpp"
 #include "strata/model/model.hpp"
 #include "strata/platform/runtime.hpp"
+#include "strata/scheduler/prefill_plan.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
 #include "../prefill/terminal.hpp"
@@ -2289,32 +2290,6 @@ inline bool peer_layer_i8_ok(int64_t l) {
 // experts streamed per chunk), and a wrong r costs (1024 on two RTX 4090: 22-36% slower). The engine neither guesses r
 // nor learns it from the prompts it serves - that made a prompt's chunks, and so its output bits, depend on how busy
 // the PC happened to be: setup's --calibrate measures it once (tools/calibrate.py) and writes `--prefill-pipe <r>`.
-// `--prefill-pipe 1` needs no r: STRATA_PREFILL_EQUAL's rule - today's chunk count evened out, only when today's last
-// chunk has stream_all_min() tokens or more.  A chunk that size streams every expert its stage does not hold, a shorter
-// one only the experts it routes to: a tail of a few tokens is nearly free, and evening it out would add a full pass
-// (two RTX 4090, a prompt 25 tokens past 8192: 25% slower).  --calibrate tries it like the other values.
-inline double g_pipe = -1.0;       // --prefill-pipe; < 0: not given (STRATA_PREFILL_PIPE, else 0)
-inline double g_pipe_req = -1.0;   // the `pipe=` request key; < 0: none
-inline double pipe_value() {
-    if (g_pipe_req >= 0.0) return g_pipe_req;
-    if (g_pipe >= 0.0) return g_pipe;
-    static const double env = [] {
-        const char* v = std::getenv("STRATA_PREFILL_PIPE");
-        return v != nullptr && v[0] != '\0' ? std::max(0.0, std::atof(v)) : 0.0;
-    }();
-    return env;
-}
-// the smallest chunk the rule picks (STRATA_PREFILL_PIPE_FLOOR, on the 256-token grid, 256..4096; default 512)
-inline int64_t pipe_floor() {
-    static const int64_t f = [] {
-        const char* v = std::getenv("STRATA_PREFILL_PIPE_FLOOR");
-        const int64_t x = v != nullptr && v[0] != '\0' ? std::atoll(v) : 512;
-        return std::clamp<int64_t>((x + 255) / 256 * 256, 256, 4096);
-    }();
-    return f;
-}
-// b/a in whole tokens: 0 for none (or NaN), at most 2^20 (llround of an infinity is undefined - `pipe=inf` parses)
-inline int64_t ratio_tokens(double ratio) { return ratio > 0.0 ? (int64_t) std::llround(std::min(ratio, 1048576.0)) : 0; }
 
 
 inline const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err) {
