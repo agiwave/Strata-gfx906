@@ -16,27 +16,12 @@ void check(rt::Error e, const char* what) {
     }
 }
 
-bool arch_in_list(const std::string& arch, const char* list) {
-    if (!list || !*list) return true;
-    const std::string s(list);
-    size_t a = 0;
-    while (a <= s.size()) {
-        size_t b = s.find(',', a);
-        if (b == std::string::npos) b = s.size();
-        if (!arch.empty() && s.compare(a, b - a, arch) == 0 && b - a == arch.size()) return true;
-        a = b + 1;
-    }
-    return false;
-}
-
 }  // namespace
 
 const char* compiled_gpu_archs() {
-#if defined(STRATA_ACE_TARGET_ARCH)
-    return STRATA_ACE_TARGET_ARCH;
-#else
+    // ACE 内核按设备后端在运行期编译/翻译，Strata 不再把二进制限定在单一 GPU 架构；
+    // 需要限制时由调用方通过 STRATA_ACE_ARCH / STRATA_ACE_BACKENDS 显式过滤。
     return "";
-#endif
 }
 
 int device_count() { return rt::device_count(); }
@@ -60,15 +45,8 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
 }
 
 std::string gpu_arch_problem(int ordinal) {
-    const char* list = compiled_gpu_archs();
-    if (!list || !*list) return "";
-    if (ordinal < 0 || ordinal >= device_count()) return "";
-    rt::DeviceProps p;
-    if (rt::get_device_properties(&p, ordinal) != rt::Ok) return "";
-    const std::string arch(p.arch);
-    if (arch.empty() || arch_in_list(arch, list)) return "";
-    return "GPU " + std::to_string(ordinal) + " (" + p.name + ", " + arch +
-           ") is not an architecture this Strata engine was compiled for (" + list + ")";
+    (void) ordinal;
+    return "";
 }
 
 std::string device_code_error() { return ""; }

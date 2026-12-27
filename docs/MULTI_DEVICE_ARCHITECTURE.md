@@ -61,3 +61,24 @@ PLE 与层/专家/ KV 使用相同的容量记账和 `holds_ple` 能力约束，
 
 `test_modules` 覆盖单设备、能力导向 PLE 归属、冷专家+PLE 预算、层切分、张量分片（含无 collective
 拒绝）、混合模式等放置用例。
+
+## ACE 运行时多设备暴露与配置
+
+- 运行时不再按单一编译架构（如 `gfx906`）过滤设备；默认暴露 ACE 原生后端设备（HIP/CUDA/OpenCL/Metal）与 CPU，
+  Vulkan 等重复/软件设备默认隐藏，可用 `STRATA_ACE_BACKENDS=cpu,cuda,hip,...` 显式选择；`STRATA_ACE_ARCH`
+  仅作为可选架构过滤。
+- 暴露设备按能力估算排序：加速器优先，按 `compute_units * warp_size * clock` 性能估算降序、容量降序；CPU 在后。
+  当前机器得到三台设备：`[0]` AMD MI50(gfx906/HIP)、`[1]` NVIDIA RTX A3000(CUDA)、`[2]` CPU。
+- 新增运行时能力 API：`rt::get_device_capability()`、`rt::device_capabilities()`、
+  `rt::select_device_by_capability()`；`platform::discover_local_device_topology()` 将运行时能力映射为
+  `DeviceCapabilities` 供通用放置求解器使用。
+- Qwen4 设备配置：
+  - `--device-order cuda:0,hip:0,cpu` / `--device-order hip:0,cpu`：按用户列表优先级映射到运行时实际设备
+    （不再假定编译期 hot 后端），列表第一个设备作为主计算设备（`STRATA_PRIMARY_DEVICE`），后续加速器作为冷设备，
+    CPU 必须位于最后；
+  - `--device-budget cuda:0=10G,hip:0=30G,cpu=8G`（或对应字节数）：为每个设备设置容量上限，驱动模块/专家/PLE
+    的自动分配（热设备专家预算、冷设备预算、CPU 预算环境 `STRATA_CPU_BUDGET_BYTES` 记录）；
+  - 当前组合 `cuda:0,hip:0,cpu` 表示 CUDA 优先 + HIP 次优先 + CPU 溢出层；`hip:0,cuda:0,cpu` 表示 HIP 优先 +
+    CUDA 冷设备 + CPU。
+- CPU 设备当前作为通用设备资源暴露（PLE 表、CPU 专家池、放置拓扑），ACE CPU 后端对 Strata C 风格内核的 CPU entry
+  生成尚未接入，因此内核执行测试跳过 CPU 设备，仅验证 GPU 内核路径。

@@ -56,6 +56,22 @@ int main() {
         std::printf("MODULE_KERNELS_TEST_SKIP: cannot select device 0\n");
         return 0;
     }
+    {
+        const auto caps = strata::rt::device_capabilities();
+        CHECK(caps.size() == (size_t) strata::rt::device_count(), "device capabilities match visible device count");
+        CHECK(!caps.empty() && caps[0].compute_score > 0.0 && caps[0].total_memory > 0, "first device has valid capability metrics");
+        bool seen_cpu = false;
+        for (const auto& c : caps) {
+            if (c.is_cpu) seen_cpu = true;
+            else CHECK(!seen_cpu, "accelerators stay ahead of CPU in capability order");
+            CHECK(c.ordinal >= 0 && c.ordinal < (int) caps.size(), "capability ordinal is dense");
+        }
+        const int best = strata::rt::select_device_by_capability(0, true);
+        if (!caps.empty() && !caps[0].is_cpu)
+            CHECK(best == caps[0].ordinal, "capability selection picks the highest-ranked accelerator");
+        else
+            CHECK(best == -1, "accelerator selection returns -1 when only CPU is visible");
+    }
     strata::rt::Stream stream = nullptr;
     if (strata::rt::stream_create(&stream) != strata::rt::Ok) {
         std::printf("MODULE_KERNELS_TEST_SKIP: cannot create stream\n");
@@ -888,6 +904,12 @@ int main() {
             std::vector<int> ids((size_t) n_devices);
             for (int i = 0; i < n_devices; ++i) ids[(size_t) i] = i;
             for (int dev = 1; dev < n_devices; ++dev) {
+                strata::rt::DeviceCapability cap{};
+                if (strata::rt::get_device_capability(&cap, dev) == strata::rt::Ok && cap.is_cpu) {
+                    // CPU 设备当前作为宿主 PLE/专家池资源暴露；ACE C 风格内核尚未生成 CPU entry，跳过内核执行测试。
+                    strata::rt::set_device(0);
+                    continue;
+                }
                 const strata::rt::Error sel = strata::rt::set_device(dev);
                 CHECK(sel == strata::rt::Ok, "select extra device");
                 if (sel != strata::rt::Ok) break;

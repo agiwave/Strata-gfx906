@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 #include <cstring>
 #include <type_traits>
 #include <utility>
@@ -127,6 +128,29 @@ Device device_handle(int ordinal = -1);
 Error device_sync();
 Error memory_info(size_t* free_bytes, size_t* total_bytes, int ordinal = -1);
 Error get_device_properties(DeviceProps* props, int ordinal = -1);
+
+/// 设备能力/性能估算快照（多设备放置与优化策略选择使用，不暴露底层后端细节）。
+struct DeviceCapability {
+    int ordinal = 0;
+    int ace_type = 0;          ///< ACE 后端类型（CPU/CUDA/HIP/...）
+    bool is_cpu = false;
+    char name[256] = {};
+    char vendor[128] = {};
+    char arch[64] = {};
+    std::uint64_t total_memory = 0;
+    int compute_units = 0;
+    int warp_size = 0;
+    int clock_rate_khz = 0;
+    int memory_bus_width = 0;
+    double compute_score = 0.0;   ///< compute_units * warp_size * clock（相对估算）
+    double bandwidth_score = 0.0; ///< 内存位宽 * 频率估算（相对估算）
+};
+Error get_device_capability(DeviceCapability* out, int ordinal = -1);
+std::vector<DeviceCapability> device_capabilities();
+
+/// 根据性能估算与容量选择设备：设备列表已按性能/容量排序，返回首个满足容量要求的设备序号；
+/// require_accelerator=false 时允许回退到 CPU 后端。无满足设备返回 -1。
+int select_device_by_capability(std::uint64_t min_bytes = 0, bool require_accelerator = true);
 Error device_get_attribute(int* value, DeviceAttr attr, int ordinal = -1);
 Error device_can_access_peer(int* supported, int peer_ordinal, int ordinal = -1);
 Error device_enable_peer(int peer_ordinal, int ordinal = -1);

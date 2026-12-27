@@ -74,6 +74,12 @@ struct DeviceCapabilities {
     std::uint64_t total_bytes = 0;  ///< 可用于模型资源的容量（0 视为不可用，除非 HostCpu 显式设置）
     std::uint64_t reserved_bytes = 0; ///< 运行时/上下文等预留
     double bandwidth_bytes_per_sec = 0;
+    int compute_units = 0;          ///< CU/SM 数（CPU 为可用核心参考值）
+    int warp_size = 0;              ///< 波前/线程束宽度
+    int clock_rate_khz = 0;
+    int memory_bus_width = 0;
+    double compute_score = 0.0;     ///< 由 runtime 能力快照填充的性能估算
+    double bandwidth_score = 0.0;   ///< 由 runtime 能力快照填充的带宽估算
 
     std::uint64_t usable_bytes() const {
         return total_bytes > reserved_bytes ? total_bytes - reserved_bytes : 0;
@@ -82,6 +88,37 @@ struct DeviceCapabilities {
         return kind == DeviceKind::Accelerator || kind == DeviceKind::PeerAccelerator;
     }
 };
+
+/// 根据设备自身属性计算相对性能/带宽估算（与 runtime::DeviceCapability 的算法一致）。
+inline void populate_device_scores(DeviceCapabilities& d) {
+    if (d.kind == DeviceKind::HostCpu || d.kind == DeviceKind::HostRam) {
+        d.compute_score = d.compute_units > 0 ? (double) d.compute_units : 1.0;
+        d.bandwidth_score = 0.0;
+        return;
+    }
+    const double cu = d.compute_units > 0 ? (double) d.compute_units : 1.0;
+    const double warp = d.warp_size > 0 ? (double) d.warp_size : 1.0;
+    const double clk = d.clock_rate_khz > 0 ? (double) d.clock_rate_khz / 1.0e6 : 1.0;
+    d.compute_score = cu * warp * clk;
+    d.bandwidth_score = d.memory_bus_width > 0 && d.clock_rate_khz > 0
+                            ? (double) d.memory_bus_width * (double) d.clock_rate_khz * 2.0 / 8.0
+                            : (double) d.total_bytes;
+}
+
+/// 多设备拓扑按能力排序：可用加速器优先，性能估算高者在前，容量大者其次；宿主 CPU 在后。
+inline std::vector<DeviceCapabilities> order_devices_by_capability(std::vector<DeviceCapabilities> devices) {
+    for (auto& d : devices) populate_device_scores(d);
+    std::stable_sort(devices.begin(), devices.end(), [](const DeviceCapabilities& a, const DeviceCapabilities& b) {
+        const bool acpu = a.kind == DeviceKind::HostCpu || a.kind == DeviceKind::HostRam;
+        const bool bcpu = b.kind == DeviceKind::HostCpu || b.kind == DeviceKind::HostRam;
+        if (acpu != bcpu) return !acpu;
+        if (a.compute_score != b.compute_score) return a.compute_score > b.compute_score;
+        if (a.total_bytes != b.total_bytes) return a.total_bytes > b.total_bytes;
+        return false;
+    });
+    return devices;
+}
+
 
 struct DevicePlanRequest {
     PlacementMode mode = PlacementMode::Auto;

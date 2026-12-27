@@ -41,14 +41,50 @@ thread_local Error tls_error = Ok;
 
 const char* default_arch() {
     const char* env = std::getenv("STRATA_ACE_ARCH");
-    if (env && *env) return env;
-#ifdef STRATA_ACE_TARGET_ARCH
-    return STRATA_ACE_TARGET_ARCH;
-#elif defined(STRATA_HIP_GFX906)
-    return "gfx906";
-#else
-    return "";
-#endif
+    return (env && *env) ? env : "";
+}
+
+// 设备后端过滤：默认暴露原生后端（HIP/CUDA/OpenCL/Metal）与 CPU，Vulkan 等重复物理设备或
+// 软件光栅默认不暴露；需要时用 STRATA_ACE_BACKENDS=cpu,cuda,hip,vulkan 显式开启。
+bool backend_allowed(int ace_type) {
+    const char* env = std::getenv("STRATA_ACE_BACKENDS");
+    auto named = [&](const char* name) -> bool {
+        if (!env || !*env) return false;
+        const char* p = env;
+        const size_t n = std::strlen(name);
+        while (*p) {
+            const char* q = std::strchr(p, ',');
+            const size_t len = q ? (size_t)(q - p) : std::strlen(p);
+            if (len == n && std::strncmp(p, name, n) == 0) return true;
+            p = q ? q + 1 : p + len;
+        }
+        return false;
+    };
+    if (env && *env) {
+        if (named("all")) return true;
+        if (named("cpu") && ace_type == ACE_DEVICE_CPU) return true;
+        if (named("cuda") && ace_type == ACE_DEVICE_CUDA) return true;
+        if (named("hip") && ace_type == ACE_DEVICE_HIP) return true;
+        if (named("opencl") && ace_type == ACE_DEVICE_OPENCL) return true;
+        if (named("metal") && ace_type == ACE_DEVICE_METAL) return true;
+        if (named("vulkan") && ace_type == ACE_DEVICE_VULKAN) return true;
+        return false;
+    }
+    (void)named;
+    return ace_type == ACE_DEVICE_CPU || ace_type == ACE_DEVICE_CUDA || ace_type == ACE_DEVICE_HIP ||
+           ace_type == ACE_DEVICE_OPENCL || ace_type == ACE_DEVICE_METAL;
+}
+
+// 设备性能/容量估计：用于运行时设备排序与多设备放置（性能优先、容量其次）。
+double device_compute_estimate(const ace_device_props_t& p) {
+    if (p.type == ACE_DEVICE_CPU) {
+        // CPU 后端的 compute_units 为可用核心数（参考值）。
+        return p.compute_units > 0 ? (double) p.compute_units : 1.0;
+    }
+    const double cu = p.compute_units > 0 ? (double) p.compute_units : 1.0;
+    const double warp = p.warp_size > 0 ? (double) p.warp_size : 1.0;
+    const double clk = p.clock_rate_khz > 0 ? (double) p.clock_rate_khz / 1.0e6 : 1.0;
+    return cu * warp * clk;
 }
 
 DeviceProps convert_props(const ace_device_props_t& in) {
@@ -162,8 +198,25 @@ Error ensure_init_locked() {
             continue;
         }
         Cand c{dev, p};
+        if (!backend_allowed((int) p.type)) {
+            ace_device_release(dev);
+            continue;
+        }
         if (p.type != ACE_DEVICE_CPU) gpu_cands.push_back(c);
         all_cands.push_back(c);
+    }
+    if (all_cands.empty()) {
+        // 过滤后无设备时回退到全部 ACE 设备，保证纯 Vulkan 环境仍可用。
+        for (int i = 0; i < total && i < kMaxDevices * 8; i++) {
+            Device dev = nullptr;
+            if (ace_device_get(ACE_DEVICE_ALL, i, &dev) != Ok || !dev) continue;
+            ace_device_props_t p;
+            std::memset(&p, 0, sizeof(p));
+            if (ace_device_props(dev, &p) != Ok) { ace_device_release(dev); continue; }
+            Cand c{dev, p};
+            if (p.type != ACE_DEVICE_CPU) gpu_cands.push_back(c);
+            all_cands.push_back(c);
+        }
     }
 
     std::vector<Cand> chosen;
@@ -175,8 +228,28 @@ Error ensure_init_locked() {
         }
     }
     if (chosen.empty()) chosen = gpu_cands;
+    // 加速器存在时仍暴露 CPU 后端设备（capacity/ple/cpu expert 池等跨设备放置需要），CPU 在排序中位于加速器之后。
+    if (!gpu_cands.empty()) {
+        for (const auto& c : all_cands) {
+            if (c.props.type != ACE_DEVICE_CPU) continue;
+            bool dup = false;
+            for (const auto& k : chosen) if (k.dev == c.dev) { dup = true; break; }
+            if (!dup) chosen.push_back(c);
+        }
+    }
     if (chosen.empty()) chosen = all_cands;
     if (chosen.empty()) return ErrorDevice;
+    // 统一按设备能力排序：加速器按 compute estimate 降序（再按容量），CPU 设备排在加速器之后。
+    std::stable_sort(chosen.begin(), chosen.end(), [](const Cand& a, const Cand& b) {
+        const bool ac = a.props.type == ACE_DEVICE_CPU;
+        const bool bc = b.props.type == ACE_DEVICE_CPU;
+        if (ac != bc) return !ac;
+        const double sa = device_compute_estimate(a.props);
+        const double sb = device_compute_estimate(b.props);
+        if (sa != sb) return sa > sb;
+        if (a.props.total_memory != b.props.total_memory) return a.props.total_memory > b.props.total_memory;
+        return false;
+    });
 
     for (const auto& c : all_cands) {
         bool kept = false;
@@ -461,6 +534,61 @@ Error get_device_properties(DeviceProps* props, int ordinal) {
     *props = s->props;
     std::strncpy(props->gcnArchName, props->arch, sizeof(props->gcnArchName) - 1);
     return Ok;
+}
+
+Error get_device_capability(DeviceCapability* out, int ordinal) {
+    if (!out) return note(ErrorInvalid);
+    const DeviceSlot* s = slot_for(ordinal);
+    if (!s) return note(ErrorDevice);
+    const DeviceProps& pr = s->props;
+    DeviceCapability c;
+    c.ordinal = ordinal < 0 ? tls_device : ordinal;
+    c.ace_type = pr.type;
+    c.is_cpu = pr.type == ACE_DEVICE_CPU;
+    std::strncpy(c.name, pr.name, sizeof(c.name) - 1);
+    std::strncpy(c.vendor, pr.vendor, sizeof(c.vendor) - 1);
+    std::strncpy(c.arch, pr.arch, sizeof(c.arch) - 1);
+    c.total_memory = pr.total_memory;
+    c.compute_units = pr.multi_processor_count;
+    c.warp_size = pr.warp_size;
+    c.clock_rate_khz = pr.clock_rate_khz;
+    c.memory_bus_width = pr.memory_bus_width;
+    if (c.is_cpu) {
+        c.compute_score = c.compute_units > 0 ? (double) c.compute_units : 1.0;
+        c.bandwidth_score = 0.0;
+    } else {
+        const double cu = c.compute_units > 0 ? (double) c.compute_units : 1.0;
+        const double warp = c.warp_size > 0 ? (double) c.warp_size : 1.0;
+        const double clk = c.clock_rate_khz > 0 ? (double) c.clock_rate_khz / 1.0e6 : 1.0;
+        c.compute_score = cu * warp * clk;
+        c.bandwidth_score = c.memory_bus_width > 0 && c.clock_rate_khz > 0
+                                ? (double) c.memory_bus_width * (double) c.clock_rate_khz * 2.0 / 8.0
+                                : (double) c.total_memory;
+    }
+    *out = c;
+    return Ok;
+}
+
+std::vector<DeviceCapability> device_capabilities() {
+    std::vector<DeviceCapability> out;
+    const int n = device_count();
+    if (n <= 0) return out;
+    out.reserve((std::size_t) n);
+    for (int i = 0; i < n; ++i) {
+        DeviceCapability c;
+        if (get_device_capability(&c, i) == Ok) out.push_back(c);
+    }
+    return out;
+}
+
+int select_device_by_capability(std::uint64_t min_bytes, bool require_accelerator) {
+    const std::vector<DeviceCapability> caps = device_capabilities();
+    for (const DeviceCapability& c : caps) {
+        if (require_accelerator && c.is_cpu) continue;
+        if (c.total_memory < min_bytes) continue;
+        return c.ordinal;
+    }
+    return -1;
 }
 
 Error device_get_attribute(int* value, DeviceAttr attr, int ordinal) {

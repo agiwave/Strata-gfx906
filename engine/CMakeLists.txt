@@ -72,6 +72,7 @@ set(STRATA_HOST_SOURCES
     src/engine/scheduler/conversation_memory.cpp
     src/engine/memory/cpu_moe_pool.cpp
     src/engine/runtime/device.cpp
+    src/engine/runtime/device_topology.cpp
     src/engine/memory/expert_cache.cpp
     src/engine/memory/expert_source.cpp
     src/engine/runtime/graph.cpp

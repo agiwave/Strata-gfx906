@@ -739,64 +739,105 @@ int strata_program_generate_main(int argc, char** argv) {
         std::fprintf(stderr, ", scheduler=%s\n", spec.scheduler.c_str());
         setenv("STRATA_SCHEDULER", spec.scheduler.c_str(), 1);
         if (spec.order_flag) {
-            const strata::core::DeviceKind build_hot = strata::core::DeviceKind::Hip;
-            const char* build_hot_name = "hip";
-            strata::core::DeviceRef first;
-            if (!strata::core::parse_device_ref(spec.device_order[0], first, perr)) {
-                std::fprintf(stderr, "strata generate: %s\n", perr.c_str());
-                return 2;
-            }
-            if (first.kind != build_hot || first.ordinal != 0) {
-                if (first.kind == strata::core::DeviceKind::Hip && build_hot == strata::core::DeviceKind::Cuda)
-                    std::fprintf(stderr, "strata generate: --device-order %s: hip+cuda is not implemented (this CUDA build's hot device is cuda:0 and there is no CUDA cold helper); use cuda:0,hip:0,cpu\n",
-                                 o.device_order.c_str());
-                else
-                    std::fprintf(stderr, "strata generate: --device-order %s: hot device %s does not match this build's hot device %s:0\n",
-                                 o.device_order.c_str(), spec.device_order[0].c_str(), build_hot_name);
-                return 2;
-            }
-            bool has_peer = false, has_cpu = false;
-            size_t peer_i = 0, cpu_i = 0;
-            for (size_t i = 1; i < spec.device_order.size(); ++i) {
+            // 通用设备列表解析：按 ACE 运行时实际暴露的设备能力匹配 cuda:N / hip:N / cpu，
+            // 把用户列表与容量上限转换为优先级设备拓扑；不再假定编译期 hot 设备是某一种后端。
+            const std::vector<strata::rt::DeviceCapability> caps = strata::rt::device_capabilities();
+            auto kind_matches = [](strata::core::DeviceKind k, int ace_type) {
+                switch (k) {
+                case strata::core::DeviceKind::Cpu: return ace_type == ACE_DEVICE_CPU;
+                case strata::core::DeviceKind::Cuda: return ace_type == ACE_DEVICE_CUDA;
+                case strata::core::DeviceKind::Hip: return ace_type == ACE_DEVICE_HIP;
+                case strata::core::DeviceKind::Metal: return ace_type == ACE_DEVICE_METAL;
+                case strata::core::DeviceKind::Sycl: return ace_type == ACE_DEVICE_OPENCL;
+                default: return false;
+                }
+            };
+            std::vector<int> resolved(spec.device_order.size(), -1);
+            std::vector<strata::core::DeviceRef> refs(spec.device_order.size());
+            for (size_t i = 0; i < spec.device_order.size(); ++i) {
                 strata::core::DeviceRef r;
                 if (!strata::core::parse_device_ref(spec.device_order[i], r, perr)) {
                     std::fprintf(stderr, "strata generate: %s\n", perr.c_str());
                     return 2;
                 }
-                if (r.kind == strata::core::DeviceKind::Cpu) {
-                    if (i + 1 != spec.device_order.size()) {
+                refs[i] = r;
+                int per_kind = 0;
+                for (const auto& cap : caps) {
+                    if (!kind_matches(r.kind, cap.ace_type)) continue;
+                    if (per_kind == r.ordinal) { resolved[i] = cap.ordinal; break; }
+                    ++per_kind;
+                }
+                if (resolved[i] < 0) {
+                    std::fprintf(stderr, "strata generate: --device-order: device %s is not exposed by ACE runtime (visible:",
+                                 spec.device_order[i].c_str());
+                    for (const auto& cap : caps)
+                        std::fprintf(stderr, " [%d]%s/%s", cap.ordinal, cap.name, cap.is_cpu ? "cpu" : cap.arch);
+                    std::fprintf(stderr, ")\n");
+                    return 2;
+                }
+            }
+            const auto first_kind = refs[0].kind;
+            if (first_kind == strata::core::DeviceKind::Cpu) {
+                std::fprintf(stderr, "strata generate: --device-order: first device must be an accelerator (model layers cannot run on CPU-only primary yet)\n");
+                return 2;
+            }
+            bool has_peer = false, has_cpu = false;
+            size_t peer_i = 0, cpu_i = 0;
+            strata::core::DeviceKind peer_kind = strata::core::DeviceKind::Unknown;
+            for (size_t i = 1; i < refs.size(); ++i) {
+                if (refs[i].kind == strata::core::DeviceKind::Cpu) {
+                    if (i + 1 != refs.size()) {
                         std::fprintf(stderr, "strata generate: --device-order: cpu must be the last device\n");
                         return 2;
                     }
                     has_cpu = true; cpu_i = i;
-                } else if (
-                    r.kind == strata::core::DeviceKind::Cuda && build_hot == strata::core::DeviceKind::Hip
-                ) {
-                    has_peer = true; peer_i = i;
                 } else {
-                    std::fprintf(stderr, "strata generate: --device-order: device %s is not supported as a cold device in this build (use hip:0 or cpu)\n",
-                                 spec.device_order[i].c_str());
-                    return 2;
+                    if (has_peer) {
+                        std::fprintf(stderr, "strata generate: --device-order: only one cold accelerator tier is supported in this build (put cpu last)\n");
+                        return 2;
+                    }
+                    if (resolved[i] == resolved[0]) {
+                        std::fprintf(stderr, "strata generate: --device-order: cold device %s equals the hot device\n", spec.device_order[i].c_str());
+                        return 2;
+                    }
+                    has_peer = true; peer_i = i; peer_kind = refs[i].kind;
                 }
             }
             if (!has_peer && !has_cpu) {
                 std::fprintf(stderr, "strata generate: --device-order needs a cold device after the hot device (peer or cpu)\n");
                 return 2;
             }
-            o.device_policy = std::string(build_hot_name) + (has_peer ?
-                "-cuda" :
-                "-cpu");
+            auto kind_name = [](strata::core::DeviceKind k) -> std::string {
+                return k == strata::core::DeviceKind::Cuda ? "cuda" :
+                       k == strata::core::DeviceKind::Hip ? "hip" :
+                       k == strata::core::DeviceKind::Metal ? "metal" :
+                       k == strata::core::DeviceKind::Sycl ? "sycl" : "cpu";
+            };
+            const std::string hot_name = kind_name(first_kind);
+            const std::string cold_name = has_peer ? kind_name(peer_kind) : "cpu";
+            // 用户设备列表的第一个设备即主计算设备；把运行时全局序号写入 PRIMARY_DEVICE。
+            setenv("STRATA_PRIMARY_DEVICE", std::to_string(resolved[0]).c_str(), 1);
+            ::strata::program::RuntimeConfig::set_default("STRATA_PRIMARY_DEVICE", std::to_string(resolved[0]).c_str());
+            o.device_policy = hot_name + "-" + cold_name;
             if (budgets[0] > 0) o.hot_expert_budget_bytes = budgets[0];
             if (has_peer && budgets[peer_i] > 0) o.hip_budget_bytes = budgets[peer_i];
+            if (has_cpu && budgets[cpu_i] > 0) setenv("STRATA_CPU_BUDGET_BYTES", std::to_string(budgets[cpu_i]).c_str(), 1);
             if (o.ple_device.empty()) o.ple_auto = true;
-            std::fprintf(stderr, "strata generate: device plan: hot=%s:0 hot_expert_budget=%llu B, cold=%s%s%s, ple=%s\n",
-                         build_hot_name, (unsigned long long) o.hot_expert_budget_bytes,
-                         has_peer ?
-                         "cuda:0" :
-                         "cpu",
+            std::fprintf(stderr, "strata generate: device plan: hot=%s=%s (runtime#%d, budget=%llu B), cold=%s%s%s, ple=%s\n",
+                         spec.device_order[0].c_str(), hot_name.c_str(), resolved[0],
+                         (unsigned long long) o.hot_expert_budget_bytes,
+                         has_peer ? spec.device_order[peer_i].c_str() : "cpu",
                          has_peer && o.hip_budget_bytes > 0 ? " (budget " : "",
                          has_peer && o.hip_budget_bytes > 0 ? (std::to_string(o.hip_budget_bytes) + " B)").c_str() : "",
                          o.ple_auto ? "auto" : (o.ple_device.empty() ? "auto" : o.ple_device.c_str()));
+            for (size_t i = 0; i < caps.size(); ++i) {
+                const auto& c = caps[i];
+                if (std::find(resolved.begin(), resolved.end(), c.ordinal) == resolved.end()) continue;
+                std::fprintf(stderr, "  device[%d] %s (%s %s) mem=%.2f GiB compute=%.2f bandwidth=%.2f\n",
+                             c.ordinal, c.name, c.vendor, c.arch,
+                             (double) c.total_memory / (1024.0 * 1024.0 * 1024.0),
+                             c.compute_score, c.bandwidth_score);
+            }
         }
     }
     // Device-role policy (mechanism, not a fixed preset): hot / cold / PLE roles.  A name is
@@ -810,7 +851,16 @@ int strata_program_generate_main(int argc, char** argv) {
             auto policy_env = [](const char* n, const char* v, bool overwrite) {
                 setenv(n, v, overwrite ? 1 : 0);
             };
-            const std::string hot = "hip";
+            std::string hot = "hip";
+            if (!pol.empty()) {
+                const size_t dash = pol.find_first_of("-:,");
+                const std::string h = pol.substr(0, dash == std::string::npos ? pol.size() : dash);
+                if (h == "cuda" || h == "hip" || h == "metal" || h == "sycl") hot = h;
+            } else if (const auto caps0 = strata::rt::device_capabilities(); !caps0.empty()) {
+                const auto& c0 = caps0[0];
+                if (c0.ace_type == ACE_DEVICE_CUDA) hot = "cuda";
+                else if (c0.ace_type == ACE_DEVICE_HIP) hot = "hip";
+            }
             std::string cold, ple;
             if (!pol.empty()) {
                 for (char& c : pol) if (c == ':' || c == ',') c = '-';
@@ -1177,17 +1227,19 @@ int strata_program_generate_main(int argc, char** argv) {
         }
         (void) strata::rt::last_error();
     }
-    {   // #1728: the gfx906 build's kernels assume 64-lane waves; on a wave32 card they would fault or give wrong
-        // numbers, so say so before the first launch (the ready-made wave32 engine is the one for those cards)
+    {   // 多设备能力快照：ACE 按设备后端 JIT/翻译内核，Strata 不再按单一编译架构拒绝设备；
+        // 输出每台设备的性能/容量估算，供放置与优化策略选择。
         int n_dev = 0;
         if (strata::rt::get_device_count(&n_dev) == strata::rt::Ok) {
+            std::fprintf(stderr, "strata generate: ACE devices (%d visible):\n", n_dev);
             for (int d = 0; d < n_dev; ++d) {
-                strata::rt::DeviceProps wp{};
-                if (strata::rt::get_device_properties(&wp, d) == strata::rt::Ok && wp.warpSize != 64) {
-                    std::fprintf(stderr, "strata generate: this engine was built for gfx906 (wave64, STRATA_HIP_GFX906), but GPU %d "
-                                         "(%s) has %d-lane waves: use the ready-made engine for that card, or hide it "
-                                         "(HIP_VISIBLE_DEVICES)\n", d, wp.name, wp.warpSize);
-                    return 2;
+                strata::rt::DeviceCapability cap{};
+                if (strata::rt::get_device_capability(&cap, d) == strata::rt::Ok) {
+                    std::fprintf(stderr, "  [%d] %s (%s %s, type=%d) mem=%.2f GiB cu=%d warp=%d clk=%d kHz compute=%.2f bandwidth=%.2f\n",
+                                 d, cap.name, cap.vendor, cap.arch, cap.ace_type,
+                                 (double) cap.total_memory / (1024.0 * 1024.0 * 1024.0),
+                                 cap.compute_units, cap.warp_size, cap.clock_rate_khz,
+                                 cap.compute_score, cap.bandwidth_score);
                 }
             }
         } else (void) strata::rt::last_error();
