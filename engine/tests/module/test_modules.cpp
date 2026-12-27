@@ -449,6 +449,10 @@ int main() {
           "speculative drafting implementation owned by speculative_decoding module");
     CHECK(!fs::exists(root / "include/strata/operations"),
           "legacy operations policy directory removed");
+    CHECK(!fs::exists(root / "src/comm/split_dflash2.hpp"),
+          "Qwen4-specific DFlash2 pipeline planner removed from generic comm directory");
+    CHECK(fs::exists(root / "src/modules/qwen4/rules/split_dflash2.hpp"),
+          "Qwen4 DFlash2 pipeline planner owned by qwen4 module");
     for (const char* h : {"prefill.hpp", "prefill_schedule.hpp", "prepared_prefill.hpp", "selector.hpp"}) {
         CHECK(fs::exists(root / "include/strata/scheduler" / std::string(h)),
               "generic scheduling policy header consolidated into scheduler infrastructure");

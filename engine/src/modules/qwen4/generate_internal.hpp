@@ -9,7 +9,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "rules/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
-#include "../../comm/split_dflash2.hpp"
+#include "rules/split_dflash2.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
