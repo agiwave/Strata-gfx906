@@ -30,6 +30,7 @@
 #include "strata/core/kqp_amd.hpp"
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -450,6 +451,16 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 }
 
 namespace {
+// ACE coupled 内核按固定 20×int（80 字节）布局读取设备端 SamplerParams；布局变化必须在编译期暴露。
+static_assert(sizeof(SamplerParams) == 20 * sizeof(int), "SamplerParams device layout must stay 80 bytes");
+static_assert(offsetof(SamplerParams, penalty_last_n) == 20, "SamplerParams penalty_last_n offset");
+static_assert(offsetof(SamplerParams, penalty_repeat) == 24, "SamplerParams penalty_repeat offset");
+static_assert(offsetof(SamplerParams, penalty_freq) == 28, "SamplerParams penalty_freq offset");
+static_assert(offsetof(SamplerParams, penalty_present) == 32, "SamplerParams penalty_present offset");
+static_assert(offsetof(SamplerParams, seed) == 40, "SamplerParams seed offset");
+static_assert(offsetof(SamplerParams, greedy) == 56, "SamplerParams greedy offset");
+static_assert(offsetof(SamplerParams, gumbel) == 72, "SamplerParams gumbel offset");
+
 int coupled_blocks(int nv) { return (nv + kSplitBlockSpan - 1) / kSplitBlockSpan; }
 int coupled_kpart(int nv) { return nv < kSelMax ? nv : kSelMax; }
 void coupled_check(const char* what) {
