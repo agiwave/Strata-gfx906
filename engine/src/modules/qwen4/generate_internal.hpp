@@ -92,6 +92,7 @@
 #include "rules/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "rules/device_policy.hpp"
+#include "strata/platform/device_plan.hpp"
 #include "rules/placement_table.hpp"
 #include "strata/core/on_device.hpp"
 #include "rules/peer_autonomous_policy.hpp"
@@ -1772,6 +1773,17 @@ struct NibbleCache {
 /// Whether --peer-device names a second card.  Device 0 is one only when STRATA_PRIMARY_DEVICE puts the model on another card;
 /// with the model on device 0, `--peer-device 0` stays off.
 bool peer_on(const Options& o) ;
+
+/// 多设备通用放置求解（冷专家与 PLE 作为普通资源交给 DevicePlan）。
+strata::platform::DevicePlan plan_qwen4_ple(bool has_peer, uint64_t peer_budget, uint64_t ple_bytes,
+                                            uint64_t cold_expert_bytes, bool prefer_peer);
+
+/// 解析命令行到 Options；返回进程退出码，exit_now 表示调用方应立即返回该码。
+int parse_generate_options(int argc, char** argv, Options& o, bool& have_tokens,
+                           bool& ram_keep_by_flag, bool& exit_now);
+
+/// 解析 --device-order / --device-policy / --cold-device / --ple-device 并落盘到 Options/环境；非 0 为错误码。
+int resolve_generate_device_policy(Options& o);
 
 /// With STRATA_EXPERT_NIBBLE=1, why this start cannot have 4-bit slots (empty: nothing here stops it): what the build,
 /// the GPUs, the environment and the options decide, before anything is allocated.  The full residency, the loans and
