@@ -1,6 +1,6 @@
 // Speculative Decoding 计算功能模块（DFlash2/MTP 为内部实现变体；对外唯一入口 strata_module_entry_speculative_decoding）。
-// 当前 ACE 后端尚未移植耦合草稿采样/草稿验证拒绝内核（coupled_* / spec_verify_merge），
-// 模块只暴露安全的验证采样入口：不支持时返回 kRuntimeError，让调用方回退到标准采样；
+// 贪心采样下 verify 使用逐行 argmax 等价快速路径；非贪心随机拒绝采样尚未移植
+// coupled_* / spec_verify_merge 内核，返回 kRuntimeError 让调用方回退到标准采样；
 // draft 返回 kNotSupported，不启动空描述符。
 #include "strata/module/module.hpp"
 
