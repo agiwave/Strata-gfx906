@@ -19,7 +19,6 @@
 #endif
 
 extern "C" const void* strata_ace_desc_lookup(const char* base, const char* tkey);
-extern "C" const void* strata_ace_desc_by_index(int index);
 extern "C" void strata_ace_launch_stats(unsigned long long* hit, unsigned long long* miss);
 
 namespace strata::ace {
@@ -109,9 +108,21 @@ inline std::string join_keys(const std::string& a, const R&... rest) {
     else return a + "," + join_keys(rest...);
 }
 
+#if defined(STRATA_ACE_MODULE_ID)
+#define STRATA_ACE_CAT2_(a, b) a##b
+#define STRATA_ACE_CAT2(a, b) STRATA_ACE_CAT2_(a, b)
+extern "C" const void* STRATA_ACE_CAT2(strata_ace_module_lookup_, STRATA_ACE_MODULE_ID)(const char* base,
+                                                                                       const char* tkey);
+inline const void* lookup_cached(const char* base, const std::string& tkey) {
+    const void* p = STRATA_ACE_CAT2(strata_ace_module_lookup_, STRATA_ACE_MODULE_ID)(base, tkey.c_str());
+    if (!p) p = ::strata_ace_desc_lookup(base, tkey.c_str());
+    return p;
+}
+#else
 inline const void* lookup_cached(const char* base, const std::string& tkey) {
     return ::strata_ace_desc_lookup(base, tkey.c_str());
 }
+#endif
 
 } // namespace detail
 

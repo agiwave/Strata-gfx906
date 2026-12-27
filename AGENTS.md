@@ -5,7 +5,7 @@
 ## 必须遵守
 
 1. **ACE 是唯一计算后端**
-   - 内核只能用 `ACE_KERNEL(...)` 写在 `engine/src/backends/ace/ace_kernels*.c` 中，由 ACE 运行时面向各后端统一执行。
+   - 内核只能用 `ACE_KERNEL(...)` 写在 `engine/src/modules/<module-id>/kernels/*.c`（共享计算模块自有内核）中，由 ACE 运行时面向各后端统一执行；模块内核描述符表在对应 `kernels/ace_kernel_table.cpp`，不进入全局内核注册表。
    - 同一内核只保留一个 ACE 版本；不要增加按后端分叉的 native 内核。
    - 禁止引入：CUDA/HIP/CPU 原生内核、`.cu/.cuh`、ggml、`v8211.hpp`/`nv8211.hpp` 之类 GPU 专用直连代码。
    - 宿主侧只能调用 `strata::rt`（`engine/include/strata/platform/runtime.hpp`）或 ACE 公开 API。
@@ -14,17 +14,23 @@
    - 基线验证：`bash /tmp/bisect_math.sh ""` 期望 `SKIP=[] -> '4' R ''`。
    - 正常配置带 DFlash2 草稿；改动后同时验证基线路径与带草稿服务路径。
 3. **宿主与内核分层**
-   - 纯宿主元数据/拓扑/布局在 `engine/include/strata/host/`、`engine/src/host/`，不包含数值计算内核。
+   - 纯宿主元数据/拓扑/布局在 `engine/include/strata/host/` 与 `engine/src/engine/scheduler/`，不包含数值计算内核。
    - 旧原生接口的兼容 stub 不得执行 CPU 数值计算；不可用路径应明确报错。
 4. **依赖边界**
    - `/home/bing/agierCompute` 仅做通用计算库改动；业务逻辑留在 `/home/bing/strata`。
+- modules 外基础设施按域分层在 `engine/src/engine/{runtime,memory,scheduler,policy,artifact,ace_backend}/`，模块框架在 `engine/src/framework/`，入口在 `engine/src/program/`；旧顶层 `core/host/compute/model/graph/platform/backends/comm/ngram/quant/q4lite/artifact/module` 不再使用。
 
 ## 目录
 
-- `engine/src/backends/ace/`：ACE 内核（`ace_kernels*.c`）、启动/描述符层（`ace_launch.cpp`）、预填充 GEMM 宿主包装（`ace_prefill_gemm.cpp`）与算子包装（`ops/`）。
-- `engine/src/platform/`：ACE 运行时封装（设备、内存、流、图、启动）。
-- `engine/src/host/`：宿主元数据、CPU 拓扑/计划、native 格式几何（无计算内核）。
-- `engine/src/core/`、`prefill/`、`program/`、`spec/`、`ngram/`、`artifact/`、`q4lite/`、`quant/`：引擎宿主逻辑。
+- `engine/src/modules/<id>/`：各计算模块私有内核与 ACE 描述符表（`kernels/ace_kernel_table.cpp`）、算子包装（`kernels/ops/`）。
+- `engine/src/framework/`：模块发现、`get`/`invoke` 框架。
+- `engine/src/engine/runtime/`：ACE 运行时封装（设备、内存、流、图、VMM、pinned、通信规划）。
+- `engine/src/engine/memory/`：权重表、专家缓存/专家源、远端与 peer 专家、CPU MoE pool。
+- `engine/src/engine/scheduler/`：计算计划、算子绑定、图/模型拓扑、布局与 CPU 池宿主适配。
+- `engine/src/engine/artifact/`：权重/量化/q4lite/ngram/PLE 读取与 native dense/head。
+- `engine/src/engine/policy/`：架构默认策略。
+- `engine/src/engine/ace_backend/`：ACE 通用启动运行时、描述符基础设施与共享设备库；不保存全局内核表。
+- `engine/src/program/`：命令行入口。
 - `engine/tests/qwen4/`：Qwen4 精度测试工具。
 - `tools/start-chat.sh`、`strata-gfx906-qwen4.json`：本地启动入口与 Qwen4 配置。
 - `docs/`：仅保留当前 fork 的文档。

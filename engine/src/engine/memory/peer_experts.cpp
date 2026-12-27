@@ -15,7 +15,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
 
-#include "../comm/uniep.hpp"   // STRATA_UNIEP_MULTICAST (opt-in): the window rows with no slot on the peer stay home
+#include "../runtime/uniep.hpp"   // STRATA_UNIEP_MULTICAST (opt-in): the window rows with no slot on the peer stay home
 #include <algorithm>
 #include <chrono>
 #include <cstdio>

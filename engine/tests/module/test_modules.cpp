@@ -291,7 +291,7 @@ int main() {
         "ple_prefill_batch", "hc_decode_read", "hc_decode_write", "hc_prefill_read",
     };
     std::vector<fs::path> engine_sources;
-    for (const auto& f : fs::recursive_directory_iterator(root / "src/core")) {
+    for (const auto& f : fs::recursive_directory_iterator(root / "src/engine")) {
         if (f.is_regular_file() && f.path().extension() == ".cpp") engine_sources.push_back(f.path());
     }
     for (const auto& f : fs::recursive_directory_iterator(root / "src/modules/qwen4")) {
@@ -302,7 +302,7 @@ int main() {
     CHECK(fs::exists(root / "src/modules/qwen4/prefill/prefill_lm.cpp"), "qwen4 owns prefill implementation");
     CHECK(fs::exists(root / "src/modules/qwen4/generate.cpp"), "qwen4 owns generate driver");
     CHECK(!fs::exists(root / "src/prefill"), "legacy top-level prefill directory removed");
-    CHECK(!fs::exists(root / "src/core/layer.cpp"), "legacy core layer implementation moved");
+    CHECK(!fs::exists(root / "src/engine/scheduler/layer.cpp"), "legacy core layer implementation moved");
     CHECK(!fs::exists(root / "src/program/generate.cpp"), "legacy program generate moved into qwen4 module");
     for (const fs::path& f : engine_sources) {
         const std::string text = read_file(f);
@@ -399,7 +399,7 @@ int main() {
                 for (const auto& entry : fs::directory_iterator(ko)) {
                     if (!entry.is_regular_file() || entry.path().extension() != ".cpp") continue;
                     ++kernel_ops;
-                    CHECK(!fs::exists(root / "src/backends/ace/ops" / entry.path().filename()),
+                    CHECK(!fs::exists(root / "src/engine/ace_backend/ops" / entry.path().filename()),
                           "module ACE op wrapper removed from global backend ops");
                 }
             }
@@ -424,10 +424,10 @@ int main() {
     }
     CHECK(!fs::exists(root / "include/strata/ace"),
           "ACE kernel_refs removed from public include/strata/ace");
-    CHECK(fs::exists(root / "src/backends/ace/kernels/strata/ace/kernel_refs.hpp"),
+    CHECK(fs::exists(root / "src/engine/ace_backend/kernels/strata/ace/kernel_refs.hpp"),
           "ACE kernel_refs lives in backend internal include root");
     for (const char* legacy : {"ace_kernels_attn.c", "ace_kernels_gemv.c", "ace_kernels_gr.c", "ace_kernels_moe.c"}) {
-        CHECK(!fs::exists(root / "src/backends/ace" / legacy),
+        CHECK(!fs::exists(root / "src/engine/ace_backend" / legacy),
               "mixed module ACE_KERNEL source removed from global backend kernels");
     }
     for (const char* mod : {"gated_deltanet", "gemm", "hyper_connection", "mixture_of_experts",
@@ -436,8 +436,39 @@ int main() {
         CHECK(fs::exists(root / "src/modules" / mod / "kernels/ace_kernels_split_module.c"),
               "module owns split ACE_KERNEL source");
     }
-    CHECK(fs::exists(root / "src/backends/ace/kernels/ace_kernels_generic.c"),
-          "generic ACE kernels live in backend internal kernels directory");
+    CHECK(!fs::exists(root / "src/engine/ace_backend/kernels/ace_kernels_generic.c"),
+          "generic ACE kernels no longer live in the global backend directory");
+    CHECK(fs::exists(root / "src/modules/elementwise/kernels/ace_kernels_elementwise.c"),
+          "elementwise shared compute module owns generic device kernels");
+    {
+        const std::string sparse_c =
+            read_file(root / "src/modules/sparse_attention/kernels/ace_kernels_split_module.c");
+        CHECK(sparse_c.find("ACE_KERNEL(ace_append,") != std::string::npos,
+              "sparse_attention owns QSA append kernels");
+    }
+    for (const char* mod : {"elementwise", "gated_deltanet", "gemm", "hyper_connection",
+                            "mixture_of_experts", "per_layer_embedding", "quantization", "qwen4",
+                            "sampler", "sparse_attention", "speculative_decoding"}) {
+        CHECK(fs::exists(root / "src/modules" / mod / "kernels/ace_kernel_table.cpp"),
+              "module owns its private ACE kernel descriptor table");
+    }
+    {
+        const std::string launch = read_file(root / "src/engine/ace_backend/ace_launch.cpp");
+        CHECK(launch.find("static const AceKernelDesc kDescs[]") == std::string::npos &&
+                  launch.find("static const DescKey kKeys[]") == std::string::npos,
+              "ACE backend launch runtime has no global kernel descriptor table");
+    }
+    for (const char* d : {"runtime", "memory", "scheduler", "policy", "artifact"}) {
+        CHECK(fs::exists(root / "src/engine" / d),
+              "non-module infrastructure organized under src/engine domain directory");
+    }
+    for (const char* legacy_dir : {"core", "host", "compute", "model", "graph", "platform",
+                                   "backends", "comm", "ngram", "quant", "q4lite", "artifact"}) {
+        CHECK(!fs::exists(root / "src" / legacy_dir),
+              "legacy catch-all source directory removed after infrastructure reorganization");
+    }
+    CHECK(fs::exists(root / "src/framework/module.cpp"),
+          "module framework implementation lives in src/framework");
     CHECK(!fs::exists(root / "include/strata/spec"),
           "speculative drafting headers removed from public include tree");
     for (const char* h : {"controller.hpp", "draft_controller.hpp", "draft_copy.hpp", "draft_policy.hpp",
@@ -452,7 +483,7 @@ int main() {
           "legacy operations policy directory removed");
     CHECK(!fs::exists(root / "src/comm/split_dflash2.hpp"),
           "Qwen4-specific DFlash2 pipeline planner removed from generic comm directory");
-    CHECK(!fs::exists(root / "src/backends/ace/ace_prefill_gemm.cpp") &&
+    CHECK(!fs::exists(root / "src/engine/ace_backend/ace_prefill_gemm.cpp") &&
               fs::exists(root / "src/modules/gemm/kernels/ops/ace_prefill_gemm.cpp"),
           "prefill GEMM ACE host wrapper owned by gemm module");
     CHECK(fs::exists(root / "src/modules/qwen4/rules/split_dflash2.hpp"),
@@ -472,13 +503,13 @@ int main() {
         CHECK(fs::exists(root / "include/strata/scheduler" / std::string(h)),
               "generic scheduling policy header consolidated into scheduler infrastructure");
     }
-    CHECK(!fs::exists(root / "src/backends/ace/ace_kernels_tq.c"),
+    CHECK(!fs::exists(root / "src/engine/ace_backend/ace_kernels_tq.c"),
           "TQ ACE kernel source removed from global backend kernels");
     for (const char* mod : {"gemm", "mixture_of_experts", "sparse_attention"}) {
         CHECK(fs::exists(root / "src/modules" / mod / "kernels/ace_kernels_tq_module.c"),
               "module owns split TQ ACE kernel source");
     }
-    CHECK(!fs::exists(root / "src/backends/ace/ace_kernels_quant.c"),
+    CHECK(!fs::exists(root / "src/engine/ace_backend/ace_kernels_quant.c"),
           "quant ACE kernel source removed from global backend kernels");
     CHECK(fs::exists(root / "src/modules/quantization/kernels/ace_kernels_quant.c"),
           "quantization module owns quant ACE kernel source");
@@ -487,14 +518,14 @@ int main() {
     for (const char* h : {"fused_tile_rule.hpp", "gdn_chunk.hpp", "gdn_probe.hpp", "gemm.hpp",
                           "kernels.hpp", "mmq_ids_margin.hpp", "moe_fused.hpp", "moe_fused_iq.hpp",
                           "qsa_query_rows.hpp"}) {
-        CHECK(fs::exists(root / "src/backends/ace/kernels/strata/prefill" / std::string(h)),
+        CHECK(fs::exists(root / "src/engine/ace_backend/kernels/strata/prefill" / std::string(h)),
               "shared prefill helper lives in backend internal include root");
     }
     CHECK(!fs::exists(root / "include/strata/kernels"),
           "no public strata/kernels header directory remains");
-    CHECK(!fs::exists(root / "src/backends/ace/ops"),
+    CHECK(!fs::exists(root / "src/engine/ace_backend/ops"),
           "no global backend ops directory remains");
-    CHECK(fs::exists(root / "src/backends/ace/kernels/strata/kernels/gfx_arch.hpp"),
+    CHECK(fs::exists(root / "src/engine/ace_backend/kernels/strata/kernels/gfx_arch.hpp"),
           "shared ACE kernel support headers live in backend kernels directory");
     {
         const std::pair<const char*, const char*> kernel_sources[] = {
@@ -506,7 +537,7 @@ int main() {
         for (const auto& kv : kernel_sources) {
             CHECK(fs::exists(root / "src/modules" / kv.first / "kernels" / kv.second),
                   "module owns its pure ACE_KERNEL source file");
-            CHECK(!fs::exists(root / "src/backends/ace" / kv.second),
+            CHECK(!fs::exists(root / "src/engine/ace_backend" / kv.second),
                   "module ACE_KERNEL source removed from global backend kernels");
         }
     }

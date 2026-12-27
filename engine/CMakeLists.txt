@@ -1,6 +1,6 @@
 # Strata Engine - ACE-only build.
 #
-# Strata 的计算后端只有 AgierCompute / ACE：所有算子是 ACE_KERNEL（src/backends/ace/ace_kernels*.c），
+# Strata 的计算后端只有 AgierCompute / ACE：所有算子是 ACE_KERNEL（src/modules/*/kernels/*.c），
 # 宿主侧通过 strata::rt（基于 ACE）完成设备、内存、流与内核启动。不存在 CUDA/HIP/CPU 原生内核后端。
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.93 LANGUAGES C CXX)
@@ -51,11 +51,10 @@ file(GLOB STRATA_MODULE_KERNEL_ROOTS LIST_DIRECTORIES true CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/modules/*/kernels")
 include_directories(${STRATA_MODULE_KERNEL_ROOTS})
 # 跨模块共享的 ACE 内核基础头（位运算/架构/RoPE/公共启动封装），仅后端内部使用。
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/kernels)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/engine/ace_backend/kernels)
 
 set(STRATA_ACE_KERNEL_SOURCES
-    src/backends/ace/ace_kernels.c
-    src/backends/ace/kernels/ace_kernels_generic.c
+    src/engine/ace_backend/ace_kernels.c
 )
 # 各计算模块私有 ACE_KERNEL C 源文件自动发现。
 file(GLOB STRATA_MODULE_ACE_KERNEL_SOURCES CONFIGURE_DEPENDS
@@ -63,53 +62,53 @@ file(GLOB STRATA_MODULE_ACE_KERNEL_SOURCES CONFIGURE_DEPENDS
 list(APPEND STRATA_ACE_KERNEL_SOURCES ${STRATA_MODULE_ACE_KERNEL_SOURCES})
 
 file(GLOB STRATA_ACE_OP_SOURCES CONFIGURE_DEPENDS
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ace/kernels/ops/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/ace_backend/kernels/ops/*.cpp
 )
 
 set(STRATA_HOST_SOURCES
-    src/core/arch_defaults.cpp
-    src/core/block_types.cpp
-    src/core/conversation_file.cpp
-    src/core/conversation_memory.cpp
-    src/core/cpu_moe_pool.cpp
-    src/core/device.cpp
-    src/core/expert_cache.cpp
-    src/core/expert_source.cpp
-    src/core/graph.cpp
-    src/core/layout.cpp
-    src/core/native_dense.cpp
-    src/core/native_head.cpp
-    src/core/nv_defaults.cpp
-    src/core/peer_experts.cpp
-    src/core/peer_helper_client.cpp
-    src/core/pinned.cpp
-    src/core/remote_expert_opt.cpp
-    src/core/remote_experts.cpp
-    src/core/vmm.cpp
-    src/core/weights.cpp
-    src/compute/plan.cpp
-    src/model/model.cpp
-    src/graph/graph.cpp
-    src/compute/op_binding.cpp
-    src/platform/direct_file.cpp
-    src/platform/io_priority.cpp
-    src/platform/memory.cpp
-    src/platform/runtime.cpp
-    src/platform/vram_guard.cpp
-    src/ngram/ngram.cpp
-    src/ngram/ple_reader.cpp
-    src/host/expert_layout.cpp
-    src/host/hadamard.cpp
-    src/host/cpu_pool_host.cpp
-    src/quant/types.cpp
-    src/quant/dequant.cpp
-    src/quant/act_ref.cpp
-    src/quant/sk_codecs.cpp
-    src/host/nvfp4_decode_sm120_absent.cpp
-    src/artifact/strata_reader.cpp
-    src/q4lite/q4_file.cpp
-    src/backends/ace/ace_launch.cpp
-    src/host/loop_adapter_stub.cpp
+    src/engine/policy/arch_defaults.cpp
+    src/engine/scheduler/block_types.cpp
+    src/engine/scheduler/conversation_file.cpp
+    src/engine/scheduler/conversation_memory.cpp
+    src/engine/memory/cpu_moe_pool.cpp
+    src/engine/runtime/device.cpp
+    src/engine/memory/expert_cache.cpp
+    src/engine/memory/expert_source.cpp
+    src/engine/runtime/graph.cpp
+    src/engine/scheduler/layout.cpp
+    src/engine/artifact/native_dense.cpp
+    src/engine/artifact/native_head.cpp
+    src/engine/policy/nv_defaults.cpp
+    src/engine/memory/peer_experts.cpp
+    src/engine/runtime/peer_helper_client.cpp
+    src/engine/runtime/pinned.cpp
+    src/engine/memory/remote_expert_opt.cpp
+    src/engine/memory/remote_experts.cpp
+    src/engine/runtime/vmm.cpp
+    src/engine/memory/weights.cpp
+    src/engine/scheduler/plan.cpp
+    src/engine/scheduler/model.cpp
+    src/engine/scheduler/graph.cpp
+    src/engine/scheduler/op_binding.cpp
+    src/engine/runtime/direct_file.cpp
+    src/engine/runtime/io_priority.cpp
+    src/engine/runtime/memory.cpp
+    src/engine/runtime/runtime.cpp
+    src/engine/runtime/vram_guard.cpp
+    src/engine/artifact/ngram/ngram.cpp
+    src/engine/artifact/ngram/ple_reader.cpp
+    src/engine/scheduler/expert_layout.cpp
+    src/engine/scheduler/hadamard.cpp
+    src/engine/scheduler/cpu_pool_host.cpp
+    src/engine/artifact/quant/types.cpp
+    src/engine/artifact/quant/dequant.cpp
+    src/engine/artifact/quant/act_ref.cpp
+    src/engine/artifact/quant/sk_codecs.cpp
+    src/engine/scheduler/nvfp4_decode_sm120_absent.cpp
+    src/engine/artifact/strata_reader.cpp
+    src/engine/artifact/q4lite/q4_file.cpp
+    src/engine/ace_backend/ace_launch.cpp
+    src/engine/scheduler/loop_adapter_stub.cpp
 )
 
 file(GLOB_RECURSE STRATA_ZSTD_SOURCES CONFIGURE_DEPENDS third_party/zstd-dec/common/*.c third_party/zstd-dec/decompress/*.c)
@@ -136,8 +135,14 @@ foreach(module_dir IN LISTS STRATA_MODULE_DIRS)
         list(APPEND STRATA_MODULE_IDS "${module_id}")
         file(GLOB_RECURSE module_srcs CONFIGURE_DEPENDS "${module_dir}/*.cpp")
         list(APPEND STRATA_MODULE_SOURCES ${module_srcs})
+        set_property(SOURCE ${module_srcs} APPEND PROPERTY COMPILE_DEFINITIONS "STRATA_ACE_MODULE_ID=${module_id}")
         string(APPEND STRATA_MODULES_INDEX_CONTENT
             "extern \"C\" const strata::module::ModuleInterface* strata_module_entry_${module_id}() noexcept;\n")
+        if(EXISTS "${module_dir}/kernels/ace_kernel_table.cpp")
+            list(APPEND STRATA_KERNEL_MODULE_IDS "${module_id}")
+        else()
+            list(APPEND STRATA_KERNEL_MODULE_STUB_IDS "${module_id}")
+        endif()
     endif()
 endforeach()
 string(APPEND STRATA_MODULES_INDEX_CONTENT
@@ -151,12 +156,33 @@ string(APPEND STRATA_MODULES_INDEX_CONTENT
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/modules_index.cpp" "${STRATA_MODULES_INDEX_CONTENT}")
 
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/qwen4/prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite)
+# 各模块私有 ACE 内核表的自动查询索引：全局只保存模块查询入口，不保存任何内核目录。
+set(STRATA_KERNEL_INDEX_CONTENT
+"// 自动生成：请勿手改。\n#include <cstdio>\n#include <cstdlib>\n\nnamespace {\nstruct KernelModule { const char* id; const void* (*lookup)(const char*, const char*); };\n")
+foreach(module_id IN LISTS STRATA_KERNEL_MODULE_IDS)
+    string(APPEND STRATA_KERNEL_INDEX_CONTENT
+        "extern \"C\" const void* strata_ace_module_lookup_${module_id}(const char* base, const char* tkey);\n")
+endforeach()
+foreach(module_id IN LISTS STRATA_KERNEL_MODULE_STUB_IDS)
+    string(APPEND STRATA_KERNEL_INDEX_CONTENT
+        "extern \"C\" const void* strata_ace_module_lookup_${module_id}(const char*, const char*) { return nullptr; }\n")
+endforeach()
+string(APPEND STRATA_KERNEL_INDEX_CONTENT "\nconst KernelModule kKernelModules[] = {\n")
+foreach(module_id IN LISTS STRATA_KERNEL_MODULE_IDS)
+    string(APPEND STRATA_KERNEL_INDEX_CONTENT
+        "    {\"${module_id}\", &strata_ace_module_lookup_${module_id}},\n")
+endforeach()
+string(APPEND STRATA_KERNEL_INDEX_CONTENT
+"};\n}  // namespace\n\nextern \"C\" const void* strata_ace_desc_lookup(const char* base, const char* tkey) {\n    if (!base) return nullptr;\n    if (!tkey) tkey = \"\";\n    for (const KernelModule& m : kKernelModules) {\n        const void* p = m.lookup(base, tkey);\n        if (p) return p;\n    }\n    if (std::getenv(\"STRATA_ACE_DEBUG\"))\n        std::fprintf(stderr, \"[ACE] unmapped kernel: %s<%s>\\n\", base, tkey);\n    return nullptr;\n}\n")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/kernel_modules_index.cpp" "${STRATA_KERNEL_INDEX_CONTENT}")
+
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/qwen4/prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/artifact/q4lite)
 add_library(strata_objs OBJECT
     ${STRATA_HOST_SOURCES}
     ${STRATA_MODULE_SOURCES}
     ${CMAKE_CURRENT_BINARY_DIR}/generated/modules_index.cpp
-    src/module/module.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/kernel_modules_index.cpp
+    src/framework/module.cpp
     ${STRATA_ACE_OP_SOURCES}
     ${STRATA_ACE_KERNEL_SOURCES}
     ${STRATA_ZSTD_SOURCES}
@@ -177,10 +203,10 @@ if(STRATA_BUILD_TESTS)
     enable_testing()
     add_executable(test_compute_plan
         tests/compute/test_compute_plan.cpp
-        src/compute/plan.cpp
-        src/model/model.cpp
-        src/graph/graph.cpp
-        src/compute/op_binding.cpp
+        src/engine/scheduler/plan.cpp
+        src/engine/scheduler/model.cpp
+        src/engine/scheduler/graph.cpp
+        src/engine/scheduler/op_binding.cpp
     )
     target_include_directories(test_compute_plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/strata_geometry)
     target_compile_definitions(test_compute_plan PRIVATE STRATA_ENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
