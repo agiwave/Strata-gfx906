@@ -1,9 +1,13 @@
 // Qwen4 根模型计算模块（对外唯一入口 strata_module_entry_qwen4）。
 // 模型私有实现（legacy 引擎主流程）通过私有桥接符号运行；上层程序只通过统一模块接口调用。
+#include "model_session.hpp"
 #include "strata/module/module.hpp"
+#include "strata/platform/runtime.hpp"
 
 #include <cstdio>
+#include <cstring>
 #include <new>
+#include <string>
 
 extern int strata_program_generate_main(int argc, char** argv);
 
@@ -18,6 +22,7 @@ struct InstanceData {
     bool has_placement = false;
     bool has_shard = false;
     int run_status = 0;
+    strata::qwen4::ModelSession session;
 };
 
 bool valid_placement(const DevicePlacement& p) noexcept {
@@ -102,11 +107,65 @@ CreateResult create(const CreateArgs& args) noexcept {
         inst->shard = *args.shard;
         inst->has_shard = true;
     }
+    if (args.config != nullptr) {
+        if (args.config_bytes != sizeof(strata::qwen4::ModelSessionConfig)) {
+            delete inst;
+            r.status = kInvalidArgument;
+            std::snprintf(r.error, sizeof r.error, "qwen4: session config size mismatch");
+            return r;
+        }
+        strata::qwen4::ModelSessionConfig cfg{};
+        std::memcpy(&cfg, args.config, sizeof cfg);
+        bool bound = false;
+        try {
+            std::string err;
+            bound = inst->session.bind(cfg, err);
+            if (!bound) {
+                delete inst;
+                r.status = kInvalidArgument;
+                std::snprintf(r.error, sizeof r.error, "%s", err.c_str());
+                return r;
+            }
+        } catch (...) {
+            delete inst;
+            r.status = kRuntimeError;
+            std::snprintf(r.error, sizeof r.error, "qwen4: session bind failed");
+            return r;
+        }
+        (void) bound;
+    }
     r.instance = reinterpret_cast<Instance>(inst);
     return r;
 }
 
 void destroy(Instance h) noexcept { delete reinterpret_cast<InstanceData*>(h); }
+
+std::uint32_t run_session_op(InstanceData* inst, const ComputeCall& call, bool prefill) noexcept {
+    if (!inst->session.bound()) return kNotSupported;
+    if (call.inputs == nullptr || call.input_count < 2 || call.outputs == nullptr || call.output_count == 0)
+        return kInvalidArgument;
+    const void* tokens = call.inputs[0].data;
+    const void* positions = call.inputs[1].data;
+    void* logits = call.outputs[0].data;
+    if (tokens == nullptr || positions == nullptr || logits == nullptr) return kInvalidArgument;
+    if (call.inputs[0].bytes == 0 || call.inputs[0].bytes % sizeof(int64_t) != 0) return kInvalidArgument;
+    if (call.inputs[1].bytes != 0 && call.inputs[1].bytes < sizeof(int64_t)) return kInvalidArgument;
+    const int64_t n_tokens = static_cast<int64_t>(call.inputs[0].bytes / sizeof(int64_t));
+    const int64_t n_vocab = inst->session.vocabulary_size();
+    const std::uint64_t logits_bytes = static_cast<std::uint64_t>(n_vocab) * sizeof(float);
+    if (call.outputs[0].bytes != 0 && call.outputs[0].bytes < logits_bytes) return kInvalidArgument;
+    int64_t pos0 = 0;
+    if (strata::rt::memcpy(&pos0, positions, sizeof(pos0), strata::rt::CopyDeviceToHost) != strata::rt::Ok)
+        return kRuntimeError;
+    if (call.stream != nullptr) inst->session.set_stream(call.stream);
+    std::string err;
+    const bool ok = prefill
+                        ? inst->session.prefill(static_cast<const int64_t*>(tokens), n_tokens, pos0,
+                                                static_cast<float*>(logits), err)
+                        : inst->session.decode(static_cast<const int64_t*>(tokens), n_tokens, pos0,
+                                               static_cast<float*>(logits), err);
+    return ok ? kOk : kRuntimeError;
+}
 
 std::uint32_t compute(Instance h, const ComputeCall& call) noexcept {
     auto* inst = reinterpret_cast<InstanceData*>(h);
@@ -118,6 +177,10 @@ std::uint32_t compute(Instance h, const ComputeCall& call) noexcept {
         inst->run_status = strata_program_generate_main(pa->argc, pa->argv);
         return inst->run_status == 0 ? kOk : kRuntimeError;
     }
+    case 2:
+        return run_session_op(inst, call, true);
+    case 3:
+        return run_session_op(inst, call, false);
     case 6: {
         // 采样委托给 sampler 计算功能模块（同一输入/输出端口与 KernelOpArgs 契约）。
         const ModuleInterface* sampler = get("sampler");
@@ -128,8 +191,6 @@ std::uint32_t compute(Instance h, const ComputeCall& call) noexcept {
         sub.op = sample_op;
         return sampler->compute(nullptr, sub);
     }
-    case 2:
-    case 3:
     case 4:
     case 5:
     default:

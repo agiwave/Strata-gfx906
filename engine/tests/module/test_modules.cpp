@@ -1,5 +1,6 @@
 // tests/module/test_modules.cpp - 模块框架、自动发现、平级目录边界与多设备字段测试。
 #include "strata/module/module.hpp"
+#include "../../src/modules/qwen4/model_session.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -527,6 +528,54 @@ int main() {
         CreateResult cr = qwen->create(ca);
         CHECK(cr.status == kOk && cr.instance != nullptr, "model accepts current host services version");
         if (cr.instance) qwen->destroy(cr.instance);
+        unsigned char bad_cfg = 0;
+        CreateArgs ca_bad_cfg = ca;
+        ca_bad_cfg.config = &bad_cfg;
+        ca_bad_cfg.config_bytes = sizeof(bad_cfg);
+        CreateResult bad_cfg_r = qwen->create(ca_bad_cfg);
+        CHECK(bad_cfg_r.status == kInvalidArgument && bad_cfg_r.instance == nullptr,
+              "model rejects session config of wrong size");
+        strata::qwen4::ModelSessionConfig empty_session_cfg{};
+        CreateArgs ca_empty_cfg = ca;
+        ca_empty_cfg.config = &empty_session_cfg;
+        ca_empty_cfg.config_bytes = sizeof(empty_session_cfg);
+        CreateResult empty_cfg_r = qwen->create(ca_empty_cfg);
+        CHECK(empty_cfg_r.status == kInvalidArgument && empty_cfg_r.instance == nullptr,
+              "model rejects session config with missing resources");
+        {
+            strata::qwen4::ModelSession session;
+            std::string session_err;
+            CHECK(!session.bind(empty_session_cfg, session_err) && !session_err.empty(),
+                  "model session requires bound resources");
+            strata::core::SessionState state{};
+            strata::qwen4::ModelSessionConfig cfg{};
+            cfg.resources.state = &state;
+            cfg.resources.prefill = reinterpret_cast<strata::prefill::Prefill*>(&cfg);
+            CHECK(!session.bind(cfg, session_err) && !session_err.empty(),
+                  "model session rejects missing weights/geometry");
+            strata::core::ModelGeometry geometry{};
+            cfg.resources.weights = reinterpret_cast<const strata::core::WeightTable*>(&cfg);
+            cfg.resources.geometry = &geometry;
+            CHECK(!session.bind(cfg, session_err) && !session_err.empty(),
+                  "model session rejects invalid geometry");
+            geometry.n_embd = 2048;
+            geometry.n_layers = 48;
+            CHECK(!session.bind(cfg, session_err) && !session_err.empty(),
+                  "model session rejects uninitialized state");
+            CHECK(!session.bound(), "failed bind leaves session unbound");
+        }
+        CreateResult unbound = qwen->create(ca);
+        CHECK(unbound.status == kOk && unbound.instance != nullptr, "model creates unbound in-process session");
+        if (unbound.instance) {
+            ComputeCall cc{};
+            cc.op = op_id(s, "prefill");
+            CHECK(qwen->compute(unbound.instance, cc) == kNotSupported,
+                  "unbound model session rejects prefill until resources are bound");
+            cc.op = op_id(s, "decode");
+            CHECK(qwen->compute(unbound.instance, cc) == kNotSupported,
+                  "unbound model session rejects decode until resources are bound");
+            qwen->destroy(unbound.instance);
+        }
         host.api_version = kHostServicesApiVersion + 1;
         CreateResult bad = qwen->create(ca);
         CHECK(bad.status == kInvalidArgument && bad.instance == nullptr,

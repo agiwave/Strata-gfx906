@@ -58,7 +58,7 @@
 
 ### 热路径与符号可见性
 
-- `module::invoke` 使用线程本地直接映射缓存把 `(module id, op name)` 解析结果缓存为模块接口与 op 编号，避免每 token/每层的模块索引与 schema 字符串扫描；缓存按键内容校验，支持同一缓冲换内容后的正确失效。
+- `module::invoke` 使用线程本地直接映射缓存把 `(module id, op name)` 解析结果缓存为模块接口与 op 编号，避免每 token/每层的模块索引与 schema 字符串扫描；缓存按键内容校验，支持同一缓冲换内容后的正确失效，并区分“模块不存在（`kNotFound`）”与“模块存在但 op 不存在（`kNotSupported`）”的负结果。
 - `strata_objs` 以 `-fvisibility=hidden` 编译，默认不导出模块内部符号，仅统一模块入口与框架必要接口参与链接。
 
 ### 内核模块 op 参数
@@ -84,7 +84,8 @@ argmax；proposal gated measure 不走该捷径），非贪心 verify（`kind=0`
 
 - `test_modules`：自动发现、schema 完整性、平级目录/统一入口边界、基础设施不混入模块、多分片 placement/shard 实例创建销毁测试。
 - `test_module_kernels`：有可用设备时在真实设备上验证 `elementwise`/`quantization`/`gemm`/`sampler` 的 compute op，无设备时打印跳过并返回成功。
-- `test_compute_plan` 4913 项、`test_modules` 778 项、`test_module_kernels` 111 项、`qwen4_blocks` golden 41/41 项、多轮 smoke `MULTI_TURN_OK`（覆盖 `speculative_decoding` 贪心验证窗口、非贪心拒绝采样 verify、q 列表接受、proposal mu/NULL tail/error、贪心草稿逐行 argmax、非贪心耦合草稿采样与历史惩罚窗口，以及 `coupled_draft_stage` 映射拷贝与 `spec_draft_sample` q 列表设备测试）全部通过；Qwen4 块级 golden 41 项通过；多轮 smoke 输出 `MULTI_TURN_OK`；重构后 8K prefill 复测 8084 fresh tokens 为 1041.4 tok/s（不低于约 1040 tok/s 基线），decode 107 tok/s。
+- `test_compute_plan` 4913 项、`test_modules` 788 项、`test_module_kernels` 111 项、`qwen4_blocks` golden 41/41 项、多轮 smoke `MULTI_TURN_OK`（覆盖 `speculative_decoding` 贪心验证窗口、非贪心拒绝采样 verify、q 列表接受、proposal mu/NULL tail/error、贪心草稿逐行 argmax、非贪心耦合草稿采样与历史惩罚窗口，以及 `coupled_draft_stage` 映射拷贝与 `spec_draft_sample` q 列表设备测试）全部通过；Qwen4 块级 golden 41 项通过；多轮 smoke 输出 `MULTI_TURN_OK`；重构后 8K prefill 复测 8084 fresh tokens 为 1041.4 tok/s（不低于约 1040 tok/s 基线），decode 107 tok/s。
+- qwen4 进程内模型会话 API：新增 `src/modules/qwen4/model_session.{hpp,cpp}`，调用方绑定已加载的 `WeightTable/ModelGeometry/SessionState/Prefill`（及可选 `NativeHead`）后即可在进程内调用 `prefill`/`decode`（设备侧 int64 token/position 输入，末 token 设备侧 float logits 输出）；`qwen4` 模块 `create` 支持 `ModelSessionConfig` 绑定资源，`compute` 的 `prefill`/`decode` op 已接入同一实现。未绑定会话返回 `kNotSupported`，配置尺寸不符或资源缺失返回 `kInvalidArgument`；实际权重加载仍复用既有引擎路径。
 - 本机 `mtp-bf16/tensors` 旁路目录仅完成 10/31 个 tensor 拉取（约 129 MB / 1.72 GB），但不能据此判断缺少 MTP 数据：完整 MTP 层位于主模型分片 `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` 的 `blk.40.*`（30 个 tensor，含 `nextn.eh_proj`）。使用 `qwen4_mtp_rt.py --gguf .../00001-of-00002.gguf --out /tmp/mtp-rt-native --experts native` 生成约 593 MB 的原生格式运行包（`gu_type=13/d_type=13`；`iq4_nl` 类型 20 没有对应的 ACE 原生专家内核，不在当前支持范围）。
 - 以该运行包启动 `--mtp /tmp/mtp-rt-native --mtp-draft-vocab .../draft_vocab.bin --prefill auto` + `STRATA_SPEC_COUPLED=1`，MTP draft head 加载、验证窗口 warm-up、贪心与温度 0.8 多轮请求均返回 HTTP 200，日志统计草稿接受（如 `drafts accepted 24 of 35`）；已补齐的 ACE 缺口包括 `ring_kernel`、`norm_grouped`、`add_streams_broadcast_kernel`、`window_ids_floor/window_ids_floors`、`dense_steps_kernel`、`group_resident/group_resident_wide`、`row_top_prob_kernel`、`copy_row_to_first_kernel`、`mtp_select_kernel`、`force_token_kernel`、`map_ids_kernel`、`ident_hits_kernel`、`or_u32_rows_kernel`、`copy_from_mapped_multi_kernel`，以及 GGUF Q8_0 MMVQ 回退与融合 `native_mmvq_pair` 回退。实际默认多拷贝路径已通过，不再依赖 `STRATA_MTP_MULTI_COPY=0`。
 - 多设备测试块已加入 `test_module_kernels`（`device_count()>1` 时在其余设备创建设备放置实例并执行 elementwise）；本机 ACE runtime 当前暴露 1 个设备，故该块跳过、未新增检查计数，真实多设备执行路径仍未实测。
