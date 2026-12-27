@@ -505,41 +505,44 @@ static bool sample_tokens_spec_impl(const float* logits, int n_tokens, int n_voc
     // Proposal（MuOffer gated measure）在贪心目标下仍需 mu 归一化与零残差错误契约，不走此捷径。
     if (logits == nullptr || out == nullptr || n_tokens <= 0 || n_vocab <= 0) return false;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) return false;
+    if (n_q < 0 || n_q > n_tokens) return false;
+    if (n_q > 0 && qbuf == nullptr) return false;
+    if (n_tokens > 1 && dtok == nullptr) return false;
+    const bool greedy_target = p.greedy || sampler_temperature_greedy(p.temperature);
     if constexpr (!Augmented) {
-        if (p.greedy || sampler_temperature_greedy(p.temperature)) {
+        if (greedy_target) {
             sample_tokens(logits, n_tokens, n_vocab, history, history_len, p, out, stream);
             return true;
         }
-        const int k = sampled_k(p.top_k, n_vocab);
-        const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
-        const SamplerDevShape sd = sampler_dev_shape();
-        const bool part_hw_ok = sd.wave >= 32 && sd.max_threads >= kSplitPartThreads &&
-                                (kSplitPartThreads % sd.wave) == 0 &&
-                                (sd.max_shared == 0 || sd.max_shared >= kSplitPartShmem);
-        const bool merge_hw_ok = sd.wave >= 32 && sd.wave <= sd.max_threads && k <= kSelMax &&
-                                 (sd.max_shared == 0 || sd.max_shared >= kSplitVerifyShmem);
-        int2* scratch = nullptr;
-        if (part_hw_ok && merge_hw_ok && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
-            !stream_capturing(stream))
-            scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
-        if (scratch == nullptr) return false;
-        ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_part_kernel_v0),
-                                    ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, (unsigned) n_tokens))),
-                                    ::strata::rt::to_dim3(((unsigned) kSplitPartThreads)), (size_t)(0),
-                                    (::strata::rt::Stream) stream, logits, n_vocab, history, history_len, p, k,
-                                    n_blocks, scratch);
-        if (strata::rt::last_error() != strata::rt::Ok) return false;
-        ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_spec_verify_merge_kernel_v0),
-                                    ::strata::rt::to_dim3((unsigned) n_tokens),
-                                    ::strata::rt::to_dim3((unsigned) sd.wave), (size_t)(0),
-                                    (::strata::rt::Stream) stream, scratch, n_blocks, n_vocab, p, k, n_tokens,
-                                    dtok, qbuf, n_q, out);
-        return strata::rt::last_error() == strata::rt::Ok;
+    } else {
+        // proposal gated measure 不走贪心快捷路径；贪心目标下不启动随机验证核。
+        if (greedy_target) return false;
     }
-    (void) logits; (void) n_tokens; (void) n_vocab; (void) history; (void) history_len;
-    (void) p; (void) dtok; (void) qbuf; (void) n_q; (void) out; (void) stream;
-    // proposal 门控 measure 路径仍待内核移植：返回 false 由调用方按错误契约处理。
-    return false;
+    const int k = sampled_k(p.top_k, n_vocab);
+    const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
+    const SamplerDevShape sd = sampler_dev_shape();
+    const bool part_hw_ok = sd.wave >= 32 && sd.max_threads >= kSplitPartThreads &&
+                            (kSplitPartThreads % sd.wave) == 0 &&
+                            (sd.max_shared == 0 || sd.max_shared >= kSplitPartShmem);
+    const bool merge_hw_ok = sd.wave >= 32 && sd.wave <= sd.max_threads && k <= kSelMax &&
+                             (sd.max_shared == 0 || sd.max_shared >= kSplitVerifyShmem);
+    int2* scratch = nullptr;
+    if (part_hw_ok && merge_hw_ok && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
+        !stream_capturing(stream))
+        scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
+    if (scratch == nullptr) return false;
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_split_part_kernel_v0),
+                                ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) n_blocks, (unsigned) n_tokens))),
+                                ::strata::rt::to_dim3(((unsigned) kSplitPartThreads)), (size_t)(0),
+                                (::strata::rt::Stream) stream, logits, n_vocab, history, history_len, p, k,
+                                n_blocks, scratch);
+    if (strata::rt::last_error() != strata::rt::Ok) return false;
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_sampler_spec_verify_merge_kernel_v0),
+                                ::strata::rt::to_dim3((unsigned) n_tokens),
+                                ::strata::rt::to_dim3((unsigned) sd.wave), (size_t)(0),
+                                (::strata::rt::Stream) stream, scratch, n_blocks, n_vocab, p, k, n_tokens,
+                                dtok, qbuf, n_q, out, Augmented ? 1 : 0);
+    return strata::rt::last_error() == strata::rt::Ok;
 }
 
 bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,

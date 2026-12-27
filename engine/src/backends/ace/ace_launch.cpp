@@ -1900,6 +1900,7 @@ struct AceSamplerSpecVerifyMergeArgs {
     const int* qbuf;
     int n_q;
     int* out;
+    int augmented;
 };
 static_assert(sizeof(AceSamplerSpecVerifyMergeArgs) <= sizeof(AceGrArgs),
               "sampler spec verify merge packed args fit scratch");
@@ -2072,6 +2073,7 @@ void adapt_sampler_spec_verify_merge(void** args, void* scratch) {
     d->qbuf = *(const int* const*)args[7];
     d->n_q = *(const int*)args[8];
     d->out = *(int* const*)args[9];
+    d->augmented = *(const int*)args[10];
     args[0] = scratch;
 }
 

@@ -583,6 +583,7 @@ ACE_KERNEL(ace_sampler_spec_verify_merge,
         const int* qbuf;
         int n_q;
         int* out;
+        int augmented;
     } strata_ace_sampler_spec_verify_merge_args_t;
 
     void ace_sampler_spec_verify_merge(strata_ace_sampler_spec_verify_merge_args_t a) {
@@ -716,13 +717,21 @@ ACE_KERNEL(ace_sampler_spec_verify_merge,
         if (tid != 0) return;
         const unsigned long long pos = a.counter + (unsigned long long) t;
         const int d = (t < a.n_tokens - 1 && a.dtok) ? a.dtok[t] : -1;
+        const int has_q = t < a.n_q;
         const int* qid = 0;
         const float* qpr = 0;
-        if (a.qbuf && t < a.n_q) {
+        if (a.qbuf && has_q) {
             qid = a.qbuf + (size_t) t * 128;
             qpr = (const float*) (qid + 64);
         }
-        int dec = 0; /* 0=plain, 1=accept, 2=reject */
+        /* proposal 行类型：0=PlainBonus, 1=MuOffer, 2=PointOffer, 3=NullTail */
+        int kind = 0;
+        if (a.augmented) {
+            if (t == a.n_tokens - 1) kind = (a.n_q == a.n_tokens) ? 3 : 0;
+            else kind = has_q ? 1 : 2;
+        }
+        const int kProposalError = (int) 0x80000001u;
+        int dec = 0; /* 0=plain, 1=accept, 2=reject, 3=error packet */
         int point = 1;
         if (d >= 0) {
             double pd = 0.0;
@@ -736,9 +745,16 @@ ACE_KERNEL(ace_sampler_spec_verify_merge,
             point = qd > 0.0 ? 0 : 1;
             const float u = strata_ace_sampler_philox_uniform(a.seed, pos | (1ull << 62));
             dec = (pd > 0.0 && (point ? (double) u < pd : (double) u * qd < pd)) ? 1 : 2;
+            if (a.augmented && has_q && !(qd > 0.0 && qd <= 1.0e300)) dec = 3;
+        }
+        if (a.augmented) {
+            if (kind == 1 && (d < 0 || d >= a.n_vocab)) dec = 3;
+            if (kind == 3) { dec = 2; point = 0; }
         }
         int tok = 0;
-        if (dec == 0) {
+        if (dec == 3) {
+            tok = kProposalError;
+        } else if (dec == 0) {
             const float u = strata_ace_sampler_philox_uniform(a.seed, pos);
             double cum = 0.0;
             tok = sel_ids[n_keep > 0 ? n_keep - 1 : 0];
@@ -767,7 +783,8 @@ ACE_KERNEL(ace_sampler_spec_verify_merge,
                 sum += wi;
             }
             if (!(sum > 0.0)) {
-                tok = d;
+                if (a.augmented) tok = kind == 3 ? kProposalError : d;
+                else tok = d;
             } else {
                 const float u = strata_ace_sampler_philox_uniform(a.seed, pos | (1ull << 63));
                 double cum = 0.0;

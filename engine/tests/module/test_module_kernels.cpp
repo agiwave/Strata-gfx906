@@ -452,6 +452,156 @@ int main() {
         }
     }
 
+    // ---- speculative_decoding: proposal 门控 measure（mu 列表 + 残差/PlainBonus） ----
+    {
+        const ModuleInterface* sd = get("speculative_decoding");
+        if (sd) {
+            constexpr int rows = 3;
+            constexpr int vocab = 4;
+            const std::vector<float> logits = {
+                0.0f, 0.0f, 0.0f, 0.0f,
+                10.0f, 0.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 0.0f, 10.0f,
+            };
+            const std::vector<int32_t> drafts = {1, 1};
+            std::vector<int32_t> qhost(2 * 128, -1);
+            auto set_mu = [&](int row, const std::vector<int32_t>& ids, const std::vector<float>& probs) {
+                int32_t* base = qhost.data() + row * 128;
+                float* pr = reinterpret_cast<float*>(base + 64);
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    base[i] = ids[i];
+                    pr[i] = probs[i];
+                }
+            };
+            set_mu(0, {1}, {0.1f});
+            set_mu(1, {1}, {0.5f});
+            void* ld = dev_alloc(logits.size() * sizeof(float));
+            void* dd = dev_alloc(drafts.size() * sizeof(int32_t));
+            void* qd = dev_alloc(qhost.size() * sizeof(int32_t));
+            void* od = dev_alloc(rows * sizeof(int32_t));
+            CHECK(ld && dd && qd && od, "alloc spec proposal buffers");
+            if (ld && dd && qd && od && h2d(ld, logits.data(), logits.size() * sizeof(float)) &&
+                h2d(dd, drafts.data(), drafts.size() * sizeof(int32_t)) &&
+                h2d(qd, qhost.data(), qhost.size() * sizeof(int32_t))) {
+                CreateArgs ca;
+                CreateResult cr = sd->create(ca);
+                if (cr.instance) {
+                    TensorPort in[4] = {{{ld}, logits.size() * sizeof(float)},
+                                         {{nullptr}, 0},
+                                         {{dd}, drafts.size() * sizeof(int32_t)},
+                                         {{qd}, qhost.size() * sizeof(int32_t)}};
+                    TensorPort out{{od}, rows * sizeof(int32_t)};
+                    KernelOpArgs ka;
+                    ka.kind = 1;
+                    ka.rows = rows;
+                    ka.n_out = vocab;
+                    ka.greedy = 0;
+                    ka.temperature = 1.0f;
+                    ka.top_k = 4;
+                    ka.top_p = 1.0f;
+                    ka.min_p = 0.0f;
+                    ka.min_keep = 1;
+                    ka.seed = 1;
+                    ka.counter = 0;
+                    ka.penalty_last_n = 0;
+                    ka.n_q = 2;
+                    ComputeCall call;
+                    call.op = op_id(sd->describe(), "verify");
+                    call.inputs = in;
+                    call.input_count = 4;
+                    call.outputs = &out;
+                    call.output_count = 1;
+                    call.args = &ka;
+                    call.stream = stream;
+                    CHECK(sd->compute(cr.instance, call) == kOk, "proposal verify computes");
+                    CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "proposal verify stream sync");
+                    std::vector<int32_t> toks(rows, -1);
+                    if (d2h(toks.data(), od, rows * sizeof(int32_t))) {
+                        CHECK(toks[0] == 1, "proposal accepts mu offer within mass");
+                        CHECK(toks[1] == 0, "proposal rejects to residual p-mu");
+                        CHECK(toks[2] == 3, "proposal plain bonus row sample");
+                    }
+                    sd->destroy(cr.instance);
+                }
+            }
+            if (ld) strata::rt::free(ld);
+            if (dd) strata::rt::free(dd);
+            if (qd) strata::rt::free(qd);
+            if (od) strata::rt::free(od);
+        }
+    }
+
+    // ---- speculative_decoding: proposal 无效 mu 与 NULL tail ----
+    {
+        const ModuleInterface* sd = get("speculative_decoding");
+        if (sd) {
+            constexpr int rows = 2;
+            constexpr int vocab = 4;
+            const std::vector<float> logits = {
+                0.0f, 0.0f, 0.0f, 0.0f,
+                10.0f, 0.0f, 0.0f, 0.0f,
+            };
+            const std::vector<int32_t> drafts = {2};
+            std::vector<int32_t> qhost(2 * 128, -1);
+            qhost[0] = 1;
+            reinterpret_cast<float*>(qhost.data() + 64)[0] = 1.0f;
+            qhost[128 + 0] = 0;
+            reinterpret_cast<float*>(qhost.data() + 128 + 64)[0] = 0.2f;
+            void* ld = dev_alloc(logits.size() * sizeof(float));
+            void* dd = dev_alloc(drafts.size() * sizeof(int32_t));
+            void* qd = dev_alloc(qhost.size() * sizeof(int32_t));
+            void* od = dev_alloc(rows * sizeof(int32_t));
+            CHECK(ld && dd && qd && od, "alloc spec proposal error buffers");
+            if (ld && dd && qd && od && h2d(ld, logits.data(), logits.size() * sizeof(float)) &&
+                h2d(dd, drafts.data(), drafts.size() * sizeof(int32_t)) &&
+                h2d(qd, qhost.data(), qhost.size() * sizeof(int32_t))) {
+                CreateArgs ca;
+                CreateResult cr = sd->create(ca);
+                if (cr.instance) {
+                    TensorPort in[4] = {{{ld}, logits.size() * sizeof(float)},
+                                         {{nullptr}, 0},
+                                         {{dd}, drafts.size() * sizeof(int32_t)},
+                                         {{qd}, qhost.size() * sizeof(int32_t)}};
+                    TensorPort out{{od}, rows * sizeof(int32_t)};
+                    KernelOpArgs ka;
+                    ka.kind = 1;
+                    ka.rows = rows;
+                    ka.n_out = vocab;
+                    ka.greedy = 0;
+                    ka.temperature = 1.0f;
+                    ka.top_k = 4;
+                    ka.top_p = 1.0f;
+                    ka.min_p = 0.0f;
+                    ka.min_keep = 1;
+                    ka.seed = 1;
+                    ka.counter = 0;
+                    ka.penalty_last_n = 0;
+                    ka.n_q = 2;
+                    ComputeCall call;
+                    call.op = op_id(sd->describe(), "verify");
+                    call.inputs = in;
+                    call.input_count = 4;
+                    call.outputs = &out;
+                    call.output_count = 1;
+                    call.args = &ka;
+                    call.stream = stream;
+                    CHECK(sd->compute(cr.instance, call) == kOk, "proposal error/null computes");
+                    CHECK(strata::rt::stream_sync(stream) == strata::rt::Ok, "proposal error/null sync");
+                    std::vector<int32_t> toks(rows, -1);
+                    if (d2h(toks.data(), od, rows * sizeof(int32_t))) {
+                        CHECK(toks[0] == -2147483647, "proposal emits error token for missing mu");
+                        CHECK(toks[1] == 0, "null tail samples residual p-mu");
+                    }
+                    sd->destroy(cr.instance);
+                }
+            }
+            if (ld) strata::rt::free(ld);
+            if (dd) strata::rt::free(dd);
+            if (qd) strata::rt::free(qd);
+            if (od) strata::rt::free(od);
+        }
+    }
+
     strata::rt::stream_destroy(stream);
     if (g_failures == 0) {
         std::printf("MODULE_KERNELS_TEST_OK checks=%d\n", g_checks);

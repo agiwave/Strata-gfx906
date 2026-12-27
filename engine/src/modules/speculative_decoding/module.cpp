@@ -1,7 +1,7 @@
 // Speculative Decoding 计算功能模块（DFlash2/MTP 为内部实现变体；对外唯一入口 strata_module_entry_speculative_decoding）。
-// 贪心采样下 verify 使用逐行 argmax 等价快速路径；非贪心 verify（kind 0）走 ACE
-// spec_verify_merge 拒绝采样内核（支持点质量草稿与 q 列表）；proposal 门控 measure 仍返回
-// kRuntimeError 让调用方按错误契约处理；draft 的贪心路径可用，非贪心耦合草稿采样返回 kNotSupported。
+// 贪心采样下 verify 使用逐行 argmax 等价快速路径；非贪心 verify（kind 0）与 proposal 门控
+// measure（kind 1）走 ACE spec_verify_merge 内核（支持点质量草稿、q/mu 列表、NULL tail 与错误包契约）。
+// draft 的贪心路径可用，非贪心耦合草稿采样仍返回 kNotSupported。
 #include "strata/module/module.hpp"
 
 #include "strata/kernels/sampler.hpp"
