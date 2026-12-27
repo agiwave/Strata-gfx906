@@ -54,6 +54,9 @@ ace_kernel_t strata_ace_get_resident_plan(void);
 ace_kernel_t strata_ace_get_ace_router_top10_wave(void);
 ace_kernel_t strata_ace_get_group_resident(void);
 ace_kernel_t strata_ace_get_group_resident_wide(void);
+ace_kernel_t strata_ace_get_hit_select(void);
+ace_kernel_t strata_ace_get_hit_select_multi(void);
+ace_kernel_t strata_ace_get_add_hits(void);
 }
 
 namespace strata { namespace ace { namespace {
@@ -523,6 +526,10 @@ int resident_plan_filter(const void*, const size_t grid[3], const size_t block[3
 
     static const int group_resident_args[10] = {0, (int)sizeof(int), (int)sizeof(int), 0, (int)sizeof(long long), 0, 0, 0, 0, 0};
 
+    static const int hit_select_args[7] = {0, 0, (int)sizeof(int), (int)sizeof(int), 0, 0, 0};
+
+    static const int add_hits_args[5] = {0, 0, 0, 0, (int)sizeof(int)};
+
     static const int resident_plan_args[13] = {0, (int)sizeof(int), (int)sizeof(int), 0,
                                                (int)sizeof(int), 0, 0, (int)sizeof(long long),
                                                0, (int)sizeof(long long), 0, (int)sizeof(int), 0};
@@ -557,6 +564,9 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_ace_router_top10_wave, ACE_DTYPE_FLOAT32, ace_router_top10_wave_args, 6, nullptr, nullptr, false },
     { strata_ace_get_group_resident, ACE_DTYPE_FLOAT32, group_resident_args, 10, nullptr, nullptr, false },
     { strata_ace_get_group_resident_wide, ACE_DTYPE_FLOAT32, group_resident_args, 10, nullptr, nullptr, false },
+    { strata_ace_get_hit_select, ACE_DTYPE_FLOAT32, hit_select_args, 7, nullptr, nullptr, false },
+    { strata_ace_get_hit_select_multi, ACE_DTYPE_FLOAT32, hit_select_args, 7, nullptr, nullptr, false },
+    { strata_ace_get_add_hits, ACE_DTYPE_FLOAT32, add_hits_args, 5, nullptr, nullptr, false },
 };
 
 static const DescKey kKeys[] = {
@@ -588,6 +598,9 @@ static const DescKey kKeys[] = {
     { "ace_router_top10_wave", "", 25 },
     { "group_resident_kernel", "", 26 },
     { "group_resident_wide_kernel", "", 27 },
+    { "hit_select_kernel", "", 28 },
+    { "hit_select_multi_kernel", "", 29 },
+    { "add_hits_kernel", "", 30 },
 };
 
 }  // namespace

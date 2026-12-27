@@ -491,7 +491,7 @@ bool Prefill::bind_stage_helper(int64_t T) {
     return true;
 }
 
-bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err) {
+bool Prefill::set_peer(strata::mixture_of_experts::PeerExpertTier* peer, int64_t cap_rows, std::string& err) {
     Impl& m = *impl_;
     if (peer == nullptr || !peer->valid()) { m.pp.reset(); return true; }
     // Without P2P the activations and the result rows take the mapped host route of the layer split's helper
@@ -2825,7 +2825,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     // --peer-device with MMQ: MMQ only, whether or not the peer took the prompt path (set_peer can decline), as
                     // fused_ring() chose MMQ's buffer layout.  Without MMQ the share is always declined: the
                     // kernels the walk picks without the flag, in MMQ's buffer layout (own_only_line.hpp peer_keeps_mmq)
-                    const bool no_peer = !m.pp && !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild);
+                    const bool no_peer = !m.pp && !strata::prefill::peer_keeps_mmq(strata::mixture_of_experts::peer_portable(), kPfOwnOnlyBuild);
                     const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
                     // a Hadamard-folded layer (APR / Gyro) on the fused kernels: only the trellis pairs (CUDA, STRATA_PF_FUSED_TQ=1: native_supported
                     // answers for them only with it), block 128: the gate/up input rotated into m.Xr as the MMQ path does, the down input

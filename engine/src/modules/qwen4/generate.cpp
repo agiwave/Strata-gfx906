@@ -819,6 +819,9 @@ int strata_program_generate_main(int argc, char** argv) {
             setenv("STRATA_PRIMARY_DEVICE", std::to_string(resolved[0]).c_str(), 1);
             ::strata::program::RuntimeConfig::set_default("STRATA_PRIMARY_DEVICE", std::to_string(resolved[0]).c_str());
             o.device_policy = hot_name + "-" + cold_name;
+            // 冷加速器由本进程 ACE 运行时直接调度（MoE 模块 PeerExpertTier 冷专家层 + 设备 PLE），不再走 helper 子进程。
+            o.peer_device = has_peer ? resolved[peer_i] : -1;
+            o.order_peer_inprocess = has_peer;
             if (budgets[0] > 0) o.hot_expert_budget_bytes = budgets[0];
             if (has_peer && budgets[peer_i] > 0) o.hip_budget_bytes = budgets[peer_i];
             if (has_cpu && budgets[cpu_i] > 0) setenv("STRATA_CPU_BUDGET_BYTES", std::to_string(budgets[cpu_i]).c_str(), 1);
@@ -909,6 +912,8 @@ int strata_program_generate_main(int argc, char** argv) {
 #define PEER_HELPER_BINARY "strata-cuda-helper"
 #define PEER_HELPER_LABEL "cuda"
             bool peer_helper = false;
+            // --device-order 的冷加速器由本进程 ACE 运行时直接执行（MoE PeerExpertTier + 设备 PLE）。
+            const bool inproc_peer = o.order_peer_inprocess && peer_on(o);
             bool ple_on_peer = (ple == (hot == "cuda" ? "hip" : "cuda"));
             if (cold == "cpu") {
                 // default: cold experts and PLE on the CPU pool / CPU RAM
@@ -920,9 +925,17 @@ int strata_program_generate_main(int argc, char** argv) {
                 policy_env("STRATA_PREFILL_CPU_SHARE", "0", 0);
             } else if (cold == "hip" || (hot == "hip" && cold == "cuda")) {
                 if (!((hot == "cuda" && cold == "hip") || (hot == "hip" && cold == "cuda"))) {
-                    std::fprintf(stderr, "strata generate: device policy: cold device %s is not a peer helper in this build\n", cold.c_str());
+                    std::fprintf(stderr, "strata generate: device policy: cold device %s is not a peer device in this build\n", cold.c_str());
                     return 2;
                 }
+                if (inproc_peer) {
+                    // 同一进程内 ACE 运行时同时持有两个后端设备：主设备保留热专家缓存，冷设备由
+                    // PeerExpertTier 直接通过 ACE MoE 模块内核执行，无需 helper 子进程和共享内存协议。
+                    o.mmap_experts = true;
+                    o.resident_cpu_experts = o.resident_pin = o.resident_soft = false;
+                    policy_env("STRATA_PREFILL_CPU_SHARE", "0", 0);
+                    policy_env("STRATA_DISJOINT_ADAPT", "1", 0);
+                } else {
                 o.expert_cache_remote[0] = std::numeric_limits<int>::max();
                 o.expert_cache_remote_auto[0] = true;
                 peer_helper = true;
@@ -950,6 +963,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 }
                 policy_env(PEER_HELPER_PACK_ENV, o.pack.c_str(), 0);
                 if (!o.native_preset.empty()) policy_env(PEER_HELPER_NATIVE_ENV, o.native_preset.c_str(), 0);
+                }
             } else if (cold == "cuda") {
                 std::fprintf(stderr, "strata generate: device policy: cold device cuda needs a HIP build (this build's hot device is cuda); use a HIP build for hip+cuda\n");
                 return 2;
@@ -962,8 +976,8 @@ int strata_program_generate_main(int argc, char** argv) {
             } else if (ple == "ram") {
                 if (!o.ple_io_explicit) o.ple_io = "ram";
             } else if (ple == "hip" || (hot == "hip" && ple == "cuda")) {
-                if (!peer_helper) {
-                    std::fprintf(stderr, "strata generate: device policy: PLE on %s needs peer cold device in this build\n", ple.c_str());
+                if (!peer_helper && !inproc_peer) {
+                    std::fprintf(stderr, "strata generate: device policy: PLE on %s needs a peer cold device in this build\n", ple.c_str());
                     return 2;
                 }
             } else if (ple == "cuda") {
@@ -1008,11 +1022,34 @@ int strata_program_generate_main(int argc, char** argv) {
                     }
                 }
             }
+            if (inproc_peer && ple_on_peer && o.hip_budget_bytes > 0 && !o.ple_gguf.empty() &&
+                !o.ple_device.empty() && ple == o.ple_device) {
+                // 显式要求 PLE 落在冷加速器时，先用放置求解器确认其容量能容纳整张 PLE 表。
+                uint64_t ple_bytes = 0;
+                try {
+                    strata::GgufFile pg(o.ple_gguf);
+                    if (const strata::TensorInfo* t = pg.find("per_layer_token_embd.weight"))
+                        ple_bytes = strata::tensor_payload_bytes(*t);
+                } catch (...) {
+                    ple_bytes = 0;
+                }
+                if (ple_bytes > 0) {
+                    const strata::platform::DevicePlan plan =
+                        plan_qwen4_ple(true, o.hip_budget_bytes, ple_bytes, 0, true);
+                    if (plan.ple_owner != 0) {
+                        std::fprintf(stderr, "strata generate: device plan places PLE on %s; cold device budget %llu B is smaller than the PLE table (%llu B); raise the budget or use --ple-device cpu\n",
+                                     plan.describe().c_str(), (unsigned long long) o.hip_budget_bytes,
+                                     (unsigned long long) ple_bytes);
+                        return 2;
+                    }
+                }
+            }
             if (peer_helper) {
                 const bool ple_auto = o.ple_auto && ple_on_peer;
                 policy_env(PEER_HELPER_PLE_ENV, ple_auto ? "auto" : (ple_on_peer ? "1" : "0"), 1);
             }
-            std::fprintf(stderr, "strata generate: device policy hot=%s cold=%s ple=%s\n", hot.c_str(), cold.c_str(), ple.c_str());
+            std::fprintf(stderr, "strata generate: device policy hot=%s cold=%s ple=%s%s\n", hot.c_str(), cold.c_str(), ple.c_str(),
+                         inproc_peer ? " (in-process peer)" : "");
         }
     }
     struct Rdna23UserEnv {
@@ -1354,7 +1391,7 @@ int strata_program_generate_main(int argc, char** argv) {
             return 2;
         }
     }
-    strata::core::set_peer_portable(peer_on(o));   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    strata::mixture_of_experts::set_peer_portable(peer_on(o));   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     // Tesla P100: the prompt peer computes on MMQ only, so with --peer-device the GP100 FP16-path default stands aside (gp100_prompt_default.hpp)
     strata::prefill::peer_device_requested().store(peer_on(o));
     {   // the RAM guard (parking, session save/restore): --memory-limit-mib, else STRATA_MEMORY_LIMIT_MIB, else none
@@ -3111,9 +3148,78 @@ int strata_program_generate_main(int argc, char** argv) {
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
     bool peer_ple_on = false;
+    bool peer_ple_inprocess = false;
+    uint64_t peer_inprocess_slot_budget = 0;
     {
         const char* hb = std::getenv(PEER_HELPER_BIN_ENV);
-        if (hb != nullptr && hb[0] != '\0') {
+        if (o.order_peer_inprocess && peer_on(o)) {
+            // 进程内多设备：PLE 与冷专家共享冷加速器容量，由通用放置求解器按预算决定 PLE 归属。
+            uint64_t budget = o.hip_budget_bytes;
+            if (budget == 0) {
+                strata::rt::DeviceCapability cap{};
+                if (strata::rt::get_device_capability(&cap, o.peer_device) == strata::rt::Ok) {
+                    const uint64_t reserve = (uint64_t) std::max(std::max(o.peer_reserve_mib, o.vram_reserve_mib), 0) << 20;
+                    budget = cap.total_memory > reserve ? cap.total_memory - reserve : 0;
+                }
+            }
+            uint64_t ple_bytes = 0;
+            if (!o.ple_gguf.empty()) {
+                try {
+                    strata::GgufFile pg(o.ple_gguf);
+                    if (const strata::TensorInfo* t = pg.find("per_layer_token_embd.weight"))
+                        ple_bytes = strata::tensor_payload_bytes(*t);
+                } catch (...) {
+                    ple_bytes = 0;
+                }
+            }
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            const uint64_t total_experts = lay.total;
+            const uint64_t n_pairs = (uint64_t) g.n_layers * (uint64_t) g.n_expert;
+            const uint64_t avg_blob = n_pairs > 0 ? total_experts / n_pairs : 0;
+            uint64_t hot_slots = o.expert_cache > 0 ? (uint64_t) o.expert_cache : 0;
+            if (hot_slots == 0) {
+                size_t fb = 0, tb = 0;
+                if (strata::rt::memory_info(&fb, &tb) == strata::rt::Ok) {
+                    const uint64_t reserve = (uint64_t) std::max(o.vram_reserve_mib, 0) << 20;
+                    const uint64_t session = strata::core::session_bytes(g, o.max_context, K, 0, g.n_layers);
+                    const uint64_t drafter = (!o.mtp.empty() || o.draft == "dflash2")
+                                                 ? ((uint64_t) std::max<int64_t>(mtp_drafter_mib, 0) << 20) : 0;
+                    const uint64_t keep = reserve + session + drafter;
+                    const uint64_t hot_bytes = fb > keep ? (uint64_t) fb - keep : 0;
+                    const uint64_t max_blob = lay.max_blob > 0 ? lay.max_blob : 1;
+                    hot_slots = hot_bytes / max_blob;
+                }
+            }
+            const uint64_t hot_bytes_est = std::min<uint64_t>(total_experts, hot_slots * avg_blob);
+            const uint64_t cold_bytes = total_experts > hot_bytes_est ? total_experts - hot_bytes_est : 0;
+            const bool explicit_cpu = (o.ple_device == "cpu" || o.ple_device == "ram");
+            const bool explicit_peer = !o.ple_device.empty() && !explicit_cpu;
+            if (!explicit_cpu) {
+                const strata::platform::DevicePlan plan = explicit_peer
+                    ? plan_qwen4_ple(true, budget, ple_bytes, 0, true)
+                    : plan_qwen4_ple(true, budget, ple_bytes, cold_bytes, false);
+                const bool fits = plan.ple_owner == 0;
+                if (explicit_peer && !fits) {
+                    std::fprintf(stderr, "strata generate: device plan places PLE on %s; cold device #%d budget %llu B is smaller than the PLE table (%llu B); raise the budget or use --ple-device cpu\n",
+                                 plan.describe().c_str(), o.peer_device, (unsigned long long) budget,
+                                 (unsigned long long) ple_bytes);
+                    return 1;
+                }
+                peer_ple_on = fits;
+                peer_ple_inprocess = fits;
+                std::fprintf(stderr, "strata generate: PLE placement (in-process device plan): device #%d budget %llu B, PLE %llu B, estimated cold experts %llu B (hot cache ~%llu slots) -> PLE on %s [%s]\n",
+                             o.peer_device, (unsigned long long) budget, (unsigned long long) ple_bytes,
+                             (unsigned long long) cold_bytes, (unsigned long long) hot_slots,
+                             fits ? "peer device" : "CPU", plan.describe().c_str());
+            } else {
+                peer_ple_on = false;
+                std::fprintf(stderr, "strata generate: PLE stays on CPU/RAM by explicit --ple-device %s\n", o.ple_device.c_str());
+            }
+            if (o.hip_budget_bytes > 0) {
+                const uint64_t ple_use = peer_ple_inprocess ? ple_bytes : 0;
+                peer_inprocess_slot_budget = o.hip_budget_bytes > ple_use ? o.hip_budget_bytes - ple_use : 0;
+            }
+        } else if (hb != nullptr && hb[0] != '\0') {
             const char* pp = std::getenv(PEER_HELPER_PLE_ENV);
             if (pp != nullptr && std::strcmp(pp, "auto") == 0) {
                 // Qwen4 chooses the PLE device from the device budgets: PLE goes to the HIP helper only when
@@ -3180,6 +3286,11 @@ int strata_program_generate_main(int argc, char** argv) {
         else
             pio.mode = strata::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
+        if (peer_ple_inprocess) {
+            // 设备 PLE 需要读取已映射的表内容上传到冷设备，不锁页也不保留宿主 RAM 常驻。
+            pio.mode = strata::kernels::PleIo::Mmap;
+            pio.lock = false;
+        }
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
@@ -3199,6 +3310,17 @@ int strata_program_generate_main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        if (peer_ple_inprocess) {
+            const auto dt0 = Clock::now();
+            std::string derr;
+            if (!ple_table.upload_to_device(o.peer_device, derr)) {
+                std::fprintf(stderr, "strata generate: PLE device upload failed: %s\n", derr.c_str());
+                return 1;
+            }
+            std::fprintf(stderr, "strata generate: PLE table uploaded to device #%d (%.1f GiB) in %.1f s\n",
+                         o.peer_device, (double) ple_table.table_bytes() / (1024.0 * 1024.0 * 1024.0),
+                         std::chrono::duration<double>(Clock::now() - dt0).count());
+        }
         // 0.2.7 (R9700 measurement): keep the table resident in RAM when the PC can afford it.  The rows of a
         // prompt token are random 90 B reads in a 28.8 GB table, so even a cached direct read pays ~100 us a
         // token and a mapped read pays a minor fault a row.  Measured on p620 (R9700, IQ3_S, 8K prompt, 24576
@@ -3211,7 +3333,10 @@ int strata_program_generate_main(int argc, char** argv) {
         // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
         // died with error 1453 (ERROR_WORKING_SET_QUOTA).
         bool ple_auto_ram = false;
-        if (peer_ple_on) {
+        if (peer_ple_inprocess) {
+            std::fprintf(stderr, "strata generate: PLE lives on peer device #%d (in-process ACE): gather/dequant execute there\n",
+                         o.peer_device);
+        } else if (peer_ple_on) {
             std::fprintf(stderr, "strata generate: PLE lives on the peer helper: local table stays direct, no host RAM copy\n");
         }
         if (!peer_ple_on && pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
@@ -8194,7 +8319,7 @@ int strata_program_generate_main(int argc, char** argv) {
     }
 
     // ---- Multi-GPU: the second GPU's expert tier, filled with the ranked pairs the primary does not hold
-    strata::core::PeerExperts peer;
+    strata::mixture_of_experts::PeerExpertTier peer;
     if (peer_on(o)) {
         if (profile.empty() || srcp == nullptr || o.expert_cache <= 0) {
             std::fprintf(stderr, "strata generate: --peer-device needs --expert-profile and the expert cache\n");
@@ -8202,7 +8327,7 @@ int strata_program_generate_main(int argc, char** argv) {
         }
         const auto tp0 = Clock::now();
         if (!peer.open(o.peer_device, profile, xcache, *srcp, g.n_layers, g.n_expert, o.peer_reserve_mib, o.peer_slots,
-                       err)) {
+                       err, peer_inprocess_slot_budget)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
@@ -9755,6 +9880,7 @@ int strata_program_generate_main(int argc, char** argv) {
                         const int32_t l = profile[pi].first, e = profile[pi].second;
                         const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
                         if (host_res[i] >= 0) continue;
+                        if (peer.valid() && peer.has(l, e)) continue;
                         if (lay.blob_bytes(l) > room) { too_large = std::min(too_large, pi); continue; }
                         const uint8_t* b = srcp->blob_stable(l, e);
                         if (b == nullptr) continue;
@@ -9956,7 +10082,8 @@ int strata_program_generate_main(int argc, char** argv) {
             for (; pi < profile.size(); ++pi) {
                 const int32_t l = profile[pi].first, e = profile[pi].second;
                 const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
+                if (host_res[i] >= 0 || (peer.valid() && peer.has(l, e)) ||
+                    lay.blob_bytes(l) > room) continue;
                 const uint8_t* b = srcp->blob_stable(l, e);
                 if (b == nullptr) continue;
                 nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
@@ -30172,7 +30299,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
+                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)) && !srcp->swap_skipped(l, e)) cand.emplace_back(u[e], e); }
                     else vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;

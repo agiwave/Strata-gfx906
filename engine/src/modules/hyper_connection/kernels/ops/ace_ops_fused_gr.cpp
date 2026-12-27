@@ -379,17 +379,9 @@ bool gr_down_max4() {
 bool norm_fast_on() {
     static const int env = [] { const char* e = std::getenv("STRATA_GR_NORM_FAST"); return e != nullptr ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
     if (env >= 0) return env != 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        strata::rt::DeviceProps p;
-        // gfx906: bitwise the same result (the comment above), fewer memory round trips; measured on the MI50
-        per_dev[dev] = strata::rt::get_device_properties(&p, dev) == strata::rt::Ok &&
-                               (strata::kernels::gfx_arch_is_gfx12(p.gcnArchName) || std::strncmp(p.gcnArchName, "gfx906", 6) == 0)
-                           ? 2 : 1;
-    }
-    return per_dev[dev] == 2;
+    // ACE-only 后端只提供与 split 路径逐位一致的 ACE 内核（gr_norm_split_fast_kernel），
+    // 旧的非 fast 内核没有跨后端实现，因此所有设备默认启用，不再按 gfx 型号回退。
+    return true;
 }
 
 // STRATA_QFUSE_HC_LOCAL=0 puts the atomic-tail up kernel back under STRATA_QFUSE_HC (default: the 32-column kernel)

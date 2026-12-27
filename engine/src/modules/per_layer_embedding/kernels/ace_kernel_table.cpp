@@ -36,6 +36,8 @@ ace_kernel_t strata_ace_get_ple_conv_residual(void);
 ace_kernel_t strata_ace_get_ple_gate(void);
 ace_kernel_t strata_ace_get_ple_rms_rep(void);
 ace_kernel_t strata_ace_get_ple_postops_fused(void);
+ace_kernel_t strata_ace_get_ple_gather_iq4nl_raw(void);
+ace_kernel_t strata_ace_get_ple_iq4nl_dequant(void);
 }
 
 namespace strata { namespace ace { namespace {
@@ -109,11 +111,38 @@ int ple_postops_fused_filter(const void*, const size_t grid[3], const size_t blo
 
     static const int rms_rep_args[3] = {0, 0, 0};
 
+int ple_gather_iq4nl_raw_filter(const void*, const size_t grid[3], const size_t block[3],
+                                void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 6; ++i)
+        if (!args[i]) return 0;
+    if (grid[1] != 1 || grid[2] != 1 || block[1] != 1 || block[2] != 1) return 0;
+    if (!*(void* const*)args[0] || !*(const unsigned int* const*)args[1] || !*(void* const*)args[5]) return 0;
+    if (*(const long long*)args[2] <= 0 || *(const int*)args[4] <= 0) return 0;
+    return 1;
+}
+
+int ple_iq4nl_dequant_filter(const void*, const size_t grid[3], const size_t block[3],
+                             void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 3; ++i)
+        if (!args[i]) return 0;
+    if (grid[1] != 1 || grid[2] != 1 || block[1] != 1 || block[2] != 1) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[2] || *(const long long*)args[1] <= 0) return 0;
+    return 1;
+}
+
+    static const int ple_gather_iq4nl_raw_args[6] = {0, 0, (int)sizeof(long long), (int)sizeof(unsigned long long), (int)sizeof(int), 0};
+
+    static const int ple_iq4nl_dequant_args[3] = {0, (int)sizeof(long long), 0};
+
 static const AceKernelDesc kDescs[] = {
     { strata_ace_get_ple_conv_residual, ACE_DTYPE_FLOAT32, conv_res_args, 7, nullptr, ple_conv_residual_filter, false },
     { strata_ace_get_ple_gate, ACE_DTYPE_FLOAT32, ple_gate_args, 4, nullptr, ple_gate_filter, false },
     { strata_ace_get_ple_rms_rep, ACE_DTYPE_FLOAT32, rms_rep_args, 3, nullptr, ple_rms_rep_filter, false },
     { strata_ace_get_ple_postops_fused, ACE_DTYPE_FLOAT32, ple_postops_fused_args, 18, nullptr, ple_postops_fused_filter, false },
+    { strata_ace_get_ple_gather_iq4nl_raw, ACE_DTYPE_FLOAT32, ple_gather_iq4nl_raw_args, 6, nullptr, ple_gather_iq4nl_raw_filter, false },
+    { strata_ace_get_ple_iq4nl_dequant, ACE_DTYPE_FLOAT32, ple_iq4nl_dequant_args, 3, nullptr, ple_iq4nl_dequant_filter, false },
 };
 
 static const DescKey kKeys[] = {
@@ -121,6 +150,8 @@ static const DescKey kKeys[] = {
     { "gate_kernel", "", 1 },
     { "rms_rep_kernel", "", 2 },
     { "ple_postops_fused_kernel", "", 3 },
+    { "ple_gather_iq4nl_raw_kernel", "", 4 },
+    { "ple_iq4nl_dequant_kernel", "", 5 },
 };
 
 }  // namespace

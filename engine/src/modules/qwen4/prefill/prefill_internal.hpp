@@ -109,7 +109,7 @@
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/prefill/moe_fp8_mxf_tc.hpp"
 #include "routed_stream.hpp"
-#include "strata/core/peer_experts.hpp"
+#include "../../mixture_of_experts/peer_expert_tier.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm120_series.hpp"
 
@@ -663,7 +663,7 @@ inline int64_t g_ring_small_max = 0;
 inline bool fused_ring_impl(bool allow_mxf) {
     if (const int ov = strata::prefill::pf_fused_override().load(std::memory_order_relaxed); ov == 0 || ov == strata::prefill::kPfFusedKernelsOnly)
         return false;   // the small-card prompt path decided on MMQ's layout
-    if (core::peer_portable()) return false;   // multi-GPU: --peer-device keeps the MMQ path and its buffer sizes
+    if (strata::mixture_of_experts::peer_portable()) return false;   // multi-GPU: --peer-device keeps the MMQ path and its buffer sizes
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     // the Q2_0 pack: fused::enabled().  A native pack: native_supported() alone - it implies enabled() wherever the Q2_0
     // kernels exist, and on gfx12 (the native kernels only) enabled() is false while the native layers do run fused.
@@ -1235,7 +1235,7 @@ struct Stager {
 // primary would (gathered from its own slots), and copies the result rows back into the primary's Dm rows - the rows
 // are laid out local-first, so the peer's are one contiguous block at the end.
 struct PeerPrefill {
-    core::PeerExperts* peer = nullptr;
+    strata::mixture_of_experts::PeerExpertTier* peer = nullptr;
     int dev = -1;
     int64_t cap_rows = 0, T_max = 0;
     strata::rt::Stream s = nullptr;
@@ -1936,7 +1936,7 @@ inline const MmqPlan& mmq_plan() {
             }
         }
         if (layers > 0) {   // The owner approved this wording (11-13).  One line per process (the plan is made once): the layer counts per path, from the rule functions that pick the path.
-            const bool peer_off = strata::prefill::peer_keeps_mmq(strata::core::peer_portable(), kPfOwnOnlyBuild);   // the walk's own condition (no_peer): false in this build
+            const bool peer_off = strata::prefill::peer_keeps_mmq(strata::mixture_of_experts::peer_portable(), kPfOwnOnlyBuild);   // the walk's own condition (no_peer): false in this build
             const bool entry_on = staged_fo_on();                           // the staged group entry for a fused-only layer below the floor (staged_fo_rule.hpp)
             strata::prefill::OwnOnlySplit big, small;                       // at or above the long-prompt floor, below it
             const bool i8_gated = strata::kernels::native_expert_i8_floor_gated();   // P100 class: the int8 default is for chunks under stream_all_min() only, the FP16 path from it up

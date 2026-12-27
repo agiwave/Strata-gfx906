@@ -220,7 +220,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             m.grp_n = m.grp_tk = 0;
             void *h = nullptr, *d = nullptr;
             if (!force_pageable() &&
-                strata::rt::host_alloc(&h, need * 4, strata::rt::HostAllocMapped | (core::peer_portable() ? strata::rt::HostAllocPortable : 0)) == strata::rt::Ok &&
+                strata::rt::host_alloc(&h, need * 4, strata::rt::HostAllocMapped | (strata::mixture_of_experts::peer_portable() ? strata::rt::HostAllocPortable : 0)) == strata::rt::Ok &&
                 strata::rt::host_get_device_pointer(&d, h, 0) == strata::rt::Ok) {
                 m.grp_host = (int32_t*) h;
                 m.grp_dev = (int32_t*) d;

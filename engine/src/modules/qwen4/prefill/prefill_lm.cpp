@@ -58,7 +58,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t c
     // no layer-major form
     const bool split = stage_lb_ != 0 || stage_le_ != g.n_layers || next_ != nullptr;
     if (hand_in_ != nullptr) { why = "a layer split's chunk hand-off is in use"; return 0; }
-    if (m.pp || helper_ != nullptr || core::peer_portable()) { why = "a peer GPU"; return 0; }
+    if (m.pp || helper_ != nullptr || strata::mixture_of_experts::peer_portable()) { why = "a peer GPU"; return 0; }
     // the PLE block (layer 1) reads the token history: on a split it runs in a first stage that holds layers 0 and 1
     // (a later stage never reaches it)
     if (split && m.ss->ple.ready() && stage_lb_ <= 1 && !(stage_lb_ == 0 && stage_le_ >= 2)) {
@@ -400,7 +400,7 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
     if (embd_rows != nullptr) return decline("image prompt");
     if (!tap_layers_.empty()) return decline("DFlash2 taps active");
     if (kva_config().on) return decline("STRATA_KVA active");
-    if (m.pp || helper_ != nullptr || core::peer_portable()) return decline("peer GPU active");
+    if (m.pp || helper_ != nullptr || strata::mixture_of_experts::peer_portable()) return decline("peer GPU active");
     if (pf_r16() || pf_dm16() || strata::kernels::cvec().n_embd != 0) return decline("r16/dm16/cvec active");
     if (!staged_group_entry_on() || !staged_group_gather() || pf_wmma() || cpu_pool_ != nullptr ||
         ws::mode() != 0 || fused::p1a_wanted() || fused::h11p_wanted())

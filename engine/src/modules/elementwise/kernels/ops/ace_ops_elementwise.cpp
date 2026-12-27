@@ -145,7 +145,10 @@ void silu_inplace(float* x, int64_t n, void* stream) {
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
     if (d_flag == nullptr || d_seq == nullptr) return;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("doorbell_wait_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), d_flag, d_seq);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("doorbell_wait_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)),
+                                (size_t)(0), (::strata::rt::Stream) stream, d_flag, d_seq);
     check_launch("doorbell_wait");
 }
 
@@ -164,7 +167,10 @@ namespace {
 }  // namespace
 void signal_stream_done(uint32_t* d_ptr, uint32_t val, void* stream) {
     if (d_ptr != nullptr) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("signal_done_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), d_ptr, val);
+        const void* const kernel =
+            ::strata::ace::detail::lookup_cached("signal_done_kernel", ::strata::ace::detail::join_keys());
+        ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)),
+                                    (size_t)(0), (::strata::rt::Stream) stream, d_ptr, (unsigned int) val);
     }
 }
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream) {
@@ -173,7 +179,11 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
         std::fprintf(stderr, "scatter_rows_f32: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("scatter_rows_kernel"), ::strata::rt::to_dim3(((unsigned) n)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), (const float4*) src, (float4*) dst, rows, width / 4);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("scatter_rows_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((unsigned) n),
+                                ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream) stream,
+                                src, dst, rows, (long long) n, (long long) width);
 }
 void scatter_rows_and_signal_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width,
                                  uint32_t* d_done_ptr, uint32_t val, int* d_blocks_finished, void* stream,
@@ -183,7 +193,16 @@ void scatter_rows_and_signal_f32(const float* src, float* dst, const int32_t* ro
         std::fprintf(stderr, "scatter_rows_and_signal_f32: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("scatter_rows_and_signal_kernel"), ::strata::rt::to_dim3(((unsigned) n)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), (const float4*) src, (float4*) dst, rows, width / 4, d_done_ptr, val, d_blocks_finished, d_flag_ptr, flag_val);
+    const void* const scatter =
+        ::strata::ace::detail::lookup_cached("scatter_rows_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(scatter), ::strata::rt::to_dim3((unsigned) n),
+                                ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream) stream,
+                                src, dst, rows, (long long) n, (long long) width);
+    const void* const signal =
+        ::strata::ace::detail::lookup_cached("scatter_signal_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(signal), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)),
+                                (size_t)(0), (::strata::rt::Stream) stream,
+                                d_done_ptr, (unsigned int) val, d_blocks_finished, d_flag_ptr, (unsigned int) flag_val);
 }
 void scatter_rows_and_signal_fixed_f32(const float* src, float* dst, const int32_t* rows,
                                        const int32_t* d_count, int64_t cap_entries, int64_t width,
@@ -194,7 +213,18 @@ void scatter_rows_and_signal_fixed_f32(const float* src, float* dst, const int32
         std::fprintf(stderr, "scatter_rows_and_signal_fixed_f32: alignment error\n");
         std::exit(1);
     }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("scatter_rows_and_signal_fixed_kernel"), ::strata::rt::to_dim3(((unsigned) cap_entries)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), (const float4*) src, (float4*) dst, rows, d_count, width / 4, d_blocks_finished, d_flag_ptr, flag_val);
+    const void* const scatter =
+        ::strata::ace::detail::lookup_cached("scatter_rows_fixed_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(scatter), ::strata::rt::to_dim3((unsigned) cap_entries),
+                                ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream) stream,
+                                src, dst, rows, d_count, (long long) cap_entries, (long long) width);
+    if (d_flag_ptr != nullptr || d_blocks_finished != nullptr) {
+        const void* const signal =
+            ::strata::ace::detail::lookup_cached("scatter_signal_kernel", ::strata::ace::detail::join_keys());
+        ::strata::rt::launch_kernel(::strata::ace::kref(signal), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1)),
+                                    (size_t)(0), (::strata::rt::Stream) stream,
+                                    (uint32_t*) nullptr, 0u, d_blocks_finished, d_flag_ptr, (unsigned int) flag_val);
+    }
 }
 void peer_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
                const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
@@ -204,12 +234,13 @@ void peer_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_exper
         std::fprintf(stderr, "peer_plan: %d entries, at most 256\n", n);
         std::exit(1);
     }
-    if (n > 128)   // one thread per entry: a wider window (the 16-row build: 160 entries) takes the 256-thread block
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("peer_plan_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, n, k, res, n_expert, cache_base, slot_off, blob,
-            grp_ptr, grp_start, grp_count, grp_dst, grp_tok, grp_out_row);
-    else
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("peer_plan_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, n, k, res, n_expert, cache_base, slot_off, blob,
-            grp_ptr, grp_start, grp_count, grp_dst, grp_tok, grp_out_row);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("peer_plan_kernel", ::strata::ace::detail::join_keys());
+    const unsigned block = n > 128 ? 256u : 128u;
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3(block),
+                                (size_t)(0), (::strata::rt::Stream) stream,
+                                ids, n, k, res, n_expert, (const unsigned char*) cache_base, slot_off, (long long) blob,
+                                grp_ptr, grp_start, grp_count, grp_dst, grp_tok, grp_out_row);
 }
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream) {
@@ -218,8 +249,12 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
         std::fprintf(stderr, "copy_rows_from_mapped: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("copy_rows_from_mapped_kernel"), ::strata::rt::to_dim3(((unsigned) rows)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), (float4*) dst, (const volatile float4*) src,
-                                                                                  width / 4, hit_rows, count);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("copy_rows_from_mapped_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((unsigned) rows),
+                                ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream) stream,
+                                dst, src, (long long) width, hit_rows, count,
+                                (const uint32_t*) nullptr, (unsigned int) 0);
 }
 void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* dst, const float* src, int64_t rows,
                                  int64_t width, const int32_t* hit_rows, const int32_t* count, void* stream) {
@@ -228,7 +263,11 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
         std::fprintf(stderr, "copy_rows_from_mapped_after: width must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("copy_rows_from_mapped_kernel"), ::strata::rt::to_dim3(((unsigned) rows)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("copy_rows_from_mapped_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((unsigned) rows),
+                                ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream) stream,
+                                dst, src, (long long) width, hit_rows, count, flag, (unsigned int) value);
 }
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -262,23 +301,35 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
                             float* x_out, int32_t* ids_out, float* weights_out, uint32_t* d_seq, uint32_t value,
                             void* stream) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish: k too large\n"); std::exit(1); }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("doorbell_publish_value_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), x, ids, weights, (int) n, (int) k, x_out,
-                                                                          ids_out, weights_out, d_seq, value);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("doorbell_publish_value_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)),
+                                (size_t)(0), (::strata::rt::Stream) stream,
+                                x, ids, weights, (int) n, (int) k, x_out, ids_out, weights_out, d_seq,
+                                (unsigned int) value);
 }
 
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish: k too large\n"); std::exit(1); }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("doorbell_publish_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), x, ids, weights, (int) n, (int) k, x_out, ids_out,
-                                                                    weights_out, d_seq, doorbell_fence_after());
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("doorbell_publish_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)),
+                                (size_t)(0), (::strata::rt::Stream) stream,
+                                x, ids, weights, (int) n, (int) k, x_out, ids_out, weights_out, d_seq,
+                                (int) doorbell_fence_after());
     check_launch("doorbell_publish");
 }
 
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish_res: k too large\n"); std::exit(1); }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("doorbell_publish_res_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), x, ids, d_res, n_expert, (int) n, (int) k,
-                                                                        x_out, ids_out, d_seq, doorbell_fence_after());
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("doorbell_publish_res_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)),
+                                (size_t)(0), (::strata::rt::Stream) stream,
+                                x, ids, d_res, n_expert, (int) n, (int) k, x_out, ids_out, d_seq,
+                                (int) doorbell_fence_after());
     check_launch("doorbell_publish_res");
 }
 
@@ -286,7 +337,12 @@ void doorbell_publish_skip(const float* x, const int32_t* ids, int64_t n, int64_
                            float* x_out, int32_t* ids_out, uint32_t* d_seq,
                            const uint32_t* skip, uint32_t ring, void* stream) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish_skip: k too large\n"); std::exit(1); }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("doorbell_publish_skip_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), x, ids, (int) n, (int) k, x_out, ids_out, d_seq, skip, ring, doorbell_fence_after());
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("doorbell_publish_skip_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((1024)),
+                                (size_t)(0), (::strata::rt::Stream) stream,
+                                x, ids, (int) n, (int) k, x_out, ids_out, d_seq, skip, ring,
+                                (int) doorbell_fence_after());
     check_launch("doorbell_publish_skip");
 }
 

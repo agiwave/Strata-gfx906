@@ -31,7 +31,7 @@ ACE_KERNEL(ace_attn_part,
         const long long ep = tag != nullptr ? ((long long)*epoch_ptr << 32) : 0;
         float* pbase = part + (((long long)chunk * GRID_X + gs) * 32) * 130;
         if (k_begin >= nkeys) return;
-        const float neg_inf = -__builtin_inff();
+        const float neg_inf = -strata_ace_inf();
         const float scale = krsqrt(128.0f);
         if (tid < 32) { m_s[tid] = neg_inf; l_s[tid] = 0.0f; }
         float O[4][8];
@@ -551,7 +551,7 @@ ACE_KERNEL(ace_attn_merge,
         const int nkeys = (s - lo) + block_rows;
         int nchunks = (nkeys + 127) / 128;
         if (nchunks > 17) nchunks = 17;
-        float M = -__builtin_inff();
+        float M = -strata_ace_inf();
         for (int c = 0; c < nchunks; ++c) {
             const float mc = part[((long long)c * GRID_X + pidx) * 130];
             M = kmax(M, mc);
@@ -561,7 +561,7 @@ ACE_KERNEL(ace_attn_merge,
         for (int c = 0; c < nchunks; ++c) {
             const float* p = part + ((long long)c * GRID_X + pidx) * 130;
             const float mc = p[0];
-            const float w = (mc == -__builtin_inff()) ? 0.0f : strata_ace_exp_fast(mc - M);
+            const float w = (mc == -strata_ace_inf()) ? 0.0f : strata_ace_exp_fast(mc - M);
             L = k_fma(p[1], w, L);
             o = k_fma(p[2 + d], w, o);
         }
@@ -1218,7 +1218,7 @@ ACE_KERNEL(ace_prefill_kv_append,
             return;
         }
         float amax = fabsf(x);
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, k_shuffle_xor(amax, o));
         ACE_SHARED(float, wm, 2);
         if ((LID_X & 31) == 0) wm[LID_X >> 5] = amax;
         BARRIER();
@@ -1392,7 +1392,7 @@ ACE_KERNEL(ace_append_first,
     void ace_append_first(const float* raw, const float* gamma, float epsilon, float* dead,
                           float* pooled, float theta_scale, float freq_scale, float corr_low,
                           float corr_high, float ext_factor, float mscale, const int* mtab,
-                          strata_ace_ropetab_t rt, signed char* pooled_q8, uint* pooled_q8_meta,
+                          strata_ace_ropetab_t rt, signed char* pooled_q8, unsigned int* pooled_q8_meta,
                           const int* page_table) {
         (void)rt; (void)pooled_q8; (void)pooled_q8_meta; (void)page_table;
         const int D = 128;
@@ -1461,7 +1461,7 @@ ACE_KERNEL(ace_append_blocks,
                            float* pooled, int* block_pos, long long first_block, long long last_block,
                            float theta_scale, float freq_scale, float corr_low, float corr_high,
                            float ext_factor, float mscale, const int* mtab, strata_ace_ropetab_t rt,
-                           signed char* pooled_q8, uint* pooled_q8_meta, const int* page_table) {
+                           signed char* pooled_q8, unsigned int* pooled_q8_meta, const int* page_table) {
         (void)rt; (void)pooled_q8; (void)pooled_q8_meta; (void)page_table; (void)dead_in;
         const int D = 128;
         const int R = 4;

@@ -55,6 +55,9 @@ ace_kernel_t strata_ace_get_force_token(void);
 ace_kernel_t strata_ace_get_map_ids(void);
 ace_kernel_t strata_ace_get_ident_hits(void);
 ace_kernel_t strata_ace_get_or_u32_rows(void);
+ace_kernel_t strata_ace_get_fetch_blobs(void);
+ace_kernel_t strata_ace_get_res_patch(void);
+ace_kernel_t strata_ace_get_rebase_ptrs(void);
 }
 
 namespace strata { namespace ace { namespace {
@@ -212,6 +215,13 @@ int df2_rms_quant_filter(const void*, const size_t grid[3], const size_t block[3
 
     static const int or_u32_rows_args[3] = {0, 0, (int)sizeof(int)};
 
+    static const int fetch_blobs_args[5] = {0, 0, 0, (int)sizeof(long long), 0};
+
+    static const int res_patch_args[3] = {0, 0, (int)sizeof(int)};
+
+    static const int rebase_ptrs_args[5] = {0, 0, (int)sizeof(unsigned long long),
+                                            (int)sizeof(long long), 0};
+
     static const int add_streams_broadcast_args[5] = {0, 0, 0, (int)sizeof(long long), (int)sizeof(int)};
 
     static const int window_ids_args[4] = {0, (int)sizeof(int), 0, (int)sizeof(long long)};
@@ -272,6 +282,9 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_map_ids, ACE_DTYPE_FLOAT32, map_ids_args, 3, nullptr, nullptr, false },
     { strata_ace_get_ident_hits, ACE_DTYPE_FLOAT32, ident_hits_args, 5, nullptr, nullptr, false },
     { strata_ace_get_or_u32_rows, ACE_DTYPE_FLOAT32, or_u32_rows_args, 3, nullptr, nullptr, false },
+    { strata_ace_get_fetch_blobs, ACE_DTYPE_FLOAT32, fetch_blobs_args, 5, nullptr, nullptr, false },
+    { strata_ace_get_res_patch, ACE_DTYPE_FLOAT32, res_patch_args, 3, nullptr, nullptr, false },
+    { strata_ace_get_rebase_ptrs, ACE_DTYPE_FLOAT32, rebase_ptrs_args, 5, nullptr, nullptr, false },
 };
 
 static const DescKey kKeys[] = {
@@ -298,6 +311,9 @@ static const DescKey kKeys[] = {
     { "map_ids_kernel", "", 20 },
     { "ident_hits_kernel", "", 21 },
     { "or_u32_rows_kernel", "", 22 },
+    { "fetch_blobs_kernel", "", 23 },
+    { "res_patch_kernel", "", 24 },
+    { "rebase_ptrs_kernel", "", 25 },
 };
 
 }  // namespace

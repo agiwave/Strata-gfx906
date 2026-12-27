@@ -15,7 +15,7 @@
 #include "strata/core/resident_ram_copy.hpp"
 #include "strata/platform/aux_cpus.hpp"
 #include "strata/core/remote_experts.hpp"
-#include "strata/core/peer_experts.hpp"
+#include "../../modules/mixture_of_experts/peer_expert_tier.hpp"
 #include "strata/host/expert_layout.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/artifact/gguf_reader.hpp"

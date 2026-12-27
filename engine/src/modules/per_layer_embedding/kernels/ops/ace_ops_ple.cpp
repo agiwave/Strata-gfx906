@@ -334,7 +334,22 @@ namespace {
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
     const int64_t n = rows * PLE_HEAD_DIM;
     if (n <= 0) return;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("ple_iq4nl_dequant_kernel"), ::strata::rt::to_dim3(((unsigned) ((n + 255) / 256))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), raw, n, out);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("ple_iq4nl_dequant_kernel", ::strata::ace::detail::join_keys());
+     ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3(((unsigned) ((n + 255) / 256))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), raw, n, out);
+}
+
+void ple_gather_iq4nl_raw(const uint8_t* table, const uint32_t* rows, int64_t n_rows, uint64_t table_rows,
+                          int row_bytes, uint8_t* out, void* stream) {
+    if (n_rows <= 0 || row_bytes <= 0) return;
+    const int64_t total = n_rows * (int64_t) row_bytes;
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("ple_gather_iq4nl_raw_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel),
+                                ::strata::rt::to_dim3((unsigned) ((total + 255) / 256)),
+                                ::strata::rt::to_dim3((256)), (size_t) 0,
+                                (::strata::rt::Stream) stream, table, rows, (long long) n_rows,
+                                (unsigned long long) table_rows, row_bytes, out);
 }
 
 void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {

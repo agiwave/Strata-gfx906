@@ -210,7 +210,12 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
     const int grid = (blocks > 0 && blocks <= 48 * 8) ? blocks : (48 * 8);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("fetch_blobs_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("fetch_blobs_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((grid)),
+                                ::strata::rt::to_dim3((256)), (size_t)(0),
+                                (::strata::rt::Stream) stream, src, n, dst,
+                                (long long) (blob_bytes / 16), dst2);
     check("fetch_blobs");
 }
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream,
@@ -223,14 +228,23 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 
 void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream) {
     if (n <= 0) return;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("res_patch_kernel"), ::strata::rt::to_dim3(((n + 255) / 256 < 64 ? (n + 255) / 256 : 64)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), table, pairs, n);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("res_patch_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel),
+                                ::strata::rt::to_dim3(((n + 255) / 256 < 64 ? (n + 255) / 256 : 64)),
+                                ::strata::rt::to_dim3((256)), (size_t)(0),
+                                (::strata::rt::Stream) stream, table, pairs, n);
     check("res_patch");
 }
 
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream,
                  const unsigned long long* dst2) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("rebase_ptrs_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ptr, n, (unsigned long long) base, (long long) blob_bytes,
-                                                             dst2);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("rebase_ptrs_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((1)),
+                                ::strata::rt::to_dim3((128)), (size_t)(0),
+                                (::strata::rt::Stream) stream, ptr, n,
+                                (unsigned long long) base, (long long) blob_bytes, dst2);
     check("rebase_ptrs");
 }
 void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64_t blob_bytes, void* stream) {

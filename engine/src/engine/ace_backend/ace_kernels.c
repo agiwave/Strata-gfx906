@@ -282,26 +282,45 @@ ACE_DEVICE_LIB(strata_ace_common,
         return v;
     }
     /* 与 Strata 原生 AMD 内核一致的 2 字节对齐 32 位读：AMD GCN 允许未对齐 dword
-     * global load，单条 load_dword 取代 4 次字节拼装；其他后端保持逐字节安全读。 */
+     * global load，单条 load_dword 取代 4 次字节拼装；其他后端保持逐字节安全读。
+     * 不依赖编译器扩展 __builtin_memcpy，HIP 用 clang 内建，其余后端用可移植字节拼装。 */
     unsigned int strata_ace_ld_u32(const unsigned char* p) {
-        /* ACE_DEVICE_LIB 的源码在宿主编译阶段即被字符串化，不能依赖 #if __HIPCC__；
-         * 用 memcpy 让后端编译器生成单条未对齐读（逐字节结果与手工拼装一致）。 */
+#if defined(__HIPCC__)
         unsigned int v;
         __builtin_memcpy(&v, p, 4);
         return v;
+#else
+        return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
+               ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+#endif
     }
     void strata_ace_st_u32(unsigned char* p, unsigned int v) {
+#if defined(__HIPCC__)
         __builtin_memcpy(p, &v, 4);
+#else
+        p[0] = (unsigned char)(v & 0xffu);
+        p[1] = (unsigned char)((v >> 8) & 0xffu);
+        p[2] = (unsigned char)((v >> 16) & 0xffu);
+        p[3] = (unsigned char)((v >> 24) & 0xffu);
+#endif
     }
     unsigned long long strata_ace_ld_u64(const unsigned char* p) {
+#if defined(__HIPCC__)
         unsigned long long v;
         __builtin_memcpy(&v, p, 8);
         return v;
+#else
+        return (unsigned long long)strata_ace_ld_u32(p) |
+               ((unsigned long long)strata_ace_ld_u32(p + 4) << 32);
+#endif
     }
     unsigned int strata_ace_f32_bits(float x) {
         union { float f; unsigned int u; } v;
         v.f = x;
         return v.u;
+    }
+    float strata_ace_inf(void) {
+        return strata_ace_u32_as_f32(0x7f800000u);
     }
     float strata_ace_exp_fast(float x) {
 #if defined(__HIPCC__) || defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__)
@@ -743,9 +762,13 @@ ACE_DEVICE_LIB(strata_ace_common,
         return k_dot4_i8(0x01010101, a, k_dot4_i8(0x01010101, b, 0));
     }
     unsigned short strata_ace_ld_u16(const unsigned char* p) {
+#if defined(__HIPCC__)
         unsigned short v;
         __builtin_memcpy(&v, p, 2);
         return v;
+#else
+        return (unsigned short)((unsigned short)p[0] | ((unsigned short)p[1] << 8));
+#endif
     }
     int strata_ace_vsubss4(int a, int b) {
         unsigned int r = 0;

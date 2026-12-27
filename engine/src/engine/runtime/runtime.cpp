@@ -2,6 +2,7 @@
 #include "strata/platform/runtime.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -36,8 +37,13 @@ RuntimeState& state() {
     return s;
 }
 
-thread_local int tls_device = 0;
+// tls_device < 0 表示本线程尚未显式切换设备，沿用进程主设备（默认 0，可由 STRATA_PRIMARY_DEVICE
+// 或 strata::core::set_primary_device 设置）；多设备时新线程因此默认落在主设备而非固定 device 0。
+thread_local int tls_device = -1;
 thread_local Error tls_error = Ok;
+std::atomic<int> g_default_device{0};
+
+int current_ordinal() { return tls_device >= 0 ? tls_device : g_default_device.load(std::memory_order_relaxed); }
 
 const char* default_arch() {
     const char* env = std::getenv("STRATA_ACE_ARCH");
@@ -266,7 +272,13 @@ Error ensure_init_locked() {
         rt.devices.push_back(slot);
     }
     rt.init_ok = !rt.devices.empty();
-    tls_device = 0;
+    int def = 0;
+    if (const char* pv = std::getenv("STRATA_PRIMARY_DEVICE")) {
+        const int v = std::atoi(pv);
+        if (v >= 0 && (size_t)v < rt.devices.size()) def = v;
+    }
+    g_default_device.store(def, std::memory_order_relaxed);
+    tls_device = -1;
     return rt.init_ok ? Ok : ErrorDevice;
 }
 
@@ -274,7 +286,7 @@ const DeviceSlot* slot_for(int ordinal) {
     RuntimeState& rt = state();
     std::lock_guard<std::mutex> lk(rt.mu);
     if (ensure_init_locked() != Ok) return nullptr;
-    if (ordinal < 0) ordinal = tls_device;
+    if (ordinal < 0) ordinal = current_ordinal();
     if (ordinal < 0 || (size_t)ordinal >= rt.devices.size()) return nullptr;
     return &rt.devices[(size_t)ordinal];
 }
@@ -283,7 +295,7 @@ const DeviceSlot* current_slot() {
     RuntimeState& rt = state();
     std::lock_guard<std::mutex> lk(rt.mu);
     if (ensure_init_locked() != Ok) return nullptr;
-    int ord = tls_device;
+    int ord = current_ordinal();
     if (ord < 0 || (size_t)ord >= rt.devices.size()) ord = 0;
     return &rt.devices[(size_t)ord];
 }
@@ -497,11 +509,18 @@ Error set_device(int ordinal) {
 
 Error get_device(int* ordinal) {
     if (!ordinal) return note(ErrorInvalid);
-    *ordinal = tls_device;
+    *ordinal = current_ordinal();
     return Ok;
 }
 
-int current_device() { return tls_device; }
+int current_device() { return current_ordinal(); }
+
+void set_default_device(int ordinal) {
+    if (init() != Ok) return;
+    RuntimeState& rt = state();
+    if (ordinal < 0 || (size_t)ordinal >= rt.devices.size()) ordinal = 0;
+    g_default_device.store(ordinal, std::memory_order_relaxed);
+}
 
 Device device_handle(int ordinal) {
     const DeviceSlot* s = slot_for(ordinal);
@@ -542,7 +561,7 @@ Error get_device_capability(DeviceCapability* out, int ordinal) {
     if (!s) return note(ErrorDevice);
     const DeviceProps& pr = s->props;
     DeviceCapability c;
-    c.ordinal = ordinal < 0 ? tls_device : ordinal;
+    c.ordinal = ordinal < 0 ? current_ordinal() : ordinal;
     c.ace_type = pr.type;
     c.is_cpu = pr.type == ACE_DEVICE_CPU;
     std::strncpy(c.name, pr.name, sizeof(c.name) - 1);
@@ -687,7 +706,7 @@ Error malloc(void** ptr, size_t size, int ordinal) {
     a.size = size;
     a.buf = buf;
     a.dev = s->dev;
-    a.ordinal = ordinal < 0 ? tls_device : ordinal;
+    a.ordinal = ordinal < 0 ? current_ordinal() : ordinal;
     {
         std::lock_guard<std::mutex> lk(g_mem_mu);
         g_dev_allocs[(uintptr_t)raw] = a;
@@ -753,6 +772,8 @@ Error host_get_device_pointer(void** dev_ptr, void* host_ptr, int ordinal) {
     if (!dev_ptr || !host_ptr) return note(ErrorInvalid);
     *dev_ptr = nullptr;
     (void)ordinal;
+    const DeviceSlot* cur = current_slot();
+    if (!cur) return note(ErrorDevice);
     std::lock_guard<std::mutex> lk(g_mem_mu);
     auto lookup = [&](std::map<uintptr_t, HostAlloc>& m) -> bool {
         auto it = m.upper_bound((uintptr_t)host_ptr);
@@ -765,7 +786,7 @@ Error host_get_device_pointer(void** dev_ptr, void* host_ptr, int ordinal) {
         } else if ((uintptr_t)host_ptr < base || (uintptr_t)host_ptr >= base + a.size) {
             return false;
         }
-        if (!a.dev_ptr) return false;
+        if (!a.dev_ptr || a.dev != cur->dev) return false;   // 另一后端的映射设备指针在本设备上无效
         *dev_ptr = (void*)((unsigned char*)a.dev_ptr + ((uintptr_t)host_ptr - base));
         return true;
     };

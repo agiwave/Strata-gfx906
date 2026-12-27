@@ -329,7 +329,12 @@ namespace {
 void moe_hit_select(const int32_t* ids, const int32_t* res_row, int k, int n_expert, int32_t* slot, int32_t* dst,
                     int32_t* count, void* stream) {
     if (k < 1 || k > 32) { std::fprintf(stderr, "moe_hit_select: k must be 1..32\n"); std::exit(1); }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("hit_select_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, res_row, k, n_expert, slot, dst, count);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("hit_select_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((1)),
+                                ::strata::rt::to_dim3((32)), (size_t)(0),
+                                (::strata::rt::Stream) stream, ids, res_row, k, n_expert,
+                                slot, dst, count);
     check("moe_hit_select", stream);
 }
 
@@ -360,7 +365,12 @@ void moe_hit_grouped_s2_dev(const uint8_t* blob_base, const int32_t* slot_index,
 void moe_hit_select_multi(const int32_t* ids, const int32_t* res_row, int n, int n_expert, int32_t* slot, int32_t* dst,
                           int32_t* count, void* stream) {
     if (n < 1 || n > 128) { std::fprintf(stderr, "moe_hit_select_multi: n must be 1..128\n"); std::exit(1); }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("hit_select_multi_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, res_row, n, n_expert, slot, dst, count);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("hit_select_multi_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((1)),
+                                ::strata::rt::to_dim3((128)), (size_t)(0),
+                                (::strata::rt::Stream) stream, ids, res_row, n, n_expert,
+                                slot, dst, count);
     check("moe_hit_select_multi", stream);
 }
 
@@ -554,7 +564,12 @@ void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const i
                  int64_t n_embd, void* stream) {
     if (cap <= 0) return;
     const strata::rt::Dim3 grid((unsigned) ((n_embd + 255) / 256 < 8 ? (n_embd + 255) / 256 : 8), (unsigned) cap);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("add_hits_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), parts, hit_out, dst, count, (int) n_embd);
+    const void* const kernel =
+        ::strata::ace::detail::lookup_cached("add_hits_kernel", ::strata::ace::detail::join_keys());
+    ::strata::rt::launch_kernel(::strata::ace::kref(kernel), ::strata::rt::to_dim3((grid)),
+                                ::strata::rt::to_dim3((256)), (size_t)(0),
+                                (::strata::rt::Stream) stream, parts, hit_out, dst, count,
+                                (int) n_embd);
     check("moe_hit_add", stream);
 }
 

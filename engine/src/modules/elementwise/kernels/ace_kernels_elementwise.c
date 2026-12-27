@@ -286,3 +286,240 @@ ace_kernel_t strata_ace_get_iota_pos(void) { return _ace_get_ace_iota_pos(); }
 ace_kernel_t strata_ace_get_to_bf16(void) {
     return strata_ace_prefill_f16_active() ? _ace_get_ace_to_bf16_f16() : _ace_get_ace_to_bf16();
 }
+
+/* 跨设备/宿主交互原语：doorbell、映射缓冲拷贝与 peer 分组规划。
+ * 全部为普通 C 语义，不依赖 CUDA/HIP 专有内建，可在各 ACE 后端统一执行。 */
+ACE_KERNEL(ace_signal_done,
+    void ace_signal_done(unsigned int* ptr, unsigned int val) {
+        if (BID_X == 0 && LID_X == 0) {
+            k_threadfence_system();
+            *((volatile unsigned int*) ptr) = val;
+            k_threadfence_system();
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_signal_done(void) { return _ace_get_ace_signal_done(); }
+
+ACE_KERNEL(ace_doorbell_wait,
+    void ace_doorbell_wait(const volatile unsigned int* flag, const volatile unsigned int* seq) {
+        if (BID_X == 0 && LID_X == 0) {
+            const unsigned int want = *seq;
+            while (*flag != want) {
+            }
+            k_threadfence_system();
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_doorbell_wait(void) { return _ace_get_ace_doorbell_wait(); }
+
+ACE_KERNEL(ace_doorbell_publish,
+    void ace_doorbell_publish(const float* x, const int* ids, const float* w,
+                              int n, int k, float* x_out, int* ids_out, float* w_out,
+                              unsigned int* seq, int fence_after) {
+        for (int i = LID_X; i < n; i += BSIZE_X) x_out[i] = x[i];
+        if (LID_X < k) {
+            ids_out[LID_X] = ids[LID_X];
+            if (w_out != 0) w_out[LID_X] = w[LID_X];
+        }
+        k_threadfence_system();
+        BARRIER();
+        if (LID_X == 0) {
+            *((volatile unsigned int*) seq) = *((volatile unsigned int*) seq) + 1u;
+            if (fence_after) k_threadfence_system();
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_doorbell_publish(void) { return _ace_get_ace_doorbell_publish(); }
+
+ACE_KERNEL(ace_doorbell_publish_value,
+    void ace_doorbell_publish_value(const float* x, const int* ids, const float* w,
+                                    int n, int k, float* x_out, int* ids_out, float* w_out,
+                                    unsigned int* seq, unsigned int value) {
+        for (int i = LID_X; i < n; i += BSIZE_X) x_out[i] = x[i];
+        if (LID_X < k) {
+            ids_out[LID_X] = ids[LID_X];
+            w_out[LID_X] = w[LID_X];
+        }
+        k_threadfence_system();
+        BARRIER();
+        if (LID_X == 0) {
+            k_threadfence_system();
+            *((volatile unsigned int*) seq) = value;
+            k_threadfence_system();
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_doorbell_publish_value(void) { return _ace_get_ace_doorbell_publish_value(); }
+
+ACE_KERNEL(ace_doorbell_publish_res,
+    void ace_doorbell_publish_res(const float* x, const int* ids, const int* d_res, int n_expert,
+                                  int n, int k, float* x_out, int* ids_out, unsigned int* seq,
+                                  int fence_after) {
+        ACE_SHARED(int, s_any, 1);
+        int any_miss = 0;
+        if (LID_X == 0) s_any[0] = 0;
+        BARRIER();
+        if (LID_X < k) {
+            const int id = ids[LID_X];
+            ids_out[LID_X] = id;
+            if (d_res == 0 || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
+        }
+        if (any_miss) atomic_or(&s_any[0], 1);
+        BARRIER();
+        if (s_any[0]) {
+            for (int i = LID_X; i < n; i += BSIZE_X) x_out[i] = x[i];
+            k_threadfence_system();
+        } else if (LID_X < k) {
+            k_threadfence_system();
+        }
+        BARRIER();
+        if (LID_X == 0) {
+            *((volatile unsigned int*) seq) = *((volatile unsigned int*) seq) + 1u;
+            if (fence_after) k_threadfence_system();
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_doorbell_publish_res(void) { return _ace_get_ace_doorbell_publish_res(); }
+
+ACE_KERNEL(ace_doorbell_publish_skip,
+    void ace_doorbell_publish_skip(const float* x, const int* ids, int n, int k,
+                                   float* x_out, int* ids_out, unsigned int* seq,
+                                   const unsigned int* skip, unsigned int ring, int fence_after) {
+        const int skipped = (skip != 0 && *((const volatile unsigned int*) skip) == ring);
+        if (!skipped) {
+            if (LID_X < k) ids_out[LID_X] = ids[LID_X];
+            for (int i = LID_X; i < n; i += BSIZE_X) x_out[i] = x[i];
+            k_threadfence_system();
+        }
+        BARRIER();
+        if (LID_X == 0) {
+            *((volatile unsigned int*) seq) = ring;
+            if (fence_after) k_threadfence_system();
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_doorbell_publish_skip(void) { return _ace_get_ace_doorbell_publish_skip(); }
+
+ACE_KERNEL(ace_scatter_rows,
+    void ace_scatter_rows(const float* src, float* dst, const int* rows, long long n, long long width) {
+        const long long r = (long long) BID_X;
+        if (r >= n) return;
+        const float* s = src + r * width;
+        float* d = dst + (long long) rows[r] * width;
+        for (long long i = LID_X; i < width; i += BSIZE_X) d[i] = s[i];
+    }
+)
+
+ace_kernel_t strata_ace_get_scatter_rows(void) { return _ace_get_ace_scatter_rows(); }
+
+ACE_KERNEL(ace_scatter_rows_fixed,
+    void ace_scatter_rows_fixed(const float* src, float* dst, const int* rows, const int* d_count,
+                                long long n, long long width) {
+        const long long r = (long long) BID_X;
+        if (r >= n) return;
+        const long long total_rows = d_count != 0 ? (long long) *d_count : n;
+        if (r >= total_rows) return;
+        const float* s = src + r * width;
+        float* d = dst + (long long) rows[r] * width;
+        for (long long i = LID_X; i < width; i += BSIZE_X) d[i] = s[i];
+    }
+)
+
+ace_kernel_t strata_ace_get_scatter_rows_fixed(void) { return _ace_get_ace_scatter_rows_fixed(); }
+
+ACE_KERNEL(ace_scatter_signal,
+    void ace_scatter_signal(unsigned int* done_ptr, unsigned int done_val, int* blocks_finished,
+                            unsigned int* flag_ptr, unsigned int flag_val) {
+        if (BID_X == 0 && LID_X == 0) {
+            k_threadfence_system();
+            if (blocks_finished != 0) *blocks_finished = 0;
+            if (flag_ptr != 0) *((volatile unsigned int*) flag_ptr) = flag_val;
+            if (done_ptr != 0) *((volatile unsigned int*) done_ptr) = done_val;
+            k_threadfence_system();
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_scatter_signal(void) { return _ace_get_ace_scatter_signal(); }
+
+ACE_KERNEL(ace_copy_rows_from_mapped,
+    void ace_copy_rows_from_mapped(float* dst, const float* src, long long width,
+                                   const int* hit_rows, const int* count,
+                                   const unsigned int* wait_flag, unsigned int wait_value) {
+        ACE_SHARED(int, s_hit, 1);
+        const int row = BID_X;
+        if (LID_X == 0) {
+            if (wait_flag != 0) {
+                const volatile unsigned int* wf = (const volatile unsigned int*) wait_flag;
+                while (*wf < wait_value) {
+                }
+                k_threadfence_system();
+            }
+            int h = 0;
+            const int c = count != 0 ? *count : 0;
+            for (int i = 0; i < c; ++i)
+                if (hit_rows[i] == row) h = 1;
+            s_hit[0] = h;
+        }
+        BARRIER();
+        float* d = dst + (long long) row * width;
+        if (s_hit[0]) {
+            for (long long i = LID_X; i < width; i += BSIZE_X) d[i] = 0.0f;
+        } else {
+            const volatile float* sr = (const volatile float*) (src + (long long) row * width);
+            for (long long i = LID_X; i < width; i += BSIZE_X) d[i] = sr[i];
+        }
+    }
+)
+
+ace_kernel_t strata_ace_get_copy_rows_from_mapped(void) { return _ace_get_ace_copy_rows_from_mapped(); }
+
+ACE_KERNEL(ace_peer_plan,
+    void ace_peer_plan(const int* ids, int n, int k, const int* res, int n_expert,
+                       const unsigned char* cache_base, const unsigned long long* slot_off, long long blob,
+                       unsigned long long* grp_ptr, int* grp_start, int* grp_count,
+                       int* grp_dst, int* grp_tok, int* grp_out_row) {
+        if (BID_X != 0 || LID_X != 0) return;
+        ACE_SHARED(int, s_ids, 256);
+        int groups = 0;
+        int entries = 0;
+        for (int i = 0; i < n && entries < 256; ++i) {
+            const int eid = ids[i];
+            const int slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+            if (slot < 0) continue;
+            int g = -1;
+            for (int j = 0; j < groups; ++j) {
+                if (s_ids[j] == eid) {
+                    g = j;
+                    break;
+                }
+            }
+            if (g < 0) {
+                g = groups++;
+                s_ids[g] = eid;
+                const unsigned long long off =
+                    slot_off != 0 ? (unsigned long long) slot_off[slot]
+                                  : (unsigned long long) slot * (unsigned long long) blob;
+                grp_ptr[g] = (unsigned long long) (cache_base + off);
+                grp_start[g] = entries;
+            }
+            grp_dst[entries] = entries;
+            grp_tok[entries] = i / k;
+            grp_out_row[entries] = i;
+            ++entries;
+        }
+        grp_start[groups] = entries;
+        grp_count[0] = groups;
+        grp_count[1] = entries;
+        grp_count[2] = 0;
+        grp_count[3] = 0;
+    }
+)
+
+ace_kernel_t strata_ace_get_peer_plan(void) { return _ace_get_ace_peer_plan(); }

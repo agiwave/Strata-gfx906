@@ -28,7 +28,10 @@ int device_count() { return rt::device_count(); }
 
 static int g_primary_device = 0;
 
-void set_primary_device(int ordinal) { g_primary_device = ordinal; }
+void set_primary_device(int ordinal) {
+    g_primary_device = ordinal;
+    rt::set_default_device(ordinal);
+}
 int primary_device() { return g_primary_device; }
 
 bool device_summary(int ordinal, std::string& name, std::string& detail) {

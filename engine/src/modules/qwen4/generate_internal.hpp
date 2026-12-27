@@ -95,7 +95,7 @@
 #include "strata/core/peer_helper.hpp"
 #include "strata/core/on_device.hpp"
 #include "rules/peer_autonomous_policy.hpp"
-#include "strata/core/peer_experts.hpp"
+#include "../mixture_of_experts/peer_expert_tier.hpp"
 #include "layer.hpp"
 #include "qwen4_blocks.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -805,6 +805,8 @@ struct Options {
     /// there, `peer_slots` caps its size (0 = as many as fit), `peer_adapt_swaps` per adaptive round
     /// (-1 = adapt_swaps).
     int peer_device = -1;
+    /// --device-order 解析出的冷加速器由本进程 ACE 运行时直接执行（不经 helper 子进程）
+    bool order_peer_inprocess = false;
     int peer_reserve_mib = 600;
     int64_t peer_slots = 0;
     int peer_adapt_swaps = -1;
@@ -1846,7 +1848,7 @@ inline std::atomic<bool> g_prompt_stop_req{false};
 // (FORCE overrides, for testers: the start never returned on sm_86 / sm_89 pairs), and every expert on one of the two cards (an
 // expert on neither is computed by nobody, so its rows would be stale or zero and the answer would differ; LOSSY accepts that).
 // Otherwise one log line and the normal peer path.
-void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) ;
+void peer_autonomous_guard(strata::mixture_of_experts::PeerExpertTier& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) ;
 
 // --deterministic / STRATA_DETERMINISTIC=1 (opt-in, off by default; ioq-sweep 2026-12-01): which experts of a token run on the CPU and which on the GPU depends on timing
 // (the adaptive tier's copies landing, the prefill's CPU share), and the CPU and GPU kernels do not give the same last bits, so two runs of the same prompt can diverge.

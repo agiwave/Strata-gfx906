@@ -216,7 +216,7 @@ Verifier::~Verifier() {
         if (h) strata::rt::free_host(h);
 }
 
-void Verifier::set_peer(PeerExperts* peer, int parity) {
+void Verifier::set_peer(strata::mixture_of_experts::PeerExpertTier* peer, int parity) {
     peer_ = peer;
     parity_ = parity;
     if (peer_ != nullptr && peer_->valid()) {

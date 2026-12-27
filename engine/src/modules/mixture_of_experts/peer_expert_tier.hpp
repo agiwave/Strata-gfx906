@@ -1,4 +1,4 @@
-// include/strata/core/peer_experts.hpp - multi-GPU: a second expert tier on another GPU.
+// engine/src/modules/mixture_of_experts/peer_expert_tier.hpp - MoE 模块内部的冷/对等设备专家层策略。
 //
 // The primary GPU (device 0) keeps everything it had: the dense weights, the KV cache, the MTP layer, its own
 // adaptive expert tier and the captured verify graph.  This class adds an expert tier on a SECOND card.  From
@@ -25,7 +25,7 @@
 #include <utility>
 #include <vector>
 
-namespace strata::core {
+namespace strata::mixture_of_experts {
 
 /// multi-GPU: set once at startup when a peer device is configured (--peer-device N).  The mapped host buffers
 /// the peer card writes into are then allocated with cudaHostAllocPortable; without a peer the flag stays off.
@@ -43,18 +43,18 @@ struct PeerPlanDevice {
     int32_t out_row[kPeerPlanCap];
 };
 
-class PeerExperts {
+class PeerExpertTier {
 public:
-    PeerExperts() = default;
-    ~PeerExperts();
-    PeerExperts(const PeerExperts&) = delete;
-    PeerExperts& operator=(const PeerExperts&) = delete;
+    PeerExpertTier() = default;
+    ~PeerExpertTier();
+    PeerExpertTier(const PeerExpertTier&) = delete;
+    PeerExpertTier& operator=(const PeerExpertTier&) = delete;
 
     /// Opens the tier on `device`: fills it with the first pairs of `ranked` that `primary` does not hold, as many
     /// as fit in the card's free memory minus `reserve_mib` (`max_slots` > 0 caps the count).
-    bool open(int device, const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
-              ExpertSource& src, int64_t n_layers, int64_t n_expert, int reserve_mib, int64_t max_slots,
-              std::string& err);
+    bool open(int device, const std::vector<std::pair<int32_t, int32_t>>& ranked, const strata::core::ExpertCache& primary,
+              strata::core::ExpertSource& src, int64_t n_layers, int64_t n_expert, int reserve_mib, int64_t max_slots,
+              std::string& err, uint64_t budget_bytes = 0);
     void close();
     bool valid() const { return device_ >= 0; }
     int device() const { return device_; }
@@ -121,9 +121,11 @@ public:
 private:
     int device_ = -1;
     bool p2p_ = false;
+    /// 主设备与 peer 属不同 ACE 后端（如 CUDA + HIP）：无 P2P、无跨厂商映射，统一走宿主暂存路径
+    bool cross_backend_ = false;
     int64_t n_layers_ = 0, n_expert_ = 0;
-    ExpertCache cache_;
-    ExpertSource* src_ = nullptr;
+    strata::core::ExpertCache cache_;
+    strata::core::ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
     struct Tick { std::atomic<int32_t>* counter; int32_t layer; };
@@ -170,4 +172,4 @@ private:
     void upload_device_table();           ///< res_ -> d_res_peer_ on refill_, then res_ev_
 };
 
-}  // namespace strata::core
+}  // namespace strata::mixture_of_experts

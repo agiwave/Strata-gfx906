@@ -1,10 +1,10 @@
-// src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
+// engine/src/modules/mixture_of_experts/peer_expert_tier.cpp - MoE 模块内部的冷/对等设备专家层实现。
 #include "strata/platform/runtime.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
-#include "strata/core/peer_experts.hpp"
+#include "peer_expert_tier.hpp"
 
-#include "strata/core/device.hpp"   // primary_device() (STRATA_PRIMARY_DEVICE)
+#include "strata/core/device.hpp"   // strata::core::primary_device() (STRATA_PRIMARY_DEVICE)
 #include "strata/core/p2p_safe.hpp"
 #include "strata/host/expert_layout.hpp"
 #include "strata/host/hadamard.hpp"
@@ -15,7 +15,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
 
-#include "../runtime/uniep.hpp"   // STRATA_UNIEP_MULTICAST (opt-in): the window rows with no slot on the peer stay home
+#include "../../engine/runtime/uniep.hpp"   // STRATA_UNIEP_MULTICAST (opt-in): the window rows with no slot on the peer stay home
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -27,7 +27,7 @@
 #include <climits>
 #include <unistd.h>
 
-namespace strata::core {
+namespace strata::mixture_of_experts {
 
 static bool g_peer_portable = false;
 void set_peer_portable(bool on) { g_peer_portable = on; }
@@ -67,7 +67,7 @@ bool p2p_copies_data(int device) {
     for (size_t i = 0; i < kN; ++i) h[i] = 1.0f + (float) ((i * 2654435761u) % 4093u);
     float* d[2] = {nullptr, nullptr};
     strata::rt::Stream st[2] = {nullptr, nullptr};
-    const int dev[2] = {primary_device(), device};
+    const int dev[2] = {strata::core::primary_device(), device};
     bool ok = true, tested = true;
     for (int k = 0; k < 2 && tested; ++k) {
         On on(dev[k]);
@@ -119,9 +119,9 @@ bool ck(strata::rt::Error e, const char* what, std::string& err) {
 
 }  // namespace
 
-PeerExperts::~PeerExperts() { close(); }
+PeerExpertTier::~PeerExpertTier() { close(); }
 
-void PeerExperts::close() {
+void PeerExpertTier::close() {
     if (device_ < 0) return;
     if (rows_window > 0)   // STRATA_UNIEP_MULTICAST: what the compaction kept home (rows of 4 * n_embd bytes)
         std::fprintf(stderr, "strata peer: STRATA_UNIEP_MULTICAST sent %lld of %lld window rows (-%.1f%%, %.1f MiB kept off the link)\n",
@@ -184,41 +184,48 @@ void PeerExperts::close() {
     stream_ = refill_ = nullptr;
     refill_ev_ = nullptr;
     device_ = -1;
+    cross_backend_ = false;
 }
 
-bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>>& ranked, const ExpertCache& primary,
-                       ExpertSource& src, int64_t n_layers, int64_t n_expert, int reserve_mib, int64_t max_slots,
-                       std::string& err) {
+bool PeerExpertTier::open(int device, const std::vector<std::pair<int32_t, int32_t>>& ranked, const strata::core::ExpertCache& primary,
+                       strata::core::ExpertSource& src, int64_t n_layers, int64_t n_expert, int reserve_mib, int64_t max_slots,
+                       std::string& err, uint64_t budget_bytes) {
     close();
     int count = 0;
     if (!ck(strata::rt::get_device_count(&count), "cudaGetDeviceCount", err)) return false;
-    if (device < 0 || device >= count || device == primary_device()) {
-        err = "peer experts: CUDA device " + std::to_string(device) + " is not a valid secondary GPU (" + std::to_string(count) +
-              " devices, primary=" + std::to_string(primary_device()) + "; set CUDA_VISIBLE_DEVICES)";
+    if (device < 0 || device >= count || device == strata::core::primary_device()) {
+        err = "peer experts: device " + std::to_string(device) + " is not a valid secondary GPU (" + std::to_string(count) +
+              " devices, primary=" + std::to_string(strata::core::primary_device()) + "; set CUDA_VISIBLE_DEVICES)";
         return false;
     }
+    strata::rt::DeviceCapability cpeer{}, cprim{};
+    cross_backend_ = strata::rt::get_device_capability(&cpeer, device) == strata::rt::Ok &&
+                     strata::rt::get_device_capability(&cprim, strata::core::primary_device()) == strata::rt::Ok &&
+                     cpeer.ace_type != cprim.ace_type;
     const auto& lay = strata::kernels::cpu::expert_layout();
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     src_ = &src;
-    res_.assign((size_t) (n_layers * n_expert), kNotResident);
+    res_.assign((size_t) (n_layers * n_expert), strata::core::kNotResident);
     {   // direct access both ways (NVLink or another P2P path): the prompt path copies activations and results over it
         int a = 0, b = 0;
-        strata::rt::device_can_access_peer(&a, primary_device(), device);
-        strata::rt::device_can_access_peer(&b, device, primary_device());
+        if (!cross_backend_) {
+            if (strata::rt::device_can_access_peer(&a, strata::core::primary_device(), device) != strata::rt::Ok) (void) strata::rt::last_error();
+            if (strata::rt::device_can_access_peer(&b, device, strata::core::primary_device()) != strata::rt::Ok) (void) strata::rt::last_error();
+        }
         if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) a = 0;   // test knob: pretend the pair has no P2P
         p2p_ = a && b;
-        if (p2p_ && !p2p_topology_safe(primary_device(), device)) {
+        if (p2p_ && !strata::core::p2p_topology_safe(strata::core::primary_device(), device)) {
             std::fprintf(stderr, "strata: peer GPU %d: GPUs sit behind a PCIe host bridge (PHB/SYS, no shared PCIe switch or NVLink); "
                                  "using portable host-pinned staging instead of P2P (STRATA_PEER_NO_P2P=0 overrides)\n", device);
             p2p_ = false;
         }
         if (p2p_) {
-            On on0(primary_device());
+            On on0(strata::core::primary_device());
             strata::rt::Error e0 = strata::rt::device_enable_peer(device, 0);
             if (e0 == strata::rt::ErrorPeerAccessAlreadyEnabled) { strata::rt::last_error(); e0 = strata::rt::Ok; }
             On on1(device);
-            strata::rt::Error e1 = strata::rt::device_enable_peer(primary_device(), 0);
+            strata::rt::Error e1 = strata::rt::device_enable_peer(strata::core::primary_device(), 0);
             if (e1 == strata::rt::ErrorPeerAccessAlreadyEnabled) { strata::rt::last_error(); e1 = strata::rt::Ok; }
             p2p_ = e0 == strata::rt::Ok && e1 == strata::rt::Ok;
             // recommend, never force: the direct path is used only if a test copy each way arrives exact (#2666)
@@ -226,8 +233,8 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
                 std::fprintf(stderr, "strata: peer GPU %d: peer access is enabled but a test copy between the two GPUs arrived wrong "
                                      "(a host bridge between them, no real P2P): the prompt path takes the host route instead "
                                      "(STRATA_PEER_NO_P2P=1 does that by hand)\n", device);
-                { On q0(primary_device()); strata::rt::device_disable_peer(device); strata::rt::last_error(); }
-                { On q1(device); strata::rt::device_disable_peer(primary_device()); strata::rt::last_error(); }
+                { On q0(strata::core::primary_device()); strata::rt::device_disable_peer(device); strata::rt::last_error(); }
+                { On q1(device); strata::rt::device_disable_peer(strata::core::primary_device()); strata::rt::last_error(); }
                 p2p_ = false;
             }
         }
@@ -262,7 +269,8 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     size_t free_b = 0, total_b = 0;
     if (!ck(strata::rt::memory_info(&free_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
     const uint64_t reserve = (uint64_t) std::max(reserve_mib, 128) << 20;
-    const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
+    uint64_t budget = free_b > reserve ? free_b - reserve : 0;
+    if (budget_bytes > 0 && budget_bytes < budget) budget = budget_bytes;
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<int64_t> sizes;
     uint64_t used = 0;
@@ -310,7 +318,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         const char* e = std::getenv("STRATA_PEER_AUTONOMOUS");
         return e != nullptr && std::atoi(e) != 0;
     }();
-    if (auto_env && direct_mode()) {
+    if (auto_env && direct_mode() && !cross_backend_) {
         if (strata::rt::malloc((void**) &d_res_peer_, res_.size() * sizeof(int32_t)) == strata::rt::Ok) {
             strata::rt::memcpy(d_res_peer_, res_.data(), res_.size() * sizeof(int32_t), strata::rt::CopyHostToDevice);
         }
@@ -339,15 +347,15 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     return true;
 }
 
-bool PeerExperts::direct_mode() {
+bool PeerExpertTier::direct_mode() {
     static const bool v = [] { const char* e = std::getenv("STRATA_PEER_DIRECT"); return e == nullptr || std::atoi(e) != 0; }();
     return v;
 }
 
-void PeerExperts::set_target_flag(volatile uint32_t* h_flag) {
+void PeerExpertTier::set_target_flag(volatile uint32_t* h_flag) {
     h_target_flag_ = h_flag;
     d_target_flag_ = nullptr;
-    if (h_flag != nullptr && device_ >= 0) {
+    if (h_flag != nullptr && device_ >= 0 && !cross_backend_) {
         On on(device_);
         strata::rt::Error e = strata::rt::host_get_device_pointer((void**) &d_target_flag_, (void*) h_flag, 0);
         if (e != strata::rt::Ok) {
@@ -363,9 +371,10 @@ void PeerExperts::set_target_flag(volatile uint32_t* h_flag) {
     }
 }
 
-bool PeerExperts::bind_verifier_buffers(int par, volatile uint32_t* h_seq, volatile uint32_t* h_flag,
+bool PeerExpertTier::bind_verifier_buffers(int par, volatile uint32_t* h_seq, volatile uint32_t* h_flag,
                                        const float* h_x, const int32_t* h_ids, float* h_ymiss) {
     if (device_ < 0 || par < 0 || par >= 2) return false;
+    if (cross_backend_) return false;   // 跨后端设备指针不可互映射，验证走宿主暂存路径
     On on(device_);
     bool ok = true;
     if (h_seq) ok &= (strata::rt::host_get_device_pointer((void**) &d_seq_[par], (void*) h_seq, 0) == strata::rt::Ok);
@@ -382,7 +391,7 @@ bool PeerExperts::bind_verifier_buffers(int par, volatile uint32_t* h_seq, volat
     return true;
 }
 
-bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G) {
+bool PeerExpertTier::launch_window(int par, int64_t lb, int64_t le, int T, int k, uint32_t want_flag_start, int G) {
     if (device_ < 0 || par < 0 || par >= 2 || !autonomous_) return false;
     uint32_t* const d_seq = d_seq_[par];
     uint32_t* const d_flag = d_target_flag_p_[par];
@@ -448,14 +457,14 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
     return true;
 }
 
-bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
+bool PeerExpertTier::launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k,
                          const int32_t* kind, std::string& err, float* out, uint32_t want_flag) {
     if (autonomous_) {
         signaled_target_flag_ = true;
         launched_direct_ = true;
         return true;
     }
-    const bool direct = direct_mode() && out != nullptr;
+    const bool direct = direct_mode() && out != nullptr && !cross_backend_;
     struct Timer {
         double& acc;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -568,7 +577,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
               "results", err);
 }
 
-bool PeerExperts::finish(float* out, std::string& err) {
+bool PeerExpertTier::finish(float* out, std::string& err) {
     if (autonomous_) return true;
     if (launched_rows_ == 0) return true;
     ++launches;
@@ -594,7 +603,7 @@ bool PeerExperts::finish(float* out, std::string& err) {
     return true;
 }
 
-bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
+bool PeerExpertTier::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
     if (!pending_.empty() || max_swaps <= 0) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
     struct Swap { float gain; int32_t layer, in, out; };
@@ -661,7 +670,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
             *gate_last_ = std::max(*gate_last_, s.layer);
             issued_layer = s.layer;
         }
-        res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
+        res_[out] = strata::core::kNotResident;              // evicted now: the CPU computes it meanwhile
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
     }
@@ -673,7 +682,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
     return true;
 }
 
-volatile int32_t* PeerExperts::set_overlap_gate(std::atomic<int32_t>* landed, std::vector<uint8_t>* has, int32_t* last,
+volatile int32_t* PeerExpertTier::set_overlap_gate(std::atomic<int32_t>* landed, std::vector<uint8_t>* has, int32_t* last,
                                                 bool copy_signal) {
     gate_landed_ = landed;
     gate_has_ = has;
@@ -700,7 +709,7 @@ volatile int32_t* PeerExperts::set_overlap_gate(std::atomic<int32_t>* landed, st
     return h_gate_;
 }
 
-void PeerExperts::upload_device_table() {
+void PeerExpertTier::upload_device_table() {
     if (d_res_peer_ == nullptr || h_res_pin_ == nullptr || res_ev_ == nullptr) return;
     On on(device_);
     strata::rt::event_sync(res_ev_);   // the previous upload has read the pinned copy (an event never recorded returns at once)
@@ -710,12 +719,12 @@ void PeerExperts::upload_device_table() {
     res_ev_pending_ = true;
 }
 
-void PeerExperts::flip_pending() {
+void PeerExpertTier::flip_pending() {
     for (const auto& [i, slot] : pending_) res_[(size_t) i] = slot;
     upload_device_table();   // (STRATA_ADAPT_OVERLAP: the host table flips now; the device table must follow, not wait for apply_pending)
 }
 
-void PeerExperts::apply_pending(bool wait) {
+void PeerExpertTier::apply_pending(bool wait) {
     if (pending_.empty()) return;
     {
         On on(device_);
@@ -727,4 +736,4 @@ void PeerExperts::apply_pending(bool wait) {
     pending_.clear();
 }
 
-}  // namespace strata::core
+}  // namespace strata::mixture_of_experts

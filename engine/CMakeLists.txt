@@ -80,7 +80,6 @@ set(STRATA_HOST_SOURCES
     src/engine/artifact/native_dense.cpp
     src/engine/artifact/native_head.cpp
     src/engine/policy/nv_defaults.cpp
-    src/engine/memory/peer_experts.cpp
     src/engine/runtime/peer_helper_client.cpp
     src/engine/runtime/pinned.cpp
     src/engine/memory/remote_expert_opt.cpp

@@ -473,6 +473,51 @@ ACE_KERNEL(ace_or_u32_rows,
     }
 )
 
+ACE_KERNEL(ace_fetch_blobs,
+    void ace_fetch_blobs(const unsigned long long* src, const int* n, unsigned char* dst,
+                         long long per16, const unsigned long long* dst2) {
+        const long long total = (long long)(*n) * per16;
+        long long kd = -1;
+        unsigned char* d = 0;
+        for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < total;
+             i += (long long)GRID_X * BSIZE_X) {
+            const long long k = i / per16;
+            const long long off = i - k * per16;
+            if (k != kd) {
+                kd = k;
+                d = (dst2 != 0 && dst2[k] != 0)
+                        ? (unsigned char*)(unsigned long long)dst2[k]
+                        : dst + k * (per16 * 16);
+            }
+            const unsigned char* s = (const unsigned char*)(unsigned long long)src[k] + off * 16;
+            unsigned char* o = d + off * 16;
+            for (int b = 0; b < 16; ++b) o[b] = s[b];
+        }
+    }
+)
+
+ACE_KERNEL(ace_res_patch,
+    void ace_res_patch(int* table, const volatile int* pairs, int n) {
+        for (int k = BID_X * BSIZE_X + LID_X; k < n; k += GRID_X * BSIZE_X)
+            table[pairs[2 * k]] = pairs[2 * k + 1];
+    }
+)
+
+ACE_KERNEL(ace_rebase_ptrs,
+    void ace_rebase_ptrs(unsigned long long* ptr, const int* n, unsigned long long base,
+                         long long bytes, const unsigned long long* dst2) {
+        const int k = LID_X;
+        if (k < *n)
+            ptr[k] = (dst2 != 0 && dst2[k] != 0)
+                         ? dst2[k]
+                         : base + (unsigned long long)k * (unsigned long long)bytes;
+    }
+)
+
+ace_kernel_t strata_ace_get_fetch_blobs(void) { return _ace_get_ace_fetch_blobs(); }
+ace_kernel_t strata_ace_get_res_patch(void) { return _ace_get_ace_res_patch(); }
+ace_kernel_t strata_ace_get_rebase_ptrs(void) { return _ace_get_ace_rebase_ptrs(); }
+
 ace_kernel_t strata_ace_get_row_top_prob(void) { return _ace_get_ace_row_top_prob(); }
 ace_kernel_t strata_ace_get_copy_row_to_first(void) { return _ace_get_ace_copy_row_to_first(); }
 ace_kernel_t strata_ace_get_mtp_select(void) { return _ace_get_ace_mtp_select(); }

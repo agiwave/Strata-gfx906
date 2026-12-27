@@ -931,5 +931,56 @@ ACE_KERNEL(ace_group_resident_wide,
     }
 )
 
+ACE_KERNEL(ace_hit_select,
+    void ace_hit_select(const int* ids, const int* res_row, int k, int n_expert,
+                        int* slot, int* dst, int* count) {
+        if (LID_X != 0) return;
+        int c = 0;
+        for (int i = 0; i < k; ++i) {
+            const int e = ids[i];
+            const int s = (e >= 0 && e < n_expert) ? res_row[e] : -1;
+            if (s >= 0) {
+                slot[c] = s;
+                dst[c] = i;
+                ++c;
+            }
+        }
+        count[0] = c;
+    }
+)
+
+ACE_KERNEL(ace_hit_select_multi,
+    void ace_hit_select_multi(const int* ids, const int* res_row, int n, int n_expert,
+                              int* slot, int* dst, int* count) {
+        if (LID_X != 0) return;
+        int c = 0;
+        for (int i = 0; i < n; ++i) {
+            const int e = ids[i];
+            const int s = (e >= 0 && e < n_expert) ? res_row[e] : -1;
+            if (s >= 0) {
+                slot[c] = s;
+                dst[c] = i;
+                ++c;
+            }
+        }
+        count[0] = c;
+    }
+)
+
+ACE_KERNEL(ace_add_hits,
+    void ace_add_hits(float* parts, const float* hit_out, const int* dst, const int* count,
+                      int n_embd) {
+        const int h = BID_Y;
+        if (h >= count[0]) return;
+        const unsigned long long row = (unsigned long long)dst[h] * (unsigned long long)n_embd;
+        for (int i = BID_X * BSIZE_X + LID_X; i < n_embd; i += GRID_X * BSIZE_X)
+            parts[row + (unsigned long long)i] += hit_out[row + (unsigned long long)i];
+    }
+)
+
+ace_kernel_t strata_ace_get_hit_select(void) { return _ace_get_ace_hit_select(); }
+ace_kernel_t strata_ace_get_hit_select_multi(void) { return _ace_get_ace_hit_select_multi(); }
+ace_kernel_t strata_ace_get_add_hits(void) { return _ace_get_ace_add_hits(); }
+
 ace_kernel_t strata_ace_get_group_resident(void) { return _ace_get_ace_group_resident(); }
 ace_kernel_t strata_ace_get_group_resident_wide(void) { return _ace_get_ace_group_resident_wide(); }

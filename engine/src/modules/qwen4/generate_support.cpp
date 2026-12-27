@@ -1933,7 +1933,7 @@ void exit_if_gpu_fatal(const std::string& err) {
 // (FORCE overrides, for testers: the start never returned on sm_86 / sm_89 pairs), and every expert on one of the two cards (an
 // expert on neither is computed by nobody, so its rows would be stale or zero and the answer would differ; LOSSY accepts that).
 // Otherwise one log line and the normal peer path.
-void peer_autonomous_guard(strata::core::PeerExperts& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) {
+void peer_autonomous_guard(strata::mixture_of_experts::PeerExpertTier& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) {
     if (!peer.valid() || !peer.autonomous()) return;
     const auto env_on = [](const char* name) { const char* e = ::strata::program::RuntimeConfig::value(name); return e != nullptr && std::atoi(e) != 0; };
     bool sm120 = false;

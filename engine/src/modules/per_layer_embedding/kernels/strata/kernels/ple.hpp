@@ -129,6 +129,11 @@ bool ple_block_available();
 /// the floats iq4nl_dequant_row writes (d times the code's value, one multiply), on `stream`.
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
 
+/// 设备常驻 IQ4_NL PLE 表（`table`, `table_rows` 行）按 `rows` 索引 gather 原始行到 `out`（n_rows x row_bytes）。
+/// 越界行的字节按 scale=0、code=8 写入，反量化结果为 +0.0f，与宿主 gather_raw_iq4nl 一致。
+void ple_gather_iq4nl_raw(const uint8_t* table, const uint32_t* rows, int64_t n_rows, uint64_t table_rows,
+                          int row_bytes, uint8_t* out, void* stream);
+
 /// STRATA_PLE_COMPACT: `rows` raw Q8_0 PLE rows (PleTable::gather_raw_q8_0, PLE_ROW_BYTES_Q8_0 each) to PLE_HEAD_DIM
 /// floats each, bitwise identical to strata::dequantize_q8_0, on `stream`.
 void ple_q8_0_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);

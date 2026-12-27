@@ -256,6 +256,10 @@ public:
     /// n_embd-wide vector for the block that consumes it.
     void gather(const uint32_t* rows16, float* out2560) const;
 
+    /// 将已映射的 IQ4_NL 表上传到本进程 ACE 设备（如 HIP MI50），并在该设备上执行 gather/raw；
+    /// 安装远端 PLE 钩子后本地映射仅作回退。成功返回 true。
+    bool upload_to_device(int device, std::string& err);
+
     /// One row -> 160 floats, for diagnostics and for the parity test's oracle comparison.
     void read_row(uint32_t row, float* out160) const;
 
@@ -269,6 +273,8 @@ public:
 private:
     struct Impl;
     Impl* impl_ = nullptr;
+    bool device_gather(const uint32_t* rows, size_t n_tokens, float* out, uint64_t table_rows, int format);
+    bool device_raw(const uint32_t* rows, size_t n_tokens, uint8_t* out, uint64_t table_rows);
 };
 
 // ================================ THE PLE GATHER'S PREFETCH, AND ITS A/B ARM ================================

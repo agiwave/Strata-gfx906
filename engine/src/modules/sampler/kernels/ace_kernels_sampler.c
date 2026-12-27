@@ -50,13 +50,13 @@ ACE_KERNEL(ace_sampler_split_part,
             for (int i = LID_X; i < hlen; i += BSIZE_X) {
                 const int h = hrow[i];
                 if (h >= 0 && h < a.n_vocab && h >= blo && h - blo < 4096)
-                    atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
+                    atomic_or(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
             }
             BARRIER();
         }
 
-        const float NEG = __int_as_float((int) 0xff800000u);
-        const float POS = __int_as_float((int) 0x7f800000u);
+        const float NEG = strata_ace_u32_as_f32((int) 0xff800000u);
+        const float POS = strata_ace_u32_as_f32((int) 0x7f800000u);
         /* 块跨 4096 logits、每线程固定 8 个值；warp 宽度取自 ACE k_wave_size()。 */
         const int lo = blo + warp * (8 * wave);
         float s[8];
@@ -219,7 +219,7 @@ ACE_KERNEL(ace_sampler_split_merge,
         const int tid = LID_X;
         const int wave = k_wave_size() > 0 ? k_wave_size() : 1;
         const int lane = tid % wave;
-        const float NEG = __int_as_float((int) 0xff800000u);
+        const float NEG = strata_ace_u32_as_f32((int) 0xff800000u);
         ACE_SHARED(int, s_id, 4096);
         ACE_SHARED(float, s_val, 4096);
         ACE_SHARED(int, sel_ids, 64);
@@ -429,13 +429,13 @@ ACE_KERNEL(ace_sampler_one_block,
             for (int i = LID_X; i < hlen; i += BSIZE_X) {
                 const int h = hrow[i];
                 if (h >= 0 && h < a.n_vocab)
-                    atomicOr(&penal_bits[h >> 5], 1u << (h & 31));
+                    atomic_or(&penal_bits[h >> 5], 1u << (h & 31));
             }
             BARRIER();
         }
 
-        const float NEG = __int_as_float((int) 0xff800000u);
-        const float POS = __int_as_float((int) 0x7f800000u);
+        const float NEG = strata_ace_u32_as_f32((int) 0xff800000u);
+        const float POS = strata_ace_u32_as_f32((int) 0x7f800000u);
         int k = (a.top_k > 0 && a.top_k < 64) ? a.top_k : 64;
         if (k > a.n_vocab) k = a.n_vocab;
 
@@ -591,7 +591,7 @@ ACE_KERNEL(ace_sampler_spec_verify_merge,
         const int tid = LID_X;
         const int wave = k_wave_size() > 0 ? k_wave_size() : 1;
         const int lane = tid % wave;
-        const float NEG = __int_as_float((int) 0xff800000u);
+        const float NEG = strata_ace_u32_as_f32((int) 0xff800000u);
         ACE_SHARED(int, s_id, 4096);
         ACE_SHARED(float, s_val, 4096);
         ACE_SHARED(int, sel_ids, 64);
@@ -852,7 +852,7 @@ ACE_KERNEL(ace_sampler_coupled_penalize,
             const int w = s >> 5;
             if (w >= 8192) continue;
             const unsigned int bit = 1u << (s & 31);
-            if (atomicOr(&seen[w], bit) & bit) continue;
+            if (atomic_or(&seen[w], bit) & bit) continue;
             const int cnt = strata_ace_sampler_hist_count(hrow, h, v);
             if (cnt > 0) {
                 float x = logits[s];
@@ -875,7 +875,7 @@ ACE_KERNEL(ace_sampler_coupled_merge,
         const int tid = (int) LID_X;
         const int wave = k_wave_size() > 0 ? k_wave_size() : 1;
         const int lane = tid % wave;
-        const float NEG = __int_as_float((int) 0xff800000u);
+        const float NEG = strata_ace_u32_as_f32((int) 0xff800000u);
         const int* pb = (const int*) params;
         const int top_k = pb[0];
         int k = (top_k > 0 && top_k < 64) ? top_k : 64;

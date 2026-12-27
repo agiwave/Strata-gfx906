@@ -49,6 +49,17 @@ ace_kernel_t strata_ace_get_broadcast_batch(void);
 ace_kernel_t strata_ace_get_history_batch(void);
 ace_kernel_t strata_ace_get_to_bf16(void);
 ace_kernel_t strata_ace_get_copy_from_mapped_multi(void);
+ace_kernel_t strata_ace_get_signal_done(void);
+ace_kernel_t strata_ace_get_doorbell_wait(void);
+ace_kernel_t strata_ace_get_doorbell_publish(void);
+ace_kernel_t strata_ace_get_doorbell_publish_value(void);
+ace_kernel_t strata_ace_get_doorbell_publish_res(void);
+ace_kernel_t strata_ace_get_doorbell_publish_skip(void);
+ace_kernel_t strata_ace_get_scatter_rows(void);
+ace_kernel_t strata_ace_get_scatter_rows_fixed(void);
+ace_kernel_t strata_ace_get_scatter_signal(void);
+ace_kernel_t strata_ace_get_copy_rows_from_mapped(void);
+ace_kernel_t strata_ace_get_peer_plan(void);
 }
 
 namespace strata { namespace ace { namespace {
@@ -291,6 +302,105 @@ int history_batch_filter(const void*, const size_t grid[3], const size_t block[3
 
     static const int to_bf16_args[4] = {0, 0, 0, (int)sizeof(long long)};
 
+
+int signal_done_filter(const void*, const size_t grid[3], const size_t block[3],
+                       void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0 || !args[0] || !args[1]) return 0;
+    return grid[0] == 1 && grid[1] == 1 && grid[2] == 1 && block[0] == 1 && block[1] == 1 && block[2] == 1;
+}
+int doorbell_wait_filter(const void*, const size_t grid[3], const size_t block[3],
+                         void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0 || !args[0] || !args[1]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
+    return grid[0] == 1 && grid[1] == 1 && grid[2] == 1 && block[0] == 1 && block[1] == 1 && block[2] == 1;
+}
+int doorbell_publish_filter(const void*, const size_t grid[3], const size_t block[3],
+                            void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 10; ++i) if (!args[i]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[5] ||
+        !*(void* const*)args[6] || !*(void* const*)args[8]) return 0;
+    const int k = *(const int*)args[4];
+    if (k < 0 || k > 1024) return 0;
+    return grid[0] == 1 && grid[1] == 1 && grid[2] == 1 && block[0] == 1024 && block[1] == 1 && block[2] == 1;
+}
+int doorbell_publish_res_filter(const void*, const size_t grid[3], const size_t block[3],
+                                void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 10; ++i) if (!args[i]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[6] ||
+        !*(void* const*)args[7] || !*(void* const*)args[8]) return 0;
+    const int k = *(const int*)args[5];
+    if (k < 0 || k > 1024) return 0;
+    return grid[0] == 1 && grid[1] == 1 && grid[2] == 1 && block[0] == 1024 && block[1] == 1 && block[2] == 1;
+}
+int doorbell_publish_skip_filter(const void*, const size_t grid[3], const size_t block[3],
+                                 void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 10; ++i) if (!args[i]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[4] ||
+        !*(void* const*)args[5] || !*(void* const*)args[6]) return 0;
+    const int k = *(const int*)args[3];
+    if (k < 0 || k > 1024) return 0;
+    return grid[0] == 1 && grid[1] == 1 && grid[2] == 1 && block[0] == 1024 && block[1] == 1 && block[2] == 1;
+}
+int scatter_rows_filter(const void*, const size_t grid[3], const size_t block[3],
+                        void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 5; ++i) if (!args[i]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[2]) return 0;
+    const long long n = *(const long long*)args[3];
+    if (n <= 0) return 0;
+    return grid[0] == (size_t) n && grid[1] == 1 && grid[2] == 1 && block[0] == 128 && block[1] == 1 && block[2] == 1;
+}
+int scatter_rows_fixed_filter(const void*, const size_t grid[3], const size_t block[3],
+                              void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 6; ++i) if (!args[i]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[2]) return 0;
+    const long long n = *(const long long*)args[4];
+    if (n <= 0) return 0;
+    return grid[0] == (size_t) n && grid[1] == 1 && grid[2] == 1 && block[0] == 128 && block[1] == 1 && block[2] == 1;
+}
+int scatter_signal_filter(const void*, const size_t grid[3], const size_t block[3],
+                          void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 5; ++i) if (!args[i]) return 0;
+    return grid[0] == 1 && grid[1] == 1 && grid[2] == 1 && block[0] == 1 && block[1] == 1 && block[2] == 1;
+}
+int copy_rows_from_mapped_filter(const void*, const size_t grid[3], const size_t block[3],
+                                 void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 7; ++i) if (!args[i]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[3] || !*(void* const*)args[4]) return 0;
+    if (grid[0] < 1 || grid[1] != 1 || grid[2] != 1) return 0;
+    return block[0] == 128 && block[1] == 1 && block[2] == 1;
+}
+int peer_plan_filter(const void*, const size_t grid[3], const size_t block[3],
+                     void** args, size_t shared_mem, void*) {
+    if (!args || shared_mem != 0) return 0;
+    for (int i = 0; i < 14; ++i) if (!args[i]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[3] || !*(void* const*)args[5] ||
+        !*(void* const*)args[8] || !*(void* const*)args[9] || !*(void* const*)args[10] ||
+        !*(void* const*)args[11] || !*(void* const*)args[12] || !*(void* const*)args[13]) return 0;
+    const int n = *(const int*)args[1];
+    if (n < 0 || n > 256) return 0;
+    const size_t b = block[0];
+    return grid[0] == 1 && grid[1] == 1 && grid[2] == 1 && (b == 128 || b == 256) && block[1] == 1 && block[2] == 1;
+}
+
+    static const int signal_done_args[2] = {0, (int)sizeof(unsigned int)};
+    static const int doorbell_wait_args[2] = {0, 0};
+    static const int doorbell_publish_args[10] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int), 0, 0, 0, 0, (int)sizeof(int)};
+    static const int doorbell_publish_value_args[10] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int), 0, 0, 0, 0, (int)sizeof(unsigned int)};
+    static const int doorbell_publish_res_args[10] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int), 0, 0, 0, (int)sizeof(int)};
+    static const int doorbell_publish_skip_args[10] = {0, 0, (int)sizeof(int), (int)sizeof(int), 0, 0, 0, 0, (int)sizeof(unsigned int), (int)sizeof(int)};
+    static const int scatter_rows_args[5] = {0, 0, 0, (int)sizeof(long long), (int)sizeof(long long)};
+    static const int scatter_rows_fixed_args[6] = {0, 0, 0, 0, (int)sizeof(long long), (int)sizeof(long long)};
+    static const int scatter_signal_args[5] = {0, (int)sizeof(unsigned int), 0, 0, (int)sizeof(unsigned int)};
+    static const int copy_rows_from_mapped_args[7] = {0, 0, (int)sizeof(long long), 0, 0, 0, (int)sizeof(unsigned int)};
+    static const int peer_plan_args[14] = {0, (int)sizeof(int), (int)sizeof(int), 0, (int)sizeof(int), 0, 0, (int)sizeof(long long), 0, 0, 0, 0, 0, 0};
+
 static const AceKernelDesc kDescs[] = {
     { strata_ace_get_iota_pos, ACE_DTYPE_FLOAT32, iota_pos_args, 3, nullptr, iota_pos_filter, false },
     { strata_ace_get_copy_from_mapped, ACE_DTYPE_FLOAT32, copy_from_mapped_args, 3, nullptr, copy_from_mapped_filter, false },
@@ -309,6 +419,17 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_history_batch, ACE_DTYPE_FLOAT32, history_batch_args, 3, nullptr, history_batch_filter, false },
     { strata_ace_get_to_bf16, ACE_DTYPE_FLOAT32, to_bf16_args, 4, nullptr, to_bf16_filter, false },
     { strata_ace_get_copy_from_mapped_multi, ACE_DTYPE_FLOAT32, copy_from_mapped_multi_args, 1, adapt_copy_from_mapped_multi, nullptr, true },
+    { strata_ace_get_signal_done, ACE_DTYPE_FLOAT32, signal_done_args, 2, nullptr, signal_done_filter, false },
+    { strata_ace_get_doorbell_wait, ACE_DTYPE_FLOAT32, doorbell_wait_args, 2, nullptr, doorbell_wait_filter, false },
+    { strata_ace_get_doorbell_publish, ACE_DTYPE_FLOAT32, doorbell_publish_args, 10, nullptr, doorbell_publish_filter, false },
+    { strata_ace_get_doorbell_publish_value, ACE_DTYPE_FLOAT32, doorbell_publish_value_args, 10, nullptr, doorbell_publish_filter, false },
+    { strata_ace_get_doorbell_publish_res, ACE_DTYPE_FLOAT32, doorbell_publish_res_args, 10, nullptr, doorbell_publish_res_filter, false },
+    { strata_ace_get_doorbell_publish_skip, ACE_DTYPE_FLOAT32, doorbell_publish_skip_args, 10, nullptr, doorbell_publish_skip_filter, false },
+    { strata_ace_get_scatter_rows, ACE_DTYPE_FLOAT32, scatter_rows_args, 5, nullptr, scatter_rows_filter, false },
+    { strata_ace_get_scatter_rows_fixed, ACE_DTYPE_FLOAT32, scatter_rows_fixed_args, 6, nullptr, scatter_rows_fixed_filter, false },
+    { strata_ace_get_scatter_signal, ACE_DTYPE_FLOAT32, scatter_signal_args, 5, nullptr, scatter_signal_filter, false },
+    { strata_ace_get_copy_rows_from_mapped, ACE_DTYPE_FLOAT32, copy_rows_from_mapped_args, 7, nullptr, copy_rows_from_mapped_filter, false },
+    { strata_ace_get_peer_plan, ACE_DTYPE_FLOAT32, peer_plan_args, 14, nullptr, peer_plan_filter, false },
 };
 
 static const DescKey kKeys[] = {
@@ -329,6 +450,17 @@ static const DescKey kKeys[] = {
     { "history_batch_kernel", "", 14 },
     { "to_bf16_kernel", "", 15 },
     { "copy_from_mapped_multi_kernel", "", 16 },
+    { "signal_done_kernel", "", 17 },
+    { "doorbell_wait_kernel", "", 18 },
+    { "doorbell_publish_kernel", "", 19 },
+    { "doorbell_publish_value_kernel", "", 20 },
+    { "doorbell_publish_res_kernel", "", 21 },
+    { "doorbell_publish_skip_kernel", "", 22 },
+    { "scatter_rows_kernel", "", 23 },
+    { "scatter_rows_fixed_kernel", "", 24 },
+    { "scatter_signal_kernel", "", 25 },
+    { "copy_rows_from_mapped_kernel", "", 26 },
+    { "peer_plan_kernel", "", 27 },
 };
 
 }  // namespace

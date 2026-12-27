@@ -1079,7 +1079,12 @@ static const DescKey kKeys[] = {
     { "kv_append_kernel", "", 9 },
     { "kv_append_steps_kernel", "", 10 },
     { "attn_chunk_kernel", "0,0,0,0", 11 },
+    { "attn_chunk_kernel", "0,1,0,0", 11 },
     { "attn_chunk_kernel", "1,0,1,1", 12 },
+    // 非 gfx906 后端（CUDA 等）不启用 query swizzle/lane-cell：同一 ACE q8 内核按参数变体映射
+    { "attn_chunk_kernel", "1,0,0,0", 12 },
+    { "attn_chunk_kernel", "1,1,0,0", 12 },
+    { "attn_chunk_kernel", "1,0,1,0", 12 },
     { "resolve_kernel", "", 13 },
     { "copy_kernel", "", 14 },
     { "reset_kernel", "", 15 },

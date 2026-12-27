@@ -255,6 +255,46 @@ ACE_KERNEL(ace_ple_postops_fused,
     }
 )
 
+/* PLE 设备表（IQ4_NL，90B/行）：按行索引从设备常驻表拷贝原始行；越界行写入
+ * scale=0、code=8 的零值块，反量化得到 +0.0f，与宿主 gather_raw_iq4nl 的语义一致。 */
+ACE_KERNEL(ace_ple_gather_iq4nl_raw,
+    void ace_ple_gather_iq4nl_raw(const unsigned char* table, const unsigned int* rows,
+                                  long long n_rows, unsigned long long table_rows,
+                                  int row_bytes, unsigned char* out) {
+        const long long total = n_rows * (long long) row_bytes;
+        const long long idx = (long long) BID_X * BSIZE_X + LID_X;
+        if (idx >= total) return;
+        const long long row = idx / (long long) row_bytes;
+        const int off = (int) (idx - row * (long long) row_bytes);
+        const unsigned int r = rows[row];
+        if ((unsigned long long) r >= table_rows) {
+            const int p = off % 18;
+            out[idx] = p < 2 ? (unsigned char) 0 : (unsigned char) 0x88;
+        } else {
+            const unsigned long long at =
+                (unsigned long long) r * (unsigned long long) row_bytes + (unsigned long long) off;
+            out[idx] = table[at];
+        }
+    }
+)
+
+/* IQ4_NL 原始行反量化为 float（与宿主 iq4nl_dequant_row 逐位一致）：每个值一个线程。 */
+ACE_KERNEL(ace_ple_iq4nl_dequant,
+    void ace_ple_iq4nl_dequant(const unsigned char* raw, long long n_values, float* out) {
+        const long long i = (long long) BID_X * BSIZE_X + LID_X;
+        if (i >= n_values) return;
+        const long long row = i / 160;
+        const int col = (int) (i - row * 160);
+        const int blk = col / 32;
+        const int j = col - blk * 32;
+        const unsigned char* b = raw + row * 90 + (long long) blk * 18;
+        const float d = k_f16_to_f32((unsigned short) ((unsigned int) b[0] | ((unsigned int) b[1] << 8)));
+        const int q = (int) b[2 + (j & 15)];
+        const int code = j < 16 ? (q & 0x0F) : (q >> 4);
+        out[i] = d * (float) strata_ace_iq4nl_val(code);
+    }
+)
+
 ace_kernel_t strata_ace_get_ple_conv_residual(void) { return _ace_get_ace_ple_conv_residual(); }
 
 ace_kernel_t strata_ace_get_ple_gate(void) { return _ace_get_ace_ple_gate(); }
@@ -262,4 +302,8 @@ ace_kernel_t strata_ace_get_ple_gate(void) { return _ace_get_ace_ple_gate(); }
 ace_kernel_t strata_ace_get_ple_rms_rep(void) { return _ace_get_ace_ple_rms_rep(); }
 
 ace_kernel_t strata_ace_get_ple_postops_fused(void) { return _ace_get_ace_ple_postops_fused(); }
+
+ace_kernel_t strata_ace_get_ple_gather_iq4nl_raw(void) { return _ace_get_ace_ple_gather_iq4nl_raw(); }
+
+ace_kernel_t strata_ace_get_ple_iq4nl_dequant(void) { return _ace_get_ace_ple_iq4nl_dequant(); }
 

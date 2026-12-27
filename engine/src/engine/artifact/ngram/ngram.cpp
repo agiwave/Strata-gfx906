@@ -9,6 +9,8 @@
 #include "strata/core/progress.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/platform/memory.hpp"
+#include "strata/platform/runtime.hpp"
+#include "strata/kernels/ple.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -394,6 +396,18 @@ struct PleTable::Impl {
     std::vector<uint32_t> batch_rows;
     uint8_t* batch_out_raw = nullptr;
 #endif
+    bool remote_pending = false;
+    // 设备常驻 PLE 表（IQ4_NL）：设备表 + 临时行/原始/浮点缓冲，全部在该设备流上执行。
+    int dev_ordinal = -1;
+    uint8_t* d_table = nullptr;
+    uint32_t* d_rows = nullptr;
+    uint8_t* d_raw = nullptr;
+    float* d_out = nullptr;
+    strata::rt::Stream dev_stream = nullptr;
+    size_t d_rows_cap = 0;
+    size_t d_raw_cap = 0;
+    size_t d_out_cap = 0;
+    std::mutex dev_mu;
     bool locked = false;
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
@@ -765,6 +779,26 @@ void PleTable::close() {
     impl_->batch_rows.clear();
     impl_->batch_out_raw = nullptr;
 #endif
+    if (g_ple_remote_ctx == this) {
+        g_ple_remote_gather = nullptr;
+        g_ple_remote_raw = nullptr;
+        g_ple_remote_ctx = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->dev_mu);
+        if (impl_->dev_stream) {
+            (void) strata::rt::stream_sync(impl_->dev_stream);
+            (void) strata::rt::stream_destroy(impl_->dev_stream);
+            impl_->dev_stream = nullptr;
+        }
+        if (impl_->d_rows) { (void) strata::rt::free(impl_->d_rows); impl_->d_rows = nullptr; }
+        if (impl_->d_raw) { (void) strata::rt::free(impl_->d_raw); impl_->d_raw = nullptr; }
+        if (impl_->d_out) { (void) strata::rt::free(impl_->d_out); impl_->d_out = nullptr; }
+        if (impl_->d_table) { (void) strata::rt::free(impl_->d_table); impl_->d_table = nullptr; }
+        impl_->dev_ordinal = -1;
+        impl_->d_rows_cap = impl_->d_raw_cap = impl_->d_out_cap = 0;
+    }
+    impl_->remote_pending = false;
     impl_->reader.close();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
@@ -786,6 +820,166 @@ void PleTable::close() {
     impl_->fmt = &ple_format_info(PleFormat::IQ4_NL);
     impl_->scale = 1.0f;
     impl_->bytes_read = 0;
+}
+
+bool PleTable::upload_to_device(int device, std::string& err) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->data == nullptr || impl_->fmt == nullptr) { err = "PLE 设备表: 表未映射"; return false; }
+    if (impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != (uint32_t) PLE_ROW_BYTES) {
+        err = std::string("PLE 设备表仅支持 IQ4_NL（当前为 ") + impl_->fmt->name + "）";
+        return false;
+    }
+    if (impl_->d_table != nullptr && impl_->dev_ordinal == device) return true;
+    {
+        std::lock_guard<std::mutex> dl(impl_->dev_mu);
+        if (impl_->dev_stream) {
+            (void) strata::rt::stream_sync(impl_->dev_stream);
+            (void) strata::rt::stream_destroy(impl_->dev_stream);
+            impl_->dev_stream = nullptr;
+        }
+        if (impl_->d_rows) { (void) strata::rt::free(impl_->d_rows); impl_->d_rows = nullptr; }
+        if (impl_->d_raw) { (void) strata::rt::free(impl_->d_raw); impl_->d_raw = nullptr; }
+        if (impl_->d_out) { (void) strata::rt::free(impl_->d_out); impl_->d_out = nullptr; }
+        if (impl_->d_table) { (void) strata::rt::free(impl_->d_table); impl_->d_table = nullptr; }
+        impl_->dev_ordinal = -1;
+        impl_->d_rows_cap = impl_->d_raw_cap = impl_->d_out_cap = 0;
+    }
+    const uint64_t bytes = impl_->n_rows * (uint64_t) impl_->rb;
+    if (bytes == 0) { err = "PLE 设备表: 空表"; return false; }
+    strata::rt::Stream s = nullptr;
+    strata::rt::Error e = strata::rt::stream_create(&s, strata::rt::StreamNonBlocking, 0, device);
+    if (e != strata::rt::Ok || s == nullptr) {
+        err = "PLE 设备流创建失败 (device #" + std::to_string(device) + ")";
+        if (s) (void) strata::rt::stream_destroy(s);
+        return false;
+    }
+    void* dt = nullptr;
+    e = strata::rt::malloc(&dt, (size_t) bytes, device);
+    if (e != strata::rt::Ok || dt == nullptr) {
+        err = "PLE 设备表分配失败 (device #" + std::to_string(device) + ", " +
+              std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
+        (void) strata::rt::last_error();
+        (void) strata::rt::stream_destroy(s);
+        return false;
+    }
+    constexpr uint64_t kChunk = 32ull << 20;
+    for (uint64_t off = 0; off < bytes && e == strata::rt::Ok; off += kChunk) {
+        const uint64_t n = std::min<uint64_t>(kChunk, bytes - off);
+        e = strata::rt::memcpy_async((uint8_t*) dt + off, impl_->data + off, (size_t) n,
+                                     strata::rt::CopyHostToDevice, s);
+    }
+    if (e == strata::rt::Ok) e = strata::rt::stream_sync(s);
+    if (e != strata::rt::Ok) {
+        (void) strata::rt::last_error();
+        err = "PLE 设备表上传失败 (device #" + std::to_string(device) + ")";
+        (void) strata::rt::free(dt);
+        (void) strata::rt::stream_destroy(s);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> dl(impl_->dev_mu);
+        impl_->dev_ordinal = device;
+        impl_->d_table = (uint8_t*) dt;
+        impl_->dev_stream = s;
+    }
+    ple_set_remote_hooks(
+        [](const uint32_t* rows, size_t n_tokens, float* out, uint64_t table_rows, int format, void* ctx) -> bool {
+            (void) format;
+            return static_cast<PleTable*>(ctx)->device_gather(rows, n_tokens, out, table_rows, format);
+        },
+        [](const uint32_t* rows, size_t n_tokens, uint8_t* out, uint64_t table_rows, void* ctx) -> bool {
+            return static_cast<PleTable*>(ctx)->device_raw(rows, n_tokens, out, table_rows);
+        },
+        this);
+    return true;
+}
+
+bool PleTable::device_raw(const uint32_t* rows, size_t n_tokens, uint8_t* out, uint64_t table_rows) {
+    if (impl_->fmt == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != (uint32_t) PLE_ROW_BYTES) return false;
+    if (impl_->d_table == nullptr || impl_->dev_stream == nullptr || table_rows != impl_->n_rows) return false;
+    if (n_tokens == 0) return true;
+    if (rows == nullptr || out == nullptr) return false;
+    const size_t n_rows = n_tokens * (size_t) PLE_N_HEADS;
+    std::lock_guard<std::mutex> dl(impl_->dev_mu);
+    auto ensure = [&](void** p, size_t* cap, size_t need) -> bool {
+        if (*cap >= need) return true;
+        if (*p) { (void) strata::rt::free(*p); *p = nullptr; }
+        if (strata::rt::malloc(p, need, impl_->dev_ordinal) != strata::rt::Ok) { *cap = 0; return false; }
+        *cap = need;
+        return true;
+    };
+    if (!ensure((void**) &impl_->d_rows, &impl_->d_rows_cap, n_rows * sizeof(uint32_t)) ||
+        !ensure((void**) &impl_->d_raw, &impl_->d_raw_cap, n_rows * (size_t) PLE_ROW_BYTES)) {
+        (void) strata::rt::last_error();
+        return false;
+    }
+    const strata::rt::Stream s = impl_->dev_stream;
+    if (strata::rt::memcpy_async(impl_->d_rows, rows, n_rows * sizeof(uint32_t), strata::rt::CopyHostToDevice, s) !=
+        strata::rt::Ok) {
+        (void) strata::rt::last_error();
+        return false;
+    }
+    (void) strata::rt::last_error();
+    ple_gather_iq4nl_raw(impl_->d_table, impl_->d_rows, (int64_t) n_rows, impl_->n_rows, (int) impl_->rb, impl_->d_raw, s);
+    if (strata::rt::last_error() != strata::rt::Ok) {
+        (void) strata::rt::last_error();
+        return false;
+    }
+    const size_t nbytes = n_rows * (size_t) PLE_ROW_BYTES;
+    if (strata::rt::memcpy_async(out, impl_->d_raw, nbytes, strata::rt::CopyDeviceToHost, s) != strata::rt::Ok ||
+        strata::rt::stream_sync(s) != strata::rt::Ok) {
+        (void) strata::rt::last_error();
+        return false;
+    }
+    impl_->bytes_read += (uint64_t) nbytes;
+    return true;
+}
+
+bool PleTable::device_gather(const uint32_t* rows, size_t n_tokens, float* out, uint64_t table_rows, int format) {
+    (void) format;
+    if (impl_->fmt == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != (uint32_t) PLE_ROW_BYTES) return false;
+    if (impl_->d_table == nullptr || impl_->dev_stream == nullptr || table_rows != impl_->n_rows) return false;
+    if (n_tokens == 0) return true;
+    if (rows == nullptr || out == nullptr) return false;
+    const size_t n_rows = n_tokens * (size_t) PLE_N_HEADS;
+    std::lock_guard<std::mutex> dl(impl_->dev_mu);
+    auto ensure = [&](void** p, size_t* cap, size_t need) -> bool {
+        if (*cap >= need) return true;
+        if (*p) { (void) strata::rt::free(*p); *p = nullptr; }
+        if (strata::rt::malloc(p, need, impl_->dev_ordinal) != strata::rt::Ok) { *cap = 0; return false; }
+        *cap = need;
+        return true;
+    };
+    if (!ensure((void**) &impl_->d_rows, &impl_->d_rows_cap, n_rows * sizeof(uint32_t)) ||
+        !ensure((void**) &impl_->d_raw, &impl_->d_raw_cap, n_rows * (size_t) PLE_ROW_BYTES) ||
+        !ensure((void**) &impl_->d_out, &impl_->d_out_cap, n_rows * (size_t) PLE_HEAD_DIM * sizeof(float))) {
+        (void) strata::rt::last_error();
+        return false;
+    }
+    const strata::rt::Stream s = impl_->dev_stream;
+    if (strata::rt::memcpy_async(impl_->d_rows, rows, n_rows * sizeof(uint32_t), strata::rt::CopyHostToDevice, s) !=
+        strata::rt::Ok) {
+        (void) strata::rt::last_error();
+        return false;
+    }
+    ple_gather_iq4nl_raw(impl_->d_table, impl_->d_rows, (int64_t) n_rows, impl_->n_rows, (int) impl_->rb, impl_->d_raw, s);
+    if (strata::rt::last_error() != strata::rt::Ok) {
+        (void) strata::rt::last_error();
+        return false;
+    }
+    ple_iq4nl_dequant(impl_->d_raw, (int64_t) n_rows, impl_->d_out, s);
+    if (strata::rt::last_error() != strata::rt::Ok) {
+        (void) strata::rt::last_error();
+        return false;
+    }
+    const size_t nbytes = n_rows * (size_t) PLE_HEAD_DIM * sizeof(float);
+    if (strata::rt::memcpy_async(out, impl_->d_out, nbytes, strata::rt::CopyDeviceToHost, s) != strata::rt::Ok ||
+        strata::rt::stream_sync(s) != strata::rt::Ok) {
+        (void) strata::rt::last_error();
+        return false;
+    }
+    impl_->bytes_read += (uint64_t) n_rows * PLE_ROW_BYTES;
+    return true;
 }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
@@ -832,6 +1026,13 @@ bool PleTable::issue(const uint32_t* rows16) {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     wait_prefetches();
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
+    if (g_ple_remote_gather != nullptr && impl_->fmt != nullptr && impl_->fmt->id == PleFormat::IQ4_NL &&
+        impl_->rb == PLE_ROW_BYTES) {
+        if (impl_->pending) return false;
+        impl_->remote_pending = true;
+        impl_->pending = true;
+        return true;
+    }
     if (impl_->mode == PleIo::Direct) {
         if (impl_->pending) return false;              // one token in flight per table
         impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
@@ -859,6 +1060,14 @@ bool PleTable::collect(float* out2560, std::string& err) {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
     impl_->pending = false;
+    if (impl_->remote_pending) {
+        impl_->remote_pending = false;
+        if (g_ple_remote_gather != nullptr && impl_->fmt != nullptr && impl_->fmt->id == PleFormat::IQ4_NL &&
+            impl_->rb == PLE_ROW_BYTES &&
+            g_ple_remote_gather(impl_->rows, 1, out2560, impl_->n_rows, 1, g_ple_remote_ctx)) {
+            return true;
+        }
+    }
     if (impl_->mode == PleIo::Direct) {
         if (!impl_->reader.collect(impl_->ticket, err)) return false;
         for (int h = 0; h < PLE_N_HEADS; ++h)

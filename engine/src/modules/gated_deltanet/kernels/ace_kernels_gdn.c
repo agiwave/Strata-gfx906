@@ -756,13 +756,8 @@ ACE_KERNEL(ace_gdn_out_norm_loop,
              * 不得用 kexp（=expf）——两者在 gfx906 上并非逐位一致 */
             const float sg = 1.0f / (1.0f + strata_ace_exp_fast(-z[at]));
             const size_t o16 = (size_t) (row / 32) * (size_t) ld16 + (size_t) (row % 32) * 128 + col;
-#if defined(__gfx900__) || defined(__gfx801__) || defined(__gfx802__) || defined(__gfx803__) || defined(__gfx810__)
-            y16[o16] = k_f32_to_f16(bp * sg);
-#else
-            unsigned r;
-            asm("v_fma_mixlo_f16 %0, %1, %2, 0" : "=v"(r) : "v"(sg), "v"(bp));
-            y16[o16] = (unsigned short) r;
-#endif
+            /* 单次舍入 bp*sg -> f16（等价 v_fma_mixlo_f16 的融合乘加转 f16），纯软件跨后端一致 */
+            y16[o16] = strata_ace_f32_mul_to_f16(bp, sg);
         }
     }
 )

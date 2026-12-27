@@ -27,7 +27,7 @@ inline void own_only_count_layer(OwnOnlySplit& big, OwnOnlySplit& small, bool fo
 }
 
 /// --peer-device and the prompt walk's fused experts: whether the flag keeps every layer off the fused kernels (the walk's `no_peer`, prefill.cpp, and the start-up
-/// line's `peer_off`).  `peer_flag`: --peer-device is on (core::peer_portable).  `own_only`: this engine was built without MMQ (STRATA_PF_OWN_ONLY).  With MMQ the
+/// line's `peer_off`).  `peer_flag`: --peer-device is on (strata::mixture_of_experts::peer_portable).  `own_only`: this engine was built without MMQ (STRATA_PF_OWN_ONLY).  With MMQ the
 /// peer can take a share of the prompt path, which runs on MMQ only, so the flag keeps MMQ whether or not the share was taken.  Without MMQ the share is declined
 /// by design (Prefill::set_peer), so the walk keeps the kernels it picks without the flag; they run in MMQ's buffer layout, which fused_ring() keeps for a peer
 /// session (the layout the small-card path's kPfFusedKernelsOnly runs the fused kernels in, pf_fused_override.hpp).

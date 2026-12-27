@@ -124,6 +124,8 @@ Error get_device_count(int* count);
 Error set_device(int ordinal);
 Error get_device(int* ordinal);
 int current_device();
+/// 进程级默认设备（新线程未显式 set_device 时继承），用于 STRATA_PRIMARY_DEVICE 多设备主设备。
+void set_default_device(int ordinal);
 Device device_handle(int ordinal = -1);
 Error device_sync();
 Error memory_info(size_t* free_bytes, size_t* total_bytes, int ordinal = -1);

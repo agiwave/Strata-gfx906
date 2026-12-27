@@ -51,9 +51,9 @@
 
 namespace strata::cuda_provider { struct WindowPlan; class DeviceProviders; class Provider; }
 
-namespace strata::core {
+namespace strata::mixture_of_experts { class PeerExpertTier; }
 
-class PeerExperts;
+namespace strata::core {
 
 /// 0.1.43 (STRATA_ADAPT_OVERLAP): the adaptive tier's copies still landing while a decode window runs.  The window's
 /// residency tables are the baseline's (the swapped-in experts are resident from the window's first layer), but their
@@ -119,7 +119,7 @@ public:
     float* h_x() const { return h_x_; }
     int32_t* h_ids() const { return h_ids_; }
     float* h_ymiss() const { return h_ymiss_; }
-    void set_peer(PeerExperts* peer, int parity = 0);
+    void set_peer(strata::mixture_of_experts::PeerExpertTier* peer, int parity = 0);
     bool peer_autonomous() const { return peer_autonomous_; }
 
     /// The watchdog's view of the window in flight (issue #31): the layer, the GPU's sequence, the flags.
@@ -1035,7 +1035,7 @@ private:
     std::function<bool(strata::rt::Stream, std::string&)> pre_launch_;   // set_pre_launch
     int groups_[strata::kernels::kVerifyLongT + 1] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
-    PeerExperts* peer_ = nullptr;
+    strata::mixture_of_experts::PeerExpertTier* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
 

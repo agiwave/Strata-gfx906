@@ -20,7 +20,7 @@
 #include "rules/swarm_mtp.hpp"
 
 #include "strata/core/native_head.hpp"
-#include "strata/core/peer_experts.hpp"
+#include "../mixture_of_experts/peer_expert_tier.hpp"
 #include "mtp_slim.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -128,7 +128,7 @@ struct Bump {
 };
 
 bool mapped(size_t bytes, void** h, void** d) {
-    if (strata::core::host_alloc_guarded(h, bytes, strata::rt::HostAllocMapped | (peer_portable() ? strata::rt::HostAllocPortable : 0)) != strata::rt::Ok) return false;
+    if (strata::core::host_alloc_guarded(h, bytes, strata::rt::HostAllocMapped | (strata::mixture_of_experts::peer_portable() ? strata::rt::HostAllocPortable : 0)) != strata::rt::Ok) return false;
     std::memset(*h, 0, bytes);
     return strata::rt::host_get_device_pointer(d, *h, 0) == strata::rt::Ok;
 }

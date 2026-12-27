@@ -35,10 +35,10 @@ ACE_KERNEL(ace_sampler_greedy,
             BARRIER();
             for (int i = LID_X; i < hlen; i += BSIZE_X)
                 if (hrow[i] >= 0 && hrow[i] < a.n_vocab)
-                    atomicOr(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
+                    atomic_or(&penal_bits[hrow[i] >> 5], 1u << (hrow[i] & 31));
             BARRIER();
         }
-        float bv = __int_as_float(0xff800000);
+        float bv = strata_ace_u32_as_f32(0xff800000);
         int best = a.n_vocab;
         for (int v = LID_X; v < a.n_vocab; v += BSIZE_X) {
             float s = a.logit_bias ? l[v] + a.logit_bias[v] : l[v];
@@ -50,8 +50,8 @@ ACE_KERNEL(ace_sampler_greedy,
             if (s > bv) { bv = s; best = v; }
         }
         for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_down(bv, off);
-            int oi = __shfl_down(best, off);
+            float ov = k_shuffle_down(bv, off);
+            int oi = k_shuffle_down(best, off);
             if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
         }
         ACE_SHARED(float, sv, 32);
@@ -62,11 +62,11 @@ ACE_KERNEL(ace_sampler_greedy,
         BARRIER();
         if (warp == 0) {
             const int nw = (BSIZE_X + 31) >> 5;
-            float wv = lane < nw ? sv[lane] : __int_as_float(0xff800000);
+            float wv = lane < nw ? sv[lane] : strata_ace_u32_as_f32(0xff800000);
             int wi = lane < nw ? si[lane] : a.n_vocab;
             for (int off = 16; off > 0; off >>= 1) {
-                float ov = __shfl_down(wv, off);
-                int oi = __shfl_down(wi, off);
+                float ov = k_shuffle_down(wv, off);
+                int oi = k_shuffle_down(wi, off);
                 if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
             }
             if (lane == 0) a.out[t] = (wi < a.n_vocab) ? wi : 0;
