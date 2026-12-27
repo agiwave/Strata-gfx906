@@ -61,6 +61,48 @@ file(GLOB STRATA_MODULE_ACE_KERNEL_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/modules/*/kernels/*.c")
 list(APPEND STRATA_ACE_KERNEL_SOURCES ${STRATA_MODULE_ACE_KERNEL_SOURCES})
 
+# 所有 ACE 内核源按 C++ 编译以启用 CPU 静态入口，并共享设备库 CPU 定义。
+set(STRATA_ACE_DEVLIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/ace_backend/device_lib")
+set(STRATA_ACE_DEVLIB_NAMES
+    strata_ace_common
+    strata_ace_ext
+    strata_ace_rn
+    strata_ace_dequant
+    strata_ace_sampler
+    strata_ace_prefill_kv
+)
+foreach(_devlib_name IN LISTS STRATA_ACE_DEVLIB_NAMES)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${STRATA_ACE_DEVLIB_DIR}/${_devlib_name}.inl")
+endforeach()
+set(STRATA_ACE_DEVLIB_REGISTER_SRC "${CMAKE_CURRENT_BINARY_DIR}/generated/strata_ace_devlib_sources.cpp")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(WRITE "${STRATA_ACE_DEVLIB_REGISTER_SRC}" "// 自动生成：设备库源码字符串与注册入口。\n#include \"ace.h\"\nnamespace {\n")
+foreach(_devlib_name IN LISTS STRATA_ACE_DEVLIB_NAMES)
+    if(_devlib_name STREQUAL "strata_ace_rn")
+        file(READ "${STRATA_ACE_DEVLIB_DIR}/${_devlib_name}.inl" _devlib_body)
+    else()
+        execute_process(
+            COMMAND "${CMAKE_C_COMPILER}" -E -P -x c "${STRATA_ACE_DEVLIB_DIR}/${_devlib_name}.inl"
+            OUTPUT_VARIABLE _devlib_body
+            RESULT_VARIABLE _devlib_rc)
+        if(NOT _devlib_rc EQUAL 0)
+            message(FATAL_ERROR "预处理设备库 ${_devlib_name}.inl 失败")
+        endif()
+    endif()
+    file(APPEND "${STRATA_ACE_DEVLIB_REGISTER_SRC}"
+        "const char ${_devlib_name}_src[] = R\"STRATADEVLIB(\n${_devlib_body})STRATADEVLIB\";\n")
+endforeach()
+file(APPEND "${STRATA_ACE_DEVLIB_REGISTER_SRC}" "}\nextern void strata_ace_register_devlibs_impl(void);\nvoid strata_ace_register_devlibs_impl(void) {\n    static bool once = false;\n    if (once) return;\n    once = true;\n")
+foreach(_devlib_name IN LISTS STRATA_ACE_DEVLIB_NAMES)
+    file(APPEND "${STRATA_ACE_DEVLIB_REGISTER_SRC}" "    ace_device_lib_register(${_devlib_name}_src);\n")
+endforeach()
+file(APPEND "${STRATA_ACE_DEVLIB_REGISTER_SRC}" "}\n")
+
+set_source_files_properties(${STRATA_ACE_KERNEL_SOURCES} PROPERTIES
+    LANGUAGE CXX
+    COMPILE_FLAGS "-include ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/ace_backend/strata_ace_device_lib.hpp")
+
 file(GLOB STRATA_ACE_OP_SOURCES CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/ace_backend/kernels/ops/*.cpp
 )
@@ -185,6 +227,7 @@ add_library(strata_objs OBJECT
     src/framework/module.cpp
     ${STRATA_ACE_OP_SOURCES}
     ${STRATA_ACE_KERNEL_SOURCES}
+    ${STRATA_ACE_DEVLIB_REGISTER_SRC}
     ${STRATA_ZSTD_SOURCES}
 )
 target_compile_options(strata_objs PRIVATE -O2 -fvisibility=hidden -Wno-unused-function -Wno-unused-variable -Wno-deprecated-declarations)

@@ -31,7 +31,6 @@
 #include <mutex>
 #include <string>
 
-extern "C" {
 ace_kernel_t strata_ace_get_qsa_norm256(void);
 ace_kernel_t strata_ace_get_block_scores(void);
 ace_kernel_t strata_ace_get_block_scores_multi(void);
@@ -61,8 +60,6 @@ ace_kernel_t strata_ace_get_append_layers(void);
 ace_kernel_t strata_ace_get_prefill_kv_append(void);
 ace_kernel_t strata_ace_get_ring_table(void);
 ace_kernel_t strata_ace_get_qsa_norm_grouped256(void);
-}
-
 namespace strata { namespace ace { namespace {
 
 

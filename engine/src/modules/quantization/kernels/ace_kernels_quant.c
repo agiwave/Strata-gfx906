@@ -59,9 +59,9 @@ ACE_KERNEL(ace_rdna2_f16_to_f32,
     void ace_rdna2_f16_to_f32(const unsigned short* in, float* out, long long n) {
         const long long i = (long long)BID_X * BSIZE_X + LID_X;
         if (i >= n) return;
-        unsigned b = __float_as_uint(k_f16_to_f32(in[i]));
+        unsigned b = strata_ace_f32_bits(k_f16_to_f32(in[i]));
         if ((b & 0x7F800000u) == 0x7F800000u && (b & 0x007FFFFFu) != 0u) b |= 0x00400000u;
-        out[i] = __uint_as_float(b);
+        out[i] = strata_ace_u32_as_f32(b);
     }
 )
 

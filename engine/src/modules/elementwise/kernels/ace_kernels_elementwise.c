@@ -1,7 +1,7 @@
 /* 共享计算模块 elementwise 的通用 ACE 内核：数据搬运、RoPE、广播与逐元素操作。 */
 #include "ace.h"
 #include <math.h>
-int strata_ace_prefill_f16_active(void);
+extern "C" int strata_ace_prefill_f16_active(void);
 
 ACE_KERNEL(ace_to_bf16,
     void ace_to_bf16(const float* x, unsigned short* y, unsigned short* ylo, long long n) {

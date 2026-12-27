@@ -31,7 +31,6 @@
 #include <mutex>
 #include <string>
 
-extern "C" {
 ace_kernel_t strata_ace_get_gr_norm_split_fast(void);
 ace_kernel_t strata_ace_get_gr_norm_fast(void);
 ace_kernel_t strata_ace_get_gr_down_multi(void);
@@ -52,8 +51,6 @@ ace_kernel_t strata_ace_get_gr_write_norm_rs(void);
 ace_kernel_t strata_ace_get_gr_broadcast(void);
 ace_kernel_t strata_ace_get_gr_write(void);
 ace_kernel_t strata_ace_get_gr_norm_rs(void);
-}
-
 namespace strata { namespace ace { namespace {
 
 

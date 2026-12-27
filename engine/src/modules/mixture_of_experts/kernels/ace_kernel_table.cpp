@@ -31,7 +31,6 @@
 #include <mutex>
 #include <string>
 
-extern "C" {
 ace_kernel_t strata_ace_get_native_gu_q4k(void);
 ace_kernel_t strata_ace_get_native_gu_q5k(void);
 ace_kernel_t strata_ace_get_native_down_kq(void);
@@ -57,8 +56,6 @@ ace_kernel_t strata_ace_get_group_resident_wide(void);
 ace_kernel_t strata_ace_get_hit_select(void);
 ace_kernel_t strata_ace_get_hit_select_multi(void);
 ace_kernel_t strata_ace_get_add_hits(void);
-}
-
 namespace strata { namespace ace { namespace {
 
 

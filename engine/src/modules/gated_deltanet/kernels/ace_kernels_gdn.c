@@ -828,7 +828,7 @@ ACE_KERNEL(ace_gdn_step_commit_layers_hi,
             BARRIER();
             sk[tid] = ht[qk + qh * 128 + tid];
             BARRIER();
-            const float gg = __expf(g[(size_t) t * h_v + head]);
+            const float gg = strata_ace_exp_fast(g[(size_t) t * h_v + head]);
             float kv = 0.0f;
             for (int r = 0; r < 32; ++r) kv = fmaf(s[r], sk[rg * 32 + r], kv);
             red[rg * 32 + col_local] = kv;

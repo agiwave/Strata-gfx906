@@ -904,12 +904,6 @@ int main() {
             std::vector<int> ids((size_t) n_devices);
             for (int i = 0; i < n_devices; ++i) ids[(size_t) i] = i;
             for (int dev = 1; dev < n_devices; ++dev) {
-                strata::rt::DeviceCapability cap{};
-                if (strata::rt::get_device_capability(&cap, dev) == strata::rt::Ok && cap.is_cpu) {
-                    // CPU 设备当前作为宿主 PLE/专家池资源暴露；ACE C 风格内核尚未生成 CPU entry，跳过内核执行测试。
-                    strata::rt::set_device(0);
-                    continue;
-                }
                 const strata::rt::Error sel = strata::rt::set_device(dev);
                 CHECK(sel == strata::rt::Ok, "select extra device");
                 if (sel != strata::rt::Ok) break;

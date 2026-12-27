@@ -31,15 +31,12 @@
 #include <mutex>
 #include <string>
 
-extern "C" {
 ace_kernel_t strata_ace_get_ple_conv_residual(void);
 ace_kernel_t strata_ace_get_ple_gate(void);
 ace_kernel_t strata_ace_get_ple_rms_rep(void);
 ace_kernel_t strata_ace_get_ple_postops_fused(void);
 ace_kernel_t strata_ace_get_ple_gather_iq4nl_raw(void);
 ace_kernel_t strata_ace_get_ple_iq4nl_dequant(void);
-}
-
 namespace strata { namespace ace { namespace {
 
 

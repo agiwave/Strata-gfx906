@@ -31,7 +31,6 @@
 #include <mutex>
 #include <string>
 
-extern "C" {
 ace_kernel_t strata_ace_get_gdn_step_norm_groups(void);
 ace_kernel_t strata_ace_get_gdn_conv_l2(void);
 ace_kernel_t strata_ace_get_gdn_ab(void);
@@ -44,8 +43,6 @@ ace_kernel_t strata_ace_get_prefill_gdn_conv_hist(void);
 ace_kernel_t strata_ace_get_prefill_gdn_conv_l2(void);
 ace_kernel_t strata_ace_get_gdn_conv_commit_layers(void);
 ace_kernel_t strata_ace_get_gdn_step_commit_layers_hi(void);
-}
-
 namespace strata { namespace ace { namespace {
 
 

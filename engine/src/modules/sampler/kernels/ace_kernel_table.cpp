@@ -31,7 +31,6 @@
 #include <mutex>
 #include <string>
 
-extern "C" {
 ace_kernel_t strata_ace_get_sampler_greedy(void);
 ace_kernel_t strata_ace_get_sampler_split_part(void);
 ace_kernel_t strata_ace_get_sampler_split_merge(void);
@@ -41,8 +40,6 @@ ace_kernel_t strata_ace_get_sampler_spec_verify_merge(void);
 ace_kernel_t strata_ace_get_sampler_coupled_stage(void);
 ace_kernel_t strata_ace_get_sampler_coupled_penalize(void);
 ace_kernel_t strata_ace_get_sampler_coupled_merge(void);
-}
-
 namespace strata { namespace ace { namespace {
 
 

@@ -80,5 +80,7 @@ PLE 与层/专家/ KV 使用相同的容量记账和 `holds_ple` 能力约束，
     的自动分配（热设备专家预算、冷设备预算、CPU 预算环境 `STRATA_CPU_BUDGET_BYTES` 记录）；
   - 当前组合 `cuda:0,hip:0,cpu` 表示 CUDA 优先 + HIP 次优先 + CPU 溢出层；`hip:0,cuda:0,cpu` 表示 HIP 优先 +
     CUDA 冷设备 + CPU。
-- CPU 设备当前作为通用设备资源暴露（PLE 表、CPU 专家池、放置拓扑），ACE CPU 后端对 Strata C 风格内核的 CPU entry
-  生成尚未接入，因此内核执行测试跳过 CPU 设备，仅验证 GPU 内核路径。
+- ACE CPU 后端已接入 Strata 模块内核：内核源按 C++ 编译生成 CPU entry，共享设备库头向所有内核 TU 展开，
+  ACE 头为设备库 helper 提供 CPU 级原语环境；`test_module_kernels` 已覆盖 CPU 设备。
+- 进程内 peer 冷设备无需 helper 子进程：主设备承载热专家与 KV，peer 设备承载冷专家与 PLE 表，
+  跨后端时由 ACE 内核在 peer 设备上执行 PLE gather/dequant 与冷专家计算。

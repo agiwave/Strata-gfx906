@@ -31,7 +31,6 @@
 #include <mutex>
 #include <string>
 
-extern "C" {
 ace_kernel_t strata_ace_get_i8b_t12_gu0(void);
 ace_kernel_t strata_ace_get_i8b_t12_gu1(void);
 ace_kernel_t strata_ace_get_i8b_t13_gu0(void);
@@ -146,8 +145,6 @@ ace_kernel_t strata_ace_get_i8_t23_gu1_tm3_nr0(void);
 ace_kernel_t strata_ace_get_i8_t23_gu1_tm3_nr1(void);
 ace_kernel_t strata_ace_get_i8_t23_gu1_tm4_nr0(void);
 ace_kernel_t strata_ace_get_i8_t23_gu1_tm4_nr1(void);
-}
-
 namespace strata { namespace ace { namespace {
 
 

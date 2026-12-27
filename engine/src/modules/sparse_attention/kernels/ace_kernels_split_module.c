@@ -1,7 +1,7 @@
 /* 由混合 ACE_KERNEL 编译单元按模块拆分：模块私有 ACE 内核与 getter。 */
 #include "ace.h"
 #include <math.h>
-int strata_ace_prefill_f16_active(void);
+extern "C" int strata_ace_prefill_f16_active(void);
 
 ACE_KERNEL(ace_attn_part,
     void ace_attn_part(const float* q, const float* kring, const float* vring,
@@ -1207,10 +1207,10 @@ ACE_KERNEL(ace_prefill_kv_append,
         if (k_pool != 0) {
             unsigned short h;
             if (storage == 2) {
-                const unsigned int u = (unsigned int)__float_as_uint(x);
+                const unsigned int u = (unsigned int)strata_ace_f32_bits(x);
                 h = (unsigned short)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
             } else {
-                h = __half_as_ushort(__float2half_rn(x));
+                h = k_f32_to_f16(x);
             }
             if (page >= 0) (is_v ? v_pool : k_pool)[row * 256 + d] = h;
             if (host_k_pool != 0) (is_v ? host_v_pool : host_k_pool)[row_id * 256 + d] = h;
@@ -1224,10 +1224,10 @@ ACE_KERNEL(ace_prefill_kv_append,
         BARRIER();
         amax = fmaxf(wm[0], wm[1]);
         const float denom = 127.0f;
-        const unsigned short sb = __half_as_ushort(__float2half_rn(amax / denom));
-        const float sf = __half2float(__ushort_as_half(sb));
+        const unsigned short sb = k_f32_to_f16(amax / denom);
+        const float sf = k_f16_to_f32(sb);
         int q = 0;
-        if (sf > 0.0f) { q = (int)__float2int_rn(x / sf); q = q < -127 ? -127 : (q > 127 ? 127 : q); }
+        if (sf > 0.0f) { q = (int)rintf(x / sf); q = q < -127 ? -127 : (q > 127 ? 127 : q); }
         if (page >= 0) {
             (is_v ? v_q : k_q)[row * 256 + d] = (signed char)q;
             if (LID_X == 0) (is_v ? v_scale : k_scale)[row * 4 + g] = sb;

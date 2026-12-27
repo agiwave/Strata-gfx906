@@ -31,7 +31,6 @@
 #include <mutex>
 #include <string>
 
-extern "C" {
 ace_kernel_t strata_ace_get_bf16_mmvf256(void);
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt2(void);
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt3(void);
@@ -41,8 +40,6 @@ ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt6(void);
 ace_kernel_t strata_ace_get_bf16_mmvf_multi256_nt8(void);
 ace_kernel_t strata_ace_get_ace_prefill_gemm(void);
 ace_kernel_t strata_ace_get_ace_prefill_gemm_f16(void);
-}
-
 namespace strata { namespace ace { namespace {
 
 

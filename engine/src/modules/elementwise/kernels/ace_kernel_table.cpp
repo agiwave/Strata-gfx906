@@ -31,7 +31,6 @@
 #include <mutex>
 #include <string>
 
-extern "C" {
 ace_kernel_t strata_ace_get_iota_pos(void);
 ace_kernel_t strata_ace_get_copy_from_mapped(void);
 ace_kernel_t strata_ace_get_copy_i32_from_mapped(void);
@@ -60,8 +59,6 @@ ace_kernel_t strata_ace_get_scatter_rows_fixed(void);
 ace_kernel_t strata_ace_get_scatter_signal(void);
 ace_kernel_t strata_ace_get_copy_rows_from_mapped(void);
 ace_kernel_t strata_ace_get_peer_plan(void);
-}
-
 namespace strata { namespace ace { namespace {
 
 

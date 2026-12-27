@@ -31,13 +31,10 @@
 #include <mutex>
 #include <string>
 
-extern "C" {
 ace_kernel_t strata_ace_get_apply_rope(void);
 ace_kernel_t strata_ace_get_rms_rope_rows(void);
 ace_kernel_t strata_ace_get_select_walk(void);
 ace_kernel_t strata_ace_get_conv_residual_batch(void);
-}
-
 namespace strata { namespace ace { namespace {
 
 

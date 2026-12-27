@@ -31,7 +31,6 @@
 #include <mutex>
 #include <string>
 
-extern "C" {
 ace_kernel_t strata_ace_get_df2_gemm_rows_r1(void);
 ace_kernel_t strata_ace_get_df2_gemm_rows_r4(void);
 ace_kernel_t strata_ace_get_conv_quant(void);
@@ -58,8 +57,6 @@ ace_kernel_t strata_ace_get_or_u32_rows(void);
 ace_kernel_t strata_ace_get_fetch_blobs(void);
 ace_kernel_t strata_ace_get_res_patch(void);
 ace_kernel_t strata_ace_get_rebase_ptrs(void);
-}
-
 namespace strata { namespace ace { namespace {
 
 
