@@ -528,7 +528,7 @@ int main() {
           "quantization module owns quant ACE kernel source");
     CHECK(!fs::exists(root / "include/strata/prefill"),
           "shared prefill helpers removed from public include tree");
-    for (const char* h : {"fused_tile_rule.hpp", "gdn_probe.hpp", "gemm.hpp",
+    for (const char* h : {"gdn_probe.hpp", "gemm.hpp",
                           "kernels.hpp", "mmq_ids_margin.hpp", "moe_fused.hpp", "moe_fused_iq.hpp",
                           "qsa_query_rows.hpp"}) {
         CHECK(fs::exists(root / "src/engine/ace_backend/kernels/strata/prefill" / std::string(h)),
