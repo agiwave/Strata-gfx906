@@ -36,10 +36,6 @@ public:
 // 工厂函数：创建 ACE 设备管理器
 DeviceManager* create_device_manager();
 
-} // namespace strata::runtime::llm
-
-namespace strata::runtime::llm {
-
 // 打印设备能力快照到 stderr（诊断输出）
 void print_device_capability_snapshot();
 

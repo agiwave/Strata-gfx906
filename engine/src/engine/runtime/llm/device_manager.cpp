@@ -70,10 +70,6 @@ DeviceManager* create_device_manager() {
     return new AceDeviceManager();
 }
 
-} // namespace strata::runtime::llm
-
-namespace strata::runtime::llm {
-
 void print_device_capability_snapshot() {
     int n_dev = 0;
     if (strata::rt::get_device_count(&n_dev) == strata::rt::Ok) {
