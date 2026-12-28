@@ -19,14 +19,5 @@ struct SelectorOp {
     constexpr bool score_defaults(int cc) const noexcept {
         return (cc==75 && sm75_perf) || (cc==70 && sm70_perf);
     }
-    constexpr bool active_bound(int raw_cc, int effective_cc) const noexcept {
-        return raw_cc==75 || (effective_cc==70 && sm70_perf);
-    }
-    constexpr bool reg7(bool old, int64_t active, int queries, int block, int expected,
-                        int64_t capacity, int64_t required, int64_t blocks, int threads) const {
-        return cluster && !old && active<=0 && queries>0 && queries<=4 &&
-               block==expected && capacity>=required && required>0 &&
-               threads>0 && blocks>0 && blocks<=7LL*threads;
-    }
 };
 }
