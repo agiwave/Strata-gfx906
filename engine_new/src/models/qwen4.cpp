@@ -25,6 +25,9 @@ struct Qwen4Model::Impl {
     strata::core::SessionState session_state_;
     bool session_initialized = false;
     
+    // 计算流
+    strata::rt::Stream stream_ = nullptr;
+    
     bool initialized = false;
 };
 
@@ -61,7 +64,13 @@ bool Qwen4Model::load(const std::string& path) {
     }
     impl_->device_initialized = true;
     
-    // 2. 使用 StrataFileReader 打开文件
+    // 2. 创建计算流
+    if (strata::rt::stream_create(&impl_->stream_) != strata::rt::Ok) {
+        std::cerr << "Failed to create stream" << std::endl;
+        return false;
+    }
+    
+    // 3. 使用 StrataFileReader 打开文件
     strata::artifact::StrataFileReader reader;
     std::string err;
     if (!reader.open(path, err)) {
@@ -71,7 +80,7 @@ bool Qwen4Model::load(const std::string& path) {
     
     std::cout << "Strata file opened: " << reader.file_size() << " bytes" << std::endl;
     
-    // 3. 读取 manifest 获取模型配置
+    // 4. 读取 manifest 获取模型配置
     std::string arch;
     if (reader.manifest_top_string("arch", arch)) {
         std::cout << "Model architecture: " << arch << std::endl;
@@ -83,13 +92,14 @@ bool Qwen4Model::load(const std::string& path) {
         impl_->geometry_.n_layers = static_cast<int>(num_layers);
     }
     
-    // 4. 构建 WeightTable
+    // 5. 构建 WeightTable
     // TODO: 实际需要完整的权重加载逻辑
+    // 参考 generate.cpp 中的 weights.load() 调用
     impl_->weight_table_ = std::make_unique<strata::core::WeightTable>();
     
-    // 5. 初始化会话状态
+    // 6. 初始化会话状态
     // TODO: 实际需要调用 session_init_meta
-    // strata::core::session_init_meta(impl_->geometry_, max_cells, k, impl_->session_state_, ...)
+    // 需要 max_cells, k 等参数
     
     impl_->session_initialized = true;
     impl_->initialized = true;
@@ -112,13 +122,14 @@ bool Qwen4Model::forward(
     }
     
     // TODO: 实现完整的前向传播
-    // 实际应该调用:
-    // 1. 准备输入数据
+    // 实际应该:
+    // 1. 准备输入数据（embeddings）
     // 2. 调用 strata::core::session_token() 或 session_loop()
+    //    - session_token(tables, geometry, pos, pos_base, session_state, parts, stream, sync, err)
     // 3. 获取输出 logits
     // 4. 采样 token
     
-    // 临时实现
+    // 临时实现：简单的 token 处理
     output.clear();
     output.push_back(tokens[0] % config_.vocab_size);
     
@@ -131,6 +142,10 @@ const strata::engine::ModelConfig& Qwen4Model::config() const {
 
 void Qwen4Model::cleanup() {
     if (impl_) {
+        if (impl_->stream_) {
+            strata::rt::stream_destroy(impl_->stream_);
+            impl_->stream_ = nullptr;
+        }
         if (impl_->session_initialized) {
             // TODO: 清理会话状态
             impl_->session_initialized = false;
