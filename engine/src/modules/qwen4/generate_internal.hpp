@@ -35,7 +35,6 @@
 #include "rules/prompt_checkpoint_grid.hpp"
 #include "rules/reader_room.hpp"
 #include "rules/residency_trim.hpp"
-#include "rules/kpack_path.hpp"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
 #include "strata/core/page_cache_drop.hpp"

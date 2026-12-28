@@ -1357,7 +1357,7 @@ inline int64_t pf_gemm_scratch_elems() {
     return strata::core::pf_alias_gemm_scratch_elems(strata::core::pf_alias_enabled(), N, C, kQFull, GEMM_SCRATCH);
 }
 inline bool pf_gdn_alias_on() {
-    return strata::core::pf_alias_gdn_enabled(strata::core::pf_alias_enabled(), false);
+    return strata::core::pf_alias_gdn_enabled(strata::core::pf_alias_enabled());
 }
 inline bool pf_qsa_alias_on() {
     return strata::core::pf_alias_qsa_enabled(strata::core::pf_alias_enabled(), false);

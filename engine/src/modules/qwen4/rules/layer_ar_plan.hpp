@@ -99,12 +99,12 @@ struct LayerArSchedule {
 };
 
 /// Strict eligibility predicate for `STRATA_VERIFY_LAYER_AR=1`.
-inline bool layer_ar_eligible(bool env_on, bool is_metal, bool ar_on, bool always_publish, bool peer_autonomous,
+inline bool layer_ar_eligible(bool env_on, bool ar_on, bool always_publish, bool peer_autonomous,
                               bool has_remote, bool has_bal, bool loop_on, bool cyclic, bool has_h_res,
                               bool has_d_res, bool has_cache_base, int64_t lb, int64_t le,
                               int64_t n_expert) noexcept {
     const int64_t span = le - lb;
-    return env_on && !is_metal && !ar_on && !always_publish && !peer_autonomous && !has_remote && !has_bal &&
+    return env_on && !ar_on && !always_publish && !peer_autonomous && !has_remote && !has_bal &&
            !loop_on && !cyclic && has_h_res && has_d_res && has_cache_base && lb >= 0 && span > 0 &&
            span <= kLayerArMaxLayers && n_expert > 0;
 }

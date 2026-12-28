@@ -1111,7 +1111,7 @@ void Verifier::refresh_ar() {
     const bool layer_ar_cyc = cyclic();
     const int64_t le_eff = le_ < 0 ? g_->n_layers : le_;
     const bool elig = strata::core::layer_ar_eligible(
-        layer_ar_env_on_, false, ar_on(), always_publish_, peer_autonomous_,
+        layer_ar_env_on_, ar_on(), always_publish_, peer_autonomous_,
         remote_opt_ != nullptr, m_bal_ != nullptr, layer_ar_loop, layer_ar_cyc,
         h_res_ != nullptr, hits_.d_res != nullptr, hits_.cache_base != nullptr,
         lb_, le_eff, g_->n_expert);

@@ -32,9 +32,9 @@ inline int pcie_fetch_overlap_ctas_env(const char* env) {
     return v > kPcieFetchOverlapMaxCtas ? kPcieFetchOverlapMaxCtas : v;
 }
 
-inline bool pcie_fetch_overlap_active(bool env_on, bool is_metal, bool ar_on, bool dev_hits, int pcie_mode,
+inline bool pcie_fetch_overlap_active(bool env_on, bool ar_on, bool dev_hits, int pcie_mode,
                                       bool has_stream, bool has_bal, bool prof_on) {
-    return env_on && !is_metal && !ar_on && !dev_hits && pcie_mode == 2 && has_stream && !has_bal && !prof_on;
+    return env_on && !ar_on && !dev_hits && pcie_mode == 2 && has_stream && !has_bal && !prof_on;
 }
 
 }  // namespace strata::core

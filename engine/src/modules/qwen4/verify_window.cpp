@@ -85,9 +85,8 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
     const int dev_pcie_max_m = dev_pcie
         ? strata::core::device_pcie_fill_max_m_env(std::getenv("STRATA_DEVICE_PCIE_FILL_MAX_M"), dev_pcie_per)
         : 0;
-    constexpr bool pcie_ov_metal = false;
     const bool pcie_fetch_ov = strata::core::pcie_fetch_overlap_active(
-        pcie_fetch_overlap_, false, ar_on(), dev_hits, sink_.pcie_mode,
+        pcie_fetch_overlap_, ar_on(), dev_hits, sink_.pcie_mode,
         pcie_cs_ != nullptr && pcie_fork_ != nullptr && pcie_join_ != nullptr,
         m_bal_ != nullptr, prof_on_);
     const int pcie_fetch_ctas = pcie_fetch_ov

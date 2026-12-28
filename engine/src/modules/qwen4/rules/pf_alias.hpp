@@ -54,10 +54,9 @@ inline uint64_t pf_alias_take256(uint64_t n) {
     return (n + 256ull + 255ull) & ~255ull;
 }
 
-/// GDN intra-half aliasing (y, y_h) <-> qkv is disabled on HIP because gdn_conv_recurrence_fused reads qkv
-/// and writes y/y_h within a single kernel launch.
-inline bool pf_alias_gdn_enabled(bool alias_on, bool is_hip) {
-    return alias_on && !is_hip;
+/// GDN intra-half aliasing (y, y_h) <-> qkv.
+inline bool pf_alias_gdn_enabled(bool alias_on) {
+    return alias_on;
 }
 
 /// QSA intra-half aliasing (Kc, Vc, idx_raw, q_idx, sel_scores) <-> (attn_h, attn_scratch) is disabled under

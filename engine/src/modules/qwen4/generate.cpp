@@ -927,21 +927,15 @@ int strata_program_generate_main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: primary device from STRATA_PRIMARY_DEVICE: CUDA%d\n", primary_device);
     }
     else {
-        // #10603: validate HIP device visibility before any host-pin / arena allocation so a stale
-        // --gpu / HIP_VISIBLE_DEVICES index or unsupported Windows/Linux AMD driver fails with a
-        // clear diagnostic instead of "cannot pin 333 MiB: no ROCm-capable device is detected".
+        // 验证至少有一个 ACE 设备可用。
         int n_vis = 0;
-        const strata::rt::Error hip_rc = strata::rt::get_device_count(&n_vis);
-        if (hip_rc != strata::rt::Ok || n_vis < 1) {
+        const strata::rt::Error dev_rc = strata::rt::get_device_count(&n_vis);
+        if (dev_rc != strata::rt::Ok || n_vis < 1) {
             (void) strata::rt::last_error();
-            const char* hvd = ::strata::program::RuntimeConfig::value("HIP_VISIBLE_DEVICES");
             std::fprintf(stderr,
-                         "strata generate: no ROCm/HIP GPU is visible (%s)%s%s. "
-                         "Check that your AMD driver supports ROCm/HIP and that --gpu / HIP_VISIBLE_DEVICES "
-                         "does not select a disabled or removed GPU index (#10603).\n",
-                         hip_rc != strata::rt::Ok ? strata::rt::error_string(hip_rc) : "0 devices",
-                         (hvd && hvd[0]) ? " with HIP_VISIBLE_DEVICES=" : "",
-                         (hvd && hvd[0]) ? hvd : "");
+                         "strata generate: no ACE device is visible (%s). "
+                         "Check that the ACE runtime is properly configured.\n",
+                         dev_rc != strata::rt::Ok ? strata::rt::error_string(dev_rc) : "0 devices");
             return 2;
         }
     }

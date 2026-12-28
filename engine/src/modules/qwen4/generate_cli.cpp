@@ -142,31 +142,11 @@ int prepare_generate_process(int argc, char** argv, bool& exit_now) {
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; staging instead of pin-in-place (see above)
     else if (::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP") && ::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP")[0] == '1')
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
-    {   // #5060: a package built against a kpack ROCm carries rocBLAS's device code in <exe folder>/kpack; point the kpack loader at it
-        // (kpack_path.hpp).  No such folder (every release package) = nothing set; a value the caller set wins.
-        const std::string kp = strata::core::kpack_path::apply(strata::core::kpack_path::exe_dir());
-        if (!kp.empty() && ::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr) std::fprintf(stderr, "strata trace: ROCM_KPACK_PATH=%s\n", kp.c_str());
-    }
     if (launch_blocking())
         std::fprintf(stderr, "warning: CUDA_LAUNCH_BLOCKING=1: the verify windows cannot run with blocking launches, so "
                              "the first one after a prompt hangs until the watchdog ends the engine (#1341). Unset it; "
                              "STRATA_PF_STEP_SYNC=1 narrows down a failing prompt step without it\n");
-    // --gpu LIST pins the visible GPUs (nvidia-smi/PCI order) from the command line instead of the caller's
-    // environment: CUDA_VISIBLE_DEVICES is read at the first CUDA call, so this has to happen here, before
-    // anything else.  The value itself is consumed again by the option loop below.
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::string(argv[i]) != "--gpu") continue;
-        // The caller's own environment is overridden, so say so (a stale CUDA_VISIBLE_DEVICES from a launcher
-        // would otherwise silently lose to the flag).
-        const char* envname = "CUDA_VISIBLE_DEVICES";
-        envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
-        const char* prev = ::strata::program::RuntimeConfig::value(envname);
-        if (prev && prev[0] && std::string(prev) != argv[i + 1])
-            std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", argv[i + 1], envname, prev);
-        setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
-        setenv(envname, argv[i + 1], 1);
-        break;
-    }
+    // ACE 是唯一计算后端，设备可见性由 agierCompute 内部管理，无需设置 CUDA/HIP 环境变量。
     {   // STRATA_REPEATABLE=1: see g_repeatable above.  Nothing here runs without it.
         const char* rv = std::getenv("STRATA_REPEATABLE");
         if (rv != nullptr && rv[0] != '\0' && rv[0] != '0') {

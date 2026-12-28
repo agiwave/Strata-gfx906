@@ -50,35 +50,10 @@ const char* default_arch() {
     return (env && *env) ? env : "";
 }
 
-// 设备后端过滤：默认暴露原生后端（HIP/CUDA/OpenCL/Metal）与 CPU，Vulkan 等重复物理设备或
-// 软件光栅默认不暴露；需要时用 STRATA_ACE_BACKENDS=cpu,cuda,hip,vulkan 显式开启。
-bool backend_allowed(int ace_type) {
-    const char* env = std::getenv("STRATA_ACE_BACKENDS");
-    auto named = [&](const char* name) -> bool {
-        if (!env || !*env) return false;
-        const char* p = env;
-        const size_t n = std::strlen(name);
-        while (*p) {
-            const char* q = std::strchr(p, ',');
-            const size_t len = q ? (size_t)(q - p) : std::strlen(p);
-            if (len == n && std::strncmp(p, name, n) == 0) return true;
-            p = q ? q + 1 : p + len;
-        }
-        return false;
-    };
-    if (env && *env) {
-        if (named("all")) return true;
-        if (named("cpu") && ace_type == ACE_DEVICE_CPU) return true;
-        if (named("cuda") && ace_type == ACE_DEVICE_CUDA) return true;
-        if (named("hip") && ace_type == ACE_DEVICE_HIP) return true;
-        if (named("opencl") && ace_type == ACE_DEVICE_OPENCL) return true;
-        if (named("metal") && ace_type == ACE_DEVICE_METAL) return true;
-        if (named("vulkan") && ace_type == ACE_DEVICE_VULKAN) return true;
-        return false;
-    }
-    (void)named;
-    return ace_type == ACE_DEVICE_CPU || ace_type == ACE_DEVICE_CUDA || ace_type == ACE_DEVICE_HIP ||
-           ace_type == ACE_DEVICE_OPENCL || ace_type == ACE_DEVICE_METAL;
+// ACE 是唯一计算后端，设备差异由 agierCompute 屏蔽。
+// 接受所有 ACE 提供的设备类型，无需在 Strata 层过滤。
+bool backend_allowed(int /*ace_type*/) {
+    return true;
 }
 
 // 设备性能/容量估计：用于运行时设备排序与多设备放置（性能优先、容量其次）。

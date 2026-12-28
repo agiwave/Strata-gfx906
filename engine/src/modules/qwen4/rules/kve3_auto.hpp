@@ -119,7 +119,6 @@ inline uint64_t host_kv_bytes_per_session(int64_t n_qsa_layers, int64_t max_cont
 
 struct Kve3PlanInput {
     bool balance_on = false;
-    bool is_metal = false;
     bool single_gpu = false;
     bool serve = false;
     bool split_same = false;
@@ -178,9 +177,9 @@ inline Kve3PlanResult plan_kv_expert_balance(const Kve3PlanInput& in, SessionByt
         return r;
     }
     // Single-GPU --serve --batch >= 2 guard applies BEFORE explicit --kv-resident lift so
-    // multi-GPU layer_split spill-walks (4096), non-serve runs, split_same, Metal, and solo runs
+    // multi-GPU layer_split spill-walks (4096), non-serve runs, split_same, and solo runs
     // are never mutated.
-    if (in.is_metal || !in.single_gpu || !in.serve || in.split_same || in.batch < 2) {
+    if (!in.single_gpu || !in.serve || in.split_same || in.batch < 2) {
         r.reason = "ineligible";
         return r;
     }
