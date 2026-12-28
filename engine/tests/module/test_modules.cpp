@@ -344,7 +344,7 @@ int main() {
                           "own_only_line.hpp", "own_only_switches.hpp",
                           "ple_batch_cap.hpp", "pp_pool_tracker.hpp", "prefill.hpp", "residency.hpp",
                           "routed_stream.hpp", "staged_fo_rule.hpp",
-                          "staged_group_rule.hpp", "suffix_batch.hpp", "timer_marks.hpp"}) {
+                          "suffix_batch.hpp", "timer_marks.hpp"}) {
         CHECK(!fs::exists(root / "include/strata/prefill" / h),
               "qwen4-private prefill header removed from public include/strata/prefill");
         CHECK(fs::exists(root / "src/modules/qwen4/prefill" / h), "qwen4/prefill owns moved header");
@@ -465,7 +465,7 @@ int main() {
                   launch.find("static const DescKey kKeys[]") == std::string::npos,
               "ACE backend launch runtime has no global kernel descriptor table");
     }
-    for (const char* d : {"runtime", "memory", "scheduler", "policy", "artifact"}) {
+    for (const char* d : {"runtime", "memory", "scheduler", "artifact"}) {
         CHECK(fs::exists(root / "src/engine" / d),
               "non-module infrastructure organized under src/engine domain directory");
     }

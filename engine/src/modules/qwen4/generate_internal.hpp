@@ -34,7 +34,6 @@
 #include "rules/async_promo.hpp"
 #include "rules/prompt_checkpoint_grid.hpp"
 #include "rules/residency_trim.hpp"
-#include "rules/kpack_path.hpp"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
 #include "strata/core/page_cache_drop.hpp"
@@ -76,9 +75,7 @@
 #include "strata/core/pin_budget.hpp"
 #include "rules/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
-#include "rules/device_policy.hpp"
 #include "strata/platform/device_plan.hpp"
-#include "rules/placement_table.hpp"
 #include "strata/core/on_device.hpp"
 #include "rules/peer_autonomous_policy.hpp"
 #include "../mixture_of_experts/peer_expert_tier.hpp"
@@ -476,15 +473,11 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
 struct Options {
     strata::spec::DraftAdapter draft_adapter{};
     std::string pack = "pack/full";
-    std::string device_policy;      // hot-cold[-ple], e.g. cuda-cpu, cuda-ram, cuda-hip, hip-cpu
     std::string device_order;       // --device-order "cuda:0,hip:0,cpu" (structured priority list)
     std::string device_budget;      // --device-budget "cuda:0=...,hip:0=...,cpu=..." (exact bytes)
-    std::string scheduler;          // --scheduler layered|parallel|hybrid (default layered)
     uint64_t hot_expert_budget_bytes = 0;  // budget for the hot device's expert cache (0 = auto)
     uint64_t hip_budget_bytes = 0;         // budget for the cold device's PLE + cold experts (0 = auto)
-    bool ple_auto = false;                 // PLE device is chosen by the engine from the device budgets
-    std::string cold_device;        // override the cold device role: cpu | ram | hip | cuda (peer GPU needs --device-order)
-    std::string ple_device;         // override the PLE device role: cpu | ram | hip | cuda
+    std::string ple_device;         // PLE placement override: cpu/ram or peer device
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
     int64_t max_context = 4096;

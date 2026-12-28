@@ -26,7 +26,6 @@
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
-#include "staged_group_rule.hpp"
 #include "staged_fo_rule.hpp"
 #include "ple_batch_cap.hpp"
 #include "strata/scheduler/prompt_rules.hpp"
@@ -242,12 +241,11 @@ inline int stage_grp() {
     return v;
 }
 constexpr int kSplitHelpRing = 48;  // layer split help: the helper stage's ring slots it streams through (at most)
-// The staged walk's batched group entry (fz_staged below): on by default in a CUDA build, opt-in (STRATA_PF_FUSED=1) in a HIP build (owner 2026-11-12, "8 yes for
-// nvidia"; staged_group_rule.hpp).  The card's own fused rule (fused::native_supported) still has to take the layer's formats.
+// The staged walk's batched group entry (fz_staged below): on when STRATA_PF_FUSED=1.
 inline bool staged_group_entry_on() {
     static const bool on = [] {
-        constexpr bool hip = true;
-        return strata::prefill::staged_group_entry_default(hip, std::getenv("STRATA_PF_FUSED"));
+        const char* v = std::getenv("STRATA_PF_FUSED");
+        return v != nullptr && v[0] == '1';
     }();
     return on;
 }

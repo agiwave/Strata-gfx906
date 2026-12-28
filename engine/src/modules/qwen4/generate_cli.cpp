@@ -142,31 +142,10 @@ int prepare_generate_process(int argc, char** argv, bool& exit_now) {
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; staging instead of pin-in-place (see above)
     else if (::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP") && ::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP")[0] == '1')
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
-    {   // #5060: a package built against a kpack ROCm carries rocBLAS's device code in <exe folder>/kpack; point the kpack loader at it
-        // (kpack_path.hpp).  No such folder (every release package) = nothing set; a value the caller set wins.
-        const std::string kp = strata::core::kpack_path::apply(strata::core::kpack_path::exe_dir());
-        if (!kp.empty() && ::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr) std::fprintf(stderr, "strata trace: ROCM_KPACK_PATH=%s\n", kp.c_str());
-    }
     if (launch_blocking())
         std::fprintf(stderr, "warning: CUDA_LAUNCH_BLOCKING=1: the verify windows cannot run with blocking launches, so "
                              "the first one after a prompt hangs until the watchdog ends the engine (#1341). Unset it; "
                              "STRATA_PF_STEP_SYNC=1 narrows down a failing prompt step without it\n");
-    // --gpu LIST pins the visible GPUs (nvidia-smi/PCI order) from the command line instead of the caller's
-    // environment: CUDA_VISIBLE_DEVICES is read at the first CUDA call, so this has to happen here, before
-    // anything else.  The value itself is consumed again by the option loop below.
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::string(argv[i]) != "--gpu") continue;
-        // The caller's own environment is overridden, so say so (a stale CUDA_VISIBLE_DEVICES from a launcher
-        // would otherwise silently lose to the flag).
-        const char* envname = "CUDA_VISIBLE_DEVICES";
-        envname = "HIP_VISIBLE_DEVICES";   // the AMD runtime ignores CUDA_VISIBLE_DEVICES (serve/server.py sets this one)
-        const char* prev = ::strata::program::RuntimeConfig::value(envname);
-        if (prev && prev[0] && std::string(prev) != argv[i + 1])
-            std::fprintf(stderr, "warning: --gpu %s overrides %s=%s from the environment\n", argv[i + 1], envname, prev);
-        setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 1);
-        setenv(envname, argv[i + 1], 1);
-        break;
-    }
     {   // STRATA_REPEATABLE=1: see g_repeatable above.  Nothing here runs without it.
         const char* rv = std::getenv("STRATA_REPEATABLE");
         if (rv != nullptr && rv[0] != '\0' && rv[0] != '0') {
@@ -217,13 +196,9 @@ int parse_generate_options(int argc, char** argv, Options& o, bool& have_tokens,
         };
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); exit_now = true; return 0; }
-        else if (a == "--gpu") { (void) next("--gpu"); }   // applied at startup, before any CUDA call
         else if (a == "--pack") o.pack = next("--pack");
-        else if (a == "--device-policy") o.device_policy = next("--device-policy");
         else if (a == "--device-order") o.device_order = next("--device-order");
         else if (a == "--device-budget") o.device_budget = next("--device-budget");
-        else if (a == "--scheduler") o.scheduler = next("--scheduler");
-        else if (a == "--cold-device") o.cold_device = next("--cold-device");
         else if (a == "--ple-device") o.ple_device = next("--ple-device");
         else if (a == "--tokens") {
             if (have_tokens) { std::fprintf(stderr, "supply one token input only\n"); exit_now = true; return 2; }
@@ -687,269 +662,149 @@ int parse_generate_options(int argc, char** argv, Options& o, bool& have_tokens,
 }
 
 int resolve_generate_device_policy(Options& o) {
-    // Structured device order and scheduler (docs/MULTI_DEVICE_ARCHITECTURE.md section 6): parse and validate
-    // --device-order / --scheduler, print the resolved intent, and map the order onto the legacy role names for
-    // the paths the engine implements today.  --device-order wins over --device-policy.
-    if (!o.device_order.empty() || !o.scheduler.empty() || !o.device_budget.empty()) {
-        strata::core::DevicePolicySpec spec;
-        std::string perr;
-        if (!strata::core::parse_device_policy_spec(o.device_order, o.scheduler, spec, perr)) {
-            std::fprintf(stderr, "strata generate: %s\n", perr.c_str());
-            return 2;
+    // --device-order selects ACE devices by <backend>:<ordinal> (or "cpu") in priority order;
+    // --device-budget assigns exact byte budgets to those devices. ACE owns all backend
+    // capabilities and device execution; Strata maps the order to ACE device ordinals.
+    if (o.device_order.empty() && o.device_budget.empty()) return 0;
+    if (!o.device_budget.empty() && o.device_order.empty()) {
+        std::fprintf(stderr, "strata generate: --device-budget needs --device-order\n");
+        return 2;
+    }
+    const std::vector<strata::rt::DeviceCapability> caps = strata::rt::device_capabilities();
+    auto kind_matches = [](const std::string& kind, int ace_type) {
+        if (kind == "cuda") return ace_type == ACE_DEVICE_CUDA;
+        if (kind == "hip") return ace_type == ACE_DEVICE_HIP;
+        if (kind == "cpu") return ace_type == ACE_DEVICE_CPU;
+        if (kind == "metal") return ace_type == ACE_DEVICE_METAL;
+        if (kind == "opencl" || kind == "sycl") return ace_type == ACE_DEVICE_OPENCL;
+        return false;
+    };
+    auto split = [](const std::string& text, char sep, std::vector<std::string>& out) {
+        out.clear();
+        size_t at = 0;
+        while (at <= text.size()) {
+            const size_t nx = text.find(sep, at);
+            out.push_back(text.substr(at, nx == std::string::npos ? nx : nx - at));
+            if (nx == std::string::npos) break;
+            at = nx + 1;
         }
-        if (!o.device_budget.empty() && !spec.order_flag) {
-            std::fprintf(stderr, "strata generate: --device-budget needs --device-order\n");
-            return 2;
-        }
-        std::vector<uint64_t> budgets;
-        if (!strata::core::parse_device_budgets(o.device_budget, spec.device_order, budgets, perr)) {
-            std::fprintf(stderr, "strata generate: --device-budget: %s\n", perr.c_str());
-            return 2;
-        }
-        if (spec.order_flag && !o.device_policy.empty())
-            std::fprintf(stderr, "strata generate: --device-order overrides --device-policy %s\n", o.device_policy.c_str());
-        std::fprintf(stderr, "strata generate: device order:");
-        if (spec.device_order.empty()) std::fprintf(stderr, " auto");
-        else for (const std::string& d : spec.device_order) std::fprintf(stderr, " %s", d.c_str());
-        std::fprintf(stderr, ", scheduler=%s\n", spec.scheduler.c_str());
-        setenv("STRATA_SCHEDULER", spec.scheduler.c_str(), 1);
-        if (spec.order_flag) {
-            // 通用设备列表解析：按 ACE 运行时实际暴露的设备能力匹配 cuda:N / hip:N / cpu，
-            // 把用户列表与容量上限转换为优先级设备拓扑；不再假定编译期 hot 设备是某一种后端。
-            const std::vector<strata::rt::DeviceCapability> caps = strata::rt::device_capabilities();
-            auto kind_matches = [](strata::core::DeviceKind k, int ace_type) {
-                switch (k) {
-                case strata::core::DeviceKind::Cpu: return ace_type == ACE_DEVICE_CPU;
-                case strata::core::DeviceKind::Cuda: return ace_type == ACE_DEVICE_CUDA;
-                case strata::core::DeviceKind::Hip: return ace_type == ACE_DEVICE_HIP;
-                case strata::core::DeviceKind::Metal: return ace_type == ACE_DEVICE_METAL;
-                case strata::core::DeviceKind::Sycl: return ace_type == ACE_DEVICE_OPENCL;
-                default: return false;
-                }
-            };
-            std::vector<int> resolved(spec.device_order.size(), -1);
-            std::vector<strata::core::DeviceRef> refs(spec.device_order.size());
-            for (size_t i = 0; i < spec.device_order.size(); ++i) {
-                strata::core::DeviceRef r;
-                if (!strata::core::parse_device_ref(spec.device_order[i], r, perr)) {
-                    std::fprintf(stderr, "strata generate: %s\n", perr.c_str());
-                    return 2;
-                }
-                refs[i] = r;
-                int per_kind = 0;
-                for (const auto& cap : caps) {
-                    if (!kind_matches(r.kind, cap.ace_type)) continue;
-                    if (per_kind == r.ordinal) { resolved[i] = cap.ordinal; break; }
-                    ++per_kind;
-                }
-                if (resolved[i] < 0) {
-                    std::fprintf(stderr, "strata generate: --device-order: device %s is not exposed by ACE runtime (visible:",
-                                 spec.device_order[i].c_str());
-                    for (const auto& cap : caps)
-                        std::fprintf(stderr, " [%d]%s/%s", cap.ordinal, cap.name, cap.is_cpu ? "cpu" : cap.arch);
-                    std::fprintf(stderr, ")\n");
-                    return 2;
-                }
-            }
-            const auto first_kind = refs[0].kind;
-            if (first_kind == strata::core::DeviceKind::Cpu) {
-                std::fprintf(stderr, "strata generate: --device-order: first device must be an accelerator (model layers cannot run on CPU-only primary yet)\n");
+    };
+    std::vector<std::string> tokens;
+    split(o.device_order, ',', tokens);
+    std::vector<std::pair<std::string, int>> refs;   // (kind, per-kind ordinal)
+    for (const std::string& t : tokens) {
+        std::string kind = t;
+        int ordinal = 0;
+        const size_t colon = t.find(':');
+        if (colon != std::string::npos) {
+            kind = t.substr(0, colon);
+            const std::string num = t.substr(colon + 1);
+            if (num.empty() || num.find_first_not_of("0123456789") != std::string::npos) {
+                std::fprintf(stderr, "strata generate: --device-order: bad ordinal in '%s'\n", t.c_str());
                 return 2;
             }
-            bool has_peer = false, has_cpu = false;
-            size_t peer_i = 0, cpu_i = 0;
-            strata::core::DeviceKind peer_kind = strata::core::DeviceKind::Unknown;
-            for (size_t i = 1; i < refs.size(); ++i) {
-                if (refs[i].kind == strata::core::DeviceKind::Cpu) {
-                    if (i + 1 != refs.size()) {
-                        std::fprintf(stderr, "strata generate: --device-order: cpu must be the last device\n");
-                        return 2;
-                    }
-                    has_cpu = true; cpu_i = i;
-                } else {
-                    if (has_peer) {
-                        std::fprintf(stderr, "strata generate: --device-order: only one cold accelerator tier is supported in this build (put cpu last)\n");
-                        return 2;
-                    }
-                    if (resolved[i] == resolved[0]) {
-                        std::fprintf(stderr, "strata generate: --device-order: cold device %s equals the hot device\n", spec.device_order[i].c_str());
-                        return 2;
-                    }
-                    has_peer = true; peer_i = i; peer_kind = refs[i].kind;
-                }
-            }
-            if (!has_peer && !has_cpu) {
-                std::fprintf(stderr, "strata generate: --device-order needs a cold device after the hot device (peer or cpu)\n");
-                return 2;
-            }
-            auto kind_name = [](strata::core::DeviceKind k) -> std::string {
-                return k == strata::core::DeviceKind::Cuda ? "cuda" :
-                       k == strata::core::DeviceKind::Hip ? "hip" :
-                       k == strata::core::DeviceKind::Metal ? "metal" :
-                       k == strata::core::DeviceKind::Sycl ? "sycl" : "cpu";
-            };
-            const std::string hot_name = kind_name(first_kind);
-            const std::string cold_name = has_peer ? kind_name(peer_kind) : "cpu";
-            // 用户设备列表的第一个设备即主计算设备；把运行时全局序号写入 PRIMARY_DEVICE。
-            setenv("STRATA_PRIMARY_DEVICE", std::to_string(resolved[0]).c_str(), 1);
-            ::strata::program::RuntimeConfig::set_default("STRATA_PRIMARY_DEVICE", std::to_string(resolved[0]).c_str());
-            o.device_policy = hot_name + "-" + cold_name;
-            // 冷加速器由本进程 ACE 运行时直接调度（MoE 模块 PeerExpertTier 冷专家层 + 设备 PLE），不再走 helper 子进程。
-            o.peer_device = has_peer ? resolved[peer_i] : -1;
-            o.order_peer_inprocess = has_peer;
-            if (budgets[0] > 0) o.hot_expert_budget_bytes = budgets[0];
-            if (has_peer && budgets[peer_i] > 0) o.hip_budget_bytes = budgets[peer_i];
-            if (has_cpu && budgets[cpu_i] > 0) setenv("STRATA_CPU_BUDGET_BYTES", std::to_string(budgets[cpu_i]).c_str(), 1);
-            if (o.ple_device.empty()) o.ple_auto = true;
-            std::fprintf(stderr, "strata generate: device plan: hot=%s=%s (runtime#%d, budget=%llu B), cold=%s%s%s, ple=%s\n",
-                         spec.device_order[0].c_str(), hot_name.c_str(), resolved[0],
-                         (unsigned long long) o.hot_expert_budget_bytes,
-                         has_peer ? spec.device_order[peer_i].c_str() : "cpu",
-                         has_peer && o.hip_budget_bytes > 0 ? " (budget " : "",
-                         has_peer && o.hip_budget_bytes > 0 ? (std::to_string(o.hip_budget_bytes) + " B)").c_str() : "",
-                         o.ple_auto ? "auto" : (o.ple_device.empty() ? "auto" : o.ple_device.c_str()));
-            for (size_t i = 0; i < caps.size(); ++i) {
-                const auto& c = caps[i];
-                if (std::find(resolved.begin(), resolved.end(), c.ordinal) == resolved.end()) continue;
-                std::fprintf(stderr, "  device[%d] %s (%s %s) mem=%.2f GiB compute=%.2f bandwidth=%.2f\n",
-                             c.ordinal, c.name, c.vendor, c.arch,
-                             (double) c.total_memory / (1024.0 * 1024.0 * 1024.0),
-                             c.compute_score, c.bandwidth_score);
-            }
+            ordinal = std::atoi(num.c_str());
+        }
+        if (!kind_matches(kind, ACE_DEVICE_CUDA) && !kind_matches(kind, ACE_DEVICE_HIP) &&
+            !kind_matches(kind, ACE_DEVICE_CPU) && !kind_matches(kind, ACE_DEVICE_METAL) &&
+            !kind_matches(kind, ACE_DEVICE_OPENCL)) {
+            std::fprintf(stderr, "strata generate: --device-order: unknown device kind '%s'\n", kind.c_str());
+            return 2;
+        }
+        refs.emplace_back(kind, ordinal);
+    }
+    if (refs.empty() || refs[0].first == "cpu") {
+        std::fprintf(stderr, "strata generate: --device-order: first device must be an accelerator\n");
+        return 2;
+    }
+    std::vector<int> resolved(refs.size(), -1);
+    for (size_t i = 0; i < refs.size(); ++i) {
+        int per_kind = 0;
+        for (const auto& cap : caps) {
+            if (!kind_matches(refs[i].first, cap.ace_type)) continue;
+            if (per_kind++ == refs[i].second) { resolved[i] = cap.ordinal; break; }
+        }
+        if (resolved[i] < 0) {
+            std::fprintf(stderr, "strata generate: --device-order: device %s is not exposed by ACE runtime (visible:",
+                         tokens[i].c_str());
+            for (const auto& cap : caps)
+                std::fprintf(stderr, " [%d]%s/%s", cap.ordinal, cap.name, cap.arch);
+            std::fprintf(stderr, ")\n");
+            return 2;
         }
     }
-    // Device-role policy (mechanism, not a fixed preset): hot / cold / PLE roles.  A name is
-    // HOT-COLD[-PLE] (cuda-cpu, cuda-ram, cuda-hip, hip-cpu, hip-ram, hip-cuda, cuda-ram-hip, ...).
-    // --cold-device and --ple-device override individual roles.  The existing flags stay the switch
-    // for each role; STRATA_DEVICE_POLICY is the same as --device-policy.
-    {
-        std::string pol = o.device_policy;
-        if (pol.empty()) if (const char* ev = std::getenv("STRATA_DEVICE_POLICY")) pol = ev;
-        if (!pol.empty() || !o.cold_device.empty() || !o.ple_device.empty()) {
-            auto policy_env = [](const char* n, const char* v, bool overwrite) {
-                setenv(n, v, overwrite ? 1 : 0);
-            };
-            std::string hot = "hip";
-            if (!pol.empty()) {
-                const size_t dash = pol.find_first_of("-:,");
-                const std::string h = pol.substr(0, dash == std::string::npos ? pol.size() : dash);
-                if (h == "cuda" || h == "hip" || h == "metal" || h == "sycl") hot = h;
-            } else if (const auto caps0 = strata::rt::device_capabilities(); !caps0.empty()) {
-                const auto& c0 = caps0[0];
-                if (c0.ace_type == ACE_DEVICE_CUDA) hot = "cuda";
-                else if (c0.ace_type == ACE_DEVICE_HIP) hot = "hip";
-            }
-            std::string cold, ple;
-            if (!pol.empty()) {
-                for (char& c : pol) if (c == ':' || c == ',') c = '-';
-                std::vector<std::string> parts;
-                size_t at = 0;
-                while (at <= pol.size()) {
-                    const size_t nx = pol.find('-', at);
-                    parts.push_back(pol.substr(at, nx == std::string::npos ? std::string::npos : nx - at));
-                    if (nx == std::string::npos) break;
-                    at = nx + 1;
-                }
-                if (parts.size() < 2 || parts.size() > 3 || parts[0].empty() || parts[1].empty()) {
-                    std::fprintf(stderr, "strata generate: --device-policy %s: use HOT-COLD[-PLE], e.g. cuda-cpu, cuda-ram, cuda-hip, hip-cpu\n", pol.c_str());
-                    return 2;
-                }
-                if (parts[0] != hot) {
-                    std::fprintf(stderr, "strata generate: --device-policy %s: hot device %s does not match this build's hot device %s\n",
-                                 pol.c_str(), parts[0].c_str(), hot.c_str());
-                    return 2;
-                }
-                cold = parts[1];
-                if (parts.size() == 3) ple = parts[2];
-                else ple = (cold == "ram") ? "cpu" : cold;
-            }
-            if (!o.cold_device.empty()) cold = o.cold_device;
-            if (!o.ple_device.empty()) ple = o.ple_device;
-            if (cold.empty()) cold = o.cold_device.empty() ? "cpu" : o.cold_device;
-            if (ple.empty()) ple = "cpu";
-            auto role = [&](std::string r) -> std::string {
-                if (r == hot + "-ram") return "ram";
-                if (r == hot + "-cpu") return "cpu";
-                if (r == hot + "-vram") return hot;
-                return r;
-            };
-            cold = role(cold);
-            ple = role(ple);
-            if (cold == hot) {
-                std::fprintf(stderr, "strata generate: device policy: cold device %s is the hot device; use ram for the hot device's host RAM or cpu for the CPU pool\n", cold.c_str());
+    int peer_i = -1;
+    for (size_t i = 1; i < refs.size(); ++i) {
+        if (refs[i].first == "cpu") {
+            if (i + 1 != refs.size()) {
+                std::fprintf(stderr, "strata generate: --device-order: cpu must be the last device\n");
                 return 2;
             }
-            // --device-order 的冷加速器由本进程 ACE 运行时直接执行（MoE PeerExpertTier + 设备 PLE）。
-            const bool inproc_peer = o.order_peer_inprocess && peer_on(o);
-            bool ple_on_peer = (ple == (hot == "cuda" ? "hip" : "cuda"));
-            if (cold == "cpu") {
-                // default: cold experts and PLE on the CPU pool / CPU RAM
-            } else if (cold == "ram") {
-                // CUDA/RAM: the hot device computes all misses from pinned host RAM; CPU expert pool off.
-                o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
-                o.resident_headroom = std::max<uint64_t>(o.resident_headroom, 4ull << 30);
-            } else if (cold == "hip" || (hot == "hip" && cold == "cuda")) {
-                if (!((hot == "cuda" && cold == "hip") || (hot == "hip" && cold == "cuda"))) {
-                    std::fprintf(stderr, "strata generate: device policy: cold device %s is not a peer device in this build\n", cold.c_str());
-                    return 2;
-                }
-                if (!inproc_peer) {
-                    std::fprintf(stderr, "strata generate: device policy %s: 冷加速器需要进程内 peer；请使用 --device-order 指定设备顺序（如 --device-order cuda:0,hip:0,cpu），helper 子进程方案已移除\n", hot.c_str());
-                    return 2;
-                }
-                // 同一进程内 ACE 运行时同时持有两个后端设备：主设备保留热专家缓存，冷设备由
-                // PeerExpertTier 直接通过 ACE MoE 模块内核执行，无需共享内存协议。
-                o.mmap_experts = true;
-                o.resident_cpu_experts = o.resident_pin = o.resident_soft = false;
-                policy_env("STRATA_DISJOINT_ADAPT", "1", 0);
-            } else if (cold == "cuda") {
-                std::fprintf(stderr, "strata generate: device policy: cold device cuda needs a HIP build (this build's hot device is cuda); use a HIP build for hip+cuda\n");
-                return 2;
-            } else {
-                std::fprintf(stderr, "strata generate: unknown cold device %.32s (use cpu, ram or hip)\n", cold.c_str());
+        } else {
+            if (peer_i >= 0 || resolved[i] == resolved[0]) {
+                std::fprintf(stderr, "strata generate: --device-order: at most one distinct peer accelerator is supported\n");
                 return 2;
             }
-            if (ple == "cpu") {
-                // existing local PLE table and CPU gather
-            } else if (ple == "ram") {
-                if (!o.ple_io_explicit) o.ple_io = "ram";
-            } else if (ple == "hip" || (hot == "hip" && ple == "cuda")) {
-                if (!inproc_peer) {
-                    std::fprintf(stderr, "strata generate: device policy: PLE on %s 需要进程内 peer；请使用 --device-order 指定热/冷设备（helper 子进程方案已移除）\n", ple.c_str());
-                    return 2;
-                }
-            } else if (ple == "cuda") {
-                std::fprintf(stderr, "strata generate: device policy: PLE on cuda VRAM is not implemented yet; use cpu, ram or hip\n");
-                return 2;
-            } else {
-                std::fprintf(stderr, "strata generate: unknown PLE device %.32s (use cpu, ram or hip)\n", ple.c_str());
-                return 2;
-            }
-            if (inproc_peer && ple_on_peer && o.hip_budget_bytes > 0 && !o.ple_gguf.empty() &&
-                !o.ple_device.empty() && ple == o.ple_device) {
-                // 显式要求 PLE 落在冷加速器时，先用放置求解器确认其容量能容纳整张 PLE 表。
-                uint64_t ple_bytes = 0;
-                try {
-                    strata::GgufFile pg(o.ple_gguf);
-                    if (const strata::TensorInfo* t = pg.find("per_layer_token_embd.weight"))
-                        ple_bytes = strata::tensor_payload_bytes(*t);
-                } catch (...) {
-                    ple_bytes = 0;
-                }
-                if (ple_bytes > 0) {
-                    const strata::platform::DevicePlan plan =
-                        plan_ple_placement(true, o.hip_budget_bytes, ple_bytes, 0, true);
-                    if (plan.ple_owner != 0) {
-                        std::fprintf(stderr, "strata generate: device plan places PLE on %s; cold device budget %llu B is smaller than the PLE table (%llu B); raise the budget or use --ple-device cpu\n",
-                                     plan.describe().c_str(), (unsigned long long) o.hip_budget_bytes,
-                                     (unsigned long long) ple_bytes);
-                        return 2;
-                    }
-                }
-            }
-            std::fprintf(stderr, "strata generate: device policy hot=%s cold=%s ple=%s%s\n", hot.c_str(), cold.c_str(), ple.c_str(),
-                         inproc_peer ? " (in-process peer)" : "");
+            peer_i = (int) i;
         }
+    }
+    // Budgets: positional values fill the order in sequence; "kind:ordinal=bytes" keys target one device.
+    std::vector<uint64_t> budgets(refs.size(), 0);
+    size_t next_budget = 0;
+    split(o.device_budget, ',', tokens);
+    for (const std::string& t : tokens) {
+        if (t.empty()) continue;
+        const size_t eq = t.find('=');
+        std::string key = eq == std::string::npos ? "" : t.substr(0, eq);
+        std::string val = eq == std::string::npos ? t : t.substr(eq + 1);
+        uint64_t mult = 1;
+        if (!val.empty() && (val.back() == 'K' || val.back() == 'M' || val.back() == 'G')) {
+            mult = val.back() == 'K' ? 1024ull : (val.back() == 'M' ? 1024ull * 1024 : 1024ull * 1024 * 1024);
+            val.pop_back();
+        }
+        if (val.empty() || val.find_first_not_of("0123456789") != std::string::npos) {
+            std::fprintf(stderr, "strata generate: --device-budget: bad budget '%s'\n", t.c_str());
+            return 2;
+        }
+        const uint64_t bytes = std::strtoull(val.c_str(), nullptr, 10) * mult;
+        size_t slot = refs.size();
+        if (!key.empty()) {
+            // Match the exact device token as printed in --device-order.
+            for (size_t i = 0; i < refs.size(); ++i) {
+                const std::string expected = refs[i].first + ":" + std::to_string(refs[i].second);
+                const std::string expected_cpu = refs[i].first == "cpu" ? "cpu" : expected;
+                if (key == expected || key == expected_cpu) { slot = i; break; }
+            }
+            if (slot == refs.size()) {
+                std::fprintf(stderr, "strata generate: --device-budget: '%s' is not in --device-order\n", key.c_str());
+                return 2;
+            }
+        } else {
+            while (next_budget < budgets.size() && budgets[next_budget] != 0) ++next_budget;
+            if (next_budget == budgets.size()) {
+                std::fprintf(stderr, "strata generate: --device-budget: more positional budgets than devices\n");
+                return 2;
+            }
+            slot = next_budget++;
+        }
+        budgets[slot] = bytes;
+    }
+    setenv("STRATA_PRIMARY_DEVICE", std::to_string(resolved[0]).c_str(), 1);
+    ::strata::program::RuntimeConfig::set_default("STRATA_PRIMARY_DEVICE", std::to_string(resolved[0]).c_str());
+    o.peer_device = peer_i >= 0 ? resolved[(size_t) peer_i] : -1;
+    o.order_peer_inprocess = peer_i >= 0;
+    if (budgets[0] > 0) o.hot_expert_budget_bytes = budgets[0];
+    if (peer_i >= 0 && budgets[(size_t) peer_i] > 0) o.hip_budget_bytes = budgets[(size_t) peer_i];
+    std::fprintf(stderr, "strata generate: device plan: primary=ACE%d (budget=%llu B), peer=%s, ple=%s\n",
+                 resolved[0], (unsigned long long) o.hot_expert_budget_bytes,
+                 peer_i >= 0 ? std::to_string(o.peer_device).c_str() : "none",
+                 o.ple_device.empty() ? "auto" : o.ple_device.c_str());
+    for (const auto& c : caps) {
+        if (std::find(resolved.begin(), resolved.end(), c.ordinal) == resolved.end()) continue;
+        std::fprintf(stderr, "  device[%d] %s (%s %s) mem=%.2f GiB compute=%.2f bandwidth=%.2f\n",
+                     c.ordinal, c.name, c.vendor, c.arch,
+                     (double) c.total_memory / (1024.0 * 1024.0 * 1024.0),
+                     c.compute_score, c.bandwidth_score);
     }
     return 0;
 }
