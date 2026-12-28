@@ -1092,7 +1092,7 @@ bool uma_launch_probe(std::string& why) {
 /// tried; if they fail the engine says so in one line and ends, before any prompt is read, instead of dying after the prefill.  It cannot step down in the same process (the
 /// failed context aborts on the first call that touches it).  Never for the 16384 default, a chunk that borrows cache slots, or a discrete GPU.  STRATA_PF_OWN_PROBE_OFF=1 skips it.
 void uma_refuse_chunk_if_full(int64_t chunk, bool borrows, double cache_gib) {
-    if (borrows || chunk <= 16384 || spill_discrete_gpu() || ::strata::program::RuntimeConfig::value("STRATA_PF_OWN_PROBE_OFF") != nullptr) return;
+    if (borrows || chunk <= 16384 || ::strata::program::RuntimeConfig::value("STRATA_PF_OWN_PROBE_OFF") != nullptr) return;
     std::string why;
     if (uma_launch_probe(why)) {
         if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr) std::fprintf(stderr, "strata trace: the launch probe passed with a %lld-token chunk\n", (long long) chunk);

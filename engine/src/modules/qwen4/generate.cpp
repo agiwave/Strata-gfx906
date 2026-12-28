@@ -258,7 +258,7 @@ int strata_program_generate_main(int argc, char** argv) {
         }
         // THE LAYER SPLIT'S SPILL WALK, STEP 6: FEWER CARDS.  Under `auto`, a later card with too little free memory to hold even a trimmed share (a card another program fills) is left out
         // of the split, said plainly; with none left the start is the single card's, with its own walk and the rest of the experts in RAM.  Only the cards the engine would have picked.
-        if (ok && split_auto && !split_devs.empty() && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
+        if (ok && split_auto && !split_devs.empty() && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr) {
             std::vector<int> kept;
             for (const int d : split_devs) {
                 size_t fb_c = 0, tb_c = 0;
@@ -1337,7 +1337,7 @@ int strata_program_generate_main(int argc, char** argv) {
     strata::kernels::native_rope_set_enabled(o.native_rope);
     if (multi_gpu && split_auto && !trim_user_asked && !split_devs.empty() && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr &&
         !(::strata::program::RuntimeConfig::value("STRATA_STAGE_TRIM") != nullptr && std::string(::strata::program::RuntimeConfig::value("STRATA_STAGE_TRIM")) == "0") &&
-        ::strata::program::RuntimeConfig::value("STRATA_SPLIT_EARLY_OFF") == nullptr && spill_discrete_gpu()) {
+        ::strata::program::RuntimeConfig::value("STRATA_SPLIT_EARLY_OFF") == nullptr) {
         namespace sw = strata::program::split_walk;
         sw::Model wm;
         uint64_t pool_est = 0;
@@ -1564,7 +1564,7 @@ int strata_program_generate_main(int argc, char** argv) {
     // the cache just gets the room).  A card with room never reaches this; STRATA_STAGE_TRIM=0 or STRATA_SPILL_OFF=1 keeps the old copy.  CUDA0 stays whole under
     // `--layer-split auto` (its weights load before the split is known); it runs the card's share of layers the search gives it.
     if (multi_gpu && !trim_user_asked && !split_devs.empty() && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr &&
-        !(::strata::program::RuntimeConfig::value("STRATA_STAGE_TRIM") != nullptr && std::string(::strata::program::RuntimeConfig::value("STRATA_STAGE_TRIM")) == "0") && spill_discrete_gpu()) {
+        !(::strata::program::RuntimeConfig::value("STRATA_STAGE_TRIM") != nullptr && std::string(::strata::program::RuntimeConfig::value("STRATA_STAGE_TRIM")) == "0")) {
         strata::program::split_walk::Model wm;
         wm.dense_mib = (int64_t) ((pool_bytes + (o.native_dense_gguf.empty() ? 0 : native_dense.weight_bytes())) >> 20);
         const int ns_w = (int) split_devs.size() + 1;
@@ -3176,7 +3176,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // THE LAYER SPLIT'S SPILL WALK, STEP 2: THE KV WINDOW DOWN.  No placement can start the prompt path with the window asked for: the sessions of the cards are smaller with a
         // smaller one (the rest of the K/V streams from pinned RAM), so the search runs again at 20480, 8192, 4096 cells a layer (the engine's smallest) and keeps the first window
         // that has a startable placement.  The context and the number of requests are not touched.  Never reached by a start that has a placement.
-        if (best.empty() && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
+        if (best.empty() && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr) {
             const int64_t kv_asked = o.kv_resident;
             for (int64_t w; (w = strata::program::split_walk::next_kv_window(o.kv_resident, o.max_context, strata::core::qsa_kv_resident_min())) > 0;) {
                 o.kv_resident = w;
@@ -3493,7 +3493,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // Price post-session fixed VRAM (native head + MTP/DFlash2 weights/state/bind + reserve + late alloc + owned prefill).
         uint64_t fixed_b = ((uint64_t) (std::max)(0, o.vram_reserve_mib) << 20);
         const int64_t late_mib_est = strata::core::wddm_late_alloc_mib(
-            under_wddm() && spill_discrete_gpu(), strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+            under_wddm(), strata::qwen_defaults_026(), strata::core::kLateAllocMib);
         fixed_b += (uint64_t) (std::max)(int64_t{0}, late_mib_est) << 20;
         if (!pf_borrow && split_pf_mib > 0) fixed_b += (uint64_t) split_pf_mib << 20;
         if (!o.native_head_shards.empty()) {
@@ -4489,7 +4489,7 @@ int strata_program_generate_main(int argc, char** argv) {
     // and head are in.  DFlash2 (its pack, its ring and buffers, its draft head) is dropped by the same rule on that card; the single card keeps it as before (its own block decides).
     {
         const bool split_walk_drafter = multi_gpu && !stages.empty() && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr;
-        if (!o.mtp.empty() && !use_df2 && (split_walk_drafter || (!multi_gpu && stages.empty())) && ::strata::program::RuntimeConfig::value("STRATA_MTP_KEEP") == nullptr && spill_discrete_gpu()) {
+        if (!o.mtp.empty() && !use_df2 && (split_walk_drafter || (!multi_gpu && stages.empty())) && ::strata::program::RuntimeConfig::value("STRATA_MTP_KEEP") == nullptr) {
             uint64_t dense_b = 0, experts_b = 0;   // what the files stand for: a map (pack_file.hpp) is far smaller than its weights
             const bool fec1 = !strata::PackFile::size_of(o.mtp + "/dense.bin", dense_b);
             const bool fec2 = !strata::PackFile::size_of(o.mtp + "/experts.bin", experts_b);
@@ -4513,7 +4513,7 @@ int strata_program_generate_main(int argc, char** argv) {
             }
         }
         // DFlash2 alone (--draft-fallback none, what Auto passes) on a stage that cannot hold it: no drafter, said in one line, instead of a start that ends
-        if (split_walk_drafter && df2_solo && !use_df2 && ::strata::program::RuntimeConfig::value("STRATA_MTP_KEEP") == nullptr && spill_discrete_gpu()) {
+        if (split_walk_drafter && df2_solo && !use_df2 && ::strata::program::RuntimeConfig::value("STRATA_MTP_KEEP") == nullptr) {
             std::error_code fec3;
             const uint64_t pack_b = (uint64_t) std::filesystem::file_size(o.draft_model, fec3);
             const strata::core::WeightRef* wo_df = wt.find("output.weight");
@@ -5426,7 +5426,7 @@ int strata_program_generate_main(int argc, char** argv) {
         }
         // Track 6A (v0.2.20): lower automatic non-vision reserve on Linux/TCC discrete <= 12.5 GiB GPUs to recover
         // ExpertCache slots. On Windows WDDM discrete GPUs, keep the WDDM free-VRAM safety floor (#6128/#5915).
-        if (!o.vram_reserve_given &&!o.vision &&spill_discrete_gpu()      ) {
+        if (!o.vram_reserve_given &&!o.vision) {
             size_t fb_lv = 0, tb_lv = 0;
             if (strata::rt::memory_info(&fb_lv, &tb_lv) == strata::rt::Ok) {
                 const int lv_res = strata::core::low_vram_auto_reserve_mib(true, o.vram_reserve_given, o.vram_reserve_mib, (uint64_t) tb_lv);
@@ -5544,7 +5544,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // free and stopped the first long prompt ("mmq: out of memory"), or gave the prompt path its own 600 MiB of buffers on top and stopped with "do not
         // fit".  The loan may leave 16 slots instead: the cache is smaller, prompts are read in smaller chunks and slower, the reserve stays, and the start works.
         if (o.prefill_chunk > 0 && pf_borrow && o.prefill_auto && o.expert_cache < min_slots && !o.vram_reserve_given &&
-            ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
+            ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr) {
             constexpr int64_t kTightKeep = 16;
             const int64_t tight_min = ((int64_t) strata::prefill::Prefill::bytes_needed(g, ss, 256) + blob - 1) / blob + kTightKeep;
             if (tight_min < min_slots) {
@@ -5591,7 +5591,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // here instead, at the largest chunk that still leaves a cache (1024, 512, 256 tokens), and give the cache the rest: slower (a smaller
         // cache, smaller prompt chunks), never a refused start.  Not with a split, a cache or chunk given on the command line, or STRATA_SPILL_OFF=1.
         if (auto_cache && pf_borrow && o.prefill_auto && !o.vram_reserve_given && o.expert_cache < min_slots && !profile.empty() &&
-            ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
+            ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr) {
             constexpr int64_t kSpillFloorMib = 100;   // the verify arena, the head check and the cuBLAS workspace beside the late allocations
             int64_t pick_chunk = 0, pick_slots = 0, pick_own = 0, pick_late = 0;
             for (const int64_t c : {(int64_t) 1024, (int64_t) 512, (int64_t) 256}) {
@@ -5620,7 +5620,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // over PCIe: decode is about 3x slower (12.7 against 36.1 tok/s per user, 2 requests on a 12 GB mimic), but the start works.  Only a card that would otherwise
         // refuse; STRATA_HEAD_HOST_OFF=1 keeps the refusal.
         if (o.expert_cache == 0 && native_head.loaded() && !native_head.on_host() && !o.vram_reserve_given && !multi_gpu && stages.empty() &&
-            ::strata::program::RuntimeConfig::value("STRATA_HEAD_HOST_OFF") == nullptr && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
+            ::strata::program::RuntimeConfig::value("STRATA_HEAD_HOST_OFF") == nullptr && ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr) {
             std::string herr;
             if (native_head.to_host(herr)) {
                 free_b = strata::core::device_free_bytes();
@@ -6347,7 +6347,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // THE LAYER SPLIT'S SPILL WALK, STEP 5: THE OUTPUT HEAD ON THE HOST, LAST.  The card that holds the head (the last stage) has no room for a working cache beside it: the head
         // (0.41 GiB) moves to mapped pinned host memory and every logits row reads it over PCIe (decode is slower, the start works).  Only a card that would otherwise refuse.
         if (&st == last_st && st.head.loaded() && !st.head.on_host() && !o.vram_reserve_given && ::strata::program::RuntimeConfig::value("STRATA_HEAD_HOST_OFF") == nullptr &&
-            ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu() &&
+            ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr &&
             room < strata::program::split_walk::kWorkingCacheSlots * (int64_t) lay.max_blob) {
             std::string herr;
             const uint64_t head_mib = st.head.weight_bytes() >> 20;
@@ -6463,7 +6463,7 @@ int strata_program_generate_main(int argc, char** argv) {
     // allocate its own buffers on top (more than the reserve): the same short card as the single card's, which keeps 16 slots instead (the cache is smaller, prompts are read in
     // smaller chunks, the start works).  Never on a card with room: it only fires when a cache is below the usual loan.
     if (multi_gpu && !stages.empty() && g_lend_keep == 128 && o.prefill_chunk > 0 && pf_borrow && o.prefill_auto && !o.vram_reserve_given &&
-        ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr && spill_discrete_gpu()) {
+        ::strata::program::RuntimeConfig::value("STRATA_SPILL_OFF") == nullptr) {
         for (const auto& stp : stages) {
             const int64_t blob_s = (int64_t) nibble_max_slot_bytes();
             const int64_t need_s = ((int64_t) strata::prefill::Prefill::bytes_needed(g, stp->ss, 256) + blob_s - 1) / blob_s + g_lend_keep;
