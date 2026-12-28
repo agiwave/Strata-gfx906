@@ -246,8 +246,7 @@ constexpr int kSplitHelpRing = 48;  // layer split help: the helper stage's ring
 // nvidia"; staged_group_rule.hpp).  The card's own fused rule (fused::native_supported) still has to take the layer's formats.
 inline bool staged_group_entry_on() {
     static const bool on = [] {
-        constexpr bool hip = true;
-        return strata::prefill::staged_group_entry_default(hip, std::getenv("STRATA_PF_FUSED"));
+        return strata::prefill::staged_group_entry_default(std::getenv("STRATA_PF_FUSED"));
     }();
     return on;
 }
