@@ -135,6 +135,7 @@ set(STRATA_HOST_SOURCES
     src/engine/runtime/runtime.cpp
     src/engine/runtime/vram_guard.cpp
     src/engine/runtime/llm/device_manager.cpp
+    src/engine/runtime/llm/stdin_reader.cpp
     src/engine/scheduler/expert_layout.cpp
     src/engine/scheduler/hadamard.cpp
     src/engine/scheduler/cpu_pool_host.cpp
