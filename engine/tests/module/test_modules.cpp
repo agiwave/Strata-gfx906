@@ -338,7 +338,7 @@ int main() {
               "model-private header removed from public include/strata/core");
         CHECK(fs::exists(root / "src/modules/qwen4" / h), "qwen4 owns moved model-private header");
     }
-    for (const char* h : {"copy_events.hpp", "dense_fp4_tc.hpp", "dense_mmq_notice.hpp", "equal_cut_rule.hpp",
+    for (const char* h : {"copy_events.hpp", "dense_mmq_notice.hpp", "equal_cut_rule.hpp",
                           "fewrows.hpp", "fit_out_rule.hpp", "fp16_rows_rule.hpp",
                           "i8_group.hpp", "kva_floor.hpp", "kva.hpp", "lm_walk_rule.hpp", "loan_rules.hpp",
                           "own_only_line.hpp", "own_only_switches.hpp",

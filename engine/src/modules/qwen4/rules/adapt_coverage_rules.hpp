@@ -1,15 +1,8 @@
 // include/strata/core/adapt_coverage_rules.hpp - the #4870 mid-coverage adaptive-tier defaults as a pure rule (no GPU needed to test).
 //
-// 0.1.66 (v0.2.20) made every start whose VRAM expert cache holds 15% to 65% of the routed experts adapt twice as often and swap twice
-// as many experts at a time (--adapt-every 4 -> 2, --adapt-swaps 96 -> 192, --adapt-decay 0.70 -> 0.92), on the grounds of "+8% hit
-// rate, +10% decode tok/s".  Measured with one engine start per arm and round, arms alternating, greedy, against the same binary with the
-// old three values given explicitly (phaseA-tests/rel0221/RESULTS-0221-PERF.md):
-//   CUDA, RTX A4000 (sm_86), IQ2_XS, 30% of the experts in VRAM, 3 rounds: code +5.7%, chat +6.7%, 8K document +9.0%  -> stays on.
-//   HIP, RX 7900 XT (gfx1100), same pack, 18.8%: chat 512 tokens -7.8%, agent -7.8%, code -2.8% / -4.2%, 8K document +2.8%; 32.5%: 8K document -4.8%,
-//   code -3.6%, chat and agent +0.4% / +0.3%; 46.8%: chat -0.2%, code -1.5%, 8K document -2.0%.  Slower in 10 of 13 cells  -> off.
-// #6791 (RX 7900 XTX, 52 -> 47 tok/s, 0.2.19 -> 0.2.20, a 19% cache with 3 MB experts) is that loss.  A default that costs speed on a measured
-// card does not stay on (rules-142), so: on by default for the CUDA build, off for the HIP build.  STRATA_ADAPT_MID=1 turns it on and
-// STRATA_ADAPT_MID=0 off in either build; --adapt-every / --adapt-swaps / --adapt-decay on the command line always win over all of it.
+// The mid-coverage adaptive-tier curve doubles the swap rate for caches holding 15%..65% of the routed experts.
+// Per-device defaults belong in ACE; Strata has one explicit default, overridable by STRATA_ADAPT_MID=1/0 and
+// --adapt-every / --adapt-swaps / --adapt-decay.
 #pragma once
 
 namespace strata::core {
@@ -17,7 +10,7 @@ namespace strata::core {
 constexpr double kAdaptMidCoverageLow = 0.15;    ///< share of the routed experts the VRAM cache holds: lower bound
 constexpr double kAdaptMidCoverageHigh = 0.65;   ///< ...and upper bound of the mid-coverage band
 
-/// The build's default for the mid-coverage curve: on for CUDA, off for HIP (measured, see above).
+/// The default for the mid-coverage curve.
 constexpr bool adapt_mid_default_on() noexcept {
     return false;
 }

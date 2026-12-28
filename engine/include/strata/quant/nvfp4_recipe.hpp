@@ -13,7 +13,6 @@
 
 #include "strata/quant/types.hpp"
 
-#include <cmath>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -21,13 +20,6 @@
 namespace strata::quant {
 
 inline constexpr float kNvfp4MaxRepresentable = 6.0f * 448.0f;   // E2M1 max (6.0) * UE4M3 max (448.0) = 2688.0
-
-enum class Nvfp4Dispatch : uint8_t {
-    NotNvfp4 = 0,       ///< Tensor is not Type::NVFP4 (40)
-    CalibratedW4A4 = 1, ///< sm_120+ with valid <stem>.input_scale: native block_scale E2M1xE2M1 W4A4 MMA
-    FallbackW4A8 = 2,   ///< Missing input_scale or pre-sm_120: dequant/LUT W4A8 dot (never uncalibrated W4A4!)
-    InvalidScale = 3,   ///< Present <stem>.input_scale is <= 0, NaN, or Inf -> refuse load
-};
 
 /// Maps `"blk.3.ffn_gate_exps.weight"` -> `"blk.3.ffn_gate_exps.input_scale"`.
 inline std::string nvfp4_input_scale_name(std::string_view weight_tensor_name) {
@@ -83,25 +75,6 @@ inline bool nvfp4_layer_is_sensitive(std::string_view tensor_name) noexcept {
 /// Returns true when `tensor_name` is an eligible MoE expert body or dense FFN weight for lossless NVFP4.
 inline bool nvfp4_layer_eligible(std::string_view tensor_name) noexcept {
     return !nvfp4_layer_is_sensitive(tensor_name);
-}
-
-/// Validates an NVFP4 tensor's runtime dispatch path from its GGUF type, hardware SM major/minor, and `<stem>.input_scale`.
-inline Nvfp4Dispatch classify_nvfp4_tensor(int gguf_type,
-                                           int sm_major,
-                                           bool has_input_scale,
-                                           float input_scale_value = 1.0f) noexcept {
-    if (gguf_type != static_cast<int>(Type::NVFP4)) {
-        return Nvfp4Dispatch::NotNvfp4;
-    }
-    if (has_input_scale) {
-        if (!std::isfinite(input_scale_value) || input_scale_value <= 0.0f) {
-            return Nvfp4Dispatch::InvalidScale;
-        }
-        if (sm_major >= 10) {   // sm_100 / sm_120 / sm_121 Blackwell block-scaled MMA
-            return Nvfp4Dispatch::CalibratedW4A4;
-        }
-    }
-    return Nvfp4Dispatch::FallbackW4A8;
 }
 
 }  // namespace strata::quant

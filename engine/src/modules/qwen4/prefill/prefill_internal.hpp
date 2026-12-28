@@ -149,12 +149,9 @@ inline std::vector<std::string>& own_only_switches() { return strata::prefill::o
 inline const bool g_own_only_defaults = [] {
     strata::prefill::own_only_build_flag() = true;      // (the engine's start-up rules ask own_only_build(): a build without MMQ has no MMQ kernels to go back to)
     strata::kernels::native_expert_i8_set_mmq_free();   // the int8 expert kernels are the default prompt-expert kernels here (i8_expert_rule.hpp, i8_switch_effective)
-    // (gfx12 only: every one of these is read behind the device's own gfx12 check, moe_fused_iq.cu q8d_hip_requested .. q6k_hip_requested, so a gfx11
-    // card keeps the rules it has: its layers of those formats take the FP16 path here as before)
-    constexpr bool kHipList = true;   // (include/strata/prefill/own_only_switches.hpp)
     // a name that is already in the environment is the user's and is not recorded (the engine's rules read the record: own_only_user_named)
     strata::prefill::own_only_apply_defaults(
-        kHipList, [](const char* k) { return std::getenv(k); },
+        [](const char* k) { return std::getenv(k); },
         [](const char* k) {
             setenv(k, "1", 0);
         },

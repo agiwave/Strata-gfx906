@@ -1229,10 +1229,9 @@ int64_t res_check(const int32_t* d_res, const std::vector<int32_t>& host_res, st
     return bad;
 }
 
-/// #3797: when the engine cannot start for lack of GPU memory, the cards' free and total memory and the largest other
-/// programs that hold some, as a warning added to the message that says it (program/gpu_report.hpp). Best effort: a
-/// card that cannot be asked, or a driver that does not list its programs, is left out or said so; it never changes the
-/// failure and never throws. `devices`: the CUDA ordinals to report (duplicates are skipped).
+/// #3797: when the engine cannot start for lack of device memory, report each card's free and total memory as a warning
+/// added to the message that says it (gpu_report.hpp). Best effort: a card that cannot be asked is left out; it never
+/// changes the failure and never throws. `devices`: the ACE ordinals to report (duplicates are skipped).
 void print_startup_gpu_report(const std::vector<int>& devices) {
     namespace gr = strata::program::gpu_report;
     std::vector<gr::Card> cards;
@@ -1258,9 +1257,8 @@ void print_startup_gpu_report(const std::vector<int>& devices) {
     if (prev >= 0 && prev < count) (void) strata::rt::set_device(prev);
     (void) strata::rt::last_error();
     if (cards.empty()) return;
-    const uint32_t self = (uint32_t) getpid();
-    std::fprintf(stderr, "strata generate: GPU memory right now (best effort):\n%s\n",
-                 gr::format_gpu_memory_report(cards, self).c_str());
+    std::fprintf(stderr, "strata generate: device memory right now (best effort):\n%s\n",
+                 gr::format_gpu_memory_report(cards).c_str());
 }
 
 /// The pre-launch hook's patch: the changed entries of the host's residency table (`idx`) as (index, entry) pairs into
