@@ -38,7 +38,7 @@
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/native_router.hpp"
-#include "strata/program/batch_window_planner.hpp"
+#include "strata/scheduler/decode_window_planner.hpp"
 #include "rules/batch_wide_groups.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/native_moe.hpp"

@@ -3474,7 +3474,7 @@ int strata_program_generate_main(int argc, char** argv) {
 
         // Price batch slots with slim sharing when auto slot_slim will be active (exact match to slot allocation below).
         const char* slim_env_pre = ::strata::program::RuntimeConfig::value("STRATA_SLOT_SLIM");
-        const bool bds_env_pre = strata::program::batch_direct_slot::env_enabled(
+        const bool bds_env_pre = strata::scheduler::decode_batch_direct_slot::env_enabled(
             ::strata::program::RuntimeConfig::value("STRATA_BATCH_DIRECT_SLOT"));
         const bool slim_eff_pre = strata::program::slot_slim_enabled(slim_env_pre) ||
                                   ((slim_env_pre == nullptr || slim_env_pre[0] == '\0') && !bds_env_pre && ki.batch >= 2);
@@ -3534,8 +3534,8 @@ int strata_program_generate_main(int argc, char** argv) {
     bool batch_direct_slot_skip_mtp_kv = false;
     uint64_t batch_direct_slot_saved_ss_bytes = 0;
     auto eval_batch_direct_slot = [&](bool batch_df2_req, bool batch_mtp_on) {
-        strata::program::batch_direct_slot::Config cfg;
-        cfg.env_on = strata::program::batch_direct_slot::env_enabled(::strata::program::RuntimeConfig::value("STRATA_BATCH_DIRECT_SLOT"));
+        strata::scheduler::decode_batch_direct_slot::Config cfg;
+        cfg.env_on = strata::scheduler::decode_batch_direct_slot::env_enabled(::strata::program::RuntimeConfig::value("STRATA_BATCH_DIRECT_SLOT"));
         cfg.serve = o.serve;
         cfg.batch = o.batch;
         cfg.split_same = split_same;
@@ -3572,7 +3572,7 @@ int strata_program_generate_main(int argc, char** argv) {
         }
         cfg.mtp_enabled = !o.mtp.empty() && o.spec >= 2;
         cfg.batch_mtp = batch_mtp_on;
-        return strata::program::batch_direct_slot::evaluate(cfg);
+        return strata::scheduler::decode_batch_direct_slot::evaluate(cfg);
     };
     auto alloc_main_sessions = [&]() -> bool {
         {
@@ -3753,7 +3753,7 @@ int strata_program_generate_main(int argc, char** argv) {
     // them is asked for and the groups were not given, the default is one group (batch_groups.hpp).  Evaluated again
     // once the slots that fit are known, and BEFORE the --batch-mtp gate below, which must see the resolved number.
     auto batch_groups_for = [&](bool mtp_on) {
-        strata::program::batch_groups::Input bin;
+        strata::scheduler::decode_batch_groups::Input bin;
         bin.set = o.batch_groups_set;
         bin.auto_given = o.batch_groups_auto;
         bin.given = o.batch_groups;
@@ -3763,7 +3763,7 @@ int strata_program_generate_main(int argc, char** argv) {
         bin.adapt_async = o.adapt_async != 0;
         { const char* ms = ::strata::program::RuntimeConfig::value("STRATA_BATCH_MTP_SERIAL"); bin.mtp_serial = ms != nullptr && ms[0] != '\0' && ms[0] != '0'; }
         { const char* mp = ::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"); bin.mtp_piped = mp != nullptr && mp[0] != '\0' && mp[0] != '0'; }
-        return strata::program::batch_groups::resolve(bin);
+        return strata::scheduler::decode_batch_groups::resolve(bin);
     };
     // DFlash2 slot drafts (the default for --draft dflash2 with --batch; STRATA_BATCH_DF2=0 turns them off): every batch slot gets its own drafter (the pack,
     // embedding and draft head shared, its own K/V ring and buffers).  A window carries each slot's token plus drafts only in the rows the active slots leave
@@ -3846,7 +3846,7 @@ int strata_program_generate_main(int argc, char** argv) {
     const bool pm_read_wide = [] {
         // (opt-in here: the PR had it on whenever STRATA_SLOT_READ was not "0", which would have widened every pipelined
         // group's window - VRAM and graphs - for a run that never reads a turn in a slot)
-        return strata::program::batch_groups::slot_read_wide_on(::strata::program::RuntimeConfig::value("STRATA_SLOT_READ"), ::strata::program::RuntimeConfig::value("STRATA_SLOT_READ_WIDE"));
+        return strata::scheduler::decode_batch_groups::slot_read_wide_on(::strata::program::RuntimeConfig::value("STRATA_SLOT_READ"), ::strata::program::RuntimeConfig::value("STRATA_SLOT_READ_WIDE"));
     }();
     auto pm_group_rows = [&]() -> int {
         const int gs = o.batch_groups > 1 && o.batch > 0 ? std::max(1, o.batch / o.batch_groups) : std::max(1, o.batch);
@@ -3868,17 +3868,17 @@ int strata_program_generate_main(int argc, char** argv) {
         return batch_mtp && !piped_mtp && stages.empty() && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT && on;
     };
     auto batch_max_t = [&]() -> int {
-        if (strata::program::batch_window_planner::planner_enabled() && !piped_mtp && stages.empty() && o.batch > 0) {
-            return strata::program::batch_window_planner::verifier_window_max_t(
+        if (strata::scheduler::decode_window_planner::planner_enabled() && !piped_mtp && stages.empty() && o.batch > 0) {
+            return strata::scheduler::decode_window_planner::verifier_window_max_t(
                 o.spec, o.batch, batch_mtp, batch_df2_wanted, (int) strata::kernels::kVerifyMaxT,
-                strata::program::batch_window_planner::configured_window_cap((int) strata::kernels::kVerifyMaxT));
+                strata::scheduler::decode_window_planner::configured_window_cap((int) strata::kernels::kVerifyMaxT));
         }
         // Wide DFlash2+Suffix batch: allow full kVerifyMaxT rows per batch window (16, 32, 64, or 128) on wide builds!
         const bool wide_df2 = batch_df2_wanted && !piped_mtp && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                               ([] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : (false ); }());
         if (wide_df2) return std::max(o.spec, (int) strata::kernels::kVerifyMaxT);
         
-        if (batch_mtp_wide()) return strata::program::batch_groups::wide_batch_rows(batch_df2_wanted, o.spec, o.batch, (int) strata::kernels::kVerifyMaxT);
+        if (batch_mtp_wide()) return strata::scheduler::decode_batch_groups::wide_batch_rows(batch_df2_wanted, o.spec, o.batch, (int) strata::kernels::kVerifyMaxT);
         if (batch_mtp && !piped_mtp)
             return (int) strata::kernels::kVerifyNarrowT;   // 0.1.75.1
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
@@ -3901,8 +3901,8 @@ int strata_program_generate_main(int argc, char** argv) {
     auto slots_in_windows = [&](int n) {
         const int cap = batch_win_cap;
         if (batch_mtp || n <= cap) return n;
-        if (strata::program::batch_window_planner::planner_enabled() && stages.empty())
-            return strata::program::batch_window_planner::decoupled_max_slots(
+        if (strata::scheduler::decode_window_planner::planner_enabled() && stages.empty())
+            return strata::scheduler::decode_window_planner::decoupled_max_slots(
                 n, cap, (int) strata::kernels::kBatchMaxSlots, true, true);
         
         const int asked = o.batch;
@@ -3944,10 +3944,10 @@ int strata_program_generate_main(int argc, char** argv) {
         o.batch_groups = r.groups;
         if (groups_said == r.groups) return;   // (the second call, once the slots that fit are known, says nothing new)
         groups_said = r.groups;
-        if (r.serial != strata::program::batch_groups::Serial::None)
+        if (r.serial != strata::scheduler::decode_batch_groups::Serial::None)
             std::fprintf(stderr, "strata generate: --batch-groups auto: 1 group of %d slot%s - %s does not run in pipelined "
                                  "groups; --batch-groups %d would pipeline them and turn it off\n", o.batch,
-                         o.batch == 1 ? "" : "s", strata::program::batch_groups::serial_what(r.serial), r.would_be);
+                         o.batch == 1 ? "" : "s", strata::scheduler::decode_batch_groups::serial_what(r.serial), r.would_be);
         else
             std::fprintf(stderr, "strata generate: --batch-groups auto: %d group%s of %d slot%s\n", r.groups,
                          r.groups == 1 ? "" : "s", o.batch / r.groups, o.batch / r.groups == 1 ? "" : "s");
@@ -4012,7 +4012,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     total += strata::core::session_kv_host_bytes(g, o.max_context, stages[i]->lb, stages[i]->le);
                 return total;
             }();
-            const uint64_t slot_host = strata::program::batch_direct_slot::resolve_slot_host_kv_bytes(
+            const uint64_t slot_host = strata::scheduler::decode_batch_direct_slot::resolve_slot_host_kv_bytes(
                 batch_direct_slot, (uint64_t) strata::core::qsa_kv_host_bytes(), analytic_slot_host);
             strata::core::detail::HostMemory hm;
             if (reserve_gib > 0.0 && slot_host > 0 && strata::core::detail::host_available_memory(hm)) {
@@ -4122,7 +4122,7 @@ int strata_program_generate_main(int argc, char** argv) {
             }
             const auto check_slot_budget = [&](const strata::core::SessionState* first_slot) {
                 if (k != 0) return;
-                const auto* sizing = strata::program::batch_direct_slot::admission_session(batch_direct_slot, ss, first_slot);
+                const auto* sizing = strata::scheduler::decode_batch_direct_slot::admission_session(batch_direct_slot, ss, first_slot);
                 if (!sizing) return;
                 // Both budgets charge every slot. Use the snapshot from before the first allocation.
                 const auto free_for_slots = [&](size_t& available) {
@@ -4521,7 +4521,7 @@ int strata_program_generate_main(int argc, char** argv) {
         }
         batch_direct_slot_skip_mtp_kv = want_skip_mtp_kv && !mtp.has_kv();
         if (batch_direct_slot) {
-            const auto sav = strata::program::batch_direct_slot::estimate_savings(
+            const auto sav = strata::scheduler::decode_batch_direct_slot::estimate_savings(
                 batch_direct_slot_saved_ss_bytes, saved_mtp_kv_bytes, batch_direct_slot_skip_mtp_kv);
             std::fprintf(stderr, "strata generate: STRATA_BATCH_DIRECT_SLOT=1: freed %.1f MiB before expert cache "
                                  "(main session %.1f MiB%s)\n",
@@ -4688,7 +4688,7 @@ int strata_program_generate_main(int argc, char** argv) {
             }
         }
     } else if (batch_direct_slot) {
-        const auto sav = strata::program::batch_direct_slot::estimate_savings(
+        const auto sav = strata::scheduler::decode_batch_direct_slot::estimate_savings(
             batch_direct_slot_saved_ss_bytes, 0, false);
         std::fprintf(stderr, "strata generate: STRATA_BATCH_DIRECT_SLOT=1: freed %.1f MiB before expert cache "
                              "(main session %.1f MiB)\n",
@@ -7840,13 +7840,13 @@ int strata_program_generate_main(int argc, char** argv) {
     // other start-up lines, before READY
     if (o.serve && o.batch > 0 && o.batch_groups > 1 && multi_gpu) {
         const char* pae = ::strata::program::RuntimeConfig::value("STRATA_PIPE_ADAPT_EVERY");
-        const int every = strata::program::batch_groups::pipe_adapt_every(pae);
+        const int every = strata::scheduler::decode_batch_groups::pipe_adapt_every(pae);
         const char* off = o.adapt_every <= 0 || o.adapt_swaps <= 0 ? " - but the adaptive tier is off" : "";
-        if (strata::program::batch_groups::pipe_adapt_auto(pae))
+        if (strata::scheduler::decode_batch_groups::pipe_adapt_auto(pae))
             std::fprintf(stderr, "strata batch: STRATA_PIPE_ADAPT_EVERY=auto: the pipelined groups run an adaptive-tier round "
                                  "every %d to %d group windows, more often while the rounds find experts to move (the "
-                                 "pipeline empties for each)%s\n", strata::program::batch_groups::kPipeAdaptMin,
-                         strata::program::batch_groups::kPipeAdaptMax, off);
+                                 "pipeline empties for each)%s\n", strata::scheduler::decode_batch_groups::kPipeAdaptMin,
+                         strata::scheduler::decode_batch_groups::kPipeAdaptMax, off);
         else if (every > 0)
             std::fprintf(stderr, "strata batch: STRATA_PIPE_ADAPT_EVERY=%d: the pipelined groups run an adaptive-tier round "
                                  "every %d group windows (the pipeline empties for it)%s\n", every, every, off);
@@ -9278,7 +9278,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // prompt-lookup window longer than that (--lookup-max-t) the other)
         const size_t kHistSlots = (size_t) kPenaltyWindowCap *
             (size_t) (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
-                      : (strata::program::batch_window_planner::planner_enabled() && stages.empty() && o.batch > 0) ? batch_max_t()
+                      : (strata::scheduler::decode_window_planner::planner_enabled() && stages.empty() && o.batch > 0) ? batch_max_t()
                       : o.batch > strata::kernels::kVerifyNarrowT || batch_mtp_wide() ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
@@ -9612,12 +9612,12 @@ int strata_program_generate_main(int argc, char** argv) {
         if (batch_df2) ver.set_batch_taps(true);
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
-        if (strata::program::batch_window_planner::planner_enabled() && stages.empty() && o.batch > 0) {
+        if (strata::scheduler::decode_window_planner::planner_enabled() && stages.empty() && o.batch > 0) {
             ver.set_batch_graph_limit(64);
-            const int pmode = strata::program::batch_window_planner::planner_mode();
-            const int pcap = strata::program::batch_window_planner::effective_window_cap(
+            const int pmode = strata::scheduler::decode_window_planner::planner_mode();
+            const int pcap = strata::scheduler::decode_window_planner::effective_window_cap(
                 (int) strata::kernels::kVerifyMaxT,
-                strata::program::batch_window_planner::configured_window_cap((int) strata::kernels::kVerifyMaxT));
+                strata::scheduler::decode_window_planner::configured_window_cap((int) strata::kernels::kVerifyMaxT));
             std::fprintf(stderr, "strata batch: STRATA_BATCH_WINDOW_PLANNER=%d active (slots=%d, win_cap=%d, max_t=%d, track=%s)\n",
                          pmode, o.batch, pcap, batch_max_t(), pmode == 1 ? "0-ULP" : "tier2-w64-tc");
         }
@@ -13112,7 +13112,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // -1: a capture failed for another reason (err says why).
         auto graph_fits = [&](int t, int64_t pos0) -> int {
             if (batch_direct_slot) {
-                return std::min(t, strata::program::batch_direct_slot::direct_window_cap(
+                return std::min(t, strata::scheduler::decode_batch_direct_slot::direct_window_cap(
                                        S, ver.max_t(), (int) strata::kernels::kVerifyMaxT,
                                        (int) strata::kernels::kVerifyNarrowT, multi_gpu));
             }
@@ -13258,7 +13258,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // cleanly when active slots exceed threshold (default 4 for GGUF native experts), keeping B=1..N at full DF2
         // speed while avoiding extra verify rows, MoE expert fan-out, and per-slot D2H tap copies at high concurrency.
         int batch_df2_max_active = batch_df2
-            ? strata::program::batch_groups::df2_max_active_slots(
+            ? strata::scheduler::decode_batch_groups::df2_max_active_slots(
                   ::strata::program::RuntimeConfig::value("STRATA_DF2_MAX_ACTIVE_SLOTS"), ::strata::program::RuntimeConfig::value("STRATA_DF2_BATCH_AUTO"), native_pack)
             : 0;
         if (batch_df2 && df2_lease_cap > 0) {
@@ -13881,7 +13881,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 // The solo drafter's ring holds the prompt (its taps came with the prompt read): the slot's drafter starts from an exact copy of it.
                 int active_now = 0;
                 for (size_t bi = 0; bi < bs.size(); ++bi) if (bs[bi].active || (int) bi == b) ++active_now;
-                if (df2_lease_cap > 0 && strata::program::batch_groups::df2_batch_backoff(active_now, batch_df2_max_active)) {
+                if (df2_lease_cap > 0 && strata::scheduler::decode_batch_groups::df2_batch_backoff(active_now, batch_df2_max_active)) {
                     bs[(size_t) b].df2_skipped = true;
                 } else if (auto* dp = df2_acquire_lease(b)) {
                     if (!dp->copy_state_from(df2, e)) return false;
@@ -14074,7 +14074,7 @@ int strata_program_generate_main(int argc, char** argv) {
         auto copy_slot_to_slot = [&](int src_b, int dst_b, const ConvCheckpoint* at, const std::vector<int32_t>& src_ids,
                                      int64_t upto, std::string& e) -> bool {
             if (src_b == dst_b) return true;
-            if (!strata::program::batch_direct_slot::slot_transfer_ids_valid(at != nullptr, src_ids.size(), upto)) {
+            if (!strata::scheduler::decode_batch_direct_slot::slot_transfer_ids_valid(at != nullptr, src_ids.size(), upto)) {
                 e = "batch slot transfer: source token prefix shorter than transfer length";
                 return false;
             }
@@ -14497,11 +14497,11 @@ int strata_program_generate_main(int argc, char** argv) {
             // Ordinary MTP usually uses two rows per slot; a pressure retry packs just the token.
             int A = 0;
             // Wide DFlash2+Suffix batch uses the full kVerifyMaxT window (up to 16, 32, 64, or 128 rows across active slots!)
-            const bool planner_active = strata::program::batch_window_planner::planner_enabled() && stages.empty();
+            const bool planner_active = strata::scheduler::decode_window_planner::planner_enabled() && stages.empty();
             const int planner_win_cap = planner_active
-                ? strata::program::batch_window_planner::effective_window_cap(
+                ? strata::scheduler::decode_window_planner::effective_window_cap(
                       (int) strata::kernels::kVerifyMaxT,
-                      strata::program::batch_window_planner::configured_window_cap((int) strata::kernels::kVerifyMaxT))
+                      strata::scheduler::decode_window_planner::configured_window_cap((int) strata::kernels::kVerifyMaxT))
                 : batch_win_cap;
             int win_cap = batch_df2
                             ? std::min(batch_df2_win_cap, batch_wide_df2 ? (planner_active ? planner_win_cap : (int) strata::kernels::kVerifyMaxT) : batch_max_t())
@@ -14538,7 +14538,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 for (size_t b = 0; b < bs.size() && nact < (int) (sizeof act_ids / sizeof act_ids[0]); ++b)
                     if (bs[b].active) act_ids[nact++] = (int) b;
                 nact_all = nact;
-                df2_backoff = strata::program::batch_groups::df2_batch_backoff(nact, batch_df2_max_active);
+                df2_backoff = strata::scheduler::decode_batch_groups::df2_batch_backoff(nact, batch_df2_max_active);
                 if (df2_backoff) {
                     ++bt_df2_backoff_windows;
                 } else if (!skv_no_drafts) {
@@ -14564,7 +14564,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     }
                     // 2) Compute DFlash2 draft budget for comparison (0 if this slot skipped taps during earlier backoff)
                     const int configured = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1;
-                    const int df2_max = q.df2_skipped ? 0 : strata::program::batch_groups::df2_extra_rows(
+                    const int df2_max = q.df2_skipped ? 0 : strata::scheduler::decode_batch_groups::df2_extra_rows(
                         spare, nact, k, (int) strata::core::Dflash2Drafter::kDrafts, configured,
                         strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1,
                         (int64_t) o.max_context - q.p - 2, df2_cap);
@@ -14721,18 +14721,18 @@ int strata_program_generate_main(int argc, char** argv) {
                 } 
                 return extra;
             };
-            const size_t start_slot =strata::program::batch_groups::batch_start_slot(batch_df2,batch_wide_df2,df2_backoff,batch_mtp,batch_mtp_canon,nact_all,win_cap,next_slot)    
+            const size_t start_slot =strata::scheduler::decode_batch_groups::batch_start_slot(batch_df2,batch_wide_df2,df2_backoff,batch_mtp,batch_mtp_canon,nact_all,win_cap,next_slot)    
                        ;
             // The epoch planner may reorder slots. Stage only the rows that the verifier will see.
-            if (planner_active && bs.size() <= (size_t) strata::program::batch_window_planner::kMaxPlannerSlots) {
-                bool active_mask[strata::program::batch_window_planner::kMaxPlannerSlots] = {};
-                int slot_req[strata::program::batch_window_planner::kMaxPlannerSlots] = {};
+            if (planner_active && bs.size() <= (size_t) strata::scheduler::decode_window_planner::kMaxPlannerSlots) {
+                bool active_mask[strata::scheduler::decode_window_planner::kMaxPlannerSlots] = {};
+                int slot_req[strata::scheduler::decode_window_planner::kMaxPlannerSlots] = {};
                 for (size_t b = 0; b < bs.size(); ++b) {
                     if (!bs[b].active) continue;
                     active_mask[b] = true;
                     slot_req[b] = 1 + slot_extra((int) b);
                 }
-                const auto plan = strata::program::batch_window_planner::plan_epoch_window(
+                const auto plan = strata::scheduler::decode_window_planner::plan_epoch_window(
                     active_mask, slot_req, (int) bs.size(), win_cap, saved_next_slot);
                 for (int pi = 0; pi < plan.count; ++pi) {
                     if (!stage_slot(plan.slots[pi], plan.rows[pi] - 1)) return false;
@@ -14815,14 +14815,14 @@ int strata_program_generate_main(int argc, char** argv) {
                     goto retry_batch_df2;
                 }
             }
-            const int fixed_slot_lim = strata::program::batch_window_planner::fixed_graph_max_slots(
+            const int fixed_slot_lim = strata::scheduler::decode_window_planner::fixed_graph_max_slots(
                 planner_active, (int) strata::kernels::kVerifyMaxT, win_cap, batch_max_t());
             bool fixed = allow_fixed && fixed_graph && !slot_kv_elastic && !slot_gdn_elastic && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
                          bs.size() <= (size_t) fixed_slot_lim;
             if (fixed) {
                 for (size_t b = 0; b < bs.size(); ++b) {
                     const BSlot& sl = bs[b];
-                    if (!sl.active && (strata::program::batch_direct_slot::slot_protected_from_pad(
+                    if (!sl.active && (strata::scheduler::decode_batch_direct_slot::slot_protected_from_pad(
                                            batch_direct_slot, (int) b, direct_slot, co_held((int) b)) || sl.partial ||
                                        (in_prompt_read && (sl.cached || !sl.pad_ready)))) {
                         fixed = false;
@@ -15360,7 +15360,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     if(!sl.active)o.draft_adapter.finish(slot_control[(size_t)b],"batch",b);
                 }
                 auto* dp_tap = batch_df2 ? df2_for_slot(b) : nullptr;
-                if (batch_df2 && sl.active && (dp_tap == nullptr || !strata::program::batch_groups::df2_collect_taps(
+                if (batch_df2 && sl.active && (dp_tap == nullptr || !strata::scheduler::decode_batch_groups::df2_collect_taps(
                         df2_backoff, sl.df2_skipped, *dp_tap))) {
                     if (dp_tap == nullptr) sl.df2_skipped = true;
                     sl.draft_ready = false;
@@ -15760,7 +15760,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // has passed the stages.  A decode window waits for its verdict; prompt rows are known and all kept, so each
         // stage commits such a window as it launches it and the slot's state there is the next window's start.  A
         // slot that reads alone otherwise has one window in the pipeline and every stage idle half the time.
-        const bool slot_read_ahead = slot_read_wide && strata::program::batch_groups::switch_on(::strata::program::RuntimeConfig::value("STRATA_SLOT_READ_AHEAD"));
+        const bool slot_read_ahead = slot_read_wide && strata::scheduler::decode_batch_groups::switch_on(::strata::program::RuntimeConfig::value("STRATA_SLOT_READ_AHEAD"));
         if (slot_read)
             std::fprintf(stderr, "strata generate: STRATA_SLOT_READ: an idle slot reads the next turn of the conversation it "
                                  "holds in its own windows, %d tokens a window%s, beside the other slots (turns of up to %lld "
@@ -15770,7 +15770,7 @@ int strata_program_generate_main(int argc, char** argv) {
                                            (slot_read_ahead ? ", a window ahead through a group that stands idle "
                                                               "(STRATA_SLOT_READ_AHEAD)" : "")).c_str() : "",
                          (long long) slot_read_max);
-        if (GS > strata::kernels::kVerifyMaxT &&!batch_mtp &&!(strata::program::batch_window_planner::planner_enabled() &&!piped &&stages.empty() &&o.batch <= (int) strata::kernels::kBatchMaxSlots)     
+        if (GS > strata::kernels::kVerifyMaxT &&!batch_mtp &&!(strata::scheduler::decode_window_planner::planner_enabled() &&!piped &&stages.empty() &&o.batch <= (int) strata::kernels::kBatchMaxSlots)     
                    
                   
                  
@@ -16250,12 +16250,12 @@ int strata_program_generate_main(int argc, char** argv) {
         // changes - a slot that starts quoting its prompt routes to experts the tier does not hold, and on 2x RTX 3090
         // its windows then waited 3.7 + 1.0 ms a window for the CPU's experts on the first card alone - or empties the
         // pipeline for nothing once the tier has caught up.
-        const bool pa_auto = strata::program::batch_groups::pipe_adapt_auto(::strata::program::RuntimeConfig::value("STRATA_PIPE_ADAPT_EVERY"));
-        int pipe_adapt_every = strata::program::batch_groups::pipe_adapt_every(::strata::program::RuntimeConfig::value("STRATA_PIPE_ADAPT_EVERY"));
+        const bool pa_auto = strata::scheduler::decode_batch_groups::pipe_adapt_auto(::strata::program::RuntimeConfig::value("STRATA_PIPE_ADAPT_EVERY"));
+        int pipe_adapt_every = strata::scheduler::decode_batch_groups::pipe_adapt_every(::strata::program::RuntimeConfig::value("STRATA_PIPE_ADAPT_EVERY"));
         int64_t pa_windows = 0, pa_last = 0, pa_rounds = 0, pa_swaps = 0;
         double pa_ms = 0;
         auto pa_due = [&] {
-            strata::program::batch_groups::PipeAdapt p;
+            strata::scheduler::decode_batch_groups::PipeAdapt p;
             p.every = pipe_adapt_every;
             p.tier_on = !drive.d.usage.empty();
             p.async_tier = (bool) ajob;
@@ -16263,7 +16263,7 @@ int strata_program_generate_main(int argc, char** argv) {
             p.swaps_pending = !pending.empty();
             p.windows = pa_windows;
             p.last = pa_last;
-            return strata::program::batch_groups::pipe_adapt_due(p);
+            return strata::scheduler::decode_batch_groups::pipe_adapt_due(p);
         };
         // STRATA_P4_TIMING=1 / STRATA_P4_TRACE=PATH: where a pipelined window's time goes (pipe_probe.hpp; off: a branch)
         strata::program::PipeProbe p4(n_pipe, pg.size());
@@ -16281,7 +16281,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 for (size_t b = 0; b < bs.size(); ++b) {
                     const BSlot& sl = bs[b];
                     if (!sl.active && !sl.cached && !sl.partial && !sl.pad_ready &&
-                        !strata::program::batch_direct_slot::slot_protected_from_pad(
+                        !strata::scheduler::decode_batch_direct_slot::slot_protected_from_pad(
                             batch_direct_slot, (int) b, direct_slot, false))
                         if (!prepare_pad((int) b)) return false;
                 }
@@ -16667,7 +16667,7 @@ int strata_program_generate_main(int argc, char** argv) {
                             bool held = false;
                             for (int t = 0; t < last; ++t)
                                 if (!bs[(size_t) (gi * GS + t)].active &&
-                                    strata::program::batch_direct_slot::slot_protected_from_pad(
+                                    strata::scheduler::decode_batch_direct_slot::slot_protected_from_pad(
                                         batch_direct_slot, gi * GS + t, direct_slot, co_held(gi * GS + t)))
                                     held = true;
                             if (held) continue;
@@ -16787,7 +16787,7 @@ int strata_program_generate_main(int argc, char** argv) {
                             for (int t = 0; t < GS; ++t) {
                                 const int b = pick * GS + t;
                                 const BSlot& sl = bs[(size_t) b];
-                                if (!sl.active && (strata::program::batch_direct_slot::slot_protected_from_pad(
+                                if (!sl.active && (strata::scheduler::decode_batch_direct_slot::slot_protected_from_pad(
                                                        batch_direct_slot, b, direct_slot, co_held(b)) ||
                                                    sl.cached || sl.partial || !sl.pad_ready))
                                     safe = false;
@@ -17033,7 +17033,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 ++pa_rounds;
                 pa_swaps += (int64_t) pending.size();
                 if (pa_auto)
-                    pipe_adapt_every = strata::program::batch_groups::pipe_adapt_next(pipe_adapt_every, (long long) pending.size(),
+                    pipe_adapt_every = strata::scheduler::decode_batch_groups::pipe_adapt_next(pipe_adapt_every, (long long) pending.size(),
                                                                                       o.adapt_swaps);
                 apply_pending(true);   // the copies land and the tables follow (the next launch plans from them)
                 pa_ms += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
@@ -18478,10 +18478,10 @@ int strata_program_generate_main(int argc, char** argv) {
                     direct_slot = admit_slot;
                 } else {
                     auto pick_solo = [&]() -> int {
-                        std::vector<strata::program::batch_direct_slot::SlotView> sv(bs.size());
+                        std::vector<strata::scheduler::decode_batch_direct_slot::SlotView> sv(bs.size());
                         for (size_t b = 0; b < bs.size(); ++b)
                             sv[b] = {bs[b].active, bs[b].cached, bs[b].partial, co_held((int) b)};
-                        return strata::program::batch_direct_slot::select_solo_slot(sv.data(), (int) sv.size(), slot_source);
+                        return strata::scheduler::decode_batch_direct_slot::select_solo_slot(sv.data(), (int) sv.size(), slot_source);
                     };
                     direct_slot = pick_solo();
                     while (direct_slot < 0 && (batch_on() || (piped && pipe_inflight()))) {
@@ -18907,10 +18907,10 @@ int strata_program_generate_main(int argc, char** argv) {
             if (batch_direct_slot) {
                 // Hoist outgoing slot park strictly before any destructive write to direct_slot, then prepare
                 // direct_slot in place (zero-copy when resuming direct_slot's own live state or checkpoint).
-                std::vector<strata::program::batch_direct_slot::SlotView> sv(bs.size());
+                std::vector<strata::scheduler::decode_batch_direct_slot::SlotView> sv(bs.size());
                 for (size_t b = 0; b < bs.size(); ++b)
                     sv[b] = {bs[b].active, bs[b].cached, bs[b].partial, co_held((int) b)};
-                strata::program::batch_direct_slot::IngressInput iin;
+                strata::scheduler::decode_batch_direct_slot::IngressInput iin;
                 iin.target_slot = direct_slot;
                 iin.n_slots = (int) sv.size();
                 iin.slots = sv.data();
@@ -18918,8 +18918,8 @@ int strata_program_generate_main(int argc, char** argv) {
                 iin.slot_has_checkpoint = slot_ck != nullptr;
                 iin.has_incoming_parked = incoming.has_value();
                 iin.has_borrow_parked = borrow;
-                const auto iplan = strata::program::batch_direct_slot::plan_ingress(iin);
-                if (iplan.action == strata::program::batch_direct_slot::IngressAction::Invalid) {
+                const auto iplan = strata::scheduler::decode_batch_direct_slot::plan_ingress(iin);
+                if (iplan.action == strata::scheduler::decode_batch_direct_slot::IngressAction::Invalid) {
                     std::printf("ERR batch direct slot: target slot %d is active or out of range\n", direct_slot);
                     return 1;
                 }
@@ -18953,7 +18953,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     bs[(size_t) direct_slot].partial = false;
                     bs[(size_t) direct_slot].partial_plan = {};
                 }
-                using IA = strata::program::batch_direct_slot::IngressAction;
+                using IA = strata::scheduler::decode_batch_direct_slot::IngressAction;
                 if (iplan.action == IA::ReuseSlotInPlace) {
                     // Pure in-place continuation: KV/GDN/PLE/MTP state is already in direct_slot (0 copy, 0 park).
                     BSlot& dsl = bs[(size_t) direct_slot];
@@ -19836,7 +19836,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 } no_head_sampling(ver);
                 std::vector<int32_t> win((size_t) S), outw((size_t) S), nxt((size_t) S);
                 const int direct_win_cap = batch_direct_slot
-                    ? strata::program::batch_direct_slot::direct_window_cap(
+                    ? strata::scheduler::decode_batch_direct_slot::direct_window_cap(
                           S, ver.max_t(), (int) strata::kernels::kVerifyMaxT,
                           (int) strata::kernels::kVerifyNarrowT, multi_gpu)
                     : S;
@@ -21718,7 +21718,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     mt = std::min(mt, stage_verifier(k).max_t());
                 }
                 if (batch_direct_slot)
-                    mt = std::min(mt, strata::program::batch_direct_slot::direct_window_cap(
+                    mt = std::min(mt, strata::scheduler::decode_batch_direct_slot::direct_window_cap(
                                           S, ver.max_t(), (int) strata::kernels::kVerifyMaxT,
                                           (int) strata::kernels::kVerifyNarrowT, multi_gpu));
                 if (mt < 2) return -1;
@@ -23068,7 +23068,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 return 1;
             }
             const int direct_decode_cap = batch_direct_slot
-                ? strata::program::batch_direct_slot::direct_window_cap(
+                ? strata::scheduler::decode_batch_direct_slot::direct_window_cap(
                       S, ver.max_t(), (int) strata::kernels::kVerifyMaxT,
                       (int) strata::kernels::kVerifyNarrowT, multi_gpu)
                 : S;
@@ -24406,7 +24406,7 @@ int strata_program_generate_main(int argc, char** argv) {
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
-                const auto eplan = strata::program::batch_direct_slot::plan_egress(
+                const auto eplan = strata::scheduler::decode_batch_direct_slot::plan_egress(
                     batch_direct_slot, true, cont, cancelled, nf_hit, o.prompt_cache > 0, req_ckpt != 0,
                     !live_imgs.empty());
                 const auto tc0 = Clock::now();
@@ -24477,7 +24477,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     if (batch_df2) {
                         int active_after = 0;
                         for (size_t bi = 0; bi < bs.size(); ++bi) if (bs[bi].active || (int) bi == admit_slot) ++active_after;
-                        if (strata::program::batch_groups::df2_batch_backoff(active_after, batch_df2_max_active) || df2_for_slot(admit_slot) == nullptr) {
+                        if (strata::scheduler::decode_batch_groups::df2_batch_backoff(active_after, batch_df2_max_active) || df2_for_slot(admit_slot) == nullptr) {
                             sl.draft_ready = false;
                             sl.df2_skipped = true;
                         } else {
@@ -24747,7 +24747,7 @@ int strata_program_generate_main(int argc, char** argv) {
             } else if (batch_direct_slot && direct_slot >= 0) {
                 BSlot& dsl = bs[(size_t) direct_slot];
                 if (!(yielded_at >= 0 && yielded_slot == direct_slot)) {
-                    const auto eplan = strata::program::batch_direct_slot::plan_egress(
+                    const auto eplan = strata::scheduler::decode_batch_direct_slot::plan_egress(
                         true, false, false, cancelled, nf_hit, o.prompt_cache > 0, req_ckpt != 0, !live_imgs.empty());
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : dsl.checks) ckpt_pool.give(std::move(c));

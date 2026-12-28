@@ -61,7 +61,7 @@ int prepare_generate_process(int argc, char** argv, bool& exit_now) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
-    if (strata::program::batch_groups::disable_default_self_commit(::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"), ::strata::program::RuntimeConfig::value("STRATA_BATCH_SELF_COMMIT"))) {
+    if (strata::scheduler::decode_batch_groups::disable_default_self_commit(::strata::program::RuntimeConfig::value("STRATA_PIPED_MTP"), ::strata::program::RuntimeConfig::value("STRATA_BATCH_SELF_COMMIT"))) {
         setenv("STRATA_BATCH_SELF_COMMIT", "0", 0);
     }
     // #4866 (PR #4867): keep the kernel's NUMA scanner off the memory the GPU reads, before any thread is made or anything allocated

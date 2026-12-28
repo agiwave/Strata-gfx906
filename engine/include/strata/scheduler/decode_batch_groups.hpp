@@ -1,4 +1,4 @@
-// include/strata/program/batch_groups.hpp - how many pipelined slot groups `--batch` runs with.
+// include/strata/scheduler/decode_batch_groups.hpp - how many pipelined slot groups `--batch` runs with.
 //
 // `--batch-groups N` pipelines N groups of slots through the stages of a layer split; `--batch-groups auto` picks the
 // most groups (at most one per stage) that divide the slots.  Since 0.1.41 a layer split with `--batch` >= 2 and no
@@ -23,7 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::program::batch_groups {
+namespace strata::scheduler::decode_batch_groups {
 
 /// If piped drafting is unavailable, admissions may still run a plain batch window across all slots.
 inline int mtp_fallback_rows(int slots, int groups, int narrow, int wide) {
@@ -222,4 +222,4 @@ inline const char* serial_what(Serial s) {
          : "";
 }
 
-}  // namespace strata::program::batch_groups
+}  // namespace strata::scheduler::decode_batch_groups

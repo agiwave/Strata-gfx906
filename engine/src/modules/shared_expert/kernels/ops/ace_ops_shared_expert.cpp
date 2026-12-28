@@ -33,7 +33,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/pdl.hpp"
-#include "strata/program/batch_window_planner.hpp"
+#include "strata/scheduler/decode_window_planner.hpp"
 #include <atomic>
 #include <cmath>
 #include <climits>

@@ -830,7 +830,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                         return QsaIndexerBuffers{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos, pt, pp};
                     };
                     if (batch_rec_ &&!g_no_batch_kv
-                        &&(strata::program::batch_window_planner::qsa_append_groups_allowed(te - tb, QsaIndexerAppendGroups::kMax, strata::program::batch_window_planner::planner_enabled()) )  
+                        &&(strata::scheduler::decode_window_planner::qsa_append_groups_allowed(te - tb, QsaIndexerAppendGroups::kMax, strata::scheduler::decode_window_planner::planner_enabled()) )  
                               
                                 ) {
                         // Validate distinct slots & non-aliasing buffers across all runs in [tb, te), then launch in chunks of kMax (16).
@@ -922,9 +922,9 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                     return e != nullptr && e[0] == '0' && e[1] == '\0';
                 }();
                 bool stream_opt_ok = batch_rec_ && te > tb &&
-                    (strata::program::batch_window_planner::qsa_stream_opt_wanted(
+                    (strata::scheduler::decode_window_planner::qsa_stream_opt_wanted(
                         batch_qsa_stream_opt_on(), te - tb, strata::kernels::kAttnRowsMax,
-                        strata::program::batch_window_planner::planner_enabled()) ||
+                        strata::scheduler::decode_window_planner::planner_enabled()) ||
                      (any_streamed_slot && !stream_opt_explicit_off));
                 strata::kernels::QsaScoreGroups sg{};
                 strata::kernels::QsaScorePageTables spt{};
@@ -1217,7 +1217,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 // Batch slot runs with distinct Q8 pools share one append launch; unsupported layouts keep the old path.
                 bool appended_q8_groups = false;
                 if (batch_rec_ &&!g_no_batch_kv
-                    &&(strata::program::batch_window_planner::qsa_append_groups_allowed(te - tb, kKvAppendMaxGroups, strata::program::batch_window_planner::planner_enabled()) )  
+                    &&(strata::scheduler::decode_window_planner::qsa_append_groups_allowed(te - tb, kKvAppendMaxGroups, strata::scheduler::decode_window_planner::planner_enabled()) )  
                           
                             ) {
                     int run_first[strata::kernels::kWindowMaxT];
@@ -1454,8 +1454,8 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                             if (v != nullptr && v[0] != '\0') return v[0] == '1' && v[1] == '\0';
                             return false;
                         }();
-                        const int attn_group = strata::program::batch_window_planner::qsa_attn_batch64_wanted(
-                            wide_attn_on, strata::program::batch_window_planner::planner_enabled()) ? kQsaAttnMaxSlots : 8;
+                        const int attn_group = strata::scheduler::decode_window_planner::qsa_attn_batch64_wanted(
+                            wide_attn_on, strata::scheduler::decode_window_planner::planner_enabled()) ? kQsaAttnMaxSlots : 8;
                         for (int t0 = tb; t0 < te; t0 += attn_group) {
                             const int m = std::min(te - t0, attn_group);
                             const float* pooled[kQsaAttnMaxSlots];

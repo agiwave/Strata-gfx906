@@ -357,7 +357,8 @@ int main() {
     for (const char* h : {"fit_out_rule.hpp", "equal_cut_rule.hpp", "loan_rules.hpp", "pp_pool_tracker.hpp"}) {
         CHECK(!fs::exists(root / "src/modules/qwen4/prefill" / h), "generic prefill mechanism moved out of qwen4");
     }
-    for (const char* h : {"borrowed_pool_tracker.hpp", "decode_window.hpp", "decode_batch_rows.hpp"}) {
+    for (const char* h : {"borrowed_pool_tracker.hpp", "decode_window.hpp", "decode_batch_rows.hpp",
+                          "decode_window_planner.hpp", "decode_batch_direct_slot.hpp", "decode_batch_groups.hpp"}) {
         CHECK(fs::exists(root / "include/strata/scheduler" / h), "scheduler owns generic decode/prefill mechanism");
     }
     for (const char* h : {"share_rules.hpp", "switch_point_rule.hpp", "stream_floor_rule.hpp",

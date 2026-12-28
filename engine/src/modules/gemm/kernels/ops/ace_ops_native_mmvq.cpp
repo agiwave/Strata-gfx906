@@ -85,7 +85,7 @@ namespace strata::kernels::s26ts {
 #include <stdexcept>
 #include <type_traits>
 #include "strata/kernels/q8_tc_exact_w32_contract.hpp"
-#include "strata/program/batch_window_planner.hpp"
+#include "strata/scheduler/decode_window_planner.hpp"
 #include <string>
 #include <unordered_map>
 #include <cstdio>

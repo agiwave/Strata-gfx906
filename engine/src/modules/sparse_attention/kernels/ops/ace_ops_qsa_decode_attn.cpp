@@ -28,7 +28,7 @@ using memory::KvFormat;
 #include "strata/kernels/attn_pre75_pipe.hpp"
 
 #define STRATA_PDL_RESTRICT_SM90 __restrict__
-#include "strata/program/batch_window_planner.hpp"
+#include "strata/scheduler/decode_window_planner.hpp"
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -397,8 +397,8 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
         if (!v || !*v) {
             
         }
-        return strata::program::batch_window_planner::qsa_attn_batch64_wanted(
-            v && v[0] == '1' && v[1] == '\0', strata::program::batch_window_planner::planner_enabled());
+        return strata::scheduler::decode_window_planner::qsa_attn_batch64_wanted(
+            v && v[0] == '1' && v[1] == '\0', strata::scheduler::decode_window_planner::planner_enabled());
     }();
     // The compact descriptor does not carry upstream's optional FP8 flag.
     bool fp8 = false;

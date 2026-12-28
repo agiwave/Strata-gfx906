@@ -124,7 +124,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
 }
 
 bool Verifier::capture_batch_single_slot(const int* rows, int S, int hbase, std::string& err) {
-    const auto skey = strata::program::batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
+    const auto skey = strata::scheduler::decode_batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
     SingleSlotGraphEntry& entry = single_slot_bm_[skey];
     if (entry.exec != nullptr &&
         (entry.layer_ar_active != layer_ar_.active ||
@@ -140,7 +140,7 @@ bool Verifier::capture_batch_single_slot(const int* rows, int S, int hbase, std:
     }
     const int slot = rows[0];
     const std::vector<int> empty_keep;
-    const auto res = strata::program::batch_direct_slot::execute_single_slot_graph_transition<strata::rt::GraphExec, strata::rt::Graph>(
+    const auto res = strata::scheduler::decode_batch_direct_slot::execute_single_slot_graph_transition<strata::rt::GraphExec, strata::rt::Graph>(
         entry.exec, entry.slot, slot,
         [&]() -> bool {
             if (strata::rt::stream_sync(cs_) != strata::rt::Ok) {
@@ -333,11 +333,11 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
 
 bool Verifier::capture_commit_batch_single_slot(const int* rows, int S, int hbase, std::string& err) {
     if (batch_self_commits(rows, S)) return true;   // the window keeps its rows: no commit graph
-    const auto skey = strata::program::batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
+    const auto skey = strata::scheduler::decode_batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
     SingleSlotGraphEntry& entry = single_slot_commit_bm_[skey];
     const int slot = rows[0];
     const std::vector<int> empty_keep;
-    const auto res = strata::program::batch_direct_slot::execute_single_slot_graph_transition<strata::rt::GraphExec, strata::rt::Graph>(
+    const auto res = strata::scheduler::decode_batch_direct_slot::execute_single_slot_graph_transition<strata::rt::GraphExec, strata::rt::Graph>(
         entry.exec, entry.slot, slot,
         [&]() -> bool {
             if (strata::rt::stream_sync(cs_) != strata::rt::Ok) {
@@ -596,7 +596,7 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
 }
 
 bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err,
-                                 const strata::program::batch_direct_slot::SingleSlotGraphKey* keep_single) {
+                                 const strata::scheduler::decode_batch_direct_slot::SingleSlotGraphKey* keep_single) {
     evicted = false;
     auto old = exec_bm_.end();
     uint64_t oldest = UINT64_MAX;
@@ -608,9 +608,9 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
     }
     if (old == exec_bm_.end()) {
         bool have_victim = false;
-        strata::program::batch_direct_slot::SingleSlotGraphKey old_skey{};
+        strata::scheduler::decode_batch_direct_slot::SingleSlotGraphKey old_skey{};
         uint64_t soldest = UINT64_MAX;
-        auto consider = [&](const strata::program::batch_direct_slot::SingleSlotGraphKey& k, strata::rt::GraphExec ex) {
+        auto consider = [&](const strata::scheduler::decode_batch_direct_slot::SingleSlotGraphKey& k, strata::rt::GraphExec ex) {
             if (ex == nullptr) return;
             if (keep_single != nullptr && k == *keep_single) return;
             const auto u = single_slot_used_.find(k);
@@ -773,7 +773,7 @@ void Verifier::apply_node_priorities(strata::rt::Graph graph, int T) {
 
 bool Verifier::instantiate_evicting(strata::rt::GraphExec& ex, strata::rt::Graph graph, const std::vector<int>& key,
                                    const char* what, std::string& err, int keep_t, unsigned long long flags,
-                                   const strata::program::batch_direct_slot::SingleSlotGraphKey* keep_single) {
+                                   const strata::scheduler::decode_batch_direct_slot::SingleSlotGraphKey* keep_single) {
     // #997: every layout of active slots keeps its own graph pair (20-30 MiB each on an L40S), and with an expert cache
     // sized to the reserve the next window graph - a batch layout or a one-request window captured on first use - can
     // find no VRAM left: free the least recently used layouts until it fits (they are captured again when needed)
@@ -868,7 +868,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     // --batch-mtp only (limit 0 = 0.1.39: no eviction): slot rotation creates new layouts; bound the captured graph
     // pairs, evicting the least recently used layout.  Without a limit the same eviction frees VRAM for a capture.
     const bool single_slot_cache = use_single_slot_cache(rows, S);
-    const auto single_slot_key = strata::program::batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
+    const auto single_slot_key = strata::scheduler::decode_batch_direct_slot::make_single_slot_graph_key(S, hbase, ar_off_);
     if (single_slot_cache) {
         single_slot_used_[single_slot_key] = ++bm_tick_;
         if (!capture_batch_single_slot(rows, S, hbase, err) ||

@@ -8,7 +8,7 @@
 #include "strata/kernels/window_limits.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/expert_nibble.hpp"
-#include "strata/program/batch_window_planner.hpp"
+#include "strata/scheduler/decode_window_planner.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/q3_k_scale.hpp"

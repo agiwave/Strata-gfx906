@@ -1,4 +1,4 @@
-// include/strata/program/batch_direct_slot.hpp - opt-in direct-slot batch admission contract.
+// include/strata/scheduler/decode_batch_direct_slot.hpp - opt-in direct-slot batch admission contract.
 //
 // STRATA_BATCH_DIRECT_SLOT=1 (default off): in --serve --batch N (N >= 2), eliminate the redundant
 // (B+1)-th main SessionState and main MTP KV arena by keeping a zero-VRAM metadata-only template
@@ -13,7 +13,7 @@
 #include <algorithm>
 #include <cstdint>
 
-namespace strata::program::batch_direct_slot {
+namespace strata::scheduler::decode_batch_direct_slot {
 
 /// Strict opt-in parser for STRATA_BATCH_DIRECT_SLOT: only the exact string "1" enables it.
 /// Unset, empty, "0", or any other value leaves the stock path untouched.
@@ -451,4 +451,4 @@ inline SingleSlotGraphTransitionResult execute_single_slot_graph_transition(
     return r;
 }
 
-}  // namespace strata::program::batch_direct_slot
+}  // namespace strata::scheduler::decode_batch_direct_slot

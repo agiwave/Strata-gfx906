@@ -1,4 +1,4 @@
-// engine/include/strata/program/batch_window_planner.hpp
+// engine/include/strata/scheduler/decode_window_planner.hpp
 // Opt-in decoupled batch-vs-window planner, canonical epoch window partitioner,
 // and T=17..32 fused-verify controls (STRATA_BATCH_WINDOW_PLANNER, STRATA_BATCH_WINDOW_CAP).
 //
@@ -12,7 +12,7 @@
 #include <cstdlib>
 
 #include "strata/scheduler/admission.hpp"
-namespace strata::program::batch_window_planner {
+namespace strata::scheduler::decode_window_planner {
 
 inline constexpr int kMaxPlannerSlots = 64;
 inline constexpr int kMinExplicitWindowCap = 8;
@@ -255,4 +255,4 @@ inline EpochWindowPlan plan_epoch_window(const bool* active, const int* slot_row
     return plan;
 }
 
-}  // namespace strata::program::batch_window_planner
+}  // namespace strata::scheduler::decode_window_planner
