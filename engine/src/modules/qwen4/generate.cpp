@@ -3,6 +3,7 @@
 #include "strata/platform/device_plan.hpp"
 #include "../../engine/runtime/llm/verbose_helper.hpp"
 #include "../../engine/runtime/llm/device_manager.hpp"
+#include "strata/engine/runtime/llm/stdin_reader.hpp"
 
 using namespace strata::program::generate_detail;
 
@@ -12838,56 +12839,24 @@ int strata_program_generate_main(int argc, char** argv) {
         std::condition_variable& in_cv = in_shared->cv;
         std::deque<std::string>& in_lines = in_shared->lines;
         bool& in_eof = in_shared->eof;
-        std::thread([st = in_shared] {
-            strata::platform::name_this_thread("strata-stdin");
-            strata::aux_cpus::pin_current_thread();
-            // read(2) on the descriptor, not std::cin: glibc's exit() flushes every stdio stream and waits for
-            // stdin's lock, which getline holds while it waits for input - an engine ending on an error (every
-            // std::exit) would hang in exit() on Linux, and the server would wait for it forever
-            std::string l, buf;
-            size_t scanned = 0;
-            char chunk[65536];
-            auto getline_fd = [&](std::string& out) -> bool {
-                for (;;) {
-                    const size_t nlpos = buf.find('\n', scanned);
-                    if (nlpos != std::string::npos) {
-                        out.assign(buf, 0, nlpos);
-                        buf.erase(0, nlpos + 1);
-                        scanned = 0;
-                        return true;
-                    }
-                    scanned = buf.size();
-                    const ssize_t n = ::read(0, chunk, sizeof chunk);
-                    if (n < 0 && errno == EINTR) continue;
-                    if (n <= 0) {
-                        if (buf.empty()) return false;
-                        out.swap(buf);
-                        buf.clear();
-                        scanned = 0;
-                        return true;
-                    }
-                    buf.append(chunk, (size_t) n);
-                }
-            };
-            while (getline_fd(l)) {
-                if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
-                std::lock_guard<std::mutex> lk(st->mu);
-                // a STOP read before this request's line is stale; one read after it is for it.  Cleared here, in
-                // order: the main loop cleared it only after popping the line (and a profile save, a VRAM query), so
-                // a STOP the server sent in between was lost and the request ran to max_new.  A BGEN is not cleared
-                // here: in --batch it can be queued while another slot's admission is being stopped
-                if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
-                    st->stop_req.store(false);
-                    g_prompt_stop_req.store(false);
-                }
-                st->lines.push_back(std::move(l));
-                st->cv.notify_one();
+        // 使用 StdinReader 封装的 stdin 读取
+        strata::runtime::llm::StdinReader stdin_reader;
+        stdin_reader.start([st = in_shared](const std::string& l) -> bool {
+            if (l == "STOP") { 
+                st->stop_req.store(true); 
+                g_prompt_stop_req.store(true); 
+                return true;
             }
+            
             std::lock_guard<std::mutex> lk(st->mu);
-            st->eof = true;
+            if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
+                st->stop_req.store(false);
+                g_prompt_stop_req.store(false);
+            }
+            st->lines.push_back(l);
             st->cv.notify_one();
-        }).detach();
+            return true;
+        });
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
             const auto ready = [&] { return !in_lines.empty() || in_eof; };
