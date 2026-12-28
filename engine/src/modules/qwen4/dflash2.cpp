@@ -600,44 +600,6 @@ bool Dflash2Drafter::alloc(std::string& err) {
     // solo drafter only - batch slot clones never receive QSA selection rows and copy_state_from only copies kring/vring/tag;
     // gfx906 local: also gated on block8).
     sparse_kv_on_ = false;
-    if (sparse_kv_on_) {
-        int def_long_cap = 24576;
-        const char* ce = std::getenv("STRATA_R9700_Q4_DF2_LONG_CAP");
-        long_cap_ = (ce && ce[0]) ? std::clamp(std::atoi(ce), 4096, 65536) : def_long_cap;
-        const char* le = std::getenv("STRATA_R9700_Q4_DF2_LOCAL_KEEP");
-        local_keep_ = (le && le[0]) ? std::clamp(std::atoi(le), 256, 2048) : 1912;
-        const char* me = std::getenv("STRATA_R9700_Q4_DF2_MAX_LONG");
-        max_long_keys_ = (me && me[0]) ? std::clamp(std::atoi(me), 32, 1024) : 128;
-        const size_t pool_bytes = (size_t) long_cap_ * (size_t) NKV_ * (size_t) HD_ * sizeof(uint16_t);
-        const size_t sp_elems = (size_t) L_ * (size_t) NKV_ * (size_t) max_long_keys_ * (size_t) HD_;
-        bool pok = true;
-        for (int l = 0; pok && l < L_; ++l) {
-            pok = strata::rt::malloc((void**) &kpool_[l], pool_bytes) == strata::rt::Ok &&
-                  strata::rt::malloc((void**) &vpool_[l], pool_bytes) == strata::rt::Ok;
-            if (pok) vram_ += 2 * (uint64_t) pool_bytes;
-        }
-        pok = pok && dev(&pos_to_slot_, (size_t) kPosMapCap) && dev(&d_sparse_slots_, 1024) &&
-              dev(&d_nlong_, 1) && dev(&d_long_slots_tmp_, 1024) && dev(&d_qsa_row_, 2064) &&
-              dev(&ksparse_all_, sp_elems) && dev(&vsparse_all_, sp_elems);
-        if (pok) {
-            strata::rt::memset(pos_to_slot_, 0xff, (size_t) kPosMapCap * sizeof(int32_t));
-            strata::rt::memset(d_nlong_, 0, sizeof(int32_t));
-            std::fprintf(stderr, "strata dflash2: R9700 128K QSA-sparse KV pool active (%d BF16 slots, %.1f MiB, local=%d + long<=%d)\n",
-                         long_cap_, (double) (2 * (uint64_t) L_ * pool_bytes) / 1048576.0, local_keep_, max_long_keys_);
-        } else {
-            (void) strata::rt::last_error();
-            for (int l = 0; l < L_; ++l) { if (kpool_[l]) strata::rt::free(kpool_[l]); if (vpool_[l]) strata::rt::free(vpool_[l]); kpool_[l] = vpool_[l] = nullptr; }
-            if (pos_to_slot_) { strata::rt::free(pos_to_slot_); pos_to_slot_ = nullptr; }
-            if (d_qsa_row_) { strata::rt::free(d_qsa_row_); d_qsa_row_ = nullptr; }
-            if (d_sparse_slots_) { strata::rt::free(d_sparse_slots_); d_sparse_slots_ = nullptr; }
-            if (d_nlong_) { strata::rt::free(d_nlong_); d_nlong_ = nullptr; }
-            if (d_long_slots_tmp_) { strata::rt::free(d_long_slots_tmp_); d_long_slots_tmp_ = nullptr; }
-            if (ksparse_all_) { strata::rt::free(ksparse_all_); ksparse_all_ = nullptr; }
-            if (vsparse_all_) { strata::rt::free(vsparse_all_); vsparse_all_ = nullptr; }
-            sparse_kv_on_ = false;
-            long_cap_ = 0;
-        }
-    }
       if (!block8) {
         has_eagle_proj_ = false;
     }
