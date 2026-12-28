@@ -1,7 +1,9 @@
 // verbose_helper.hpp - 诊断输出辅助函数
 #pragma once
 
+#include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace strata::runtime::llm {
@@ -22,15 +24,6 @@ inline void verbose_print(const char* fmt, ...) {
     va_start(args, fmt);
     std::vfprintf(stderr, fmt, args);
     va_end(args);
-}
-
-// 常用诊断消息模板
-inline void log_device_selection(int primary_device, int total_devices) {
-    std::fprintf(stderr, "strata: primary device %d of %d visible\n", primary_device, total_devices);
-}
-
-inline void log_memory_allocation(const char* context, size_t bytes) {
-    std::fprintf(stderr, "strata: %s allocated %.2f MiB\n", context, bytes / (1024.0 * 1024.0));
 }
 
 } // namespace strata::runtime::llm
