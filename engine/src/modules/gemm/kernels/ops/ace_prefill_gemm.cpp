@@ -99,7 +99,8 @@ void launch_prefill_gemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t
         return;
     }
     const unsigned gx = (unsigned) ((N + 63) / 64);
-    const unsigned gy = (unsigned) ((T + 127) / 128);
+    // ace_prefill_gemm_f16 每块覆盖 128 行，通用标量内核 ace_prefill_gemm 每块覆盖 64 行。
+    const unsigned gy = (unsigned) (f16_kernel ? (T + 127) / 128 : (T + 63) / 64);
     ::strata::rt::launch_kernel(desc, ::strata::rt::Dim3(gx, gy, 1), ::strata::rt::Dim3(16, 16, 1), 0,
                                 (::strata::rt::Stream) stream, X, W, Y, ldx, ldy, T, N, K, beta, flags);
 }
