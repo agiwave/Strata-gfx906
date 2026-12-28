@@ -211,7 +211,7 @@ Verifier::~Verifier() {
     if (mk_counters_) strata::rt::free(mk_counters_);
     if (hcount_d_) strata::rt::free(hcount_d_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_tree_parent_, h_tree_anc_, h_tree_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
-                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_dev_skip_, h_cd_omega_};
+                     h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_mk_stall_, h_dev_skip_, h_cd_omega_};
     for (void* h : hosts)
         if (h) strata::rt::free_host(h);
 }
@@ -484,19 +484,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tap_split_host_.assign((size_t) T * nt_all * (size_t) N, 0.0f);
         tap_split_ = true;
         std::fprintf(stderr, "strata: STRATA_TAP_FILE %s: %zu taps of %lld floats per row (layer split: gathered from every stage)\n", tap_split_path, nt_all, (long long) N);
-    }
-    if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (step, group)
-        const size_t bal_n = std::max<size_t>((size_t) g.n_layers,
-                                              strata::kernels::build_loop_schedule(g.n_layers, g.qsa_interval, lb_, le_).size());
-        if (!mapped(bal_n * 2 * 4 * 8, (void**) &h_bal_, (void**) &m_bal_)) {
-            err = "verify: mapped balance stamps allocation failed";
-            return false;
-        }
-        bal_p_.assign(bal_n * 2, 0.0);
-        bal_nc_.assign(bal_n * 2, 0);
-        bal_np_.assign(bal_n * 2, 0);
-        bal_ok_.assign(bal_n * 2, 0);
-        bal_->on = true;
     }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     // | pad | dst2(staging_blobs_ u64)
@@ -818,18 +805,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: E12 decode scratch allocation failed";
         return false;
     }
-    // E-6: a layer whose routed experts are all resident is planned on the device (STRATA_VERIFY_DEVICE_PLAN=1 or
-    // STRATA_VERIFY_DEVICE_HITS=1: bitwise exact, off by default unless arch defaults opt in).  STRATA_VERIFY_DEVICE_HITS=1
-    // also plans every layer's resident hit groups on-device when --pcie-frac 0 (set_no_pcie_share), avoiding host flag spins.
+    // E-6: a layer whose routed experts are all resident is planned on the device (STRATA_VERIFY_DEVICE_PLAN=1:
+    // bitwise exact, off by default unless arch defaults opt in).
     {
         const char* v = std::getenv("STRATA_VERIFY_DEVICE_PLAN");
-        if (v == nullptr) v = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         // (not with set_always_publish: the device table may lag the host's while windows are in flight)
         device_plan_ = !all_resident_ && !always_publish_ && ((v != nullptr && std::atoi(v) != 0) || peer_autonomous_);
-        device_hits_ = (!all_resident_ || hits.leaves) && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
-                       device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS"));
         device_pcie_fill_ = false;
-        if (device_hits_) device_plan_ = false;
     }
     // (halo's STRATA_VERIFY_RESIDENT=1 is this window's all_resident_ graph above, which 0.1.39 has on by default)
     if (g_qfuse()   ) {   // S26: the HC read's q8_1 group counters, zeroed once (each launch leaves them zero)
@@ -840,7 +822,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             qcnt_ = nullptr;
         }
     }
-    if (all_resident_ || device_plan_ || device_hits_) {
+    if (all_resident_ || device_plan_) {
         bool ok2 = true;
         if (device_plan_)
             ok2 = strata::rt::malloc((void**) &skip_, 64) == strata::rt::Ok && strata::rt::memset(skip_, 0, 64) == strata::rt::Ok;
@@ -849,7 +831,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                   strata::rt::memcpy(slot_off_d_, hits.slot_off, (size_t) hits.n_slots * sizeof(unsigned long long),
                              strata::rt::CopyHostToDevice) == strata::rt::Ok;
         }
-        if (!ok2) { strata::rt::last_error(); all_resident_ = false; device_plan_ = false; device_hits_ = false; }
+        if (!ok2) { strata::rt::last_error(); all_resident_ = false; device_plan_ = false; }
     }
     layer_ar_env_on_ = strata::core::verify_layer_ar_env_on(std::getenv("STRATA_VERIFY_LAYER_AR"));
     layer_ar_pdl_env_on_ = strata::core::verify_layer_ar_pdl_env_on(std::getenv("STRATA_VERIFY_LAYER_AR_PDL"));
@@ -891,7 +873,7 @@ bool Verifier::set_device_pcie_aliases(const uint64_t* host_aliases, int64_t cou
     const bool single_stage = (lb_ == 0 && le_ == g_->n_layers && next_ == nullptr && hflag_in_d_ == nullptr);
     if (all_resident_ || always_publish_ || hits_.d_res == nullptr || hits_.cache_base == nullptr ||
         peer_ != nullptr || peer_autonomous_ || adapt_gate_ != nullptr || remote_opt_ != nullptr ||
-        m_bal_ != nullptr || !single_stage) {
+        !single_stage) {
         device_pcie_fill_ = false;
         err = "verify: device PCIe fill ineligible for verifier configuration (host doorbell kept)";
         return false;
@@ -1112,7 +1094,7 @@ void Verifier::refresh_ar() {
     const int64_t le_eff = le_ < 0 ? g_->n_layers : le_;
     const bool elig = strata::core::layer_ar_eligible(
         layer_ar_env_on_, false, ar_on(), always_publish_, peer_autonomous_,
-        remote_opt_ != nullptr, m_bal_ != nullptr, layer_ar_loop, layer_ar_cyc,
+        remote_opt_ != nullptr, false, layer_ar_loop, layer_ar_cyc,
         h_res_ != nullptr, hits_.d_res != nullptr, hits_.cache_base != nullptr,
         lb_, le_eff, g_->n_expert);
     const strata::core::LayerArSchedule next_sched =
@@ -1580,7 +1562,6 @@ bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string
     std::atomic_thread_fence(std::memory_order_seq_cst);
     trace_ev("WINDOW-PRE", -1, -1, pos0 * 16 + T);
     ms_host += ms_since(t0);
-    if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
     if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     // 0.1.43: the same gate run() applies before it launches (the adaptive tier's copies land first)
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
@@ -1731,8 +1712,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         trace_ev("WINDOW", -1, -1, pos0 * 16 + T);
         ms_host += ms_since(t0);
         VDBG("staged; launching\n");
-        if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
-        if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+            if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
         // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && (ar_on() || layer_ar_.active) &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
@@ -1900,14 +1880,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
-        if (h_bal_ != nullptr) {   // set_pcie_balance: the step's plan, its CPU and its PCIe experts
-            const size_t bi = (size_t) ((k / G) * 2 + grp);
-            bal_ok_[bi] = *(volatile uint32_t*) h_flagA_ == want;
-            bal_nc_[bi] = bal_ok_[bi] ? sink_.cpu_jobs : 0;
-            bal_np_[bi] = bal_ok_[bi] ? sink_.counts[2] : 0;
-            sink_.cpu_jobs = 0;
-        }
-        if (!sink_.device_hits_only && *(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
@@ -1931,7 +1904,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!(test_stall && k + 1 == steps)) {
             if (!sink_.peer_signals_flag) *flag = want;
         }
-        if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
@@ -1985,7 +1957,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         strata::rt::stream_sync(copy_);   // no host function of this window may raise flag B in the next one
         copy_used_ = false;
     }
-    if (h_bal_ != nullptr && !all_resident_ && !bal_paused_) pcie_balance_window(steps, G);
     if (prof_on_ && G == 1) collect_profile();   // the window's GPU stage stamps
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
@@ -2237,20 +2208,6 @@ void Verifier::megakernel_off() {
     if (was_bypass) select_loop_bypass(true);
 }
 
-// set_pcie_balance: each stamped step's times into the model's fits (PcieModel::sample), solved once a window.
-void Verifier::pcie_balance_window(int64_t steps, int G) {
-    const volatile unsigned long long* st = h_bal_;
-    PcieModel& M = *bal_;
-    for (int64_t k = 0; k < steps; ++k) {
-        const size_t i = (size_t) ((k / G) * 2 + k % G);
-        if (!bal_ok_[i]) continue;
-        const unsigned long long ta = st[4 * i], tb = st[4 * i + 1], tw = st[4 * i + 2];
-        if (ta == 0 || tb < ta || tw < tb || tw - ta > 1000000000ull) continue;   // not stamped in this window
-        M.sample(bal_nc_[i], bal_np_[i], bal_p_[i], (double) (tw - ta) * 1e-6);
-    }
-    M.solve();
-}
-
 void Verifier::set_plan_slot(int grp) {
     const int64_t cap = sink_.cap;
     int32_t* base = h_plan_ + (size_t) grp * (size_t) plan_i32_;
@@ -2267,7 +2224,6 @@ void Verifier::set_plan_slot(int grp) {
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
-    sink_.device_hits_only = !last_batch_ && device_hits_active();
     sink_.host_zeroes_hits = false;
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;

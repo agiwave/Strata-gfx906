@@ -178,9 +178,9 @@ int prepare_generate_process(int argc, char** argv, bool& exit_now) {
                 setenv(kv[0], kv[1], 0);
                 set_note += std::string(set_note.empty() ? "" : ", ") + kv[0] + "=" + kv[1];
             }
-            std::fprintf(stderr, "strata: repeatable mode ON (STRATA_REPEATABLE=1): every expert that is not in the GPU cache runs on the CPU "
-                                 "(--pcie-frac 0 unless you give one)%s%s: the same answer for a single chat on the same card, whatever the RAM "
-                                 "state; parallel chats can still differ, because batched arithmetic depends on how the chats overlap\n",
+            std::fprintf(stderr, "strata: repeatable mode ON (STRATA_REPEATABLE=1)%s%s: the same answer for a single chat on the same card, "
+                                 "whatever the RAM state; parallel chats can still differ, because batched arithmetic depends on how the "
+                                 "chats overlap\n",
                          set_note.empty() ? "" : "; set ", set_note.c_str());
         }
     }
@@ -197,8 +197,8 @@ int prepare_generate_process(int argc, char** argv, bool& exit_now) {
                 setenv("STRATA_SPEC_FIXED", "1", 0);
                 share_note = " and the window sizes follow a fixed cost table, not the round times (STRATA_SPEC_FIXED=1)";
             }
-            std::fprintf(stderr, "strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every missed expert is computed on the GPU "
-                                 "(--pcie-frac 1 unless you give one)%s, so the same prompt and settings give the same answer on every run. "
+            std::fprintf(stderr, "strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every missed expert is staged on the ACE device%s, "
+                                 "so the same prompt and settings give the same answer on every run. "
                                  "Measured on an NVIDIA card with an IQ3_S pack: decode about 3%% slower with the model mostly cached, none with a small expert cache; "
                                  "prompt speed and other cards and packs not measured yet\n", share_note.c_str());
         }
@@ -429,8 +429,6 @@ int parse_generate_options(int argc, char** argv, Options& o, bool& have_tokens,
         else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
         else if (a == "--mtp") o.mtp = next("--mtp");
         else if (a == "--mtp-window") { o.mtp_window = std::atoll(next("--mtp-window")); o.mtp_window_given = true; }
-        else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
-        else if (a == "--cpu-experts") o.cpu_experts = next("--cpu-experts");
         else if (a == "--deterministic") { /* read in main(): g_deterministic */ }
         else if (a == "--adapt-every") { o.adapt_every = std::atoi(next("--adapt-every")); o.adapt_every_given = true; }
         else if (a == "--adapt-decay") { o.adapt_decay = strata::program::adapt_decay_checked(std::atof(next("--adapt-decay"))); o.adapt_decay_given = true; }   // #1284: outside 0..1 -> 0.7, said
@@ -892,7 +890,6 @@ int resolve_generate_device_policy(Options& o) {
                 // CUDA/RAM: the hot device computes all misses from pinned host RAM; CPU expert pool off.
                 o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
                 o.resident_headroom = std::max<uint64_t>(o.resident_headroom, 4ull << 30);
-                if (o.pcie_frac < 0.0) o.pcie_frac = 1.0;
             } else if (cold == "hip" || (hot == "hip" && cold == "cuda")) {
                 if (!((hot == "cuda" && cold == "hip") || (hot == "hip" && cold == "cuda"))) {
                     std::fprintf(stderr, "strata generate: device policy: cold device %s is not a peer device in this build\n", cold.c_str());

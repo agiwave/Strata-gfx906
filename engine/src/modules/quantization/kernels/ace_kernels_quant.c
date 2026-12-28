@@ -272,9 +272,9 @@ ACE_KERNEL(ace_dequant_q8_0_packed_h16,
         const unsigned char* qp = (const unsigned char*)qs +
             (row0 + r) * cols + gi * 32 + 8 * piece;
         unsigned short* dst = out + r * ld + gi * 32 + 8 * piece;
-        const unsigned long long in_addr = (unsigned long long)(unsigned long)qs |
+        const unsigned long long in_addr = (unsigned long long)(uintptr_t)qs |
                                            (unsigned long long)cols;
-        const unsigned long long out_addr = (unsigned long long)(unsigned long)out |
+        const unsigned long long out_addr = (unsigned long long)(uintptr_t)out |
                                             (unsigned long long)(ld * 2) |
                                             (unsigned long long)(gi * 64);
         if ((in_addr & 7ULL) == 0ULL && (out_addr & 15ULL) == 0ULL) {

@@ -78,7 +78,6 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
     // the same as without them.
-    const bool dev_hits = !batch_rec_ && device_hits_active();
     const bool dev_pcie_loop_block = loop_on;
     const bool dev_pcie = device_pcie_fill_active(batch_rec_, tree_rec_, dev_pcie_loop_block);
     const int dev_pcie_per = (int) (G == 2 ? staging_blobs_ / 2 : staging_blobs_);
@@ -87,15 +86,15 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
         : 0;
     constexpr bool pcie_ov_metal = false;
     const bool pcie_fetch_ov = strata::core::pcie_fetch_overlap_active(
-        pcie_fetch_overlap_, false, ar_on(), dev_hits, sink_.pcie_mode,
+        pcie_fetch_overlap_, false, ar_on(), false, sink_.pcie_mode,
         pcie_cs_ != nullptr && pcie_fork_ != nullptr && pcie_join_ != nullptr,
-        m_bal_ != nullptr, prof_on_);
+        false, prof_on_);
     const int pcie_fetch_ctas = pcie_fetch_ov
         ? strata::core::pcie_fetch_overlap_ctas_env(std::getenv("STRATA_PCIE_OVERLAP_CTAS"))
         : 0;
     static const bool tail_renorm_env = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
     const bool pdl_on = G == 1 && pdl_supported() &&
-        (std::getenv("STRATA_DF_PDL") != nullptr ||((ar_on() ||dev_hits)&&!batch_rec_));
+        (std::getenv("STRATA_DF_PDL") != nullptr || (ar_on() && !batch_rec_));
     struct PdlScope {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
@@ -105,7 +104,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
     // BW-MEASURE (dispatch counters, include/strata/core/dispatch_stats.hpp): the window's counts go to the bin of this T and graph kind
     // (0 = zero-doorbell all-resident, 1 = doorbell graph with CPU / PCIe experts, 2 = batch)
     strata::dispatch::Scope dsp_scope(T, batch_rec_ ? 2 : (ar_on() ? 0 : 1));
-    strata::dispatch::notef("win groups=%ld all_resident=%ld device_plan=%ld", (long) G, (long) ar_on(), (long) (dev_hits ? 2 : dev_pcie ? 3 : device_plan_));
+    strata::dispatch::notef("win groups=%ld all_resident=%ld device_plan=%ld", (long) G, (long) ar_on(), (long) (dev_pcie ? 3 : device_plan_));
     if (layer_ar_active)
         strata::dispatch::notef("win layer_ar=1 resident=%ld partial=%ld pdl=%ld",
                                 (long) layer_ar_.resident_count, (long) layer_ar_.n_partial,
@@ -1796,11 +1795,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 : (uint32_t) ((int64_t) sidx * G + grp + 1);
             const int32_t* layer_res = hits_.d_res != nullptr ? (hits_.d_res + l * g.n_expert) : nullptr;
             layer_res = doorbell_res_ptr(layer_res, loop_on, pass, fetch_admit_active_);
-            if (dev_hits)
-                resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
-                                   hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                   plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
-            else if (dev_pcie) {
+            if (dev_pcie) {
                 resident_plan_pcie(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                    d_host_alias_ + (size_t) l * (size_t) g.n_expert, dev_pcie_max_m,
@@ -1955,41 +1950,6 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 if (!ac_ran) grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
             }
             stamp(l, 20, grp);
-        } else if (dev_hits) {
-            strata::dispatch::note("experts layer: partial residency, device_hits_plan (--pcie-frac 0: no flagA/flagB spins, no PCIe staging)");
-            stamp(l, 19, grp);
-            grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
-            stamp(l, 20, grp);
-            if (!l2pf.empty() && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
-                ev_fork_ != nullptr && ev_join_ != nullptr) {
-                note_prio_fork(cs);
-                strata::rt::event_record(ev_fork_, cs);
-                strata::rt::stream_wait_event(sh_cs_, ev_fork_, 0);
-                strata::kernels::l2_prefetch_ranges(l2pf[(size_t) (l + 1)], sh_cs_);
-                note_prio_tail(sh_cs_, -1);
-                strata::rt::event_record(ev_join_, sh_cs_);
-            }
-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
-            const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
-                                         native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
-            const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr && !fuse_rows &&
-                                 native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
-            hits_in_combine = zc_here ;
-            if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
-            stamp(l, 23, grp);
-            if (zc_here) {
-                // zero-copy combine: combine_k10_vec4_hits reads CPU misses directly from m_ymiss_ and GPU hits from hit_out
-            } else if (fuse_rows)
-                copy_rows_from_mapped_after(m_flag_, ring, parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                            p_dst, p_counts + 1, cs);
-            else if (dec_batch)
-                copy_rows_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K, N,
-                                      p_dst, p_counts + 1, cs);
-            else
-                copy_from_mapped(parts_out, m_ymiss_ + (size_t) tb * K * N, (int64_t) n * K * N, cs);
-            strata::dispatch::notef("experts layer: cpu rows via %ld (1 = fused wait+copy, 0 = wait then copy), hits in combine=%ld, zero copy=%ld", (long) fuse_rows, (long) hits_in_combine, (long) zc_here);
-            if (!hits_in_combine) moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
-            if (zc_here) parts_out = m_ymiss_ + (size_t) tb * K * N;
         } else {
             const bool use_skip = device_plan_ || dev_pcie;
             if (dev_pcie)
@@ -2000,24 +1960,19 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
                 copy_i32_from_mapped_unless(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
             } else {
-                if (fuse_wait_on() && !prof_on_ && m_bal_ == nullptr) {   // 143-amdk: one launch for the wait and the copy
+                if (fuse_wait_on() && !prof_on_) {   // 143-amdk: one launch for the wait and the copy
                     wait_copy_i32_from_mapped(m_flagA_, ring, pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 } else {
-                if (m_bal_ != nullptr)   // set_pcie_balance: the GPU's share starts as the plan arrives
-                    wait_flag_ge_stamped(m_flagA_, ring, nullptr, m_bal_ + ((int64_t) sidx * 2 + grp) * 4, cs);
-                else
-                    wait_flag_ge(m_flagA_, ring, cs);              // the pool published this group's GPU plan
+                wait_flag_ge(m_flagA_, ring, cs);              // the pool published this group's GPU plan
                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
                 }
             }
             // STRATA_PCIE_SIDE=1: the PCIe share (disjoint entries and hit_out rows after the VRAM ones)
             // runs on pc_cs_ beside the hit experts instead of serially after them; cs joins before combine.
-            const bool pc_side = pc_cs_ != nullptr && !pcie_fetch_ov && !prof_on_ && !device_plan_ && !use_skip && m_bal_ == nullptr && !remote_opt_;
+            const bool pc_side = pc_cs_ != nullptr && !pcie_fetch_ov && !prof_on_ && !device_plan_ && !use_skip && !remote_opt_;
             auto pcie_share = [&] {
                 if (use_skip) wait_flag_ge_or(m_flagB_, ring, skip_ + grp, cs);
-                else if (m_bal_ != nullptr)   // set_pcie_balance: the PCIe part starts
-                    wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 1, nullptr, cs);
-                else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
+                else wait_flag_ge(m_flagB_, ring, cs);                 // the missed experts are in staging (DMA) or mapped
                 if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
                     const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
                     uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
@@ -2054,7 +2009,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 }
                 grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
                 stamp(l, 20, grp);
-                // Under pcie_mode == 2 (no copy-engine DMA; m_bal_ == nullptr), flagB carries no additional data
+                // Under pcie_mode == 2 (no copy-engine DMA), flagB carries no additional data
                 // beyond flagA (and under device PCIe fill fast path, resident_plan_pcie already populated p_ptr2/p_dst2/p_counts[2]
                 // directly in GPU memory); joining pcie_join_ synchronizes both fetch_blobs writes and rebased p_ptr2.
                 if (strata::rt::stream_wait_event(cs, pcie_join_, 0) != strata::rt::Ok) {
@@ -2091,7 +2046,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                 strata::rt::event_record(ev_join_, sh_cs_);
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
-            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
+            const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch;   // 143-amdk
             const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr &&
@@ -2104,10 +2059,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
                                          skip_ + grp, ring, cs);
             } else {
                 if (!fuse_rows) {
-                    if (m_bal_ != nullptr)   // set_pcie_balance: ... and ends as it waits for the CPU's rows
-                        wait_flag_ge_stamped(m_flag_, ring, m_bal_ + ((int64_t) sidx * 2 + grp) * 4 + 2, nullptr, cs);
-                    else
-                        wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
+                    wait_flag_ge(m_flag_, ring, cs);           // the CPU's share is in the mapped rows
                 }
                 stamp(l, 23, grp);
                 if (zc_here) {

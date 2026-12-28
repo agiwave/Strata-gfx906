@@ -5,6 +5,7 @@
 // 不属于模块体系，不注册 module id，不参与 module::get 发现。
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace strata::module {

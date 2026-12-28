@@ -15,7 +15,17 @@
 
 #include <fcntl.h>
 #include <unistd.h>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <sys/wait.h>
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -791,6 +801,46 @@ std::string default_golden() { return "engine/tests/module/module_bitwise_golden
 
 // exec 一个全新子进程执行单个用例，结果字符串经管道回传；子进程崩溃/exit 而无结果则记 ABORT。
 std::string exec_isolated(const std::string& name) {
+#if defined(_WIN32)
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return "ABORT";
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    char exe[MAX_PATH] = {};
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    const std::string cmd = std::string("\"") + exe + "\" --child " + name + " " +
+                            std::to_string((unsigned long long) (uintptr_t) wr);
+    STARTUPINFOA si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = nul != INVALID_HANDLE_VALUE ? nul : GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = si.hStdOutput;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessA(nullptr, const_cast<char*>(cmd.c_str()), nullptr, nullptr, TRUE,
+                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) {
+        CloseHandle(rd);
+        return "ABORT";
+    }
+    char buf[256];
+    DWORD got = 0;
+    const BOOL rd_ok = ReadFile(rd, buf, sizeof buf - 1, &got, nullptr);
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (rd_ok && got > 0) {
+        buf[got] = 0;
+        return std::string(buf);
+    }
+    return "ABORT";
+#else
     int fds[2];
     if (pipe(fds) != 0) die("pipe", "");
     const pid_t pid = fork();
@@ -818,6 +868,7 @@ std::string exec_isolated(const std::string& name) {
         return std::string(buf);
     }
     return "ABORT";
+#endif
 }
 
 int run_test(const std::vector<CaseSpec>& list, const std::string& filter, const std::string& golden_path,
@@ -903,7 +954,7 @@ int run_test(const std::vector<CaseSpec>& list, const std::string& filter, const
 int main(int argc, char** argv) {
     bool update = false, mode_list = false;
     std::string filter, golden, child_name;
-    int child_fd = -1;
+    unsigned long long child_fd = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--update-golden") update = true;
@@ -912,7 +963,7 @@ int main(int argc, char** argv) {
         else if (a == "--golden" && i + 1 < argc) golden = argv[++i];
         else if (a == "--child" && i + 2 < argc) {
             child_name = argv[i + 1];
-            child_fd = std::atoi(argv[i + 2]);
+            child_fd = std::strtoull(argv[i + 2], nullptr, 10);
             i += 2;
         }
     }
@@ -952,8 +1003,13 @@ int main(int argc, char** argv) {
             TestCase c = sp.make();
             c.run();
             const std::string v = c.hash();
-            const ssize_t wr = write(child_fd, v.c_str(), v.size() + 1);
+#if defined(_WIN32)
+            DWORD wrn = 0;
+            WriteFile((HANDLE) (uintptr_t) child_fd, v.c_str(), (DWORD) (v.size() + 1), &wrn, nullptr);
+#else
+            const ssize_t wr = write((int) child_fd, v.c_str(), v.size() + 1);
             (void) wr;
+#endif
             _exit(0);
         }
         _exit(2);

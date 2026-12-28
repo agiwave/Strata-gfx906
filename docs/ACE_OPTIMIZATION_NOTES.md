@@ -77,3 +77,11 @@ agierCompute（ACE）时参考。ACE 是唯一计算后端，以下条目不应�
 - 删除 `SuffixDrafter` 的 SAM 后，进一步移除 Qwen4 弹性 KV/GDN 的 VMM 实现：`ElasticPool`、`GdnElasticRegistry`、`qsa_kv_elastic_*`/`qsa_state_elastic_*`/`session_gdn_elastic_*` 保留为静态 KV 兼容桩（返回非弹性默认值），`kvg` 弹性路径降级为空操作。
 - 删除 `STRATA_SLOT_GDN_ELASTIC`/`STRATA_KV_GROW` 的 VMM 内存借用实现；短期 KV 采用静态分配，后续在 ACE 内存接口之上实现分页 KV 与多设备放置。
 - 删除 `expert_cache.hpp` 中 `STRATA_USE_HIP` 条件成员。
+
+## 2026-12-28 简化第七批（移除 MoE 冷/热专家的 CPU/PCI 份额区分）
+- 结论：ACE 是唯一计算后端，主机 CPU 专家执行路径已不存在；冷/热专家与 miss 全部由 ACE 设备处理。
+- 删除 `cpu_moe_pool.{hpp,cpp}`（`CpuMoeMissPool`、`plan_cpu_moe_activation`、`CpuExpertsConfig`）与 `pcie_share_rule.hpp`（`PcieAuto` 份额公式），以及 `defaults_026.hpp` 的 `pcie_start_frac`。
+- `expert_source.cpp`：删除 `PcieModel`、`ExpertDispatch::pcie_num`、`GpuPlanSink::device_hits_only`、reference placement 校验、PCIe 份额排序选择与全部主机 CPU 执行代码；miss 统一经 ACE 设备 staging（`kind=1`），staging 容量/未 pin 时显式失败；verify 窗口 staging 容量 `kStagingBlobs` 16 -> 64。
+- `verify.{hpp,cpp}`/`verify_window.cpp`：删除 PCIe 余额采样（`m_bal_`/`h_bal_`/`set_pcie_balance`/`pause_pcie_balance`/`pcie_balance_on`）、`no_pcie_share`/`pcie_only_share` 与 `STRATA_VERIFY_DEVICE_HITS` 纯设备命中计划（无 CPU 执行后语义失效）。
+- `generate.cpp` 等：删除 `--pcie-frac`/`--cpu-experts`、`pcie_num`/`pcie_frac`/`pcie_probe_gbps`、serve 侧 `CpuMoeMissPool`/`PcieAuto` 在线校准、请求参数 `pcie_frac`、draft-costs 中的 `pcie` 份额；保留 `probe_pcie_h2d_gbps`（prompt 规划与层拆分链路代价模型）与 `STRATA_DEVICE_PCIE_FILL` 设备端 fill。
+- 验证（CUDA 后端）：`test_compute_plan` 4751 全过；`test_modules` 840/1、`test_module_kernels` 116/31、`test_module_bitwise` 42/7、`qwen4-block-test` 21/24，与既有基线失败集合一致，无回归。

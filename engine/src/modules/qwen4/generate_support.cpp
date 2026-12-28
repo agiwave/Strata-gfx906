@@ -585,8 +585,8 @@ void usage() {
                  "                       its final residual rows and its argmaxes: two builds that do the same\n"
                  "                       arithmetic write the same file (use with --spec-follow, --adapt-every 0)\n"
                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
-                 "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
-                 "                       when you give none). Decode about 3% slower with the model mostly cached\n"
+                 "                       same answer on every run: every missed expert is staged on the ACE device.\n"
+                 "                       Decode about 3% slower with the model mostly cached\n"
                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
@@ -856,7 +856,6 @@ void drive_pool_split_impl(void* user, const float* x_f, const int32_t* ids, int
     d.d.plan = s->plan[st];
     d.d.cache_base = s->cache_base[st];
     d.d.cache_slot_off = s->cache_slot_off[st];
-    d.d.pcie_num = s->pcie_num[st];
     drive_pool_multi_impl(s->base, x_f, ids, n_tok, k, out, layer, arithmetic);
 }
 void drive_pool_split(void* u, const float* x, const int32_t* ids, int64_t n, int64_t k, float* out, int64_t l) {
@@ -1441,16 +1440,6 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
     return true;
 }
 
-/// 0.1.43: PcieAuto also refines a layer split's shares, each stage by its own probed link.  0.2.10.1: on by default for a discrete CUDA card
-/// (strata/core/pcie_share_rule.hpp), STRATA_PCIE_AUTO_SPLIT=0 restores the fixed probe share; HIP stays opt-in (=1), as does an integrated GPU.
-bool pcie_auto_split_ok() {
-    static const bool on = [] {
-        const bool hip = true;
-        return strata::pcie_auto_split_default(true, spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_AUTO_SPLIT"));
-    }();
-    return on;
-}
-
 [[maybe_unused]] bool decode_defaults_arch_ok() {
     return false;
 }
@@ -1459,17 +1448,7 @@ bool pcie_auto_split_ok() {
     return decode_defaults_arch_ok();
 }
 
-[[maybe_unused]] bool pcie_share_gfx12_default() {
-    return false;
-}
-
-[[maybe_unused]] bool pcie_auto_fork_arch_ok() {
-    static const bool on = [] {
-        const char* pfd = ::strata::program::RuntimeConfig::value("STRATA_PCIE_FRAC_DEFAULT");
-        return pfd != nullptr && std::strcmp(pfd, "auto") == 0;
-    }();
-    return on;
-}double probe_pcie_h2d_gbps(std::string* samples) {
+double probe_pcie_h2d_gbps(std::string* samples) {
     constexpr size_t kBytes = 32ull << 20;
     constexpr int kBursts = 6;
     constexpr int kWakeCopies = 8;   // 8 x 32 MiB = 256 MiB continuous DMA train (0 extra VRAM) to wake ASPM / P8 links
@@ -1524,15 +1503,6 @@ bool pcie_auto_split_ok() {
     strata::rt::free_host(h);
     if (bw > 0.0) g_last_h2d_gbps = bw;
     return bw;
-}
-
-// The PCIe share of the missed experts for a link measured at `gbps`: `base` (the share measured on x16 links) from
-// 20 GB/s up, and below that in proportion to the bandwidth, so the time the link spends on its share stays about
-// what the x16 share costs.  Continuous (#485): before, 19.9 GB/s gave 0.42 and 20.0 the full 0.55 (and 4.0 GB/s
-// gave 0.08, 3.9 none), so a reading near either edge moved the share by a quarter of its range.  From 20 GB/s up
-// (an x16 PCIe 4/5 link: ~26-28 GB/s) the share is unchanged.
-double pcie_frac_for_gbps(double gbps, double base) {
-    return gbps <= 0.0 ? base : base * std::min(1.0, gbps / 20.0);
 }
 
 // --pool-affinity measure: `all` against `p-cores` on a hybrid CPU, timed on this pack's own experts.
@@ -1632,24 +1602,6 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
     return take_p ? cpu::PoolAffinity::PCores : cpu::PoolAffinity::All;
 }
 
-/// The ceiling of the CPU/PCIe miss share the auto rules use (PcieAuto, its start value and the later stages of a layer split) and the pool factor k
-/// of the rule (strata/core/pcie_share_rule.hpp).  0.2.10.1 defaults on a discrete card: ceiling 0.95 and k falling with the pool rate (2 workers
-/// 31 -> 63 tok/s, 4 workers 56 -> 79, a strong pool unchanged: k is 1.85 from 30 GB/s of expert bytes and the shares stay below 0.60); an integrated
-/// GPU (Strix Halo and the other APUs, whose "link" is the shared memory) and STRATA_DEFAULTS=026 keep 0.60 and 1.85.  STRATA_PCIE_SHARE_MAX /
-/// STRATA_PCIE_K_RULE=0 or 1 set either by hand.
-double pcie_share_max() {
-    static const double v = strata::pcie_share_ceiling(spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_SHARE_MAX"));
-    return v;
-}
-double pcie_pool_k(double r) {
-    static const bool on = strata::pcie_k_rule_default(spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_K_RULE"));
-    return strata::pcie_pool_k(r, on);
-}
-bool pcie_fast_link_enabled() {
-    static const bool on = strata::pcie_fast_link_on(spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_FAST_LINK"));
-    return on;
-}
-
 // ---- STRATA_EXPERT_NIBBLE=1 (strata/core/expert_nibble.hpp): the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as
 // 4-bit codes in their VRAM slots.  Everything below runs only with the switch on.
 
@@ -1714,12 +1666,12 @@ double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
 // verifier gets the gated measure (core/gated_proposal.hpp).  That is exact only where the window choice cannot see a draw or a
 // timing that the next rounds draw again.  Where it cannot be kept, say why and return false: the caller keeps the older rule
 // (a warning, not a refusal).
-bool gated_proposal_usable(bool serial_single_device, int lookup_chain, int adapt_swaps, bool pcie_share, bool own_window_rule,
+bool gated_proposal_usable(bool serial_single_device, int lookup_chain, int adapt_swaps, bool own_window_rule,
                                   int window, double min_p) {
     const char* why = nullptr;
     if (why == nullptr && !serial_single_device) why = "it needs serial decode on one device";
-    if (why == nullptr && (lookup_chain != 0 || adapt_swaps != 0 || pcie_share))
-        why = "it needs --lookup-chain 0, --adapt-swaps 0 and --pcie-frac 0";
+    if (why == nullptr && (lookup_chain != 0 || adapt_swaps != 0))
+        why = "it needs --lookup-chain 0 and --adapt-swaps 0";
     if (why == nullptr && own_window_rule) why = "STRATA_SPEC_COST, STRATA_SPEC_T_CYCLE, DFlash2 and --spec-corrupt change the window by their own rule";
     if (why == nullptr && window > strata::core::gated::kRows) why = "the window is wider than 8 rows";
     if (why == nullptr && (!std::isfinite(min_p) || min_p < 0.0)) why = "--spec-min-p must be a finite number >= 0";

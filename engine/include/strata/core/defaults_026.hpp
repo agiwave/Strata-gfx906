@@ -29,13 +29,4 @@ inline bool qwen_defaults_026() {
     return on;
 }
 
-/// The decode miss split's start value (the share of a native pack's missing experts the CPU pool takes) when --pcie-frac is not given:
-/// NVFP4 packs 0.25, other native packs 0.55 (the x16 share), and 0.15 on gfx12 (0.2.7) unless STRATA_PCIE_FRAC_DEFAULT=old or the master
-/// switch is 026; a canonical pack 0.2.
-inline double pcie_start_frac(bool nvfp4_pack, bool native_pack, bool gfx12_default, bool pf_old, bool v026 = false) {
-    if (nvfp4_pack) return 0.25;
-    if (!native_pack) return 0.2;
-    return gfx12_default && !pf_old && !v026 ? 0.15 : 0.55;
-}
-
 }  // namespace strata

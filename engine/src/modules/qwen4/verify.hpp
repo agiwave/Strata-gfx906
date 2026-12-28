@@ -469,7 +469,6 @@ public:
         always_publish_ = on;
         if (on) {
             device_plan_ = false;
-            device_hits_ = false;
             device_pcie_fill_ = false;
             device_pcie_fill_solo_ = false;
             device_pcie_fill_batch_ = false;
@@ -478,7 +477,7 @@ public:
     /// 0.1.43: the adaptive tier's overlap gate (see AdaptGate).  Refused (false) with the device-planned layers (E-6),
     /// which never ask the host.  The pointer must outlive the verifier's windows.
     bool set_adapt_gate(AdaptGate* g) {
-        if (g != nullptr && (device_plan_ || device_hits_ ||
+        if (g != nullptr && (device_plan_ ||
                              device_pcie_fill_active(/*batch_rec=*/false) ||
                              device_pcie_fill_active(/*batch_rec=*/true))) return false;
         adapt_gate_ = g;
@@ -568,37 +567,19 @@ public:
     /// STRATA_ADAPT_FETCH's admissions).
     /// It gets this verifier's stream; false (with the message in `err`) fails the launch.
     void set_pre_launch(std::function<bool(strata::rt::Stream cs, std::string& err)> f) { pre_launch_ = std::move(f); }
-    /// the pool never plans a PCIe share (--pcie-frac 0): the window skips that path.  Before the first run.
-    void set_no_pcie_share(bool on) { no_pcie_share_ = on; }
-    bool device_hits_active() const {
-        return device_hits_ && no_pcie_share_ && !ar_on() && !always_publish_ && remote_opt_ == nullptr &&
-               adapt_gate_ == nullptr && m_bal_ == nullptr;
-    }
     /// Opt-in `STRATA_DEVICE_PCIE_FILL=1`: upload fixed-placement `[n_layers * n_expert]` device-visible pinned
     /// host-alias pointers (0 if unpinned) and enable device-side PCIe-only miss planning before the first `run`.
-    static constexpr int64_t kStagingBlobs = 16;
+    static constexpr int64_t kStagingBlobs = 64;   // one full verify window of distinct missed experts (kWindowMaxT * K)
     bool set_device_pcie_aliases(const uint64_t* host_aliases, int64_t count, std::string& err);
-    void set_pcie_only_share(bool on) { pcie_only_share_ = on; }
     bool device_pcie_fill_active(bool batch_rec = false, bool tree_rec = false, bool loop_on = false) const {
         const bool single_stage = (lb_ == 0 && g_ != nullptr && le_ == g_->n_layers && next_ == nullptr && hflag_in_d_ == nullptr);
         return strata::core::device_pcie_fill_eligible(
             device_pcie_fill_, ar_on(), always_publish_, batch_rec, tree_rec, loop_on,
-            no_pcie_share_, pcie_only_share_, sink_.pcie_mode, remote_opt_ != nullptr, adapt_gate_ != nullptr,
-            m_bal_ != nullptr, peer_ != nullptr || peer_autonomous_, single_stage, hits_.d_res != nullptr,
+            sink_.pcie_mode, remote_opt_ != nullptr, adapt_gate_ != nullptr,
+            peer_ != nullptr || peer_autonomous_, single_stage, hits_.d_res != nullptr,
             hits_.cache_base != nullptr, d_host_alias_ != nullptr, skip_ != nullptr && m_dev_skip_ != nullptr,
             strata::core::tail_skip_rank(), device_pcie_fill_batch_, device_pcie_fill_solo_);
     }
-
-    /// The PCIe count of each layer from measured costs (PcieModel) instead of a fixed share: the spin kernels stamp
-    /// each step's GPU work (the plan's arrival, the PCIe part's start, the wait for the CPU's rows; GPU clock), the host
-    /// times its pool, and after each window *model (the dispatch's) takes the costs. One GPU, no batch slots. Set
-    /// before `init` (the stamps are captured). `paused`: a request's own --pcie-frac holds meanwhile.
-    void set_pcie_balance(PcieModel* model) { bal_ = model; }
-    void pause_pcie_balance(bool paused) {
-        bal_paused_ = paused;
-        if (bal_ != nullptr && m_bal_ != nullptr) bal_->on = !paused;
-    }
-    bool pcie_balance_on() const { return bal_ != nullptr && m_bal_ != nullptr; }
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
@@ -793,11 +774,8 @@ private:
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
-    bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
     bool device_pcie_fill_ = false;       ///< STRATA_DEVICE_PCIE_FILL=1 (default off): on-device lookup+fill for pinned PCIe-only misses
     bool fetch_admit_active_ = false;     ///< STRATA_ADAPT_FETCH active: repeated loop passes cannot trust hits_.d_res
-    bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
-    bool pcie_only_share_ = false;        ///< fixed-placement --pcie-frac 1.0 without adaptive fetch/eviction
     unsigned long long* d_host_alias_ = nullptr;   ///< device [n_layers * n_expert] pinned host UVA aliases (0 if unpinned)
     uint32_t* h_dev_skip_ = nullptr;      ///< mapped host per-step device-skip indicator (1 = device handled step k)
     uint32_t* m_dev_skip_ = nullptr;
@@ -1001,16 +979,6 @@ private:
     bool mk_in_graph_ = false;
     bool megakernel_stall_take();
     void megakernel_off();
-    // set_pcie_balance: per step (layer x group, stride 2 groups) the GPU's clock as the plan arrives, as the PCIe
-    // part starts and as it waits for the CPU rows (4 words a step); the pool's ms, its experts, the PCIe ones, and
-    // whether the step had a plan
-    unsigned long long* h_bal_ = nullptr; unsigned long long* m_bal_ = nullptr;
-    std::vector<double> bal_p_;
-    std::vector<int32_t> bal_nc_, bal_np_;
-    std::vector<char> bal_ok_;
-    PcieModel* bal_ = nullptr;
-    bool bal_paused_ = false;
-    void pcie_balance_window(int64_t steps, int G);
     strata::rt::Event commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
     strata::rt::Stream copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)

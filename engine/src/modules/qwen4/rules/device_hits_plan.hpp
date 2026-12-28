@@ -1,15 +1,11 @@
-// include/strata/core/device_hits_plan.hpp - partial-VRAM on-device hit planning and tail-skip weight renormalization.
+// include/strata/core/device_hits_plan.hpp - on-device PCIe fill planning and tail-skip weight renormalization.
 //
 // MIT License
 // Copyright (c) 2026 Niko1221 and the Strata contributors
 //
-// In hybrid VRAM+RAM decode with --pcie-frac 0 (zero PCIe expert staging), every GPU-computed expert of a verify window
-// comes from the on-device VRAM cache (`res_layer[e] >= 0`), while the CPU worker pool computes the missed experts
-// (`res_layer[e] < 0`) into mapped `m_ymiss_`.  Building the VRAM hit plan on the device (`resident_hits_plan`, matching
-// `expert_pool_dispatch_multi`'s exact layout when `fetches == 0`) eliminates the per-layer host-spin barriers on
-// `m_flagA_` and `m_flagB_`, the mapped `m_plan_` copy, and the three empty PCIe staging kernel launches (`fetch_blobs`,
-// `rebase_ptrs`, `grouped`), letting GPU VRAM hits overlap 100% with CPU RAM misses while keeping bitwise-identical
-// expert assignments to `--pcie-frac 0`.
+// With STRATA_DEVICE_PCIE_FILL=1 (fixed-placement pinned host aliases, pcie_mode == 2), the device builds the full
+// verify-window plan itself (`resident_plan_pcie`): VRAM hit groups plus the missed experts staged on the ACE device,
+// eliminating the per-layer host-spin barriers on `m_flagA_`/`m_flagB_` and the mapped `m_plan_` copy.
 //
 // Also provides the reference contract for `STRATA_ROUTE_TAIL_RENORM=1`, which renormalizes each token's remaining
 // routing weights to preserve its router weight sum when `STRATA_ROUTE_TAIL_SKIP > 0` drops low-rank missed experts.
@@ -64,14 +60,13 @@ inline int device_pcie_fill_max_m_env(const char* env, int per) {
 /// PCIe-only miss groups, `pcie_mode == 2`, single-stage full model, zero adaptive fetch/eviction, zero CPU-mixed
 /// share, no peer/remote GPU). Defaults (`batch_u70_on = false`, `solo_env_on = true`) keep 19-arg callers identical.
 inline bool device_pcie_fill_eligible(bool env_on, bool ar_on, bool always_publish, bool batch_rec, bool tree_rec,
-                                      bool loop_on, bool no_pcie_share, bool pcie_only_share, int pcie_mode,
-                                      bool has_remote, bool has_adapt_gate, bool has_bal, bool has_peer,
-                                      bool single_stage, bool has_d_res, bool has_cache_base, bool has_host_alias,
-                                      bool has_skip, int tail_skip_rank, bool batch_u70_on = false,
-                                      bool solo_env_on = true) {
+                                      bool loop_on, int pcie_mode, bool has_remote, bool has_adapt_gate,
+                                      bool has_peer, bool single_stage, bool has_d_res, bool has_cache_base,
+                                      bool has_host_alias, bool has_skip, int tail_skip_rank,
+                                      bool batch_u70_on = false, bool solo_env_on = true) {
     const bool mode_ok = batch_rec ? batch_u70_on : solo_env_on;
-    return env_on && mode_ok && !ar_on && !always_publish && !tree_rec && !loop_on && !no_pcie_share &&
-           pcie_only_share && pcie_mode == 2 && !has_remote && !has_adapt_gate && !has_bal && !has_peer &&
+    return env_on && mode_ok && !ar_on && !always_publish && !tree_rec && !loop_on &&
+           pcie_mode == 2 && !has_remote && !has_adapt_gate && !has_peer &&
            single_stage && has_d_res && has_cache_base && has_host_alias && has_skip && tail_skip_rank == 0;
 }
 

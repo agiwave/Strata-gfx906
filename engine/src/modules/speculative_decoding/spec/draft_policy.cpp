@@ -279,13 +279,7 @@ bool read_cost_file(const std::string& path, const std::string& key, CostFile& o
     while (std::getline(f, line)) {
         if (line == "end") { ended = true; break; }
         if (line.rfind("share ", 0) == 0) continue;   // legacy CPU prompt share (no longer used)
-        if (line.rfind("pcie ", 0) == 0) {
-            char* e = nullptr;
-            const double s = std::strtod(line.c_str() + 5, &e);
-            if (e == line.c_str() + 5 || *e != '\0' || !(s >= 0.0) || !(s <= 1.0)) { why = "a malformed PCIe share"; return false; }
-            out.pcie_frac = s;
-            continue;
-        }
+        if (line.rfind("pcie ", 0) == 0) continue;   // legacy PCIe share (the CPU/PCI split is gone)
         if (line.rfind("state ", 0) == 0) {   // calibration lines (DraftPolicy::start_calibration); a file without them has no calibration done
             if (line != "state 0" && line != "state 1") { why = "a malformed state"; return false; }
             out.state_effect = line == "state 1";
@@ -412,10 +406,6 @@ bool write_cost_file(const std::string& path, const CostFile& c, std::string& wh
                     }
                 f << "\n";
             }
-        }
-        if (c.pcie_frac >= 0.0) {
-            std::snprintf(b, sizeof b, "pcie %.3f\n", std::min(c.pcie_frac, 1.0));
-            f << b;
         }
         f << "end\n";
         f.flush();

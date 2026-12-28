@@ -43,7 +43,6 @@
 #include "rules/watchdog_limits.hpp"
 #include "rules/adapt_coverage_rules.hpp"
 #include "rules/low_vram_rules.hpp"
-#include "strata/core/cpu_moe_pool.hpp"
 #include "rules/slot_drafter_fit.hpp"
 #include "rules/repeatable_mode.hpp"
 #include "rules/batch_telemetry.hpp"
@@ -126,7 +125,6 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/spill_gate.hpp"
-#include "strata/core/pcie_share_rule.hpp"
 #include "verify.hpp"
 #include "mtp.hpp"
 #include "mtp_indirect_contract.hpp"
@@ -771,12 +769,6 @@ struct Options {
     std::string mtp;
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
     bool mtp_window_given = false;
-    /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
-    /// pinned arena while the CPU computes the rest (verify windows).
-    double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
-    bool pcie_frac_auto = false;     ///< universal dynamic CPU-miss vs PCIe-DMA share calibration (CpuMoeMissPool)
-    double pcie_probe_gbps = 0.0;    ///< the start-up probe's reading (for CpuMoeMissPool)
-    std::string cpu_experts;         ///< --cpu-experts auto|0|N (overrides STRATA_CPU_EXPERTS)
     std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
     /// Plan v0.3 P6: every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
@@ -1034,9 +1026,7 @@ struct SplitDrive {
     std::vector<strata::core::GpuPlanSink*> plan;
     std::vector<const uint8_t*> cache_base;
     std::vector<const uint64_t*> cache_slot_off;
-    std::vector<int> pcie_num;
 
-    // One slot even without a split: PcieAuto writes pcie_num[0] on a single card (fix_pcie_share, pcie_auto_step).
     SplitDrive() { resize(1); }
 
     /// Size every per-stage array at once.  There is no fixed cap: the only bound is the number of visible GPUs
@@ -1047,7 +1037,6 @@ struct SplitDrive {
         plan.assign((size_t) stages, nullptr);
         cache_base.assign((size_t) stages, nullptr);
         cache_slot_off.assign((size_t) stages, nullptr);
-        pcie_num.assign((size_t) stages, 0);
     }
 };
 void drive_pool_split_impl(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
@@ -1063,8 +1052,6 @@ struct GpuStage {
         :ver(config),ver_b(config),sp(config){}
     int dev = 0;
     int64_t lb = 0, le = 0;
-    double pcie_frac = 0.0;
-    double link_gbps = 0.0;   ///< this card's probed host->device bandwidth (PcieAuto's per-stage share)
     strata::memory::WeightStore weights;                 ///< its dense weights (arena + table)
     strata::core::NativeDense dense;
     strata::core::NativeHead head;
@@ -1469,9 +1456,6 @@ private:
 bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g, std::string& summary,
                           uint64_t& digest, std::string& err) ;
 
-/// 0.1.43: PcieAuto also refines a layer split's shares, each stage by its own probed link.  0.2.10.1: on by default for a discrete CUDA card
-/// (strata/core/pcie_share_rule.hpp), STRATA_PCIE_AUTO_SPLIT=0 restores the fixed probe share; HIP stays opt-in (=1), as does an integrated GPU.
-bool pcie_auto_split_ok() ;
 
 // 0.1.43: the HIP defaults of the decode speed push (route tail skip, measured PCIe share) were measured on gfx1201 (Radeon AI PRO
 // R9700) and apply on gfx1200 / gfx1201 only; every other AMD part (gfx11, gfx906, ...) keeps its earlier behaviour.  CUDA: always true.
@@ -1480,20 +1464,6 @@ bool pcie_auto_split_ok() ;
 /// 0.1.44: the pipelined decode puts the drafter on the first stage's card by default where it was measured (gfx12; the HIP builds
 /// only).  STRATA_MTP_STAGE0=0 / 1 decides either way.
 [[maybe_unused]] bool mtp_first_default_on() ;
-
-/// 0.2.7: gfx12 native packs start their decode miss split at 0.15 instead of the x16 share 0.55.  Measured on an R9700
-/// (p620, IQ3_S, 24576 expert pairs of which 13207 resident): --pcie-frac 0.15 decodes 94.6 tok/s at 8K against 86.1 and
-/// 84.4 against 67.2 at 32K (rotated pairs; at 64K the window is attention-bound and it is +4.7%); under serve/server.py a
-/// short chat decodes 93.2 against 84.4.  The CPU lane rounds a missing expert's FP32 rows differently from the GPU lane,
-/// so this changes bits; the first-token KL of 0.0 against 0.55 is 0.0013 mean with the same top-1 in 12 of 12 prompts
-/// (below the engine's own implementation-noise scale).  An explicit --pcie-frac always wins, and
-/// STRATA_PCIE_FRAC_DEFAULT=old restores the old share; the HIP-only gate keeps every CUDA build on its own measured
-/// values.
-[[maybe_unused]] bool pcie_share_gfx12_default() ;
-
-// HIP outside gfx12: the same refinement, opt-in with STRATA_PCIE_FRAC_DEFAULT=auto (#2224), and on by default on discrete
-// gfx103x (#4007) and discrete RDNA3 (gfx1100 / gfx1101 / gfx1102; STRATA_GFX11_DEFAULTS=0 or STRATA_PCIE_FRAC_DEFAULT=old turns it off).
-[[maybe_unused]] bool pcie_auto_fork_arch_ok() ;
 
 // The effective host->device bandwidth of the PCIe link: copies from pinned host memory, as the expert arena's
 // reads are.  The native default share (0.55) was measured on x16 links (~26-28 GB/s); a x8 card in a x8 slot
@@ -1508,13 +1478,6 @@ bool pcie_auto_split_ok() ;
 // burst's reading for the log.
 inline double g_last_h2d_gbps = -1.0;   // the last probe's reading, for the prompt planner (#2824)
 double probe_pcie_h2d_gbps(std::string* samples = nullptr);
-
-// The PCIe share of the missed experts for a link measured at `gbps`: `base` (the share measured on x16 links) from
-// 20 GB/s up, and below that in proportion to the bandwidth, so the time the link spends on its share stays about
-// what the x16 share costs.  Continuous (#485): before, 19.9 GB/s gave 0.42 and 20.0 the full 0.55 (and 4.0 GB/s
-// gave 0.08, 3.9 none), so a reading near either edge moved the share by a quarter of its range.  From 20 GB/s up
-// (an x16 PCIe 4/5 link: ~26-28 GB/s) the share is unchanged.
-double pcie_frac_for_gbps(double gbps, double base) ;
 
 // --pool-affinity measure: `all` against `p-cores` on a hybrid CPU, timed on this pack's own experts.
 //
@@ -1539,61 +1502,6 @@ inline std::thread g_warm_thr;
 struct WarmJoin { ~WarmJoin() { if (g_warm_thr.joinable()) g_warm_thr.join(); } };
 
 inline WarmJoin g_warm_join;
-
-/// The ceiling of the CPU/PCIe miss share the auto rules use (PcieAuto, its start value and the later stages of a layer split) and the pool factor k
-/// of the rule (strata/core/pcie_share_rule.hpp).  0.2.10.1 defaults on a discrete card: ceiling 0.95 and k falling with the pool rate (2 workers
-/// 31 -> 63 tok/s, 4 workers 56 -> 79, a strong pool unchanged: k is 1.85 from 30 GB/s of expert bytes and the shares stay below 0.60); an integrated
-/// GPU (Strix Halo and the other APUs, whose "link" is the shared memory) and STRATA_DEFAULTS=026 keep 0.60 and 1.85.  STRATA_PCIE_SHARE_MAX /
-/// STRATA_PCIE_K_RULE=0 or 1 set either by hand.
-double pcie_share_max() ;
-double pcie_pool_k(double r) ;
-bool pcie_fast_link_enabled() ;
-
-// 0.1.42, CUDA single-GPU serve, no --pcie-frac: the share refined from what the CPU pool measures in the first decode
-// windows.  The balance share of the missed experts is link / (link + CPU rate).  The link is the start-up probe; the CPU
-// rate is the expert bytes over the pool's wall time per missed expert (ExpertDispatch::ms_run / multi_misses), which the
-// engine already times.  The best shares measured with the route tail skip on (RTX 3060 0.15-0.20, Tesla P100 0.20, RTX
-// A4000 flat from 0.15 to 0.40; the 0.1.41 rule gave 0.55, 0.29, 0.30) lie within one 0.05 step of link / (link + 1.85 x pool rate).
-// Three updates at most (after 48, then 96 and 96 more windows), each rounded to 0.05, so a noisy window cannot move
-// the share by less than a step and it stops moving after the third.  STRATA_PCIE_FRAC_DEFAULT=old keeps the 0.1.41 rule.
-struct PcieAuto {
-    static constexpr double kPoolFactor = 1.85;
-    bool on = false;
-    double link_gbps = 0.0, blob_bytes = 0.0;
-    double mark_ms = 0.0;
-    int64_t mark_jobs = 0;
-    double acc_ms = 0.0;
-    int64_t acc_jobs = 0;
-    int acc_win = 0, updates = 0;
-    void mark(double ms_run, int64_t jobs) { mark_ms = ms_run; mark_jobs = jobs; }
-    /// After a decode window: the new share, or -1 while there is nothing to change.  `tc_us`/`rate` get the reading.
-    double window(double ms_run, int64_t jobs, double cur, double* tc_us, double* rate) {
-        if (!on) return -1.0;
-        acc_ms += ms_run - mark_ms;
-        acc_jobs += jobs - mark_jobs;
-        mark(ms_run, jobs);
-        ++acc_win;
-        if (acc_win < (updates == 0 ? 12 : 48)) return -1.0;
-        if (acc_jobs < 300) {          // too few missed experts to read the pool's speed (everything hits): look again
-            if (acc_win >= 2000) on = false;
-            return -1.0;
-        }
-        const double tc = acc_ms * 1000.0 / (double) acc_jobs;
-        acc_ms = 0.0;
-        acc_jobs = 0;
-        acc_win = 0;
-        if (++updates >= 3) on = false;
-        if (!(tc > 1.0) || !(blob_bytes > 0.0) || !(link_gbps > 0.0)) return -1.0;
-        const double r = blob_bytes / (tc * 1e-6) / 1e9;
-        const double f = strata::pcie_share_for_fast(
-            link_gbps, r, pcie_share_max(),
-            strata::pcie_k_rule_default(spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_K_RULE")),
-            pcie_fast_link_enabled());
-        *tc_us = tc;
-        *rate = r;
-        return std::fabs(f - cur) < 0.025 ? -1.0 : f;
-    }
-};
 
 // ---- STRATA_EXPERT_NIBBLE=1 (strata/core/expert_nibble.hpp): the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as
 // 4-bit codes in their VRAM slots.  Everything below runs only with the switch on.
@@ -1652,7 +1560,7 @@ double ple_direct_rows_per_s(strata::kernels::PleTable& t) ;
 // verifier gets the gated measure (core/gated_proposal.hpp).  That is exact only where the window choice cannot see a draw or a
 // timing that the next rounds draw again.  Where it cannot be kept, say why and return false: the caller keeps the older rule
 // (a warning, not a refusal).
-bool gated_proposal_usable(bool serial_single_device, int lookup_chain, int adapt_swaps, bool pcie_share, bool own_window_rule,
+bool gated_proposal_usable(bool serial_single_device, int lookup_chain, int adapt_swaps, bool own_window_rule,
                                   int window, double min_p) ;
 
 // A draft at MTP cell c is sampled at counter c+1. The next target starts
@@ -1708,14 +1616,14 @@ void peer_autonomous_guard(strata::mixture_of_experts::PeerExpertTier& peer, con
 
 // --deterministic / STRATA_DETERMINISTIC=1 (opt-in, off by default; ioq-sweep 2026-12-01): which experts of a token run on the CPU and which on the GPU depends on timing
 // (the adaptive tier's copies landing, the prefill's CPU share), and the CPU and GPU kernels do not give the same last bits, so two runs of the same prompt can diverge.
-// This mode computes every missed expert on the GPU (--pcie-frac 1 when none is given) and fixes the
+// This mode stages every missed expert on the ACE device and fixes the
 // draft policy's window sizes (STRATA_SPEC_FIXED=1 when it is not set; a window's size is a batch shape, and the live round times would pick it): 6 of 6 runs gave the same tokens, and two runs
 // with STRATA_LOGITS_DUMP the same logits byte for byte (RTX A6000, IQ3_S pack, MTP spec 4, default cache; decode about 3% slower than the default flags).
 inline bool g_deterministic = false;
 // STRATA_REPEATABLE=1 (opt-in, prepared for the owner's decision on a repeatable default, KQP-TAKE 0.2.34): the same tokens on every run
 // whatever the RAM free at start-up.  --deterministic's "every miss on the GPU" only reaches the misses whose blobs sit in the pinned RAM
 // complement (the in-graph copy kernel reads them through its device alias); the complement is sized by the free RAM, so the CPU / GPU
-// split, and the tokens, still follow it.  This mode keeps every non-resident miss on the CPU instead (--pcie-frac 0 when none is given),
+// split, and the tokens, still follow it.  Every non-resident miss is staged on the ACE device instead,
 // so the split depends only on the GPU cache.  The adaptive swaps stay on: for one chat their rounds fall at fixed windows of the one
 // request (no adaptive overlap, which is timed), so the cache, and the tokens, repeat.  The prefill's CPU share is off and the window
 // table fixed, as --deterministic.  What it promises: the same answer for a single chat on the same card, whatever the RAM state;
@@ -1724,7 +1632,7 @@ inline bool g_deterministic = false;
 // between rounds).  Freezing the adaptive tier was measured and dropped: it does not fix that, and it costs decode (R9700 8% at 4K,
 // RTX 5070 about half the short decode, --batch 4 -11..-17%).  Measured: RTX 5070 (Qwen4 GSQ-RCO-Q4_K_S, 4K prompt, 128 ids), pinned
 // budgets 1 and 8 GiB give byte-identical logits, short decode 205 vs 197 tok/s default; R9700 (Ultra) 3 of 3 starts the same, d4k
-// 148.0 vs 149.7 tok/s; the numbers are in phaseA-tests\kqp-take.  It wins over --deterministic's --pcie-frac 1.  Measured per request:
+// 148.0 vs 149.7 tok/s; the numbers are in phaseA-tests\kqp-take.  Measured per request:
 // over several requests in one process the adaptive tier's swap history can still move an answer (R9700 Ultra, 1.2K -> 4K -> 16K, the
 // tier on); with the tier frozen (--adapt-every 100000 --adapt-swaps 0) those runs were bit-equal.
 inline bool g_repeatable = false;

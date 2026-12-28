@@ -16,9 +16,24 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)
 # ACE 运行时与后端插件目录（AgierCompute 构建产物）。
 set(STRATA_ACE_ROOT "/home/bing/agierCompute" CACHE PATH "AgierCompute source root")
 set(STRATA_ACE_BUILD_DIR "${STRATA_ACE_ROOT}/build-main" CACHE PATH "AgierCompute build directory")
-set(STRATA_ACE_BACKEND_DIR "${STRATA_ACE_BUILD_DIR}/lib" CACHE PATH "ACE backend plugin directory")
+if(WIN32)
+    set(_strata_ace_backend_default "${STRATA_ACE_BUILD_DIR}/bin")
+else()
+    set(_strata_ace_backend_default "${STRATA_ACE_BUILD_DIR}/lib")
+endif()
+set(STRATA_ACE_BACKEND_DIR "${_strata_ace_backend_default}" CACHE PATH "ACE backend plugin directory")
 set(STRATA_ACE_INCLUDE_DIR "${STRATA_ACE_ROOT}/include")
-set(STRATA_ACE_CORE "${STRATA_ACE_BUILD_DIR}/lib/libace_core.so")
+if(WIN32)
+    set(STRATA_ACE_CORE "${STRATA_ACE_BUILD_DIR}/lib/libace_core.dll.a")
+    set(STRATA_ACE_LINK_LIBS ${STRATA_ACE_CORE})
+    set(STRATA_WIN32_COMPAT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/platform/win32_compat")
+    include_directories(BEFORE "${STRATA_WIN32_COMPAT_DIR}")
+    add_compile_definitions(_FILE_OFFSET_BITS=64 _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -include ${STRATA_WIN32_COMPAT_DIR}/win32_compat_force.hpp")
+else()
+    set(STRATA_ACE_CORE "${STRATA_ACE_BUILD_DIR}/lib/libace_core.so")
+    set(STRATA_ACE_LINK_LIBS ${STRATA_ACE_CORE} dl pthread)
+endif()
 
 add_compile_definitions(
     STRATA_VERSION="${PROJECT_VERSION}"
@@ -110,7 +125,6 @@ set(STRATA_HOST_SOURCES
     src/engine/scheduler/block_types.cpp
     src/engine/scheduler/conversation_file.cpp
     src/engine/scheduler/conversation_memory.cpp
-    src/engine/memory/cpu_moe_pool.cpp
     src/engine/runtime/device.cpp
     src/engine/runtime/device_topology.cpp
     src/engine/memory/expert_cache.cpp
@@ -147,6 +161,9 @@ set(STRATA_HOST_SOURCES
     src/engine/scheduler/loop_adapter_stub.cpp
     src/engine/scheduler/unsupported_paths.cpp
 )
+if(WIN32)
+    list(APPEND STRATA_HOST_SOURCES src/engine/platform/win32_compat/win32_compat.cpp)
+endif()
 
 file(GLOB_RECURSE STRATA_ZSTD_SOURCES CONFIGURE_DEPENDS third_party/zstd-dec/common/*.c third_party/zstd-dec/decompress/*.c)
 
@@ -230,7 +247,7 @@ add_executable(strata
     src/program/main.cpp
     $<TARGET_OBJECTS:strata_objs>
 )
-target_link_libraries(strata PRIVATE ${STRATA_ACE_CORE} dl pthread)
+target_link_libraries(strata PRIVATE ${STRATA_ACE_LINK_LIBS})
 set_target_properties(strata PROPERTIES
     BUILD_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
     INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
@@ -246,6 +263,7 @@ if(STRATA_BUILD_TESTS)
         src/engine/scheduler/graph.cpp
         src/engine/scheduler/op_binding.cpp
         src/engine/scheduler/prefill_plan.cpp
+        $<$<BOOL:${WIN32}>:src/engine/platform/win32_compat/win32_compat.cpp>
     )
     target_include_directories(test_compute_plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/strata_geometry)
     target_compile_definitions(test_compute_plan PRIVATE STRATA_ENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -259,7 +277,7 @@ if(STRATA_BUILD_TESTS)
     target_include_directories(test_modules PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/strata_geometry)
     target_compile_definitions(test_modules PRIVATE STRATA_ENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_options(test_modules PRIVATE -O2)
-    target_link_libraries(test_modules PRIVATE ${STRATA_ACE_CORE} dl pthread)
+    target_link_libraries(test_modules PRIVATE ${STRATA_ACE_LINK_LIBS})
     set_target_properties(test_modules PROPERTIES
         BUILD_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
         INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
@@ -272,7 +290,7 @@ if(STRATA_BUILD_TESTS)
     )
     target_include_directories(test_module_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/sampler/kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/speculative_decoding/include ${CMAKE_BINARY_DIR}/strata_geometry)
     target_compile_options(test_module_kernels PRIVATE -O2)
-    target_link_libraries(test_module_kernels PRIVATE ${STRATA_ACE_CORE} dl pthread)
+    target_link_libraries(test_module_kernels PRIVATE ${STRATA_ACE_LINK_LIBS})
     set_target_properties(test_module_kernels PROPERTIES
         BUILD_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
         INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
@@ -285,7 +303,7 @@ if(STRATA_BUILD_TESTS)
     )
     target_include_directories(test_module_bitwise PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/speculative_decoding/include ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/feed_forward ${CMAKE_BINARY_DIR}/strata_geometry)
     target_compile_options(test_module_bitwise PRIVATE -O2)
-    target_link_libraries(test_module_bitwise PRIVATE ${STRATA_ACE_CORE} dl pthread)
+    target_link_libraries(test_module_bitwise PRIVATE ${STRATA_ACE_LINK_LIBS})
     set_target_properties(test_module_bitwise PROPERTIES
         BUILD_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
         INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
@@ -301,7 +319,7 @@ if(STRATA_BUILD_TESTS)
     )
     target_include_directories(test_multi_model PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/strata_geometry)
     target_compile_options(test_multi_model PRIVATE -O2)
-    target_link_libraries(test_multi_model PRIVATE ${STRATA_ACE_CORE} dl pthread)
+    target_link_libraries(test_multi_model PRIVATE ${STRATA_ACE_LINK_LIBS})
     set_target_properties(test_multi_model PROPERTIES
         BUILD_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
         INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"

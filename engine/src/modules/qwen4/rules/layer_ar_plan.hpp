@@ -17,7 +17,7 @@
 //     doorbells, ZERO host spins, ZERO `moe_hit_add`, and opt-out per-layer `PdlScope`
 //     (`STRATA_VERIFY_LAYER_AR_PDL`, default on when `STRATA_VERIFY_LAYER_AR=1`, `=0` for ablation).
 //   * Non-resident (partial) layers receive dense sequential ring ordinals `1 .. n_partial * G`, composing
-//     cleanly with stock host doorbell, `STRATA_VERIFY_DEVICE_HITS=1`, `STRATA_DEVICE_PCIE_FILL=1`, and
+//     cleanly with stock host doorbell, `STRATA_DEVICE_PCIE_FILL=1`, and
 //     `STRATA_BATCH_U70=1`.
 //   * PLE safety (eliminates Bug 2A): when `!ar_on` and layer `0` (or `lb`) is resident, solo `run()` /
 //     `pl_launch()` pre-gather `h_ple_` before `cudaGraphLaunch` so layer 1's `copy_from_mapped(ple_, m_ple_)`

@@ -269,17 +269,18 @@
      * global load，单条 load_dword 取代 4 次字节拼装；其他后端保持逐字节安全读。
      * 不依赖编译器扩展 __builtin_memcpy，HIP 用 clang 内建，其余后端用可移植字节拼装。 */
     unsigned int strata_ace_ld_u32(const unsigned char* p) {
-        unsigned int v;
-        __builtin_memcpy(&v, p, 4);
-        return v;
+        return (unsigned int) p[0] | ((unsigned int) p[1] << 8) | ((unsigned int) p[2] << 16) |
+               ((unsigned int) p[3] << 24);
     }
     void strata_ace_st_u32(unsigned char* p, unsigned int v) {
-        __builtin_memcpy(p, &v, 4);
+        p[0] = (unsigned char) (v & 0xffu);
+        p[1] = (unsigned char) ((v >> 8) & 0xffu);
+        p[2] = (unsigned char) ((v >> 16) & 0xffu);
+        p[3] = (unsigned char) ((v >> 24) & 0xffu);
     }
     unsigned long long strata_ace_ld_u64(const unsigned char* p) {
-        unsigned long long v;
-        __builtin_memcpy(&v, p, 8);
-        return v;
+        return (unsigned long long) strata_ace_ld_u32(p) |
+               ((unsigned long long) strata_ace_ld_u32(p + 4) << 32);
     }
     unsigned int strata_ace_f32_bits(float x) {
         union { float f; unsigned int u; } v;
@@ -721,9 +722,7 @@
         return k_dot4_i8(0x01010101, a, k_dot4_i8(0x01010101, b, 0));
     }
     unsigned short strata_ace_ld_u16(const unsigned char* p) {
-        unsigned short v;
-        __builtin_memcpy(&v, p, 2);
-        return v;
+        return (unsigned short) ((unsigned short) p[0] | ((unsigned short) p[1] << 8));
     }
     int strata_ace_vsubss4(int a, int b) {
         unsigned int r = 0;

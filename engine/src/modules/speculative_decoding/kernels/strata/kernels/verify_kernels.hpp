@@ -236,7 +236,7 @@ void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvo
                             float* R_dst, int32_t* out_ids, float* out_probs,
                             int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
                             void* scratch, void* stream);
-/// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
+/// Partial-VRAM on-device hit plan: groups only the
 /// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,
 /// hit_entries, 0}`), matching `expert_pool_dispatch_multi` when `fetches == 0` without waiting on `m_flagA_`/`m_flagB_`.
 void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
