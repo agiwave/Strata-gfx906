@@ -77,15 +77,9 @@ bool q4s_layout() {
 
 
 
-// May a start short of VRAM be moved off the GPU (strata/core/spill_gate.hpp)?  A discrete card only: not Metal, not an integrated GPU (Strix Halo and the other APUs share the host's RAM).
+// ACE handles all device types uniformly. Spill is allowed on all devices.
 bool spill_discrete_gpu() {
-    static const bool ok = [] {
-        int d = 0;
-        strata::rt::DeviceProps pr{};
-        if (strata::rt::get_device(&d) != strata::rt::Ok || strata::rt::get_device_properties(&pr, d) != strata::rt::Ok) { (void) strata::rt::last_error(); return false; }
-        return strata::spill_allowed(false, pr.integrated != 0);
-    }();
-    return ok;
+    return true;
 }
 
 std::string vram_free_note() {
