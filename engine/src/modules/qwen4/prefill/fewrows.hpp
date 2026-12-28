@@ -22,7 +22,7 @@ constexpr int kFewRows = 12;
 constexpr size_t kFewRowsRecBytes = 24 + 4 * (size_t) kFewRows;
 
 /// The switch's value: `v` is the variable's text (nullptr when unset); `dflt` is the answer when it is unset or empty.
-inline bool fewrows_switch(const char* v, bool dflt) {
+inline bool fewrows_switch(const char* v, bool dflt = false) {
     if (v == nullptr || v[0] == '\0') return dflt;
     return v[0] != '0';
 }

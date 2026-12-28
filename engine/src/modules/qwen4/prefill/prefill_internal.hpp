@@ -29,25 +29,19 @@
 #include "staged_group_rule.hpp"
 #include "staged_fo_rule.hpp"
 #include "ple_batch_cap.hpp"
-#include "plain_floor_rule.hpp"
 #include "share_own_rule.hpp"
 #include "fp16_rows_rule.hpp"
 #include "dense_mmq_notice.hpp"
 #include "own_only_line.hpp"
 #include "own_only_switches.hpp"
-#include "stream_floor_rule.hpp"
-#include "switch_point_rule.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/per_device_scratch.hpp"
 #include "strata/kernels/tilecert_qsa_contract.hpp"
 #include "strata/quant/types.hpp"
 #include "fewrows.hpp"
-#include "gp100_prompt_default.hpp"
 #include "suffix_batch.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/dflash2.hpp"
-#include "warm_policy.hpp"
-#include "share_rules.hpp"
 #include "../rules/pf_alias.hpp"
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
@@ -369,8 +363,7 @@ inline bool staged_fo_on() {
     const char* env = std::getenv("STRATA_PF_STAGED_FO");
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (!lay.native || lay.fmt.empty()) return strata::prefill::staged_fo_switch(env);
-    constexpr bool own_only = true;    // a build without MMQ: the fused staged entry on every class, for every layer the fused kernels cover (staged_fo_rule.hpp)
-    const bool v = strata::prefill::staged_fo_decide(env, strata::prefill::staged_fo_class_default(own_only, false, staged_group_gather() && staged_group_entry_on()));
+    const bool v = strata::prefill::staged_fo_decide(env, staged_group_gather() && staged_group_entry_on());
     cached.store(v ? 1 : 0, std::memory_order_release);
     return v;
 }
@@ -381,40 +374,6 @@ inline bool share_keeps_own_kernels(int64_t rows_cpu) {
     static const char* const env = std::getenv("STRATA_PF_SHARE_OWN");
     constexpr bool own_only = true;
     return strata::prefill::share_layer_keeps_own_kernels(own_only, env, rows_cpu);
-}
-// STRATA_SWITCH_POINT (CUDA builds only): the floor of a card that streams part of the experts comes from switch_point_rule.hpp's cost estimate.  ON BY DEFAULT for the class
-// in_default_class() names (NVIDIA discrete card on PCIe, one GPU, link probe ran, compute capability 8.6); STRATA_SWITCH_POINT=0 is the way back, =1 asks for it on any other CUDA card.
-// The card's counts arrive from Prefill::set_card_expert_share (the cache's slots and layers x experts, known before the first lend); until then the default answers.
-inline std::atomic<int64_t> g_sp_resident{-1}, g_sp_total{0};
-inline double g_sp_blob_mb = 0.0, g_sp_link_gbps = 0.0;   // the cache's mean blob (MB) and the start-up probe (GB/s), from Prefill::set_card_expert_share
-inline int g_sp_sm = 0;                                   // the card's multiprocessor count
-inline int g_sp_pool_workers = 0;                         // the CPU pool's workers (BW-H: the link-aware share rule reads it)
-inline int g_sp_cc_major = 0, g_sp_cc_minor = 0;          // the card's compute capability
-inline bool g_sp_integrated = true;                       // not known as discrete until the card answered
-// STRATA_SWITCH_POINT as set: -1 unset, 1 for "1", 0 for any other value (the way back)
-inline int switch_point_env() {
-    static const int e = [] {
-        const char* v = std::getenv("STRATA_SWITCH_POINT");
-        return v != nullptr && v[0] != '\0' ? strata::prefill::switch_point::env_state(v) : -1;
-    }();
-    return e;
-}
-// the card's counts have arrived (set_card_expert_share ran: a single card, no batch slots)
-inline bool switch_point_known() { return g_sp_resident.load(std::memory_order_acquire) >= 0; }
-inline bool switch_point_on() {
-    return false;   // measured on CUDA only
-}
-// the card as the rule scales it; a field not set gives card_known() == false and the default floor
-inline strata::prefill::switch_point::Card sp_card() {
-    strata::prefill::switch_point::Card c;
-    c.blob_mb = g_sp_blob_mb; c.link_gbps = g_sp_link_gbps; c.sm = g_sp_sm;
-    return c;
-}
-// STRATA_PREFILL_CPU_SHARE_AUTO (BW-H): the link-aware limit and expert width of the default-armed share (share_rules.hpp link_rule).  Unset: on for the class measured (CUDA, discrete, one card,
-// start-up link probe ran, compute capability 12.0); 1: on for any CUDA card; any other value (0): off, the share keeps its limit 3,072 and its 8-token experts.
-inline int link_rule_env() {
-    static const int env = [] { const char* v = std::getenv("STRATA_PREFILL_CPU_SHARE_AUTO"); return strata::prefill::share_rules::env_state(v); }();
-    return env;
 }
 // A build without MMQ (STRATA_PF_OWN_ONLY) loading a pack that is not a native one (the AVX-512 Q2_0 pack) whose layers the plan marks fused (mmq_plan(): `!lay.native && fused::enabled()`).
 // The staged fused entry (fz_staged) and the int8 kernels (i8_l) read the native layout only, so below the floor each routed expert of such a layer runs on the dequantize + FP16 path.
@@ -450,28 +409,17 @@ inline bool layers_any_folded() {
 inline std::mutex g_own_line_mu;
 inline strata::prefill::OwnOnlyLineDeferred g_own_line;
 inline void own_only_line_flush();
-// The floor without STRATA_PREFILL_STREAM_MIN and the CPU share: stream_floor_rule.hpp's answer, decided once when the expert layout is known (a call before that gets the default and is not cached).
+// The floor without STRATA_PREFILL_STREAM_MIN and the CPU share: decided once when the expert layout is known (a call before that gets the default and is not cached).
 inline int64_t default_stream_floor() {
     static std::atomic<int64_t> cached{-1};
     const int64_t c = cached.load(std::memory_order_acquire);
     if (c >= 0) return c;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    const bool plain = plain_pack_all_fused();   // a build without MMQ and a non-native pack on the fused kernels: no staged entry or int8 path exists for its layout (stream_floor_rule.hpp)
-    if ((!lay.native || lay.fmt.empty()) && !plain) return strata::prefill::kStreamFloorDefault;
-    int64_t v = strata::prefill::stream_floor_default(false, false, staged_fo_on(), plain, false, trellis_cuda_all_fused(), false);
-    if (v == strata::prefill::kStreamFloorDefault && switch_point_on()) {
-        const int64_t res = g_sp_resident.load(std::memory_order_acquire), tot = g_sp_total.load(std::memory_order_acquire);
-        const auto card = sp_card();
-        if (!strata::prefill::switch_point::card_known(card)) return v;   // the link or the card is not known: the default, not cached
-        v = strata::prefill::switch_point::floor_for_card(res, tot, card);
-        if (v != strata::prefill::kStreamFloorDefault)
-            std::fprintf(stderr, "prefill: prompt chunks of %lld tokens or more stream every expert the card does not hold (%lld of %lld experts resident; %.2f MB experts, %.1f GB/s link, %d SMs); a shorter chunk stages only the routed ones. STRATA_SWITCH_POINT=0 keeps the fixed 1,024.\n",
-                         (long long) v, (long long) res, (long long) tot, card.blob_mb, card.link_gbps, card.sm);
-        cached.store(v, std::memory_order_release);
-        return v;
-    }
+    const bool plain = plain_pack_all_fused();
+    if ((!lay.native || lay.fmt.empty()) && !plain) return strata::scheduler::kStreamFloorDefault;
+    const int64_t v = strata::scheduler::stream_floor_default(plain, trellis_cuda_all_fused());
     cached.store(v, std::memory_order_release);
-    if (v != strata::prefill::kStreamFloorDefault) {   // printed with the floor in force once the share is armed (own_only_line_flush)
+    if (v != strata::scheduler::kStreamFloorDefault) {   // printed with the floor in force once the share is armed (own_only_line_flush)
         {
             std::lock_guard<std::mutex> lk(g_own_line_mu);
             g_own_line.want_pieces(plain);
@@ -485,19 +433,7 @@ inline bool fused_ring();
 inline int64_t stream_all_min() {
     static const int64_t env = [] { const char* e = std::getenv("STRATA_PREFILL_STREAM_MIN"); return e ? (int64_t) std::atoll(e) : (int64_t) -1; }();
     if (env >= 0) return env;
-    // (default_stream_floor() prints its line once and caches: only asked when its answer can be the result, as before)
-    // C1-21 (#7642, #8429, #8546): preserve #10198 default g_stream_min_share unless explicitly opted in
-    // (STRATA_PREFILL_STREAM_MIN=N overrides unconditionally above; no unregistered env var added here).
-    constexpr bool trellis_floor_opt_in = false;
-    if (g_stream_min_share > 0 &&trellis_cuda_all_fused() &&trellis_floor_opt_in        ) {
-        const int64_t floor_tokens = strata::prefill::stream_floor_with_share(true, default_stream_floor(), g_stream_min_share, trellis_floor_opt_in);
-        static std::atomic<int> said{0};
-        if (said.exchange(1, std::memory_order_acq_rel) == 0)
-            std::fprintf(stderr, "prefill: the CPU share's limit (%lld tokens) is not the stream floor on this layer set: below it the staged walk runs the dequantize + FP16 path, 2-3x slower. Every prompt from %lld tokens up takes the streamed walk (#7642, #8429).\n",
-                         (long long) g_stream_min_share, (long long) floor_tokens);
-        return floor_tokens;
-    }
-    return strata::prefill::floor_with_share(false, g_stream_min_share, g_stream_min_share <= 0 ? default_stream_floor() : 0);
+    return strata::scheduler::floor_with_share(g_stream_min_share, g_stream_min_share <= 0 ? default_stream_floor() : 0);
 }
 inline void own_only_line_flush() {
     {
@@ -518,16 +454,7 @@ inline void own_only_line_flush() {
 // gate at cpu_maybe).  x: a fixed x.  Unset or 0: every expert on the GPU (the default).  RTX 5090 + 9950X3D,
 // 600-token prompts: UD-Q4_K_XL 1,528-1,548 -> 1,296-1,369 ms (share 0.65), Q2_0 472-491 -> 445-448, IQ2_XS 507 -> 490
 // (250 tokens 402 -> 368); IQ2_XS on 2 AVX2 workers 512 -> 487 (share 0.49).
-// 0.1.41: ON BY DEFAULT where it was measured (CUDA builds, one GPU, no batch slots): STRATA_PREFILL_CPU_SHARE unset
-// behaves as `auto` with STRATA_PREFILL_CPU_SHARE_MAX=1024 (chunks below 1024 tokens: -20..-35% at 512 and 1000 tokens
-// on an RTX 3060, a Tesla P100 and an RTX 5070, 8/8 pairs each; mean KL against the share off about 0.004).
-// STRATA_PREFILL_CPU_SHARE=0 turns it off: the output is then the 0.1.40.3 bytes.  g_share_default is set by
-// Prefill::arm_cpu_share(.., true) from the paths that qualify; the layer split and batch slots stay off, and HIP except a single gfx12 card (AMD-Q, arm_cpu_share).
-inline bool g_share_default = false;
-// Prefill::fix_cpu_share (--draft-costs, repeatable output): a share learned once on this machine, used like a fixed
-// STRATA_PREFILL_CPU_SHARE while the variable is unset and the default share is armed: no measured time then changes
-// which experts the CPU takes (the balance's EMA and the per-layer gate are both skipped, as with the variable).
-inline double g_share_fixed = -1.0;
+// The CPU share is opt-in only (STRATA_PREFILL_CPU_SHARE=auto or a fraction); no card-class default arms it.
 inline double cpu_share_explicit() {   // -2: the variable is not set; -1: measured
     static const double v = [] {
         const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE");
@@ -539,7 +466,7 @@ inline double cpu_share_explicit() {   // -2: the variable is not set; -1: measu
 }
 inline double cpu_share_env() {   // -1: measured
     const double v = cpu_share_explicit();
-    return v == -2.0 ? (g_share_default ? (g_share_fixed >= 0.0 ? g_share_fixed : -1.0) : 0.0) : v;
+    return v == -2.0 ? 0.0 : v;
 }
 inline bool cpu_share_on() { return cpu_share_env() != 0.0; }
 // STRATA_PF_PEER_CPU=1 (opt-in): the share also runs beside a peer GPU (--peer-device), which it otherwise leaves off.  It
@@ -556,35 +483,24 @@ inline bool pf_peer_cpu() {
 // the experts a few tokens route to, as since 0.1.41.  N > 8: the CPU also takes experts of up to N tokens (cheapest first, as before); the pool runs such an expert as jobs of MAXT
 // tokens that share its blob (the rows of each token are the same bits whatever the group: kq512 / kq256 / the per-token dot), and the rows come back to the GPU as before.  An expert's
 // rows cost 10 KB each over the link, so an expert of ~300 tokens costs more to bring back than to stream (3 MB): N is clamped to 256.  The rows of one layer are capped (kShareRowsMax).
-inline int g_share_nt_arch = 0;   // BW-H: the link rule's expert width (share_rules::link_rule), set by arm_cpu_share for the default-armed share
 inline int cpu_share_nt() {
-    static const bool explicit_nt = std::getenv("STRATA_PREFILL_CPU_SHARE_NT") != nullptr;
     static const int env_n = [] {
         const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE_NT");
         return e ? std::atoi(e) : 0;
     }();
-    const int max_nt =256    ;
-    int n = (!explicit_nt && g_share_nt_arch > 0 && g_share_default && cpu_share_explicit() == -2.0) ? g_share_nt_arch : env_n;
-    
-    return n <= strata::kernels::cpu::MAXT ? (int) strata::kernels::cpu::MAXT : std::min(n, max_nt);
+    return env_n <= strata::kernels::cpu::MAXT ? (int) strata::kernels::cpu::MAXT : std::min(env_n, 256);
 }
 constexpr int64_t kShareRowsMax = 16384;   // the CPU share's rows a layer may take (wide groups): 16384 x 2560 floats = 160 MiB of pinned rows
 inline int64_t share_rows_max() {
     return kShareRowsMax;
 }
 // STRATA_PREFILL_CPU_SHARE_MAX (default 3072, at least 1024): with the share on, chunks below it are staged after their
-// routing - so they can hand the CPU its share - instead of streaming every expert the cards do not hold.  The share pays
-// on chunks up to ~3K tokens, where few tokens route to many of the streamed experts; 1024 keeps the old limit.
-inline int64_t g_share_limit_arch = 0;   // AMD-Q: the default limit of a gfx12 card (share_rules::gfx12_share_limit), set by arm_cpu_share
+// routing - so they can hand the CPU its share - instead of streaming every expert the cards do not hold.
 inline int64_t cpu_share_max() {
     static const int64_t v = [] {
         const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE_MAX");
         return e ? std::max<int64_t>(kStreamAllMinDefault, (int64_t) std::atoll(e)) : (int64_t) 3072;
     }();
-    static const bool explicit_max = std::getenv("STRATA_PREFILL_CPU_SHARE_MAX") != nullptr;
-    // its measured range; STRATA_PF_PEER_CPU's is 3072 (see pf_peer_cpu)
-    if (g_share_default && cpu_share_explicit() == -2.0 && !explicit_max && !pf_peer_cpu())   // the default-armed share: share_rules::default_share_limit (STRATA_PREFILL_CPU_SHARE_MAX=1024 restores the old 1,024)
-        return g_share_limit_arch > 0 ? g_share_limit_arch : strata::prefill::share_rules::default_share_limit();
     return v;
 }
 // On a layer split every stage may have the pool (set_cpu_pool), and the stages read different chunks at the same time:
@@ -1804,19 +1720,7 @@ inline bool wmma_down_type(int dt, int64_t k_ff) {
     if (dt == 14) return true;
     return dt == 12 || dt == 13 || dt == 21 || dt == 23;
 }
-// Tesla P100 (GP100, compute capability 6.0; the STRATA_EXPERIMENTAL_SM60 build): the prompt experts take the FP16 path
-// by default instead of MMQ, with the few-row experts (fewrows.hpp) on the quantized grouped kernels.  GP100 has no
-// __dp4a (MMQ runs on the bit-exact emulation in dp4a.hpp), and with the few-row route the FP16 path is at 0.95 / 0.91 /
-// 0.93 / 1.00 of MMQ's prompt speed at 300 / 1,000 / 2K / 4K and above it from 8K (lane P4-FALLBACK, 11-11:
-// phaseA-tests/par/RESULTS-P4-FALLBACK.md).  Only when EVERY visible CUDA card is cc 6.0 (one process, one decision),
-// and not with what needs MMQ: STRATA_MMQ_WS=1 (its weight-stationary kernels are MMQ's products), STRATA_EXPERT_NIBBLE=1
-// (the FP16 path reads GGUF blocks) and --peer-device (the prompt peer computes on MMQ only).  An explicit
-// STRATA_PREFILL_MMQ keeps its old meaning.  The rule: gp100_prompt_default.hpp (gp100_prompt_default_test);
-// kGp100Default there is the one line that turns it on.
-inline bool gp100_fp16_default(const char* env) {
-    (void) env;
-    return false;
-}
+// MMQ vs FP16 is chosen by the generic kernel plan; STRATA_PREFILL_MMQ explicitly overrides it.
 inline const MmqPlan& mmq_plan() {
     // Fused coverage depends on the current device; one process-wide plan can otherwise let the first stage
     // choose both the dispatch and buffer layout for a different GPU in a heterogeneous layer split.

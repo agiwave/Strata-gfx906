@@ -157,8 +157,6 @@ int strata_program_generate_main(int argc, char** argv) {
         }
     }
     strata::mixture_of_experts::set_peer_portable(peer_on(o));   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
-    // Tesla P100: the prompt peer computes on MMQ only, so with --peer-device the GP100 FP16-path default stands aside (gp100_prompt_default.hpp)
-    strata::prefill::peer_device_requested().store(peer_on(o));
     {   // the RAM guard (parking, session save/restore): --memory-limit-mib, else STRATA_MEMORY_LIMIT_MIB, else none
         int64_t mib = o.memory_limit_mib;
         if (mib < 0) {
@@ -8488,48 +8486,14 @@ int strata_program_generate_main(int argc, char** argv) {
     };
     int64_t region_chunk = 0;   // the chunk the RAM copy's lend region was sized for (the warning below names it)
     int64_t region_today = 0, region_today_k = 0;   // today's chunk and its start-up loan, which the scan keeps when the RAM holds less
-    // #6583: arm the serve CPU prefill share BEFORE sizing plan_lend / stage_lend_regions so bytes_needed() sees
-    // the exact stream_all_min() tail that the serve scan will borrow after pin_cache_complement(). Otherwise a
-    // 2-card split (STRATA_SPLIT_CPU_SHARE raising stream_all_min 1024 -> 3072) reserved ~315 fewer RAM-backed
-    // lend slots than the serve scan later borrowed, forcing hundreds of unbuffered SSD reads on every chunk.
-    // The post-complement host-memory gate (share_default_ok) still runs below and disarms the default share if
-    // RAM is too tight.
+    // Arm the explicit serve CPU prefill share (STRATA_PREFILL_CPU_SHARE) before sizing the lend regions so bytes_needed()
+    // sees the exact stream_all_min() tail that the serve scan will borrow after pin_cache_complement().
     static const bool share_batch_env = [] {
         const char* v = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_CPU_SHARE_BATCH");
         return v != nullptr && v[0] == '1';
     }();
     const bool serve_share_pool = (o.batch <= 0 || share_batch_env) && !o.no_pool;
-    bool serve_share_has_work = strata::prefill::share_rules::default_share_has_work(
-        (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert));   // #1595
-    constexpr bool serve_share_cuda_build = false;
-    const bool serve_share_layout = strata::prefill::share_rules::default_share_layout(
-        (int) stages.size(), multi_gpu,
-        strata::prefill::share_rules::split_share_env_of(::strata::program::RuntimeConfig::value("STRATA_SPLIT_CPU_SHARE")),
-        false);
-    if (o.serve) {
-        if (stages.empty() && !multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed
-            strata::prefill::Prefill::set_card_expert_share(
-                (int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert),
-                xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0,
-                o.pcie_probe_gbps, pool.workers());
-        if (serve_share_pool && !stages.empty() && o.batch <= 0 && serve_share_has_work) {
-            double floor_ms = 0.0;
-            bool links_ok = o.pcie_probe_gbps > 0.0, all_cc120 = true;
-            auto stage_floor = [&](const strata::core::ExpertCache& xc, int64_t lb, int64_t le, double link, int dev) {
-                if (!(link > 0.0) || xc.slots() <= 0) { links_ok = false; return; }
-                const int64_t miss = std::max<int64_t>(0, (le - lb) * g.n_expert - (int64_t) xc.slots());
-                floor_ms += (double) miss * ((double) xc.bytes() / (double) xc.slots() / 1e6) / link;
-                strata::rt::DeviceProps dp;
-                if (strata::rt::get_device_properties(&dp, dev) != strata::rt::Ok || dp.major != 12 || dp.minor != 0) all_cc120 = false;
-            };
-            stage_floor(xcache, 0, stages.front()->lb, o.pcie_probe_gbps, 0);
-            for (auto& st : stages) stage_floor(st->cache, st->lb, st->le, st->link_gbps, st->dev);
-            if (links_ok)
-                strata::prefill::Prefill::arm_cpu_share_split(true, floor_ms, pool.workers(), all_cc120);
-        }
-        strata::prefill::Prefill::arm_cpu_share(serve_share_pool,
-                                                serve_share_pool && serve_share_layout && serve_share_has_work);
-    }
+    if (o.serve) strata::prefill::Prefill::arm_cpu_share(serve_share_pool);
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;
         if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {
@@ -9099,14 +9063,15 @@ int strata_program_generate_main(int argc, char** argv) {
                          (double) avail_before / GiB, (double) auto_thresh / GiB);
         }
     }
-    // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
-    // an explicit STRATA_PREFILL_CPU_SHARE (other than 0) is armed anyway, with a warning when memory is short.
-    auto share_default_ok = [&]() -> bool {
-        strata::prefill::share_rules::ShareMemory sm;
+    // An explicit STRATA_PREFILL_CPU_SHARE (other than 0) is kept, with a warning when host memory is short.
+    auto share_memory_warn = [&]() {
+        const char* ev = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_CPU_SHARE");
+        if (ev == nullptr || std::strcmp(ev, "0") == 0) return;
+        strata::scheduler::ShareMemory sm;
         strata::core::detail::HostMemory hm;
         if (strata::core::detail::host_available_memory(hm)) {
             sm.avail_ram = hm.available;
-            sm.avail_commit = hm.commit == ~uint64_t{0} ? strata::prefill::share_rules::kUnknown : hm.commit;
+            sm.avail_commit = hm.commit == ~uint64_t{0} ? strata::scheduler::kShareUnknown : hm.commit;
         }
         sm.buffer_bytes = (uint64_t) (1024 + 8 * g.n_expert) * (uint64_t) g.n_embd * 4 + (256ull << 20);
         if (srcp == &src) {
@@ -9116,18 +9081,13 @@ int strata_program_generate_main(int argc, char** argv) {
                     if (xcache.slot_of(l, e) < 0 && src.resident_blob(l, e) == nullptr && !src.transient(l, e))
                         sm.inplace_bytes += (uint64_t) lay.blob_bytes(l);
         }
-        const auto v = strata::prefill::share_rules::default_share_memory_verdict(sm);
-        if (v.arm) return true;
-        const char* ev = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_CPU_SHARE");
-        if (ev == nullptr)
-            std::fprintf(stderr, "strata: the CPU prefill share is not armed by default: %s. STRATA_PREFILL_CPU_SHARE=auto "
-                                 "turns it on anyway\n", v.why.c_str());
-        else if (std::strcmp(ev, "0") != 0)
+        const auto v = strata::scheduler::share_memory_verdict(sm);
+        if (!v.ok)
             std::fprintf(stderr, "strata: WARNING STRATA_PREFILL_CPU_SHARE=%s is set and kept, but %s: the share can slow "
                                  "prompts or fail on a machine this short of memory (STRATA_PREFILL_CPU_SHARE=0 turns it off)\n",
                          ev, v.why.c_str());
-        return false;
     };
+    share_memory_warn();
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
@@ -9187,18 +9147,6 @@ int strata_program_generate_main(int argc, char** argv) {
         if (share_batch && o.batch > 0 && !o.no_pool)
             std::fprintf(stderr, "strata serve: STRATA_PREFILL_CPU_SHARE_BATCH=1: the prompt path may use the CPU pool beside the "
                                  "%lld batch slots, for a read with no slot decoding\n", (long long) o.batch);
-        bool share_has_work = serve_share_has_work;
-        if (!share_has_work)
-            std::fprintf(stderr, "strata serve: every expert is in the GPU cache (%lld of %lld): the CPU prefill share has "
-                                 "nothing to take, so it is not armed by default (STRATA_PREFILL_CPU_SHARE=auto forces it)\n",
-                         (long long) xcache.slots(), (long long) (g.n_layers * g.n_expert));
-        const bool share_layout = serve_share_layout;
-        if (share_pool && (share_layout || (!stages.empty() && o.batch <= 0)) && share_has_work && !share_default_ok()) {
-            share_has_work = false;   // H11: host memory gate refused the default share
-            strata::prefill::Prefill::disarm_default_cpu_share();
-        }
-        if (share_pool && share_layout && share_has_work && !stages.empty() && multi_gpu && ::strata::program::RuntimeConfig::value("STRATA_PREFILL_CPU_SHARE") == nullptr)
-            std::fprintf(stderr, "strata serve: layer split of two cards: the CPU prefill share is armed by default, as on one card (STRATA_SPLIT_CPU_SHARE=0 turns it off)\n");
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
         int32_t lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
@@ -9698,26 +9646,6 @@ int strata_program_generate_main(int argc, char** argv) {
                          (long long) mtp_room_min, (long long) mtp_room_min, mtp.device(),
                          (unsigned long long) (mtp.experts_bytes() >> 20), mtp_room_slots);
         }
-        // On a full single-card cache, price a compact independent prompt slab
-        // before evicting experts. The original computed loan remains the fallback.
-        uint64_t resident_slab = 0;
-        if (const char* v = std::getenv("STRATA_AD102_RESIDENT_SLAB");
-            v && std::strcmp(v, "1") == 0 && auto_cache && borrow && pf_parts.size() == 1 &&
-            !multi_gpu && stages.empty() && !peer.valid() && !use_mtp && !o.prefill_head_alias &&
-            !o.vram_elastic && !strata::core::qsa_kv_elastic() && !o.prefill_auto && !share_pool &&
-            !std::getenv("STRATA_PREFILL_BORROW") && prefill_src == &arena_src && native_pack &&
-            count_gpu_held() == g.n_layers * g.n_expert && !nib::any_on()) {
-            const uint64_t keep = (uint64_t(std::max(0, o.vram_reserve_mib)) << 20) +
-                                  uint64_t(std::max<int64_t>(0, post_cache_extra_b + pipe_first));
-            resident_slab = sp.reserve_resident_slab(g, ss, o.prefill_chunk, keep);
-            if (resident_slab) {
-                pf_parts[0].first = pf_parts[0].first_now = lend_first = -1;
-                borrow = nullptr;
-                borrow_bytes = 0;
-                g_cache_priced_bound_mib.fetch_add((int64_t)(resident_slab >> 20));
-            }
-        }
-
         bool any_loan = borrow != nullptr;
         for (size_t i = 1; i < pf_parts.size(); ++i) any_loan = any_loan || pf_parts[i].first >= 0;
         if (nib::any_on()) {
@@ -9779,7 +9707,7 @@ int strata_program_generate_main(int argc, char** argv) {
                                          "their experts are streamed from the model file during every chunk\n",
                                  (long long) (borrowed - kept), (long long) borrowed);
             }
-        } else if (!resident_slab) {
+        } else {
             std::fprintf(stderr, "strata serve: the prompt path allocates its own buffers (too few cache slots to borrow)\n");
         }
         // A GPU that shares the system RAM (cudaDevAttrIntegrated: the DGX Spark's GB10) with every expert in its cache: the
@@ -9866,7 +9794,7 @@ int strata_program_generate_main(int argc, char** argv) {
             auto own_fits = [&](int64_t c, int& dev_out, int64_t& need_out, int64_t& free_out) -> bool {
                 for (size_t i = 0; i <= stages.size(); ++i) {
                     const bool loan = i == 0 ? borrow != nullptr : (i < pf_parts.size() && pf_parts[i].first >= 0);
-                    if (loan || (i == 0 && resident_slab)) continue;   // already reserved
+                    if (loan) continue;   // already reserved
                     const int dev = i == 0 ? -1 : stages[i - 1]->dev;
                     const strata::core::OnDevice on(dev);
                     size_t fb = 0, tb = 0;
@@ -9927,12 +9855,6 @@ int strata_program_generate_main(int argc, char** argv) {
                     (void) strata::rt::last_error();
                 }
                 sp.reset();
-                if (resident_slab) {   // Retry the unmodified loan plan, not a second owned arena.
-                    g_cache_priced_bound_mib.fetch_sub((int64_t)(resident_slab >> 20));
-                    resident_slab = 0;
-                    any_loan = true;
-                    pf_parts[0].first = 0;   // the loop below recalculates the smaller loan
-                }
                 (void) strata::rt::last_error();
                 o.prefill_chunk = next;
                 if (any_loan) {                  // smaller loans for the smaller chunk
@@ -10380,14 +10302,6 @@ int strata_program_generate_main(int argc, char** argv) {
         if (batch_direct_slot) ver.set_single_slot_graph_reuse(true);
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         if (batch_df2) ver.set_batch_taps(true);
-        // Full expert residency leaves room for the windows but not all historical row layouts.
-        // Reuse the verifier's existing LRU; eviction synchronizes the stream and only drops
-        // compiled graphs. Slot KV, headers, request order and draft rows stay untouched.
-        if (const char* v = std::getenv("STRATA_AD102_GRAPH_GUARD");
-            resident_slab && batch_df2 && o.batch == 3 && v && std::strcmp(v, "1") == 0) {
-            ver.set_batch_graph_limit(6);
-            std::fprintf(stderr, "strata verify: resident DFlash2: up to 6 batch layouts (LRU)\n");
-        }
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
         if (green_part.active() && !multi_gpu && stages.empty()) ver.set_green_ctx(&green_part);
@@ -10824,8 +10738,6 @@ int strata_program_generate_main(int argc, char** argv) {
         // the verify windows after the batched part).  The retry reads that tail batched (--short-read 0 for one request):
         // a reporter's prompts failed there every time and passed with --short-read 0.
         bool nf_prompt_windows = false, short_read_off_once = false;
-        // --short-read's default (64) is a class default where the staged fused entry takes the pieces the windows would otherwise read (Prefill::short_read_default); the user's own value wins
-        if (!o.short_read_set) o.short_read = strata::prefill::Prefill::short_read_default(o.short_read);
         std::vector<ConvCheckpoint> checks;
         // KVA: which prefixes of token ids a KVA read approximated, so the draft layer knows, for whatever state a request
         // continues from, the first cell built from a real row (kva_floor.hpp).  Empty without KVA.
@@ -13983,7 +13895,6 @@ int strata_program_generate_main(int argc, char** argv) {
         strata::spec::CostFile dc_file;  // that table, as loaded
         bool dc_shares_due = false;      // the table is held back (live costs): its stored CPU prompt share / PCIe share are fixed when it takes over
         auto dc_apply_shares = [&](const strata::spec::CostFile& cf) {
-            if (cf.cpu_share >= 0.0) strata::prefill::Prefill::fix_cpu_share(cf.cpu_share);
             if (dc_pcie_ok && cf.pcie_frac >= 0.0) fix_pcie_share(cf.pcie_frac);
         };
         if (!o.draft_costs.empty() && !policy.fixed()) {
@@ -26534,13 +26445,8 @@ int strata_program_generate_main(int argc, char** argv) {
     int64_t pos_start = 0;
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
     strata::prefill::Prefill prefill(resolved_policy);
-    if (!multi_gpu && o.batch <= 0)   // STRATA_SWITCH_POINT: before any bytes_needed, like the share
-        strata::prefill::Prefill::set_card_expert_share((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert), xcache.slots() > 0 ? (double) xcache.bytes() / (double) xcache.slots() / 1e6 : 0.0, o.pcie_probe_gbps, pool.workers());
-    // #1595: not by default when the cache holds every expert (nothing to take)
-    strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool,
-        !multi_gpu && !o.no_pool && o.batch <= 0 &&
-        strata::prefill::share_rules::default_share_has_work((int64_t) xcache.slots(), (int64_t) (g.n_layers * g.n_expert)) &&
-        share_default_ok());   // H11   // before the chunk below sizes the loan
+    // Explicit CPU share (STRATA_PREFILL_CPU_SHARE) is armed before the chunk below sizes the loan.
+    strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool);
     bool kvg_started = false;   // the elastic K/V took this run's cells
     double prefill_batched_ms = 0;
     std::FILE* final_r = o.dump_final_r.empty() ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb");

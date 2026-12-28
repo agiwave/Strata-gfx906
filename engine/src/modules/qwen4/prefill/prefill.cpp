@@ -731,19 +731,6 @@ void Prefill::set_ring_budget(int slots, int64_t small_max) {
 }
 double Prefill::pinned_share() { return g_pinned_share; }
 int64_t Prefill::stream_all_min_tokens() { return stream_all_min(); }
-int64_t Prefill::short_read_default(int64_t base) {
-    const auto& lay = strata::kernels::cpu::expert_layout();
-    if (!lay.native || lay.fmt.empty()) return base;
-    return strata::prefill::short_read_default(base, false, false, staged_fo_on(), false,
-                                               false);
-}
-void Prefill::set_card_expert_share(int64_t resident_slots, int64_t total_pairs, double blob_mb, double link_gbps, int pool_workers) {
-    g_sp_blob_mb = blob_mb;
-    g_sp_link_gbps = link_gbps;
-    g_sp_pool_workers = pool_workers;
-    g_sp_total.store(total_pairs, std::memory_order_release);
-    g_sp_resident.store(resident_slots, std::memory_order_release);
-}
 void Prefill::set_pipe(double value) { scheduler::g_prefill_pipe = value; }
 void Prefill::set_pipe_request(double value) { scheduler::g_prefill_pipe_request = value; }
 double Prefill::pipe_setting() { return scheduler::prefill_pipe_value(); }
@@ -791,44 +778,6 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
 uint64_t Prefill::bytes_needed_owned(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool src) {
     return bytes_needed_impl(g, ss, chunk, true, src);
-}
-
-// An all-resident model never needs to stream an expert. Keep the staged walk's small
-// fallback ring, and use the existing disjoint HC scratch layout. Both are local
-// to this object: unsupported shapes, low memory and user overrides keep the loan.
-uint64_t Prefill::reserve_resident_slab(const core::ModelGeometry& g, const core::SessionState& ss,
-                                       int64_t chunk, uint64_t keep) {
-    Impl& m = *impl_;
-    if (m.T || m.slab || chunk < 1 || chunk > 4096 || g.n_embd != 2048 || g.n_layers != 40 ||
-        g.n_expert != 256 || g.n_expert_used != 8 || g.n_ff != 512 ||
-        gr_unfused() || !ring_bytes_on() || stage_own() || std::getenv("STRATA_PREFILL_RING") ||
-        std::getenv("STRATA_PF_HC_REGION") || std::getenv("STRATA_PREFILL_LAYER_MAJOR")) return 0;
-    int dev;
-    strata::rt::DeviceProps p{};
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || strata::rt::get_device_properties(&p, dev) != strata::rt::Ok ||
-        p.major != 8 || p.minor != 9 || p.multiProcessorCount != 114 || p.memoryBusWidth != 384 ||
-        p.l2CacheSize < (72 << 20)) return 0;
-    const uint64_t need = bytes_needed_impl(g, ss, chunk, false, true, -1, true);
-    const uint64_t bytes = (need + (2ull << 20) - 1) & ~((2ull << 20) - 1);
-    size_t fb = 0, tb = 0;
-    if (strata::rt::memory_info(&fb, &tb) != strata::rt::Ok) return 0;
-    if (fb < keep || bytes > fb - keep) {
-        std::fprintf(stderr, "strata serve: resident slab declined: %llu MiB needed, %zu MiB free, %llu MiB held back\n",
-                     (unsigned long long)(bytes >> 20), fb >> 20, (unsigned long long)(keep >> 20));
-        return 0;
-    }
-    void* mem = nullptr;
-    const auto rc = strata::rt::malloc(&mem, bytes);
-    if (rc != strata::rt::Ok) {
-        if (rc == strata::rt::ErrorMemory) (void)strata::rt::last_error();
-        return 0;
-    }
-    m.owned.push_back(mem);
-    m.slab = static_cast<uint8_t*>(mem);
-    m.slab_size = bytes;
-    std::fprintf(stderr, "strata serve: resident slab: %llu MiB, ring %d, %zu MiB free before, %llu MiB held back\n",
-                 (unsigned long long)(bytes >> 20), STAGE_GRP, fb >> 20, (unsigned long long)(keep >> 20));
-    return bytes;
 }
 
 uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
@@ -939,8 +888,7 @@ int64_t Prefill::ring_max_slots() {
 
 int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chunk); }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
-void Prefill::arm_cpu_share(bool applies, bool by_default) {
-    (void) by_default;
+void Prefill::arm_cpu_share(bool applies) {
     if (applies && cpu_share_on()) g_stream_min_share = cpu_share_max();
     {   // the floor is final now (the card answered before this call): the start-up line of a build without MMQ
         std::lock_guard<std::mutex> lk(g_own_line_mu);
@@ -949,24 +897,7 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
     own_only_line_flush();
 }
 
-// BW-H: a layer split arms the default share only where the link rule raises the limit above 3,072 (the stream floor summed over the stages is large: a slow link in the chain); a split of fast links keeps the
-// share off, as before.  Call before arm_cpu_share (whose tail takes the limit as the stream floor).  Returns whether it armed.
-bool Prefill::arm_cpu_share_split(bool applies, double floor_ms, int pool_workers, bool all_cc120) {
-    (void) applies; (void) floor_ms; (void) pool_workers; (void) all_cc120;
-    return false;
-}
-
-void Prefill::disarm_default_cpu_share() {
-    if (!g_share_default) return;
-    g_share_default = false;
-    g_share_limit_arch = 0;
-    g_share_nt_arch = 0;
-    if (cpu_share_explicit() == -2.0) g_stream_min_share = 0;
-}
-
 void Prefill::set_share_blocked(bool blocked) { g_share_blocked.store(blocked, std::memory_order_release); }
-
-void Prefill::fix_cpu_share(double share) { g_share_fixed = share >= 0.0 ? std::clamp(share, 0.0, 1.0) : -1.0; }
 
 bool Prefill::cpu_share_balancing() { return cpu_share_env() < 0.0; }
 bool Prefill::ring_bytes_enabled() { return ring_bytes_on(); }
@@ -4386,7 +4317,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // expert) is released once the blob is read; `cslot`: the expert-cache slot the blob is in (-1:
                         // a ring slot or the peer's), which STRATA_MMQ_DIRECT reads in place
                         // Few-row experts (fewrows.hpp): research switch STRATA_PF_FEWROWS, off unless set
-                        static const bool fr_env = fewrows_switch(std::getenv("STRATA_PF_FEWROWS"), gp100_fp16_default(std::getenv("STRATA_PREFILL_MMQ")));
+                        static const bool fr_env = fewrows_switch(std::getenv("STRATA_PF_FEWROWS"));
                         bool fr_q_done = false;   // the layer's rows quantized to q8_1 (once per layer)
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
                             const int32_t e = order[j];

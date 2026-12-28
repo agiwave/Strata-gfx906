@@ -246,6 +246,7 @@ if(STRATA_BUILD_TESTS)
         src/engine/scheduler/model.cpp
         src/engine/scheduler/graph.cpp
         src/engine/scheduler/op_binding.cpp
+        src/engine/scheduler/prefill_plan.cpp
     )
     target_include_directories(test_compute_plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/strata_geometry)
     target_compile_definitions(test_compute_plan PRIVATE STRATA_ENGINE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")

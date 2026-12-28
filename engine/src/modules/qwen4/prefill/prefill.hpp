@@ -132,13 +132,6 @@ public:
     /// stages only the experts it routes to.  1024, or STRATA_PREFILL_STREAM_MIN, or the CPU share's limit once that
     /// is armed (3072 when STRATA_PREFILL_CPU_SHARE is set).
     static int64_t stream_all_min_tokens();
-    /// --serve's `--short-read` default for this run: `base` (64), or, where the staged walk's fused entry takes the pieces below the floor on this class
-    /// (staged_fo_rule.hpp: Windows gfx1151, every layer without an MMQ tile and on the fused kernels, entry on), the measured crossing of the verify windows and that entry.
-    /// A `--short-read` given on the command line is not asked.  Call once the expert layout is known.
-    static int64_t short_read_default(int64_t base);
-    /// STRATA_SWITCH_POINT (on by default for the class in switch_point_rule.hpp, =0 off): the expert cache's live slots and layers x experts of the single card's own model, before the first lend; the floor above is then
-    /// chosen from the share of experts the card does not hold, scaled by the cache's mean blob (MB), the start-up link probe (GB/s) and the card's SM count (switch_point_rule.hpp; 0 = unknown: the default floor).  With STRATA_SWITCH_POINT=0 this changes nothing.
-    static void set_card_expert_share(int64_t resident_slots, int64_t total_pairs, double blob_mb = 0.0, double link_gbps = 0.0, int pool_workers = 0);
     /// --prefill-pipe (opt-in): the chunk a layer split's first stage reads an `n`-token prompt in, for `stages`
     /// stages, chunks of at most `cap` (the buffers' size) and a stage-chunk cost of b + a C with b/a = `ratio` tokens
     /// (0: unknown - STRATA_PREFILL_EQUAL's rule: the same chunk count as `cap` gives, evened out when its last chunk
@@ -221,11 +214,6 @@ public:
     /// ExpertSource (carve picks the fused MoE layout only then).
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                  bool src = true, int64_t tail = -1);
-
-    /// Before init, reserve a compact full-residency slab only if it leaves keep bytes free.
-    /// Returns its size or zero (unchanged layout). The caller must not lend cache slots on success.
-    uint64_t reserve_resident_slab(const core::ModelGeometry& g, const core::SessionState& ss,
-                                   int64_t chunk, uint64_t keep);
 
     /// The same without the streamed ring: what the chunk's own buffers cost.  The auto chunk scan sizes the chunk
     /// first and hands the ring what the chunk leaves over, so it needs the chunk priced on its own.
@@ -377,22 +365,11 @@ public:
     /// With STRATA_PREFILL_CPU_SHARE set and `applies` (a pool will be set): the chunks staged after their routing - the
     /// only ones the share applies to - go up to STRATA_PREFILL_CPU_SHARE_MAX tokens (default 3072) instead of 1024.
     /// Before any `bytes_needed` (the ring and the small-chunk buffers follow the limit); `init` also sets it.
-    /// `by_default`: this path is one the share was measured on (CUDA, one GPU, no batch slots), so with the variable unset
-    /// the share is on for chunks below 1024 tokens (STRATA_PREFILL_CPU_SHARE=0 turns it off).
-    static void arm_cpu_share(bool applies, bool by_default = false);
-    /// BW-H: a layer split (before arm_cpu_share): arms the default share with the link rule when `floor_ms` (the stages' stream floors summed, share_rules.hpp link_rule_floor) raises the limit above 3,072;
-    /// STRATA_PREFILL_CPU_SHARE_AUTO=0 or an explicit STRATA_PREFILL_CPU_SHARE leave it as it was.  `all_cc120`: every stage's card is compute capability 12.0 (the class measured; =1 asks for any).
-    static bool arm_cpu_share_split(bool applies, double floor_ms, int pool_workers, bool all_cc120);
-    /// Disarms a default-armed CPU share when the post-complement host-memory check refuses it (an explicit
-    /// STRATA_PREFILL_CPU_SHARE set by the user is kept).
-    static void disarm_default_cpu_share();
+    static void arm_cpu_share(bool applies);
     /// STRATA_PREFILL_CPU_SHARE_BATCH=1 (batch slots beside the pool): set before each read - true while a slot decodes
     /// (its windows use the pool), so no chunk of that read takes the share; false lets the read's chunks take it.
     static void set_share_blocked(bool blocked);
-    /// --draft-costs (repeatable output): the default-armed share at a fixed value learned once on this machine (< 0: measured
-    /// again, as before).  STRATA_PREFILL_CPU_SHARE, when set, still wins.  The balance's EMA and the per-layer gate are then skipped.
-    static void fix_cpu_share(double share);
-    /// Is the share on and still balancing from measured times (armed by default, no variable, no fixed value)?
+    /// Is the explicit share on in measured (`auto`) mode?
     static bool cpu_share_balancing();
 
     /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): true while `on_chunk` reports a sub-chunk before the end of

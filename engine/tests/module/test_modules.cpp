@@ -339,16 +339,22 @@ int main() {
         CHECK(fs::exists(root / "src/modules/qwen4" / h), "qwen4 owns moved model-private header");
     }
     for (const char* h : {"copy_events.hpp", "dense_fp4_tc.hpp", "dense_mmq_notice.hpp", "equal_cut_rule.hpp",
-                          "fewrows.hpp", "fit_out_rule.hpp", "fp16_rows_rule.hpp", "gp100_prompt_default.hpp",
+                          "fewrows.hpp", "fit_out_rule.hpp", "fp16_rows_rule.hpp",
                           "i8_group.hpp", "kva_floor.hpp", "kva.hpp", "lm_walk_rule.hpp", "loan_rules.hpp",
-                          "moe_ws.hpp", "own_only_line.hpp", "own_only_switches.hpp", "plain_floor_rule.hpp",
+                          "moe_ws.hpp", "own_only_line.hpp", "own_only_switches.hpp",
                           "ple_batch_cap.hpp", "pp_pool_tracker.hpp", "prefill.hpp", "residency.hpp",
-                          "routed_stream.hpp", "share_own_rule.hpp", "share_rules.hpp", "staged_fo_rule.hpp",
-                          "staged_group_rule.hpp", "stream_floor_rule.hpp", "suffix_batch.hpp",
-                          "switch_point_rule.hpp", "timer_marks.hpp", "warm_policy.hpp"}) {
+                          "routed_stream.hpp", "share_own_rule.hpp", "staged_fo_rule.hpp",
+                          "staged_group_rule.hpp", "suffix_batch.hpp", "timer_marks.hpp"}) {
         CHECK(!fs::exists(root / "include/strata/prefill" / h),
               "qwen4-private prefill header removed from public include/strata/prefill");
         CHECK(fs::exists(root / "src/modules/qwen4/prefill" / h), "qwen4/prefill owns moved header");
+    }
+    // 通用预填充下限与主机内存规划规则收敛到 engine scheduler；卡型专属默认值与恒 false 规则已删除
+    CHECK(fs::exists(root / "include/strata/scheduler/prefill_plan.hpp"), "scheduler owns generic prefill plan rules");
+    for (const char* h : {"share_rules.hpp", "switch_point_rule.hpp", "stream_floor_rule.hpp",
+                          "warm_policy.hpp", "plain_floor_rule.hpp", "gp100_prompt_default.hpp"}) {
+        CHECK(!fs::exists(root / "src/modules/qwen4/prefill" / h), "device-specific prefill rule removed from qwen4");
+        CHECK(!fs::exists(root / "include/strata/prefill" / h), "device-specific prefill rule removed from public include");
     }
     CHECK(!fs::exists(root / "include/strata/program/runtime_config.hpp"),
           "qwen4 runtime config header removed from public include/strata/program");

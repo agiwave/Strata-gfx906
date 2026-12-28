@@ -1,6 +1,7 @@
 #include "strata/scheduler/prefill_plan.hpp"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace strata::scheduler {
 
@@ -34,6 +35,27 @@ int64_t prefill_pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio,
         if (v < best_cost) { best_cost = v; best = c; }
     }
     return (best < today && 100 * best_cost < 97 * today_cost) ? best : cap;
+}
+
+ShareVerdict share_memory_verdict(const ShareMemory& m) {
+    ShareVerdict v;
+    const double gib = 1073741824.0;
+    char buf[300];
+    if (m.avail_ram != kShareUnknown && m.avail_ram < m.buffer_bytes + kShareRamMargin) {
+        std::snprintf(buf, sizeof buf, "only %.1f GiB of RAM is free (the share needs %.2f GiB and %.1f GiB left over)",
+                      (double) m.avail_ram / gib, (double) m.buffer_bytes / gib, (double) kShareRamMargin / gib);
+        v.ok = false;
+    } else if (m.avail_commit != kShareUnknown && m.avail_commit < m.buffer_bytes + kShareCommitFloor) {
+        std::snprintf(buf, sizeof buf, "only %.1f GiB of the Windows commit limit is left (the share needs %.2f GiB and %.1f GiB left over)",
+                      (double) m.avail_commit / gib, (double) m.buffer_bytes / gib, (double) kShareCommitFloor / gib);
+        v.ok = false;
+    } else if (m.inplace_bytes > 0 && m.avail_ram != kShareUnknown && m.inplace_bytes + kShareRamMargin > m.avail_ram) {
+        std::snprintf(buf, sizeof buf, "the experts it would read are %.1f GiB of file pages and only %.1f GiB of RAM is free to keep them",
+                      (double) m.inplace_bytes / gib, (double) m.avail_ram / gib);
+        v.ok = false;
+    }
+    if (!v.ok) v.why = buf;
+    return v;
 }
 
 }  // namespace strata::scheduler
