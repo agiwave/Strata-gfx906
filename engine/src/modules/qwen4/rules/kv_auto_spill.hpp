@@ -82,7 +82,6 @@ inline uint64_t compute_host_kv_pin_ceiling(const HostKvCeilingInput& h) noexcep
 
 struct AutoKvSpillInput {
     bool auto_enabled = true;           ///< False only when STRATA_KV_AUTO_RESIDENT=0
-    bool is_unified_or_metal = false;   ///< True on Metal / Strix Halo / DGX Spark / iGPU UMA
     bool single_gpu = true;             ///< False for multi-GPU layer split / peer device / remote caches
     bool split_same = false;
     bool auto_cache = true;             ///< --expert-cache auto (or != 0)
@@ -142,8 +141,8 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
     AutoKvSpillResult r{};
     r.chosen_kv_resident = in.asked_kv_resident;
 
-    if (in.is_unified_or_metal || !in.single_gpu || in.split_same) {
-        r.reason = in.is_unified_or_metal ? "uma_skip" : "ineligible";
+    if (!in.single_gpu || in.split_same) {
+        r.reason = "ineligible";
         return r;
     }
 

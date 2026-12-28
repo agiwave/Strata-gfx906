@@ -3440,11 +3440,6 @@ int strata_program_generate_main(int argc, char** argv) {
         bool any_remote = false;
         for (const int rc : o.expert_cache_remote) any_remote = any_remote || rc > 0;
 
-        bool is_uma_or_metal = false;
-        strata::rt::DeviceProps kas_prop{};
-        const bool have_kas_prop = (strata::rt::get_device_properties(&kas_prop, primary_device) == strata::rt::Ok);
-        if (!have_kas_prop) (void) strata::rt::last_error();
-        if (have_kas_prop && kas_prop.integrated != 0) is_uma_or_metal = true;
         const bool kv_grow_eff = kv_grow_want && !multi_gpu && o.kv_resident <= 0 &&
                                  !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 &&
                                  !any_remote && false &&
@@ -3462,7 +3457,6 @@ int strata_program_generate_main(int argc, char** argv) {
 
         strata::program::kv_auto_spill::AutoKvSpillInput ki{};
         ki.auto_enabled = kve3_explicit || strata::program::kv_auto_spill::auto_resident_enabled(auto_kv_env);
-        ki.is_unified_or_metal = is_uma_or_metal;
         ki.single_gpu = !multi_gpu && stages.empty() && o.peer_device < 0 && !any_remote;
         ki.split_same = split_same;
         ki.auto_cache = (o.expert_cache < 0);
