@@ -374,7 +374,7 @@ template<int TY> inline bool split_off() {
     } else {
         const int env = kq_split_env();
         if (env >= 0) return env == 0;
-        return !strata::core::rdna23_active();
+        return true;
     }
 }
 template<int TY> inline constexpr bool kTqType = (TY == 144 || TY == 145 || TY == 146);
@@ -1334,11 +1334,10 @@ void launch_down(strata::rt::Dim3 grid, strata::rt::Stream s, const unsigned lon
     if constexpr (!kSplit<TD>)  ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_kernel_v0<TD>), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_old_kernels || split_off<TD>())  ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_kernel_v0<TD>), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if constexpr (kTqType<TD>) {   // the trellis down types: the codebook staged where tq_stage_on() or tq_sub8_on()
-        if (tq_stage_on() || tq_sub8_on()) {
+        if (tq_stage_on()) {
             if (g_no_sub16_gu)  ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_multi_kernel_v0<TD, false, true>), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             else  ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_multi_kernel_v0<TD, true, true>), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        }
-        else  ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_multi_kernel_v0<TD, true, false>), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        } else {::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_multi_kernel_v0<TD, true, false>), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);}
     }
     else if (g_no_sub16_gu)  ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_multi_kernel_v0<TD, false>), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else  ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_multi_kernel_v0<TD, true>), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -1489,11 +1488,7 @@ bool launch_dequant_gu_f16_r9700(int t, const void* gate, const void* up, int64_
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
     static const bool r97_dq = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_DEQUANT", true);
-    if (scale == nullptr && r97_dq && strata::core::r9700_pf_active() &&
-        launch_dequant_flat_f16_r9700(t, src, n / 256, (__half*) dst, (strata::rt::Stream) stream)) {
-        check("iq_dequant_f16");
-        return;
-    }
+    
      ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_dequant_flat_kernel_v0<__half>), ::strata::rt::to_dim3(((unsigned) (n / 256))), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
 }
@@ -1529,11 +1524,7 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
     if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
     static const bool r97_dq = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_DEQUANT", true);
-    if (tail == nullptr && r97_dq && strata::core::r9700_pf_active() &&
-        launch_dequant_gu_f16_r9700(t, gate, up, per_row, n_ff * per_row, (__half*) dst, (strata::rt::Stream) stream)) {
-        check("iq_dequant_gu_f16");
-        return;
-    }
+    
      ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_dequant_gu_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) (n_ff * per_row), 2))), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
     check("iq_dequant_gu_f16");
@@ -1743,7 +1734,7 @@ constexpr int LDS_NT = 4;     // entries whose activations sit in LDS at once
 bool gu_nt512() {
     static const int env = [] { const char* v = std::getenv("STRATA_GU_NT512"); return v == nullptr || v[0] == '\0' ? -1 : (v[0] != '0' ? 1 : 0); }();
     if (env >= 0) return env == 1;
-    if (strata::core::kqp_amd_dec()) return false;
+    
     static int per_dev[64];   // 0 unknown, 1 off, 2 on
     int dev = 0;
     if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 64) return false;
@@ -2543,27 +2534,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             case 22:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             default: break;
-        }
-        } else if (strata::core::rdna23_active() || strata::core::r9700_q4_active()) {
-        switch (L.gu_type) {
-            case 8:   ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 10:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 11:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 12:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 13:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 14:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 16:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 17:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 18:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 19: STRATA_GU_FUSED_PDL(19); break;   // (gate/up type 19 is fused only since owner/gpu-rtxpro6000: its own launch, not the <22> default)
-            case 20:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 21:
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 23:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 29:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 40:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 42:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            default:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
         }
         } else {
 #define STRATA_GU_FUSED_IQ(T) STRATA_GU_FUSED_PDL(T)

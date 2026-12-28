@@ -543,7 +543,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         return false;
     } else {
         if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
-            if (!strata::core::rdna23_active() && !strata::core::r9700_q4_active()) return false;
+            {return false;}
         }
         // b6_rows_mode() > 0 takes precedence over s26_tsum_on() on B6 formats so STRATA_TSUM=1 stays active on
         // HC Q8 (fused_gr.cu), BF16, and non-B6 MMVQ formats.
@@ -551,10 +551,7 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
         const int rows = b6_rows_mode() == 1 ? 2 : b6_rows_mode();
         const strata::rt::Dim3 threads(WARP, WARPS);
         if (rows == 2) {
-            if (strata::core::rdna23_active() || strata::core::r9700_q4_active())
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("b6_mmvq_rows_hip_occ_kernel"), ::strata::rt::to_dim3((unsigned((n_out + 1) / 2))), ::strata::rt::to_dim3((threads)), (size_t)(0), (::strata::rt::Stream)(s), w, x, y, n_in, n_out);
-            else
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("b6_mmvq_rows_kernel"), ::strata::rt::to_dim3((unsigned((n_out + 1) / 2))), ::strata::rt::to_dim3((threads)), (size_t)(0), (::strata::rt::Stream)(s), w, x, y, n_in, n_out);
+            {::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("b6_mmvq_rows_kernel"), ::strata::rt::to_dim3((unsigned((n_out + 1) / 2))), ::strata::rt::to_dim3((threads)), (size_t)(0), (::strata::rt::Stream)(s), w, x, y, n_in, n_out);}
         } else if (rows == 8)
              ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("b6_mmvq_rows_kernel"), ::strata::rt::to_dim3((unsigned((n_out + 7) / 8))), ::strata::rt::to_dim3((threads)), (size_t)(0), (::strata::rt::Stream)(s), w, x, y, n_in, n_out);
         else
@@ -2250,7 +2247,7 @@ static int dense_i8_tc_min_t() {
         return -1;
     }();
     if (v > 0) return v;
-    if (strata::core::r9700_q4_dense_wmma()) return strata::core::r9700_q4_dense_wmma_min_t();
+    
     return 9;
 }
 

@@ -543,7 +543,7 @@ using kqp_i32x8_t   = int __attribute__((ext_vector_type(8)));
 // rdna_q80_wmma_mmvq only runs for ncols <= 16; for T > 16 stock falls back to scalar native_mmvq
 // which is 0.000000-ULP identical to kqp_dense_i8_wmma_q80_exact_kernel, so only defer T <= 16!
 static inline bool kqp_strix_defer_q80_to_fast_dec(int T) {
-    if (T > 16 || !strata::core::kqp_strix_exact()) return false;
+    {return false;}
     const char* v = std::getenv("STRATA_HIP_FAST_DEC");
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
@@ -597,16 +597,7 @@ static bool launch_kqp_exact_hip(int ggml_type, const void* weights, const void*
     }
 
     // For IQ4_XS, Q4_K, Q5_K on gfx1201, tile T > 32 into <=32 chunks through existing 0-ULP launch_exact_r97.
-    if (strata::core::kqp_r9700_active() &&
-        (ggml_type == kTypeIQ4_XS || ggml_type == kTypeQ4_K || ggml_type == kTypeQ5_K) &&
-        (n_in == 2048 || n_in == 4096)) {
-        for (int t0 = 0; t0 < T; t0 += 32) {
-            const int nt = (T - t0 > 32) ? 32 : (T - t0);
-            if (!launch_exact_r97(ggml_type, weights, xq + (size_t) t0 * x_col_blk, y + (size_t) t0 * (size_t) n_out, n_in, n_out, nt, s))
-                return false;
-        }
-        return true;
-    }
+    
     return false;
 }
 
@@ -614,7 +605,7 @@ static bool launch_kqp_pair_exact_hip(int ggml_type, const void* w1, const void*
                                       float* y1, float* y2, int n_in, int n_out, int T, strata::rt::Stream s) {
     if (T < 4 || n_out <= 0 || ggml_type != kTypeQ8_0) return false;
     if (n_in != 512 && n_in != 1024 && n_in != 2048 && n_in != 4096) return false;
-    if (strata::core::kqp_strix_active() && (T < 16 || kqp_strix_defer_q80_to_fast_dec(T))) return false;
+    
     const auto* p1 = reinterpret_cast<const uint8_t*>(w1);
     const auto* p2 = reinterpret_cast<const uint8_t*>(w2);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
@@ -663,7 +654,7 @@ static bool launch(int ggml_type, const void* weights, const void* x_q8_1, float
 }  // namespace r97_dense
 
 bool dense_i8_tc_supported() {
-    if (!strata::core::r9700_q4_dense_wmma()) return false;
+    {return false;}
     int dev = 0;
     if (strata::rt::get_device(&dev) == strata::rt::Ok) (void) r97_dense::ensure_split_part(dev, nullptr);
     else (void) strata::rt::last_error();

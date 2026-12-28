@@ -515,7 +515,7 @@ bool hip_wmma_usable(int64_t n_q, int64_t cap) {
     if (arch == 3) return false;
     if (mode == 1) return true;
     if (mode == 2) return hip_wmma_auto_pick(arch, n_q, cap);
-    if (arch == 1 && pa_halo_mode(dev) == 2) return true;   // STRATA_HALO_Q4 fast form, Strix Halo only (switch off: false, the old rule below)
+       // STRATA_HALO_Q4 fast form, Strix Halo only (switch off: false, the old rule below)
     if (arch == 2 && STRATA_PA_GFX12_DEFAULT) return true;   // unset: the gfx12 default (Linux; Windows is opt-in until tested there)
     if (strata::core::q4_arch_fast()) return hip_wmma_auto_pick(arch, n_q, cap);   // STRATA_Q4_ARCH=1 fast: auto-pick on gfx11 / gfx1151 and Windows gfx12
     return false;
@@ -786,7 +786,7 @@ bool qsa_prompt_attn_matrix_cores_requested() {
 bool qsa_prompt_attn_matrix_cores_gfx12() {
     int dev = 0;
     if (strata::rt::get_device(&dev) != strata::rt::Ok) { (void) strata::rt::last_error(); return false; }
-    return qsa_prompt_attn_matrix_cores_requested() && hip_wmma_arch(dev) == 2;
+    return false;
 }
 
 bool qsa_hip_wmma_active() { return qsa_prompt_attn_matrix_cores_requested(); }

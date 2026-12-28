@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 
 namespace strata::framework {
 
@@ -125,7 +126,15 @@ const ModuleInterface* select_root_model(int argc, char** argv,
     const char* want = requested_module_id(argc, argv);
     if (want == nullptr || want[0] == '\0') want = env;
     if (want != nullptr && want[0] != '\0') {
-        const ModuleInterface* m = module::get(want);
+        // --model 同时接受模块 id（如 qwen4）与 GGUF 模型族架构名（如 qwen4exp）。
+        const ModuleInterface* m = nullptr;
+        for (const auto& b : kModelBindings) {
+            if (std::strcmp(b.module_id, want) == 0 || std::strcmp(b.family_arch, want) == 0) {
+                m = module::get(b.module_id);
+                break;
+            }
+        }
+        if (m == nullptr) m = module::get(want);
         if (m == nullptr) {
             set_error(error, error_bytes, "root model module is not linked");
             return nullptr;
@@ -163,8 +172,27 @@ int run_root_model(int argc, char** argv) noexcept {
                      model->describe().id, inst.error);
         return 1;
     }
+    // --model 是框架级选择参数，转发给模型模块前剥离，避免模型私有 CLI 解析器报 unknown argument。
+    char* filtered_argv[257];
+    std::vector<char*> heap_argv;
+    char** run_argv = filtered_argv;
+    if (argc > 256) {
+        heap_argv.resize(static_cast<std::size_t>(argc) + 1);
+        run_argv = heap_argv.data();
+    }
+    int run_argc = 0;
+    for (int i = 0; i < argc; ++i) {
+        const char* a = argv[i] ? argv[i] : "";
+        if (std::strcmp(a, "--model") == 0) {
+            if (i + 1 < argc) ++i;
+            continue;
+        }
+        if (std::strncmp(a, "--model=", 8) == 0) continue;
+        run_argv[run_argc++] = argv[i];
+    }
+    run_argv[run_argc] = nullptr;
     const module::OpId run_op = op_id(model->describe(), kOpRunCli);
-    RunCliArgs pa{argc, argv};
+    RunCliArgs pa{run_argc, run_argv};
     module::ComputeCall call;
     call.op = run_op;
     call.args = &pa;   // 标准契约：run_cli 参数通过 args 传入

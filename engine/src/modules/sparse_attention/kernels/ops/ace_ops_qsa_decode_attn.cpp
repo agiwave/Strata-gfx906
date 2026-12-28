@@ -403,8 +403,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     static const bool batch64 = [] {
         const char* v = std::getenv("STRATA_QSA_ATTN_BATCH64");
         if (!v || !*v) {
-            if (strata::core::r9700_q4_active() || strata::core::kqp_parallel_active() || strata::core::kqp_amd_batch())
-                return true;
+            
         }
         return strata::program::batch_window_planner::qsa_attn_batch64_wanted(
             v && v[0] == '1' && v[1] == '\0', strata::program::batch_window_planner::planner_enabled());

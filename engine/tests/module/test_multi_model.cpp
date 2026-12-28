@@ -93,6 +93,16 @@ int main() {
     CHECK(framework::select_root_model(3, bad_argv, err, sizeof err) == nullptr &&
           std::strstr(err, "runnable root model") != nullptr, "non-model module refused");
 
+    char* arch_argv[] = {const_cast<char*>("strata"), const_cast<char*>("--model"), const_cast<char*>("qwen4exp")};
+    CHECK(framework::select_root_model(3, arch_argv, err, sizeof err) == root, "--model accepts family arch name");
+    char* eq_argv[] = {const_cast<char*>("strata"), const_cast<char*>("--model=qwen4exp")};
+    CHECK(framework::select_root_model(2, eq_argv, err, sizeof eq_argv) == root, "--model=<arch> selects root model");
+    // run_root_model 剥离 --model 并把 --version 交给模型 CLI，无需 GPU。
+    char* cli_v[] = {const_cast<char*>("strata"), const_cast<char*>("--model"), const_cast<char*>("qwen4exp"), const_cast<char*>("--version")};
+    CHECK(framework::run_root_model(4, cli_v) == 0, "run_root_model strips --model and runs model CLI --version");
+    char* cli_eq[] = {const_cast<char*>("strata"), const_cast<char*>("--model=qwen4"), const_cast<char*>("--version")};
+    CHECK(framework::run_root_model(3, cli_eq) == 0, "run_root_model strips --model=<id>");
+
     // 3. 模型族绑定表与 --families 同源
     CHECK(model_family_runs(ModelFamily::Qwen4Exp), "qwen4exp is runnable");
     CHECK(!model_family_runs(ModelFamily::Qwen35Moe), "unlinked family refused");

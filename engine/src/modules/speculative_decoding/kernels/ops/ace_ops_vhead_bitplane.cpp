@@ -159,21 +159,11 @@ bool vhead_bitplane_enabled() {
     if (env == 0) return false;
     if (env == 1) return vhead_bitplane_supported();
     // Auto-enable under STRATA_KQP_R9700=1 or STRATA_KQP_STRIX=1 (0-ULP exact 2-stage WMMA bit-plane argmax).
-    if ((strata::core::kqp_r9700_active() || strata::core::kqp_strix_active()) &&
-        strata::core::kqp_amd_head() && vhead_bitplane_supported()) {
-        return true;
-    }
+    
     // Auto-enable under STRATA_R9700_Q4=1 on Radeon AI PRO R9700 (gfx1201, >=30 GiB).
-    if (strata::core::r9700_q4_active() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_VHEAD", true) &&
-        vhead_bitplane_supported()) {
-        return true;
-    }
+    
     // Auto-enable under STRATA_BW_Q4=1 (when not disabled by STRATA_BW_Q4_BITPLANE=0) on >=28 GiB Blackwell cards.
-    if (strata::core::bw_q4_active() && strata::core::bw_q4_sub_enabled("STRATA_BW_Q4_BITPLANE", true) &&
-        vhead_bitplane_supported()) {
-        const auto prof = strata::core::bw_q4_current_profile();
-        return prof.vram_bytes >= 28ULL * strata::core::kBwGiB;
-    }
+    
     return false;
 }
 

@@ -625,7 +625,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const int64_t min_tok = alt_min_env >= 0 ? alt_min_env : (r9700_sel > 0 ? (int64_t) 16384 : (simt_env < 0 && simt_v == 2 ? (int64_t) 28672 : (int64_t) 0));
         if (reach_all * R < min_tok) return false;
     }
-    if (simt_v != 0 && !(wmma_on && sel_gfx12_device())) {
+    if (simt_v!=0) {
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         const bool rdna2 = sel_gfx103_device();
         static std::atomic<bool> said{false};
@@ -647,7 +647,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         strata::dispatch::Stats::get().note("qsa_pf_simt1");
         return block_scores_simt(pooled, dead, q_idx, steps, nq, max_blocks, reach, scores, (strata::rt::Stream) stream, rdna2);
     }
-    if (!wmma_on || !sel_gfx12_device()) return false;
+    {return false;}
     {
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         strata::dispatch::Stats::get().note("qsa_pf_wmma");
@@ -767,12 +767,7 @@ void qsa_block_topk(const ::strata::scheduler::SelectorOp& dispatch_policy, cons
     // campaign3: on HIP too (was CUDA-only; gfx11 has no sm_90 cluster path and fell to the ref radix past the
     // register kernel's reach - the deep-decode top-k cost).  Same ids as the ref kernel.
     const bool turing_wide=dispatch_policy.stream;
-    if (strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_TOPK_V2", true) && reach >= 4096) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_topk_wide_v2_kernel"), ::strata::rt::to_dim3(((unsigned) nq)), ::strata::rt::to_dim3((W2_T)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), scores, steps, max_blocks, cap, ids);
-        const strata::rt::Error e = strata::rt::last_error();
-        if (e != strata::rt::Ok) { std::fprintf(stderr, "qsa_block_topk (w2 hip): %s\n", strata::rt::error_string(e)); std::exit(1); }
-        return;
-    }
+    
     if (reach > fit || (turing_wide && counted && reach > 22528)) {   // past the register kernel's reach, or Turing's band
          ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_block_topk_wide_kernel_v0<false>), ::strata::rt::to_dim3(((unsigned) nq)), ::strata::rt::to_dim3((TK_T)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), scores, steps, max_blocks, cap, ids);
     } else
@@ -935,7 +930,7 @@ void* lsa_get_scratch(int dev, uint64_t need) {
 bool qsa_lsa_scan_enabled() {
     const char* v = std::getenv("STRATA_QSA_LSA_SCAN");
     if (v && v[0]) return lsa_env_truthy("STRATA_QSA_LSA_SCAN");
-    if (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_LSA", true)) return true;
+    
     return lsa_env_truthy("STRATA_Q4_ARCH") || lsa_env_truthy("STRATA_Q4_ARCH_EXACT");
 }
 
@@ -1051,30 +1046,7 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
     // Pass 2: Tiled scan filtering score >= theta_i - 1e-4 in registers -> global shortlist
     bool use_tc = false;
     bool hip_wmma_used = false;
-    if (!exact && nq >= 8 && sel_gfx12_device() && strata::core::r9700_pf_fast()) {
-        int lsa_dev = -1;
-        if (strata::rt::get_device(&lsa_dev) != strata::rt::Ok) { (void) strata::rt::last_error(); lsa_dev = -1; }
-        static strata::core::PerDeviceScratch<_Float16> s_lsa_pf16;
-        const int64_t need_f16 = reach * IDX_DIM;
-        const int64_t alloc_f16 = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
-        const auto lsa_res = s_lsa_pf16.ensure(
-            lsa_dev, need_f16, alloc_f16,
-            [&] { (void) strata::rt::stream_sync(st); },
-            [](_Float16* p) { (void) strata::rt::free(p); },
-            [](_Float16** p, int64_t elems) {
-                if (strata::rt::malloc((void**) p, (size_t) elems * sizeof(_Float16)) == strata::rt::Ok) return true;
-                (void) strata::rt::last_error();
-                return false;
-            });
-        if (lsa_res.ptr != nullptr) {
-            const int64_t nv8 = need_f16 / 8;
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("pooled_to_f16_r9700_kernel"), ::strata::rt::to_dim3(((unsigned) ((nv8 + 255) / 256))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), pooled, lsa_res.ptr, nv8);
-            const int64_t per = (int64_t) 8 * WITER_R97 * 16;
-            const strata::rt::Dim3 grid((unsigned) ((nq + WQT_R97 - 1) / WQT_R97), (unsigned) ((reach + per - 1) / per));
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("k_qsa_wmma_shortlist_r9700"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), lsa_res.ptr, dead, q_idx, steps, nq, max_blocks, reach, d_theta, d_shortlist, d_cnt);
-            hip_wmma_used = true;
-        }
-    }
+    
     if (!hip_wmma_used) {
         const strata::rt::Dim3 grid((unsigned) ((reach + 255) / 256), (unsigned) nq);
          ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("k_qsa_fp32_shortlist"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), pooled, dead, q_idx, steps, nq, max_blocks, reach, d_theta, d_shortlist, d_cnt);
