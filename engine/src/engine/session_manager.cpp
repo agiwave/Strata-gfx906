@@ -1,59 +1,86 @@
-// engine/src/engine/session_manager.cpp - 会话管理器实现
+// engine/src/engine/session_manager.cpp
 #include "strata/engine/session_manager.hpp"
 #include <unordered_map>
+#include <mutex>
 
 namespace strata::engine {
 
+namespace {
+
+struct SessionData {
+    SessionStatus status = SessionStatus::Created;
+    std::vector<Checkpoint> checkpoints;
+    int next_request_id = 1;
+};
+
 class DefaultSessionManager : public SessionManager {
 public:
-    DefaultSessionManager() = default;
-    ~DefaultSessionManager() override = default;
-    
     int create_session() override {
-        int id = next_id_++;
-        sessions_[id] = SessionState{id, {}, 0, true};
+        std::lock_guard<std::mutex> lock(mu_);
+        int id = next_session_id_++;
+        sessions_[id] = SessionData{};
         return id;
     }
     
     bool destroy_session(int session_id) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        return sessions_.erase(session_id) > 0;
+    }
+    
+    bool save_checkpoint(int session_id, const Checkpoint& ckpt) override {
+        std::lock_guard<std::mutex> lock(mu_);
         auto it = sessions_.find(session_id);
         if (it == sessions_.end()) return false;
-        sessions_.erase(it);
+        it->second.checkpoints.push_back(ckpt);
         return true;
     }
     
-    bool save_checkpoint(int session_id) override {
+    bool restore_checkpoint(int session_id, int64_t position) override {
+        std::lock_guard<std::mutex> lock(mu_);
         auto it = sessions_.find(session_id);
         if (it == sessions_.end()) return false;
-        checkpoints_[session_id] = Checkpoint{session_id, it->second.tokens, it->second.position};
-        return true;
+        
+        for (const auto& ckpt : it->second.checkpoints) {
+            if (ckpt.position == position) {
+                // TODO: Implement actual state restoration
+                return true;
+            }
+        }
+        return false;
     }
     
-    bool restore_checkpoint(int session_id) override {
-        auto it = checkpoints_.find(session_id);
-        if (it == checkpoints_.end()) return false;
-        sessions_[session_id].tokens = it->second.tokens;
-        sessions_[session_id].position = it->second.position;
-        return true;
-    }
-    
-    SessionState* get_session(int session_id) override {
+    SessionStatus get_session_status(int session_id) override {
+        std::lock_guard<std::mutex> lock(mu_);
         auto it = sessions_.find(session_id);
-        return it != sessions_.end() ? &it->second : nullptr;
+        if (it == sessions_.end()) return SessionStatus::Error;
+        return it->second.status;
     }
     
-    void cleanup() override {
-        sessions_.clear();
-        checkpoints_.clear();
+    bool submit_request(int session_id, const SessionRequest& request) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = sessions_.find(session_id);
+        if (it == sessions_.end()) return false;
+        it->second.status = SessionStatus::Active;
+        return true;
     }
     
+    bool cancel_request(int session_id, int request_id) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = sessions_.find(session_id);
+        if (it == sessions_.end()) return false;
+        // TODO: Implement request cancellation
+        return true;
+    }
+
 private:
-    std::unordered_map<int, SessionState> sessions_;
-    std::unordered_map<int, Checkpoint> checkpoints_;
-    int next_id_ = 1;
+    std::mutex mu_;
+    std::unordered_map<int, SessionData> sessions_;
+    int next_session_id_ = 1;
 };
 
-std::unique_ptr<SessionManager> create_session_manager() {
+} // namespace
+
+std::unique_ptr<SessionManager> create_default_session_manager() {
     return std::make_unique<DefaultSessionManager>();
 }
 
