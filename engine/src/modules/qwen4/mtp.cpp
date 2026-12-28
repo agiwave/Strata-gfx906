@@ -1083,9 +1083,6 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
         std::vector<uint8_t> raw;
         bool have_vocab = read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0;
-        const bool force_mtp_sub = std::getenv("STRATA_RDNA23_MTP_SUB") != nullptr &&
-                                   std::getenv("STRATA_RDNA23_MTP_SUB")[0] == '1';
-        
         if (have_vocab) {
             // R9700 L3-resident draft vocab cap (49152 Q4_0 = 54.0 MiB, fits in 64 MiB Infinity Cache!)
             

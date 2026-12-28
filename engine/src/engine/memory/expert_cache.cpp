@@ -264,12 +264,6 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 }
 
 
-namespace {
-bool g_cache_vmm = false;   // set_vmm
-}  // namespace
-
-void ExpertCache::set_vmm(bool enabled) { g_cache_vmm = enabled; }
-
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
                        std::string& err) {
     close();
@@ -308,18 +302,6 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 
     if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
-    } else if (g_cache_vmm && vmm_available()) {
-        // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
-        auto r = std::make_unique<VmmRange>();
-        if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
-            char buf[256];
-            std::snprintf(buf, sizeof buf, "ExpertCache: mapping %.2f GiB of VRAM failed: out of memory",
-                          (double) want / 1073741824.0);
-            err = buf;
-            return false;
-        }
-        base_ = r->base();
-        vmm_ = std::move(r);
     } else if (strata::rt::malloc((void**) &base_, (size_t) want) != strata::rt::Ok) {
         base_ = nullptr;
         char buf[256];
@@ -328,21 +310,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         err = buf;
         return false;
     }
-    // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
-    // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    // On HIP (ROCm 7.x / gfx1031), a single hipMemset across thousands of separately hipMemMap'd 2 MiB VMM
-    // chunks faults in __amd_rocclr_fillBufferAligned; zero one VMM chunk at a time and sync.
-    if (vmm_) {
-        const uint64_t G = vmm_granularity();
-        for (int64_t c = 0; c < vmm_->chunks(); ++c) {
-            if (strata::rt::memset(base_ + (uint64_t) c * G, 0, (size_t) G) != strata::rt::Ok) {
-                err = "ExpertCache: cudaMemset of VMM chunk failed";
-                close();
-                return false;
-            }
-        }
-        (void) strata::rt::device_sync();
-    } else if (strata::rt::memset(base_, 0, (size_t) want) != strata::rt::Ok) {
+    if (strata::rt::memset(base_, 0, (size_t) want) != strata::rt::Ok) {
         err = "ExpertCache: cudaMemset of the slot arena failed";
         close();
         return false;
@@ -402,9 +370,6 @@ void ExpertCache::close() {
     guard_ = 0;
     if (!segs_.empty()) {
         release_segmented();
-    } else if (vmm_) {
-        vmm_.reset();   // unmaps and frees every chunk it still holds
-        base_ = nullptr;
     } else if (base_ != nullptr) {
         strata::rt::free(base_);
         base_ = nullptr;

@@ -70,3 +70,10 @@ agierCompute（ACE）时参考。ACE 是唯一计算后端，以下条目不应�
 - 删除 `SuffixDrafter` 的 128K Incremental SAM 引擎（`SamEngine`、`SamProposal`/`SamBranch`、`STRATA_R9700_Q4_SAM` 默认与 `sam_mode_` 分支）；保留原有 n-gram 后缀路径。SAM 的 O(1) 摊还后缀自动机与多分支概率标定思路属于 R9700 专用优化，后续若需要应由 ACE/引擎通用调度层按数据规模统一实现。
 - 清理 `ace_ops_qsa_select.cpp` 中 gfx11/gfx12 WMMA 宏与常量、`sel_gfx12_device`/`sel_gfx103_device` 卡型判断、`rdna2_tiles` 双分支、`STRATA_SELECT_WMMA`/`STRATA_HALO_Q4_SELECT_WMMA` 开关与 `hip_wmma_used` 死分支；SIMT 选择统一使用 32/64 分块。
 - `vmm.hpp` 去掉 Linux gfx103 特例判断（该 VMM 层已是纯运行时能力查询的桩）。
+
+## 2026-12-28 简化第六批（删除 VMM 与弹性 KV/GDN 驱动依赖）
+- 删除 `engine/include/strata/core/vmm.hpp` 与 `engine/src/engine/runtime/vmm.cpp`：设备虚拟内存的预留/映射/解映射应由 ACE 运行时提供，Strata 不再暴露 VMM 接口。
+- 删除 `ExpertCache::set_vmm`/`vmm_range`/VMM 分支，专家缓存统一走 ACE 运行时普通分配与分段分配。
+- 删除 `SuffixDrafter` 的 SAM 后，进一步移除 Qwen4 弹性 KV/GDN 的 VMM 实现：`ElasticPool`、`GdnElasticRegistry`、`qsa_kv_elastic_*`/`qsa_state_elastic_*`/`session_gdn_elastic_*` 保留为静态 KV 兼容桩（返回非弹性默认值），`kvg` 弹性路径降级为空操作。
+- 删除 `STRATA_SLOT_GDN_ELASTIC`/`STRATA_KV_GROW` 的 VMM 内存借用实现；短期 KV 采用静态分配，后续在 ACE 内存接口之上实现分页 KV 与多设备放置。
+- 删除 `expert_cache.hpp` 中 `STRATA_USE_HIP` 条件成员。

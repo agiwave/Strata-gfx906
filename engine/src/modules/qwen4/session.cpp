@@ -15,7 +15,6 @@ strata::compute::ModelTopology session_topology(const strata::core::ModelGeometr
     return strata::compute::ModelTopology(strata::compute::model_spec_from_geometry(g));
 }
 }  // namespace
-#include "strata/core/vmm.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
 
@@ -124,7 +123,7 @@ static SessionWorkspaceLayout plan_session_workspace(const ModelGeometry& g, int
     SessionWorkspaceLayout ws;
     ws.gdn_buf = ws.plan.add(omit_scr ? 0 : gdn_buffers_bytes(g));
     const uint64_t gdn_bytes = (uint64_t) plan.gdn_alloc * gdn_state_floats(g) * 4;
-    ws.gdn_state = ws.plan.add(detail::gdn_elastic_registry().slot_enabled ? 0 : gdn_bytes);
+    ws.gdn_state = ws.plan.add(gdn_bytes);
     // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     // Slim/shared batch slots borrow the stage's main session RoPE table and omit single-token scratch.
     ws.qsa_first = qsa_state_bytes(g, max_cells, !ext_rope, 0, ext_kv, true, ext_idx);
@@ -201,29 +200,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.gdn_vmm_idx = -1;
     s.gdn_vmm_bytes = 0;
     const uint64_t gdn_bytes = (uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4;
-    if (detail::gdn_elastic_registry().slot_enabled && gdn_bytes > 0) {
-        auto pool = std::make_unique<detail::GdnElasticPool>();
-        pool->bytes = gdn_bytes;
-        if (!pool->range.reserve(gdn_bytes)) {
-            std::fprintf(stderr, "strata: STRATA_SLOT_GDN_ELASTIC: could not reserve %llu MiB of virtual addresses\n",
-                         (unsigned long long) ((gdn_bytes + (1ULL << 20) - 1) >> 20));
-            return 0;
-        }
-        s.gdn_state = (float*) pool->range.base();
-        s.gdn_vmm_bytes = gdn_bytes;
-        int32_t slot_idx = -1;
-        auto& pools = detail::gdn_elastic_registry().pools;
-        for (size_t i = 0; i < pools.size(); ++i) {
-            if (!pools[i]) { slot_idx = (int32_t) i; pools[i] = std::move(pool); break; }
-        }
-        if (slot_idx < 0) {
-            slot_idx = (int32_t) pools.size();
-            pools.push_back(std::move(pool));
-        }
-        s.gdn_vmm_idx = slot_idx;
-    } else {
-        s.gdn_state = (float*) at(ws.gdn_state);
-    }
+    s.gdn_state = (float*) at(ws.gdn_state);
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the

@@ -28,7 +28,6 @@
 #include <string>
 #include <vector>
 
-#include "strata/core/vmm.hpp"
 
 namespace strata::core {
 
@@ -248,11 +247,6 @@ public:
     void seal() { sealed_ = true; }
     bool sealed() const { return sealed_; }
 
-    /// The elastic K/V (--kv-grow): the arena in a VMM range (vmm.hpp) instead of one cudaMalloc, so the K/V can take
-    /// single chunks of it and give them back. Applies to the next `open`; ignored where VMM is not available.
-    static void set_vmm(bool enabled);
-    /// The arena's range (null: one cudaMalloc).
-    VmmRange* vmm_range() { return vmm_.get(); }
     /// Byte offset of slot `s` in the arena (s == slots(): the end).
     uint64_t slot_offset(int64_t s) const { return off_.empty() ? (uint64_t) s * (uint64_t) blob_ : off_[(size_t) s]; }
     /// The arena bytes of slot `s` (its blob, any slack and the guard).
@@ -265,11 +259,6 @@ public:
     }
 
 private:
-#if defined(STRATA_USE_HIP)
-    bool ensure_blocking_staging(std::size_t bytes, std::string& err);
-    uint8_t* blocking_staging_ = nullptr;
-    std::size_t blocking_staging_bytes_ = 0;
-#endif
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     bool open_segmented(uint64_t want, std::string& err);
     void release_segmented();
@@ -283,7 +272,6 @@ private:
     std::vector<unsigned long long> segs_;   ///< #533: each segment's physical handle (0: unmapped)
     std::vector<int64_t> seg_size_;     ///< #533: each segment's size (the last one may be shorter)
     int64_t mapped_segs_ = 0;           ///< #533: segments [0, mapped_segs_) are backed
-    std::unique_ptr<VmmRange> vmm_;    ///< the arena's range when it is in VMM (set_vmm)
 #if defined(_WIN32)
     std::shared_ptr<class SyclFixedExpertArena> sycl_fixed_arena_;
 #endif

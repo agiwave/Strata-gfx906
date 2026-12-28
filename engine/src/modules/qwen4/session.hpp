@@ -18,7 +18,6 @@
 #include "strata/core/hit_hook.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/weights.hpp"
-#include "strata/core/vmm.hpp"
 #include "strata/core/block_types.hpp"
 #include "strata/memory/kv_store.hpp"
 #include "strata/memory/workspace.hpp"
@@ -144,9 +143,9 @@ bool session_gdn_elastic_is_mapped(const SessionState& s);
 /// Unmapped physical 2 MiB VMM chunks needed to map `s.gdn_state` (0 if non-elastic or already mapped).
 int64_t session_gdn_elastic_need(const SessionState& s);
 /// Map and zero `s.gdn_state` on demand using optional `take()` chunks before fresh VRAM.
-bool session_gdn_elastic_ensure(SessionState& s, const std::function<VmmChunk()>& take = {}, bool sync = true);
+bool session_gdn_elastic_ensure(SessionState& s, const std::function<unsigned long long()>& take = {}, bool sync = true);
 /// Unmap `s.gdn_state` back to 0 physical chunks, handing chunks to optional `give()`. Returns chunks freed.
-int64_t session_gdn_elastic_shrink(SessionState& s, const std::function<void(VmmChunk)>& give = {});
+int64_t session_gdn_elastic_shrink(SessionState& s, const std::function<void(unsigned long long)>& give = {});
 /// Release the elastic VMM GDN range owned by `s` (called by `session_release`).
 void session_gdn_elastic_release(SessionState& s);
 /// Physical VMM bytes currently mapped for `s.gdn_state` (0 if non-elastic or idle).

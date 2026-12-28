@@ -122,7 +122,6 @@ set(STRATA_HOST_SOURCES
     src/engine/runtime/pinned.cpp
     src/engine/memory/remote_expert_opt.cpp
     src/engine/memory/remote_experts.cpp
-    src/engine/runtime/vmm.cpp
     src/engine/memory/weights.cpp
     src/engine/scheduler/plan.cpp
     src/engine/scheduler/prefill_plan.cpp

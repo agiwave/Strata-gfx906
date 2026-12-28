@@ -45,7 +45,6 @@
 #include <cstdio>
 #include <functional>
 
-#include "strata/core/vmm.hpp"
 #include "shared_kv_pool.hpp"
 #include "strata/core/block_types.hpp"
 #include <cstdlib>
@@ -198,9 +197,9 @@ int64_t qsa_kv_elastic_cells();
 int64_t qsa_kv_elastic_need(int64_t cells);
 /// Maps them, each from `take()` (0: a new chunk), the new memory zeroed.  Synchronous; nothing may be running on
 /// the device.  false: out of memory.
-bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
+bool qsa_kv_elastic_grow(int64_t cells, const std::function<unsigned long long()>& take);
 /// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
-int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
+int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(unsigned long long)>& give);
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
@@ -216,13 +215,13 @@ int64_t qsa_state_elastic_cells(const QsaState& st);
 /// Unmapped physical 2 MiB VMM chunks needed for one elastic QsaState to cover `cells` cells.
 int64_t qsa_state_elastic_need(const QsaState& st, int64_t cells);
 /// Ensure one elastic QsaState has physical chunks mapped (and zeroed) for at least `cells` cells.
-/// Optional `take` hands in pre-allocated/borrowed VmmChunks before falling back to new VRAM.
+/// Optional `take` hands in pre-allocated/borrowed unsigned long longs before falling back to new VRAM.
 bool qsa_state_elastic_ensure(QsaState& st, const ModelGeometry& g, int64_t cells,
-                              const std::function<VmmChunk()>& take = {}, bool sync = true);
+                              const std::function<unsigned long long()>& take = {}, bool sync = true);
 /// Unmap and release chunks past `cells` cells (cells == 0 unmaps all chunks). Returns chunks freed.
 /// Optional `give` receives unmapped chunks (e.g., to return to expert cache); otherwise chunks are freed.
 int64_t qsa_state_elastic_shrink(QsaState& st, const ModelGeometry& g, int64_t cells,
-                                 const std::function<void(VmmChunk)>& give = {});
+                                 const std::function<void(unsigned long long)>& give = {});
 /// Release the ElasticPool owned by one QsaState when its session is discarded.
 void qsa_state_elastic_release(QsaState& st);
 /// Physical VMM bytes currently mapped by one QsaState (0 when non-elastic or idle).
