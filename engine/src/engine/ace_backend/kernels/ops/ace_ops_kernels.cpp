@@ -409,11 +409,6 @@ void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
      ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_to_f16_kernel_v0), ::strata::rt::to_dim3(((unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), x, y, n);
     check("to_f16");
 }
-void round_f16(const float* x, float* y, int64_t n, void* stream) {
-    if (n <= 0) return;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("round_f16_kernel"), ::strata::rt::to_dim3(((unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), x, y, n);
-    check("round_f16");
-}
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
                 int64_t ldx) {
      ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_norm_rs_kernel_v0), ::strata::rt::to_dim3(((unsigned) (T * HC))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), R, w_norm, eps, rs, xn16,
@@ -743,12 +738,6 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const flo
     }
      ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("moe_combine_kernel"), ::strata::rt::to_dim3((blocks_for(T * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), Dm, slot, w, shared, sg, bo, T, row_sd);
     check("moe_combine");
-}
-void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T,
-                   void* stream) {
-    if (T <= 0) return;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("moe_combine16_kernel"), ::strata::rt::to_dim3((blocks_for(T * (N / 4)))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), Dm16, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T);
-    check("moe_combine16");
 }
 void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T, void* stream) {
     if (T <= 0) return;

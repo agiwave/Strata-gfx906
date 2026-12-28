@@ -70,7 +70,6 @@ struct GdnMixerArgs {
     float* state = nullptr;
     float* conv = nullptr;
     int64_t n = 0;
-    int64_t ld_y = 0;
     bool allow_fused = false;
     bool proj_x_bf16 = false;
     void* stream = nullptr;

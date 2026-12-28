@@ -111,12 +111,12 @@ struct PfGdnUnionLayout {
     uint64_t union_bytes = 0;    // max(phase1, phase2)
 };
 
-inline PfGdnUnionLayout pf_alias_gdn_union(uint64_t T, uint64_t C, uint64_t ZV, uint64_t ZV_padded) {
+inline PfGdnUnionLayout pf_alias_gdn_union(uint64_t T, uint64_t C, uint64_t ZV) {
     PfGdnUnionLayout l;
     l.phase1_bytes = pf_alias_take256(T * C * sizeof(float));
     l.y_off = 0;
     l.y_h_off = pf_alias_take256(T * ZV * sizeof(float));
-    l.phase2_bytes = l.y_h_off + pf_alias_take256(T * ZV_padded * sizeof(uint16_t));
+    l.phase2_bytes = l.y_h_off + pf_alias_take256(T * ZV * sizeof(uint16_t));
     l.union_bytes = (std::max)(l.phase1_bytes, l.phase2_bytes);
     return l;
 }
@@ -137,7 +137,7 @@ struct PfQsaUnionLayout {
 };
 
 inline PfQsaUnionLayout pf_alias_qsa_union(uint64_t T, uint64_t kKvW, uint64_t kIdxK, uint64_t kIdxQW,
-                                           uint64_t ZV_padded, uint64_t sel_batch, uint64_t max_blocks,
+                                           uint64_t ZV, uint64_t sel_batch, uint64_t max_blocks,
                                            uint64_t attn_batch, uint64_t attn_scratch_floats) {
     PfQsaUnionLayout l;
     uint64_t u1 = 0;
@@ -149,7 +149,7 @@ inline PfQsaUnionLayout pf_alias_qsa_union(uint64_t T, uint64_t kKvW, uint64_t k
     l.phase1_bytes = u1;
 
     uint64_t u2 = 0;
-    l.attn_h_off = u2;       u2 += pf_alias_take256(T * ZV_padded * sizeof(uint16_t));
+    l.attn_h_off = u2;       u2 += pf_alias_take256(T * ZV * sizeof(uint16_t));
     l.attn_scratch_off = u2; u2 += pf_alias_take256(attn_batch * attn_scratch_floats * sizeof(float));
     l.phase2_bytes = u2;
 

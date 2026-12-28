@@ -90,7 +90,6 @@
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_fused.hpp"
-#include "moe_ws.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
@@ -195,15 +194,6 @@ inline bool ple_copy_stream_on() {
 }
 }  // namespace prefill_detail
 using namespace prefill_detail;
-namespace ws {
-inline int mode() { return 0; }
-inline bool supported(int, int) { return false; }
-inline bool faster(int, double) { return false; }
-inline size_t chunks(const int32_t*, size_t, const int32_t*, const int32_t*, Chunk*) { return 0; }
-inline bool gate_up(const Layer&, void*) { return false; }
-inline void down(const Layer&, void*) {}
-}  // namespace strata::prefill::ws
-
 using strata::gemm::bf16_proj;
 using strata::gated_deltanet::GdnMixerArgs;
 using strata::gated_deltanet::gdn_prefill_mixer;
@@ -679,42 +669,6 @@ struct HandWorker {
         if (th.joinable()) th.join();
     }
 };
-
-// S23 (opt-in STRATA_HC_UPMIX=1): the hyper-connection read's up projection and gr_mix_r as one kernel (gr_upmix: gfx11,
-// and CUDA sm_80+ on chunks of 33+ tokens - there, with CUDA 13.3 on an RTX 5090, cuBLAS's up GEMM sums K in the fused
-// kernel's order and the read is the default pair's bits: gr_upmix_parity, STRATA_HC_UPMIX_CHECK);
-// STRATA_HC_UPMIX_CHECK=N also runs the default pair on the first N reads and reports the difference of `mixed`
-inline int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the rounding-level prompt switches only on chunks of
-    // N or more tokens (shorter prompts keep the default numerics, and their outputs; the switches pay on long ones)
-    static const int64_t v = [] { const char* e = std::getenv("STRATA_PF_SWITCH_MIN_T"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
-    return v;
-}
-// STRATA_PF_DM16 (gfx11 + CUDA sm_80+): the down rows go to the combine as FP16 instead of FP32 (half the bytes written and read)
-inline bool pf_dm16() {
-    static const int env = [] { const char* e = std::getenv("STRATA_PF_DM16"); return e == nullptr || e[0] == '\0' ? -1 : (e[0] == '1' ? 1 : 0); }();
-    if (env >= 0) return env == 1;
-    return false;
-}
-// S23 (opt-in STRATA_PF_PAD=1 with STRATA_PF_GEMM=1): the FP16 activations of the two K 6144 projections (ssm_out's
-// y_h, attn_output's attn_h) with row stride 6144 + 64, so the GEMM's rows do not camp on the memory channels (the
-// 4 KB-multiple stride; Gemm::native pads the weight the same way).  Same bits.
-inline bool pf_pad() {
-    static const bool v = [] {
-        const char* p = std::getenv("STRATA_PF_PAD"); const char* g = std::getenv("STRATA_PF_GEMM");
-        if (!(p && p[0] == '1' && g && g[0] == '1')) return false;
-        // The padded stride pays only for strata_pf_gemm_f16_ld, which is built for the gfx11 matrix cores.  On another
-        // card nothing takes a padded X (it used to end the engine: "a padded X ... needs STRATA_PF_PAD's path", #1237):
-        // do not pad, and say so once.
-        {
-            std::fprintf(stderr, "prefill gemm: STRATA_PF_PAD needs the padded gfx11 product, which this card does not run; "
-                                 "not padding\n");
-            return false;
-        }
-        return true;
-    }();
-    return v;
-}
-constexpr int64_t ZV_PAD = 64;
 
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
@@ -1308,19 +1262,11 @@ struct Prefill::Impl {
     // row map, the group bounds, the group buffers of gathered experts
     void *Xq = nullptr, *Hq = nullptr;
     float* H = nullptr;
-    size_t H_bytes = 0;   // H's size (STRATA_PF_P1A: FP16 H rows must fit)
     int32_t *ids_identity = nullptr, *bounds_dev = nullptr;
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
     float *Xscale = nullptr, *Hscale = nullptr, *grp_tail = nullptr;   // NVFP4: activation scales, expert tails
     float* row_sd = nullptr;          // NVFP4 in MMQ: each Dm row's s_down, applied by the combine as it reads the row
     std::vector<int32_t> bounds_host;
-    // STRATA_MMQ_WS=1 (moe_ws.hpp): a layer whose experts are all resident - their byte offsets from the expert cache's
-    // base in MMQ order and the CTAs' chunks, built on the host per layer and uploaded with the bounds (the device
-    // buffers exist only where ws::mode() != 0; the host copies are the unmapped path's)
-    int64_t* xoff_dev = nullptr;
-    std::vector<int64_t> xoff_host;
-    ws::Chunk* ws_chunks = nullptr;
-    std::vector<ws::Chunk> ws_chunks_host;
     // STRATA_PF_GROUP_SCRATCH: per group, its first entry in sub (-1: the group fits the scratch); a sub-range is
     // experts [a, b) of `order` and the offset of its relative bounds in bounds_host / bounds_dev
     struct SubRange { int32_t a, b, rel; };
@@ -1524,8 +1470,7 @@ inline bool pf_gdn_alias_on() {
     return strata::core::pf_alias_gdn_enabled(strata::core::pf_alias_enabled(), false);
 }
 inline bool pf_qsa_alias_on() {
-    static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr;
-    return strata::core::pf_alias_qsa_enabled(strata::core::pf_alias_enabled(), f16chk);
+    return strata::core::pf_alias_qsa_enabled(strata::core::pf_alias_enabled(), false);
 }
 
 // THE ATTENTION HALF AND THE MoE HALF SHARE THEIR BUFFERS.  A layer runs its attention (GDN or QSA), writes it back
@@ -1538,13 +1483,13 @@ inline uint64_t gdn_set_bytes(size_t T) {
     if (pf_gdn_alias_on()) {
         a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
         a.take<float>(T * HV, ok); a.take<float>(T * C, ok);
-        const auto ul = strata::core::pf_alias_gdn_union(T, C, ZV, ZV + (pf_pad() ? ZV_PAD : 0));
+        const auto ul = strata::core::pf_alias_gdn_union(T, C, ZV);
         a.take<uint8_t>((size_t) ul.union_bytes, ok);
         return a.used;
     }
     a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok);
-    a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+    a.take<uint16_t>(T * ZV, ok);
     return a.used;
 }
 inline uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
@@ -1554,7 +1499,7 @@ inline uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t
         a.take<float>(T * kQFull, ok); a.take<float>(T * kQW, ok); a.take<float>(T * kQW, ok);
         a.take<int32_t>(T * (size_t) cap, ok);
         const auto ul = strata::core::pf_alias_qsa_union(
-            T, kKvW, kIdxK, kIdxQW, ZV + (pf_pad() ? ZV_PAD : 0),
+            T, kKvW, kIdxK, kIdxQW, ZV,
             (uint64_t) sel_batch, (uint64_t) max_blocks, (uint64_t) attn_batch,
             strata::kernels::qsa_decode_attn_scratch_floats(cap, s));
         a.take<uint8_t>((size_t) ul.union_bytes, ok);
@@ -1562,7 +1507,7 @@ inline uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t
     }
     a.take<float>(T * kKvW, ok); a.take<float>(T * kKvW, ok); a.take<float>(T * kQFull, ok); a.take<float>(T * kQW, ok);
     a.take<float>(T * kIdxK, ok); a.take<float>(T * kIdxQW, ok); a.take<float>(T * kQW, ok);
-    a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+    a.take<uint16_t>(T * ZV, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
@@ -1873,63 +1818,6 @@ inline bool fused_layout(size_t T, bool src) {
 }
 // The MoE buffers MMQ and the fused path share: GU and H in floats, Xq and Hq in bytes.  Without `fused` (the
 // default): MMQ's, for T tokens.
-// STRATA_PF_P1A=1: once, at the last layer of the first fused prompt chunk, which layers' experts took the P1A kernels (by type pair)
-template <class F>
-inline void p1a_report(const std::vector<F>& fmt, size_t l, bool took) {
-    static std::vector<int> seen;   // per layer: -1 not on the fused path yet, 0 today's kernels, 1 P1A
-    static bool said = false;
-    if (said || fmt.empty()) return;
-    if (seen.empty()) seen.assign(fmt.size(), -1);
-    if (l < seen.size() && seen[l] < 0) seen[l] = took ? 1 : 0;
-    if (l + 1 != fmt.size()) return;
-    said = true;
-    const auto name = [](int t) -> std::string {
-        switch (t) {
-            case 7: return "Q5_1";
-            case 8: return "Q8_0";
-            case 12: return "Q4_K";
-            case 13: return "Q5_K";
-            default: return "type " + std::to_string(t);
-        }
-    };
-    std::map<std::string, int> on, off;
-    int n_on = 0, n_off = 0, n_unseen = 0;
-    for (size_t i = 0; i < fmt.size(); ++i) {
-        const std::string pair = name(fmt[i].gu_type) + "/" + name(fmt[i].d_type);
-        if (seen[i] == 1) { ++on[pair]; ++n_on; }
-        else if (seen[i] == 0) { ++off[pair]; ++n_off; }
-        else ++n_unseen;
-    }
-    const auto list = [](const std::map<std::string, int>& m) {
-        std::string s;
-        for (const auto& kv : m) s += (s.empty() ? "" : ", ") + kv.first + " " + std::to_string(kv.second);
-        return s.empty() ? std::string("none") : s;
-    };
-    if (n_on == 0) return;   // a pack or chunk with no P1A layer: no line
-    std::fprintf(stderr, "strata: prompt experts P1A (STRATA_PF_P1A=1): gate/up + down on the P1A kernels in %d of %zu layers (%s); "
-                         "today's kernels in %d (%s); %d not on the fused path in this chunk\n",
-                 n_on, fmt.size(), list(on).c_str(), n_off, list(off).c_str(), n_unseen);
-}
-// STRATA_PF_P1A (gfx1151): some layer of the loaded native pack takes the P1A kernels; only then does H grow to FP16 rows, so a
-// pack with no such layer sizes exactly what it did before.  The expert layout is loaded before the first plan (generate.cpp's
-// main: expert_layout_load ahead of every bytes_needed and Prefill::init); debug builds check that every sizing sees one answer.
-// A smaller H than the P1A kernels need is never written past: experts_native takes them only when the FP16 rows fit in the
-// H that Prefill::init carved (H_bytes), and runs today's kernels for that call otherwise.
-inline bool p1a_pack() {
-    bool any = false;
-    if (fused::p1a_wanted() || fused::h11p_wanted()) {
-        const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
-        for (size_t l = 0; lay.native && l < lay.fmt.size() && !any; ++l)
-            any = fused::p1a_takes_pair(lay.fmt[l].gu_type, lay.fmt[l].d_type) ||
-                  fused::h11p_takes_pair(lay.fmt[l].gu_type, lay.fmt[l].d_type);
-    }
-#ifndef NDEBUG
-    static std::atomic<int> first{-1};   // the first sizing's answer; a later different one = a plan made before the layout was loaded
-    int want = -1;
-    if (!first.compare_exchange_strong(want, (int) any)) assert(want == (int) any);
-#endif
-    return any;
-}
 struct MoeBufs { size_t gu, h, xq, hq; };
 // `tail` (>= 0, fused only): the MMQ rows a chunk below the floor may bring, in tokens (a lent layout sized for its
 // segment's own last chunk, loan_rules.hpp); -1: stream_all_min() - 1, as the start-up layout.
@@ -1941,10 +1829,8 @@ inline MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -
     if (!fused) return {T * K * kFF2, T * K * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), kFF)};
     const int64_t tail_tokens = tail >= 0 ? std::min<int64_t>(tail, std::max<int64_t>(stream_all_min() - 1, 0)) : stream_all_min() - 1;
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, tail_tokens);   // MMQ's last small chunk
-    // STRATA_PF_P1A=1 (gfx1151 only; on by default on Windows gfx1151) and a pack with P1A layers: H holds FP16 rows (n_ff halves a routed row)
-    const size_t h_p1a = p1a_pack() ? (T * K * kFF * 2 + 3) / 4 : 0;
     return {std::max<size_t>(ts * K * kFF2, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
-            std::max<size_t>(std::max<size_t>(ts * K * kFF, (fused::act_bytes((int64_t) (T * K), kFF) + 3) / 4), h_p1a),
+            std::max<size_t>(ts * K * kFF, (fused::act_bytes((int64_t) (T * K), kFF) + 3) / 4),
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
             mmq::q8_bytes((int64_t) (ts * K), kFF)};
 }

@@ -73,11 +73,8 @@ bool moe_experts_batch(MoeExpertsBatchArgs& a) {
         if (fp4_l) {
             strata::prefill::fp4_tc::experts(b, ng, NE, T_tot * K, a.GU, a.Xq, a.src_dev, a.H, a.Dm, a.cs);
         } else if (fp8_l) {
-            strata::prefill::fp8_mxf_tc::want_dm_f16(false);
             strata::prefill::fp8_mxf_tc::experts(b, ng, NE, T_tot * K, a.GU, a.Xq, a.src_dev, a.H, a.Dm, a.cs);
         } else {
-            strata::prefill::fused::want_dm_f16(false);
-            strata::prefill::fused::p1a_input(nullptr, 0);
             if (wb) {
                 wb->e0 = b.e0;
                 wb->e1 = b.e1;

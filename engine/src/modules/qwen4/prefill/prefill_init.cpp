@@ -207,10 +207,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.ids_host.resize(T * K); m.slot_host.resize(T * K); m.src_host.resize(T * K); m.cnt.resize(m.g->n_expert); m.off.resize(m.g->n_expert + 1);
     {
         // the routing tables, the MMQ group bounds (bounds_ints: with STRATA_PF_GROUP_SCRATCH, the sub-ranges' tables too);
-        // STRATA_MMQ_WS: the in-place offsets (n_expert int64) and the weight-stationary layers' chunks (4 int32 each,
-        // 16-byte aligned)
-        const size_t need = 3 * T * K + bounds_ints(m.g->n_expert) +
-                            (ws::mode() != 0 ? 2 * (size_t) m.g->n_expert + 4 * ws::max_chunks((int64_t) T * K, m.g->n_expert) + 3 : 0);
+        const size_t need = 3 * T * K + bounds_ints(m.g->n_expert);
         const char* gc = std::getenv("STRATA_GROUP_COPY");
         if (m.grp_n < need && !(gc && gc[0] == '1')) {
             if (m.grp_host) strata::rt::free_host(m.grp_host);
@@ -412,7 +409,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (pf_gdn_alias_on()) {
             m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
             m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
-            const auto ul = strata::core::pf_alias_gdn_union(T, C, ZV, ZV + (pf_pad() ? ZV_PAD : 0));
+            const auto ul = strata::core::pf_alias_gdn_union(T, C, ZV);
             uint8_t* u_gdn = a.take<uint8_t>((size_t) ul.union_bytes, ok);
             m.qkv = reinterpret_cast<float*>(u_gdn);
             m.y = u_gdn ? reinterpret_cast<float*>(u_gdn + ul.y_off) : nullptr;
@@ -420,7 +417,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         } else {
             m.qkv = a.take<float>(T * C, ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
             m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
-            m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+            m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * ZV, ok);
         }
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
@@ -428,7 +425,7 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.Qf = b.take<float>(T * kQFull, ok); m.q = b.take<float>(T * kQW, ok); m.attn = b.take<float>(T * ZV, ok);
             m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
             const auto ul = strata::core::pf_alias_qsa_union(
-                T, kKvW, kIdxK, kIdxQW, ZV + (pf_pad() ? ZV_PAD : 0),
+                T, kKvW, kIdxK, kIdxQW, ZV,
                 (uint64_t) m.sel_batch, (uint64_t) m.max_blocks, (uint64_t) m.attn_batch,
                 strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s));
             uint8_t* u_qsa = b.take<uint8_t>((size_t) ul.union_bytes, ok);
@@ -442,7 +439,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         } else {
             m.Kc = b.take<float>(T * kKvW, ok); m.Vc = b.take<float>(T * kKvW, ok); m.Qf = b.take<float>(T * kQFull, ok);
             m.q = b.take<float>(T * kQW, ok); m.idx_raw = b.take<float>(T * kIdxK, ok); m.q_idx = b.take<float>(T * kIdxQW, ok);
-            m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+            m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
             m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
             m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
             m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
@@ -462,7 +459,6 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (mp.any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
-            m.H_bytes = mb.h * sizeof(float);
             m.Hq = c.take<uint8_t>(mb.hq, ok);
             m.Xscale = c.take<float>(T * K, ok); m.Hscale = c.take<float>(T * K, ok);
             m.grp_tail = c.take<float>(MMQ_GROUP * 4, ok);
@@ -497,10 +493,6 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.bounds_dev = o.take<int32_t>(bounds_ints(m.g->n_expert), ok);
         m.grp_gu = o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
         m.grp_d = o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL, ok);
-        if (ws::mode() != 0) {   // STRATA_MMQ_WS: the offsets and chunks (bytes_needed_impl takes the same)
-            m.xoff_dev = o.take<int64_t>((size_t) m.g->n_expert, ok);
-            m.ws_chunks = (ws::Chunk*) o.take<int32_t>(4 * ws::max_chunks((int64_t) T * K, m.g->n_expert), ok);
-        }
         // (written at every run's start, not here: when serving, these are live expert-cache slots until a request
         // lends them - a write now would corrupt a resident expert)
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();

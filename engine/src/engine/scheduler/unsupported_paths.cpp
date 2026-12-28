@@ -92,8 +92,6 @@ namespace strata::prefill::fp8_mxf_tc {
 bool built() { return false; }
 bool available() { return false; }
 bool wanted(int, int) { return false; }
-void want_dm_f16(bool) {}
-bool dm_f16_used() { return false; }
 void quantize_act(const float*, int64_t, int64_t, void*, void*) { unsupported("fp8_mxf_tc::quantize_act"); }
 void experts(const strata::prefill::fused::Batch&, const strata::prefill::fused::NativeGeom&, int, int64_t,
              const void*, const void*, const int32_t*, void*, float*, void*) {

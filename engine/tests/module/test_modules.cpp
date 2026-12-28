@@ -341,7 +341,7 @@ int main() {
     for (const char* h : {"copy_events.hpp", "dense_fp4_tc.hpp", "dense_mmq_notice.hpp", "equal_cut_rule.hpp",
                           "fewrows.hpp", "fit_out_rule.hpp", "fp16_rows_rule.hpp",
                           "i8_group.hpp", "kva_floor.hpp", "kva.hpp", "lm_walk_rule.hpp", "loan_rules.hpp",
-                          "moe_ws.hpp", "own_only_line.hpp", "own_only_switches.hpp",
+                          "own_only_line.hpp", "own_only_switches.hpp",
                           "ple_batch_cap.hpp", "pp_pool_tracker.hpp", "prefill.hpp", "residency.hpp",
                           "routed_stream.hpp", "share_own_rule.hpp", "staged_fo_rule.hpp",
                           "staged_group_rule.hpp", "suffix_batch.hpp", "timer_marks.hpp"}) {

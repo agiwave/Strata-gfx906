@@ -209,10 +209,10 @@ bool gdn_prefill_mixer(const GdnMixerArgs& args) {
     args.timing.mark(BlockStage::Recurrence);
     if (!fused_gdn) {
         strata::prefill::gdn_recurrence(args.state, args.hbuf, args.gate, args.beta, args.z,
-                                        (const float*) wnm->data, kEps, args.y, args.y_h, args.n, cs, args.ld_y);
+                                        (const float*) wnm->data, kEps, args.y, args.y_h, args.n, cs, 0);
     }
     args.timing.mark(BlockStage::Output);
-    if (!native_proj(args.gemm, wo, args.y_h, args.bo, args.n, v.name("ssm_out.weight"), *args.err, 0, args.ld_y,
+    if (!native_proj(args.gemm, wo, args.y_h, args.bo, args.n, v.name("ssm_out.weight"), *args.err, 0, 0,
                      gdn_y_bf16 ? args.y_h : nullptr)) return false;
     return true;
 }

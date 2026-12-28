@@ -470,7 +470,7 @@ bool qsa_prefill_mixer(const QsaMixerArgs& args) {
     const bool gated =
         !args.old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
         strata::kernels::qsa_prompt_attn_batch_gated(args.q, pools, args.sel_ids, args.steps_dev, args.cap, s,
-                                                     args.Qf, args.attn_h, args.ld_a > 0 ? args.ld_a : kZv, n, cs,
+                                                     args.Qf, args.attn_h, kZv, n, cs,
                                                      args.allow_o_bf16 ? &qsa_o_bf16 : nullptr);
     if (!gated && (args.old_attn || !strata::kernels::qsa_prompt_attn_batch(
                                          args.q, pools, args.sel_ids, args.steps_dev, args.cap, s, args.attn, n,
@@ -485,8 +485,8 @@ bool qsa_prefill_mixer(const QsaMixerArgs& args) {
     }
     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(args.attn, n * kNHead, cs);
     args.timing.mark(BlockStage::Qsa);
-    if (!gated) strata::prefill::gate_attn(args.attn, args.Qf, args.attn_h, n, cs, args.ld_a);
-    if (!native_proj(args.gemm, wo, args.attn_h, args.bo, n, v.name("attn_output.weight"), *args.err, 0, args.ld_a,
+    if (!gated) strata::prefill::gate_attn(args.attn, args.Qf, args.attn_h, n, cs, 0);
+    if (!native_proj(args.gemm, wo, args.attn_h, args.bo, n, v.name("attn_output.weight"), *args.err, 0, 0,
                      (args.allow_o_bf16 && qsa_o_bf16) ? args.attn_h : nullptr)) return false;
     return true;
 }

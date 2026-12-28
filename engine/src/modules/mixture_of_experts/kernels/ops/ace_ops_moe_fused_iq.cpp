@@ -46,16 +46,6 @@ void quantize_act_native(const float*, int64_t rows, int64_t cols, void*, void*)
     removed_native_fused("fused::quantize_act_native");
 }
 
-void want_dm_f16(bool) {}
-bool dm_f16_used() { return false; }
-
-bool p1a_wanted() { return false; }
-void p1a_input(const void*, size_t) {}
-bool p1a_used() { return false; }
-bool p1a_takes_pair(int, int) { return false; }
-bool h11p_wanted() { return false; }
-bool h11p_takes_pair(int, int) { return false; }
-
 void set_down_rotation(bool, const float*) {}
 void hadamard128_rows(float*, int64_t rows, int64_t cols, const float*, void*) {
     if (rows <= 0 || cols <= 0) return;

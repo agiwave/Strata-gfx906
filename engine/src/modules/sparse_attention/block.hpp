@@ -53,7 +53,6 @@ struct QsaMixerArgs {
     const int32_t* ident_table = nullptr;
     int64_t n = 0;
     int64_t p0 = 0;
-    int64_t ld_a = 0;
     int64_t max_cells = 0;
     int64_t sel_batch = 0;
     int64_t max_blocks = 0;

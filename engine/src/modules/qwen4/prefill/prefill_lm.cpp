@@ -43,14 +43,6 @@ void Prefill::lm_release() {
 int64_t Prefill::lm_prepare(int64_t n, std::string& why, bool has_img, int64_t cap) {
     Impl& m = *impl_;
     if (m.g == nullptr) { why = "not initialized"; return 0; }
-    // Wave 3C: layer-major pp-pool prefill is enabled on AMD HIP too (STRATA_LM_HIP=0 opts out).
-    {
-        static const bool lm_hip = [] { const char* v = std::getenv("STRATA_LM_HIP"); return v == nullptr || v[0] != '0'; }();
-        if (!lm_hip) {
-            why = "STRATA_LM_HIP=0";
-            return 0;
-        }
-    }
     const core::ModelGeometry& g = *m.g;
     const core::OnDevice on_device(m.device);   // a layer split's later stage is sized on its own GPU
     // layer split (2026-10-24): each stage runs its own layers layer-major over the same super-chunk and hands the
@@ -399,9 +391,8 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
     if (!tap_layers_.empty()) return decline("DFlash2 taps active");
     if (kva_config().on) return decline("STRATA_KVA active");
     if (m.pp || helper_ != nullptr || strata::mixture_of_experts::peer_portable()) return decline("peer GPU active");
-    if (pf_dm16() || strata::kernels::cvec().n_embd != 0) return decline("dm16/cvec active");
-    if (!staged_group_entry_on() ||!staged_group_gather() ||cpu_pool_ != nullptr ||ws::mode() != 0 ||fused::p1a_wanted() ||fused::h11p_wanted()         
-              )
+    if (strata::kernels::cvec().n_embd != 0) return decline("cvec active");
+    if (!staged_group_entry_on() || !staged_group_gather() || cpu_pool_ != nullptr)
         return decline("non-fused expert mode active");
     if (strata::kernels::pattn_mode() != 0) return decline("STRATA_PATTN_SM60 active");
     if (std::getenv("STRATA_DBG_FEAT") || std::getenv("STRATA_DBG_ROUTE_OVERRIDE") ||
@@ -732,7 +723,6 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     ga.qkv = m.qkv; ga.z = m.z; ga.ab = m.ab; ga.gate = m.gate; ga.beta = m.beta;
                     ga.hbuf = m.hbuf; ga.y = m.y; ga.y_h = m.y_h; ga.bo = m.bo;
                     ga.state = state; ga.conv = conv; ga.n = sl.n;
-                    ga.ld_y = pf_pad() && sl.n >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     ga.allow_fused = false;
                     ga.proj_x_bf16 = false;
                     ga.stream = cs;
@@ -757,7 +747,6 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     qa.steps_dev = steps_s_dev; qa.steps_host = steps_s_host;
                     qa.stage = &m.stage; qa.ident_table = m.ident_table;
                     qa.n = sl.n; qa.p0 = sl.pos0;
-                    qa.ld_a = pf_pad() && sl.n >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     qa.max_cells = st.max_cells; qa.sel_batch = m.sel_batch; qa.max_blocks = m.max_blocks;
                     qa.attn_batch = m.attn_batch; qa.cap = m.cap; qa.max_rows = m.T;
                     qa.selector_op = m.selector_op;
@@ -1421,13 +1410,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fb.e0 = 0;
                 fb.e1 = ngx;
                 for (int i = 0; i < ngx; ++i) fb.blob[i] = fz_blob[i];
-                fused::want_dm_f16(false);
-                fp8_mxf_tc::want_dm_f16(false);
-                fused::p1a_input(lb.mixed_h, m.H_bytes);
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 else if (lm_fp8) fp8_mxf_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
                 else fused::experts_native(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
-                fused::p1a_input(nullptr, 0);
                 if (fz_nrel > 0) {   // the group's staged blobs are read: one event releases their slots
                     const int rel = fz_rel[fz_nrel - 1];
                     strata::rt::event_record(m.used[rel], cs);
@@ -1806,7 +1791,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         ga.qkv = m.qkv; ga.z = m.z; ga.ab = m.ab; ga.gate = m.gate; ga.beta = m.beta;
                         ga.hbuf = m.hbuf; ga.y = m.y; ga.y_h = m.y_h; ga.bo = m.bo;
                         ga.state = state; ga.conv = conv; ga.n = T;
-                        ga.ld_y = 0;
                         ga.allow_fused = true;
                         ga.proj_x_bf16 = true;
                         ga.stream = cs;
@@ -1826,7 +1810,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         qa.bo = m.bo; qa.sel_scores = m.sel_scores; qa.sel_ids = m.sel_ids;
                         qa.steps_dev = m.steps_dev; qa.steps_host = m.steps_host.data();
                         qa.stage = &m.stage; qa.ident_table = m.ident_table;
-                        qa.n = T; qa.p0 = p0; qa.ld_a = 0;
+                        qa.n = T; qa.p0 = p0;
                         qa.max_cells = st.max_cells; qa.sel_batch = m.sel_batch; qa.max_blocks = m.max_blocks;
                         qa.attn_batch = m.attn_batch; qa.cap = m.cap; qa.max_rows = m.T;
                         qa.selector_op = m.selector_op;
