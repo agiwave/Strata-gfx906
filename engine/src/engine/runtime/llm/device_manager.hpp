@@ -37,3 +37,10 @@ public:
 DeviceManager* create_device_manager();
 
 } // namespace strata::runtime::llm
+
+namespace strata::runtime::llm {
+
+// 打印设备能力快照到 stderr（诊断输出）
+void print_device_capability_snapshot();
+
+} // namespace strata::runtime::llm

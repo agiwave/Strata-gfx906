@@ -29,24 +29,7 @@ int strata_program_generate_main(int argc, char** argv) {
     strata::spec::SuffixDrafter::set_v3_default(false);
     const bool user_device_hits_env = (std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr);
     bool auto_device_hits_env = false;
-    {   // 多设备能力快照：ACE 按设备后端 JIT/翻译内核，Strata 不再按单一编译架构拒绝设备；
-        // 输出每台设备的性能/容量估算，供放置与优化策略选择。
-        int n_dev = 0;
-        if (strata::rt::get_device_count(&n_dev) == strata::rt::Ok) {
-            std::fprintf(stderr, "strata generate: ACE devices (%d visible):\n", n_dev);
-            for (int d = 0; d < n_dev; ++d) {
-                strata::rt::DeviceCapability cap{};
-                if (strata::rt::get_device_capability(&cap, d) == strata::rt::Ok) {
-                    std::fprintf(stderr, "  [%d] %s (%s %s, type=%d) mem=%.2f GiB cu=%d warp=%d clk=%d kHz compute=%.2f bandwidth=%.2f\n",
-                                 d, cap.name, cap.vendor, cap.arch, cap.ace_type,
-                                 (double) cap.total_memory / (1024.0 * 1024.0 * 1024.0),
-                                 cap.compute_units, cap.warp_size, cap.clock_rate_khz,
-                                 cap.compute_score, cap.bandwidth_score);
-                }
-            }
-        } else (void) strata::rt::last_error();
-    }
-    strata::core::set_coupled_draft(o.coupled_draft);
+    strata::runtime::llm::print_device_capability_snapshot();
     {   // THE CARD'S NUMA NODE (strata/host/card_node.hpp): on a machine with two or more memory nodes the process
         // restricts itself to the CPUs of the card's node, here, before the pool, the host thread and the stagers exist
         // and before the first large allocation, so every thread and the pinned memory they touch first follow.  One node,

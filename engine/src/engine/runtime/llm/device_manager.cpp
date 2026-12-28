@@ -71,3 +71,24 @@ DeviceManager* create_device_manager() {
 }
 
 } // namespace strata::runtime::llm
+
+namespace strata::runtime::llm {
+
+void print_device_capability_snapshot() {
+    int n_dev = 0;
+    if (strata::rt::get_device_count(&n_dev) == strata::rt::Ok) {
+        std::fprintf(stderr, "strata generate: ACE devices (%d visible):\n", n_dev);
+        for (int d = 0; d < n_dev; ++d) {
+            strata::rt::DeviceCapability cap{};
+            if (strata::rt::get_device_capability(&cap, d) == strata::rt::Ok) {
+                std::fprintf(stderr, "  [%d] %s (%s %s, type=%d) mem=%.2f GiB cu=%d warp=%d clk=%d kHz compute=%.2f bandwidth=%.2f\n",
+                             d, cap.name, cap.vendor, cap.arch, cap.ace_type,
+                             (double) cap.total_memory / (1024.0 * 1024.0 * 1024.0),
+                             cap.compute_units, cap.warp_size, cap.clock_rate_khz,
+                             cap.compute_score, cap.bandwidth_score);
+            }
+        }
+    } else (void) strata::rt::last_error();
+}
+
+} // namespace strata::runtime::llm
