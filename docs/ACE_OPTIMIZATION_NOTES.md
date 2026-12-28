@@ -115,3 +115,15 @@ agierCompute（ACE）时参考。ACE 是唯一计算后端，以下条目不应�
 - 验证（CUDA 后端）：`test_compute_plan` 4751 全过；`test_modules` 830 全过；
   `test_module_kernels` 116/31、`test_module_bitwise` 42/7、`qwen4-block-test` 21/24，与基线失败集合一致。
 - 提交：`0a45236`、`62cbf341a`、`efb79997c`。
+
+## 2026-12-28 简化第十批（任务4：恒假设备常量与死 helper 清理）
+- 删除 `#1630` Windows HIP `auto_chunk_cap` / `warn_user_chunk` 整套失效机制与 `host_limits.hpp`，
+  清除 `Options::prefill_auto_cap` / `prefill_auto_bare` / `prefill_cap_warn` 及 6 处恒假守卫；
+  `fallback_safety_headroom(bool windows)` 收敛为固定 4 GiB。
+- 删除无调用或恒定的设备构建标志：`metal_window_slim`、`metal_spec_batch`/`metal_extra`、
+  `win_hip`、`kMmqBuilt`、`kWindowsHost`、`ckpt_default_build`、`cond_graph_on`、
+  `layer_ar_metal`、`grp_conv_commit`、`pcie_ov_metal`、`l2pf_cuda`、`kKvaBackend` 的 Metal 分支。
+- 删除 `SelectorOp::active_bound` 与 `SelectorOp::reg7` 两个无调用方法。
+- 验证（CUDA 后端）：`test_compute_plan` 4751 全过；`test_modules` 830 全过；
+  `test_module_kernels` 116/31、`test_module_bitwise` 42/7、`qwen4-block-test` 21/24，与基线失败集合一致。
+- 提交：`00098a47b` 及本批 selector 清理。
