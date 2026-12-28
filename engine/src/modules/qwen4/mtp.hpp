@@ -70,7 +70,6 @@ public:
     void set_prompt_len(int64_t n) { prompt_len_ = n; }
     /// R9700 Phase-3 Breakthrough B: feed Target Layer 39 QSA selected cell IDs so blk.40 attends to
     /// <= 512 cells (top-K sparse + local window) constant from 4K to 128K instead of scanning 32K dense KV.
-    void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) { qsa_sel_row_ = sel_row_dev; qsa_sel_cap_ = sel_cap; }
     /// SWARM-MTP (STRATA_MTP_PREFIX_CASCADE=1, before load()): back solo + all slot drafters with a shared 1-layer
     /// SharedKvArena of `cells` pooled cells (0 = off, default private K/V).
     void set_shared_kv_cells(int64_t cells) { shared_kv_cells_ = cells > 0 ? cells : 0; }
@@ -473,13 +472,6 @@ private:
     bool floor_on_ = false;     // enable_cell_floor: the attention goes through window_ids_floor
     bool kv_skipped_ = false;   // true when loaded weight-only (no private state_arena_)
     int32_t *h_floor_ = nullptr, *m_floor_ = nullptr;   // the floor, mapped: the kernel reads it when it runs
-    const int32_t* qsa_sel_row_ = nullptr;
-    int qsa_sel_cap_ = 0;
-    int32_t* d_qsa_sel_ = nullptr;
-    int32_t *h_qsa_floor_ = nullptr, *m_qsa_floor_ = nullptr;
-    bool mtp_sparse_kv_on_ = false;
-    int mtp_sparse_k_ = 256;
-    int mtp_local_win_ = 256;
     int64_t prompt_len_ = 0;
     const int32_t* rr_res_ = nullptr;
     float rr_margin_ = 0.0f;

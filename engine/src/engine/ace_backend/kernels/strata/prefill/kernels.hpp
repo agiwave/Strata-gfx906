@@ -179,8 +179,6 @@ void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// DFlash2 BF16 prompt tap (contiguous and strided landmark rows -> FP32 tap buffer).
 void df2_tap_rows_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows, void* stream);
-void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
-                               int64_t row_stride, void* stream);
 
 /// R9700 (gfx1201, STRATA_R9700_Q4=1): shared-KV Q_BLK=8 block-union WMMA QSA prompt attention (INT8 KV -> BF16 gated out).
 

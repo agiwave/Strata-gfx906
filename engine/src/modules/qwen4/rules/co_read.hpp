@@ -23,7 +23,7 @@ struct CoReadDf2SplitPlan {
 
 /// Plan how a lead prompt range [q, r) of a prompt of length `prompt_len` splits around the
 /// DFlash2 tap window [max(0, prompt_len - df2_tap_window), prompt_len).
-inline CoReadDf2SplitPlan co_read_df2_plan(bool enabled, bool use_df2, bool multi_gpu, bool sparse_kv,
+inline CoReadDf2SplitPlan co_read_df2_plan(bool enabled, bool use_df2, bool multi_gpu,
                                            bool has_tap_layers, int64_t prompt_len, int64_t q, int64_t r,
                                            int64_t df2_tap_window = 2047) {
     CoReadDf2SplitPlan plan{};
@@ -31,7 +31,7 @@ inline CoReadDf2SplitPlan co_read_df2_plan(bool enabled, bool use_df2, bool mult
     plan.multi_n = std::max<int64_t>(0, r - q);
     plan.tail_pos = r;
     plan.tail_n = 0;
-    if (enabled && use_df2 && !multi_gpu && !sparse_kv && has_tap_layers && q < r && q < plan.df2_tail_first) {
+    if (enabled && use_df2 && !multi_gpu && has_tap_layers && q < r && q < plan.df2_tail_first) {
         const int64_t split_end = std::min<int64_t>(r, plan.df2_tail_first);
         plan.split = true;
         plan.multi_n = split_end - q;

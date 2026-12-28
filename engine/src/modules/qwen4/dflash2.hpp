@@ -153,16 +153,8 @@ public:
     /// at RoPE `s_start..s_start+n_prefix-1` and MASK in remaining slots, outputting `8 - n_prefix` new drafts.
     bool draft_block_overlap(int64_t s_start, const int32_t* prefix_toks, int n_prefix,
                              int32_t* drafts, float* probs, int& n_out, std::string& err);
-    /// R9700 Addition 1: 128K QSA-sparse drafter KV pool + Eagle-3 feature-conditioned adapter.
-    bool sparse_kv_enabled() const { return sparse_kv_on_; }
+    /// Eagle-3 feature-conditioned adapter.
     bool has_eagle_proj() const { return has_eagle_proj_; }
-    void reset_long_pool(int prompt_stride = 1);
-    bool context_long(const float* taps_dev, int64_t n, int64_t pos0, int stride, std::string& err);
-    void set_qsa_sel(const int32_t* sel_row_dev, int sel_cap) {
-        qsa_sel_row_ = stage_qsa_row(sel_row_dev, sel_cap);
-        qsa_sel_cap_ = (qsa_sel_row_ == d_qsa_row_ && sel_cap > 2064) ? 2064 : sel_cap;
-    }
-    const int32_t* stage_qsa_row(const int32_t* sel_row_dev, int sel_cap);
     /// Eagle-3 feature-conditioned overlap draft (uses Block-1 saved fn_ + kdraft_/vdraft_ + eagle_proj.weight).
     bool draft_block_eagle(int64_t s_start, const int32_t* prefix_toks, int src_row0, int n_prefix, int n_draft_kv,
                            int32_t* drafts, float* probs, int& n_out, std::string& err);
@@ -171,7 +163,7 @@ public:
     /// (reading 215 MiB weights + 55 MiB head ONCE), returning conditional TreePlan16 sub-trees for both branches.
     bool draft_block_2branch(int64_t s0, const int32_t* pfx0, int64_t s1, const int32_t* pfx1, int n_prefix,
                              strata::spec::TreePlan16& out0, strata::spec::TreePlan16& out1, std::string& err,
-                             bool refresh_sparse_kv = false, bool use_eagle = false, int src_row0 = 0, int n_draft_kv = 0);
+                             bool use_eagle = false, int src_row0 = 0, int n_draft_kv = 0);
 
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
@@ -309,7 +301,6 @@ private:
     static constexpr int kMetaAnchorTok = 32;   ///< the anchor token (the selector's prev0)
     static constexpr int kMetaAnchorPos = 33;   ///< the anchor position s (attention window anchor)
     static constexpr int kMetaEpoch = 34;       ///< the ring tag epoch
-    static constexpr int kMetaLongCursor = 35;  ///< the sparse KV pool cursor
     static constexpr int kMetaNPrefix = 36;     ///< Eagle / overlap prefix rows
     static constexpr int kMetaSrcRow0 = 37;     ///< Eagle source row
     static constexpr int kMetaNDraftKv = 38;    ///< Eagle drafted KV rows
@@ -357,27 +348,8 @@ private:
     int rounds_2br = 0;
     bool record_block_2branch(strata::rt::Stream cs, int n_prefix, bool use_eagle, std::string& err, bool rope = true);
     bool capture_2branch(int n_prefix, bool use_eagle, std::string& err);
-    // ---- R9700 Addition 1: 128K QSA-sparse KV pool & Eagle-3 feature conditioning
-    static constexpr int kPosMapCap = 135168;
-    bool sparse_kv_on_ = false;
+    // ---- Eagle-3 feature conditioning: Block-1 -> Block-2 saved hidden state + drafted K/V
     bool has_eagle_proj_ = false;
-    int long_cap_ = 0;
-    int long_cursor_ = 0;
-    int long_stride_ = 1;
-    int local_keep_ = 1912;
-    int max_long_keys_ = 128;
-    uint16_t* kpool_[kMaxLayers] = {};
-    uint16_t* vpool_[kMaxLayers] = {};
-    uint16_t* ksparse_all_ = nullptr;
-    uint16_t* vsparse_all_ = nullptr;
-    int32_t* pos_to_slot_ = nullptr;
-    int32_t* d_qsa_row_ = nullptr;
-    int32_t* d_sparse_slots_ = nullptr;
-    int32_t* d_nlong_ = nullptr;
-    int32_t* d_long_slots_tmp_ = nullptr;
-    const int32_t* qsa_sel_row_ = nullptr;
-    int qsa_sel_cap_ = 0;
-    // Eagle-3 Block-1 -> Block-2 saved hidden state + drafted K/V
     float* fn_save_ = nullptr;
     float* eagle_feat_ = nullptr;
     float* kdraft_[kMaxLayers] = {};

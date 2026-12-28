@@ -239,8 +239,7 @@ MtpDrafter::~MtpDrafter() {
     if (ev_chain_) strata::rt::event_destroy(ev_chain_);
     for (strata::rt::Event e : ev_step_) if (e) strata::rt::event_destroy(e);
     if (top4_scratch_) strata::rt::free(top4_scratch_);
-    if (d_qsa_sel_) strata::rt::free(d_qsa_sel_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_top4_tok_, h_top4_prob_, h_force_, h_floor_, h_qsa_floor_,
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_top4_tok_, h_top4_prob_, h_force_, h_floor_,
                      h_bm_tok_, h_bm_step_, h_bm_pos_, h_bm_pos_kv_, h_bm_floor_, h_bm_out_, h_bm_prob_, h_bm_cascade_, h_bm_pools_, h_bm_R_src_};
     for (void* h : hosts) if (h) strata::rt::free_host(h);
 }
@@ -1526,9 +1525,7 @@ bool MtpDrafter::record_rest(int step_row, strata::rt::Stream cs, std::string& e
         }
         g_mp.stamp(5, cs);
         const QsaAttnPools pools = qsa_attn_pools(st_);
-        if (mtp_sparse_kv_on_ && d_qsa_sel_ != nullptr && m_qsa_floor_ != nullptr)
-            df2_mtp_qsa_sparse_ids(const_cast<int32_t*>(step), T, d_qsa_sel_, 2064, mtp_sparse_k_, mtp_local_win_, ident_, cap_, m_qsa_floor_, cs);
-        else if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
+        if (floor_on_ && m_floor_ != nullptr)   // KVA: the window (or every cell) from the first real draft cell on
             window_ids_floor(const_cast<int32_t*>(step), T, window_ > 0 ? (int) window_ : 0x7fffffff, ident_, cap_, m_floor_, cs);
         else if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
@@ -2274,18 +2271,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         h_gate_[1] = eff_tau;
     }
     if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
-    if (mtp_sparse_kv_on_ && d_qsa_sel_ != nullptr && h_qsa_floor_ != nullptr) {
-        int64_t fl = first_needed();
-        if (floor_on_ && h_floor_ != nullptr && *h_floor_ > fl) fl = *h_floor_;
-        *h_qsa_floor_ = (int32_t) fl;
-        if (qsa_sel_row_ != nullptr && qsa_sel_cap_ > 0) {
-            const int cp_n = std::min(qsa_sel_cap_, 2064);
-            strata::rt::memcpy_async(d_qsa_sel_, qsa_sel_row_, (size_t) cp_n * sizeof(int32_t), strata::rt::CopyDeviceToDevice, cs_);
-            if (cp_n < 2064) strata::rt::memset_async(d_qsa_sel_ + cp_n, 0, (size_t) (2064 - cp_n) * sizeof(int32_t), cs_);
-        } else {
-            strata::rt::memset_async(d_qsa_sel_, 0, 2064 * sizeof(int32_t), cs_);
-        }
-    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
 

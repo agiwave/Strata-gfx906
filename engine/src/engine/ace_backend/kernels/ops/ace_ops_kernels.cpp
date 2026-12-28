@@ -782,15 +782,5 @@ void df2_tap_rows_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride,
     check("df2_tap_rows_bf16");
 }
 
-void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst_stride, int64_t N, int n_rows,
-                               int64_t row_stride, void* stream) {
-    if (n_rows <= 0 || N <= 0 || (N & 3) != 0 || row_stride <= 0) return;
-    const int64_t total = (int64_t) n_rows * (N / 4);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("df2_tap_rows_bf16_kernel"), ::strata::rt::to_dim3((blocks_for(total))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), src_bf16, dst, dst_stride, N / 4, n_rows, row_stride);
-    check("df2_tap_rows_strided_bf16");
-}
-
-
-
 }  // namespace strata::prefill
 

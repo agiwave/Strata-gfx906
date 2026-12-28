@@ -9789,11 +9789,6 @@ int strata_program_generate_main(int argc, char** argv) {
                         df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd);
                         return df2.context(taps, rows, pos0, e);
                     };
-                    if (df2.sparse_kv_enabled()) {
-                        sp.on_landmark_taps = [&](const float* taps, int64_t rows, int64_t pos0, int stride, std::string& e) -> bool {
-                            return df2.context_long(taps, rows, pos0, stride, e);
-                        };
-                    }
                 }
                 if (df2_chain && df2_on_last && strata::comm::split_dflash2::enabled()) {
                     const auto sp_plan = strata::comm::split_dflash2::plan_pipeline_taps(
@@ -19626,20 +19621,6 @@ int strata_program_generate_main(int argc, char** argv) {
                 else {
                     const int64_t tail_first = std::max<int64_t>(0, n - 2047);
                     sp.set_taps(df2.tap_layers(), tail_first, 2048, o.draft_tap_block);
-                    if (df2.sparse_kv_enabled() && tail_first > 0) {
-                        const char* se = ::strata::program::RuntimeConfig::value("STRATA_R9700_Q4_DF2_LONG_STRIDE");
-                        const int64_t chunk_lim = std::min<int64_t>(o.prefill_chunk > 0 ? o.prefill_chunk : 4096, tail_first);
-                        const int min_s_chunk = (int) ((chunk_lim + 2047) / 2048);
-                        const int min_s_tot = (int) ((tail_first + 16383) / 16384);
-                        int stride = (se && se[0]) ? std::max(1, std::atoi(se)) : std::max({1, min_s_chunk, min_s_tot});
-                        if (stride > 1 && stride < 4) stride = 4;
-                        else if (stride > 4 && stride < 8) stride = 8;
-                        else if (stride > 8 && stride < 16) stride = 16;
-                        df2.reset_long_pool(stride);
-                        sp.set_landmark_taps(tail_first, stride);
-                    } else {
-                        sp.set_landmark_taps(0, 0);
-                    }
                 }
             }
             const int64_t read_from = reread_to > 0 ? 0 : resume;
@@ -20816,8 +20797,7 @@ int strata_program_generate_main(int argc, char** argv) {
                         strata::core::coalesce_cold_df2_enabled(std::getenv("STRATA_COALESCE_COLD_DF2"));
                     strata::core::CoReadDf2SplitPlan df2_split{};
                     df2_split = strata::core::co_read_df2_plan(
-                        coalesce_cold_df2, use_df2, multi_gpu, df2.sparse_kv_enabled(),
-                        !df2.tap_layers().empty(), n, q, r);
+                        coalesce_cold_df2, use_df2, multi_gpu, !df2.tap_layers().empty(), n, q, r);
                     if (df2_split.split) segs[0].n = df2_split.multi_n;
                     std::fprintf(stderr, "strata batch: co-read starting: %zu more prompt(s) with this request's %lld tokens%s\n",
                                  used.size(), (long long) segs[0].n,
@@ -23886,8 +23866,6 @@ int strata_program_generate_main(int argc, char** argv) {
                 if (ver.qsa_sel_dev() != nullptr && ver.qsa_sel_cap() > 0) {
                     const int sel_row = srv_round_tree ? srv_tree_path[(size_t) a] : a;
                     const int32_t* sel_ptr = ver.qsa_sel_dev() + (size_t) sel_row * (size_t) ver.qsa_sel_cap();
-                    if (use_df2 && df2.sparse_kv_enabled()) df2.set_qsa_sel(sel_ptr, (int) ver.qsa_sel_cap());
-                    if (use_mtp) mtp.set_qsa_sel(sel_ptr, (int) ver.qsa_sel_cap());
                 }
                 // --draft auto: the drafter this request does not use keeps up with the commit (its context / its K/V), so a later request can use it
                 if (use_df2 && o.draft_auto && !merged && !draft_keep_off) {

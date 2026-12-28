@@ -41,17 +41,9 @@ void Prefill::clear_taps() {
         strata::rt::free(tap_dev_);
         tap_dev_ = nullptr;
     }
-    if (tap_land_dev_ != nullptr) {
-        strata::rt::free(tap_land_dev_);
-        tap_land_dev_ = nullptr;
-    }
-    tap_land_cap_ = 0;
-    tap_land_end_ = 0;
-    tap_land_stride_ = 0;
     tap_block_ = false;
     tap_layers_.clear();
     on_taps = nullptr;
-    on_landmark_taps = nullptr;
 }
 
 void Prefill::set_compute_stream(void* stream, void* side_stream) {
@@ -1143,25 +1135,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         const int64_t tap_t0 = tap_dev_ != nullptr && !tap_local_.empty() ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
         const int64_t tap_rows = T - tap_t0;
         if (tap_rows > tap_cap_) { err = "prefill: the DFlash2 tap staging is smaller than the chunk's tapped rows"; return false; }
-        int64_t land_t0 = 0, land_rows = 0;
-        if (tap_land_stride_ > 0 && tap_land_end_ > p0 && !tap_local_.empty() && on_landmark_taps) {
-            const int64_t l_end = std::min<int64_t>(p0 + T, tap_land_end_);
-            const int64_t l_p0 = ((p0 + tap_land_stride_ - 1) / tap_land_stride_) * tap_land_stride_;
-            if (l_p0 < l_end) {
-                land_t0 = l_p0 - p0;
-                land_rows = (l_end - l_p0 + tap_land_stride_ - 1) / tap_land_stride_;
-                if (land_rows > tap_land_cap_) {
-                    if (tap_land_dev_ != nullptr) { strata::rt::free(tap_land_dev_); tap_land_dev_ = nullptr; tap_land_cap_ = 0; }
-                    const int64_t need_cap = std::max<int64_t>(2048, land_rows);
-                    if (strata::rt::malloc((void**) &tap_land_dev_, (size_t) need_cap * tap_local_.size() * (size_t) N * 4) == strata::rt::Ok) {
-                        tap_land_cap_ = need_cap;
-                    } else {
-                        (void) strata::rt::last_error();
-                        land_rows = 0;
-                    }
-                }
-            }
-        }
         if (cyc_vis_ == nullptr || cyc_vis_->owner_first) ++stats_.chunks;
         pt.mark(kPfStart, cs);
         const auto tsetup = Clock::now();
@@ -1925,7 +1898,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 
                 bool need_mixed_h = true;
                 if (loop_on) need_mixed_f32 = true;
-                if (!tap_bf16 && half == 0 && tap_block_ && (tap_rows > 0 || (land_rows > 0 && tap_land_dev_ != nullptr)) && tap_slot[(size_t) l] >= 0 &&
+                if (!tap_bf16 && half == 0 && tap_block_ && (tap_rows > 0) && tap_slot[(size_t) l] >= 0 &&
                     strata::kernels::loop_tap_pass(stp, la_pf, loop_bypass_))
                     need_mixed_f32 = true;
                 float* const mixed_out = need_mixed_f32 ? m.mixed : nullptr;
@@ -1950,14 +1923,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
                         strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
                                                       (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, m.cs);
-                }
-                if (half == 0 && tap_block_ && land_rows > 0 && tap_land_dev_ != nullptr && tap_slot[(size_t) l] >= 0) {
-                    if (tap_bf16)
-                        df2_tap_rows_strided_bf16(m.mixed_bf + (size_t) land_t0 * N, tap_land_dev_ + (size_t) tap_slot[(size_t) l] * N,
-                                                  (int64_t) tap_local_.size() * N, N, (int) land_rows, tap_land_stride_, m.cs);
-                    else
-                        strata::kernels::df2_tap_rows_strided(m.mixed + (size_t) land_t0 * N, tap_land_dev_ + (size_t) tap_slot[(size_t) l] * N,
-                                                              (int64_t) tap_local_.size() * N, N, 1, (int) land_rows, tap_land_stride_, m.cs);
                 }
                 if (half == 0 && !m.topology.is_qsa(l)) {
                     // ======================= GDN =======================
@@ -4338,10 +4303,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fclose(f);
             }
         }
-        if ((tap_rows > 0 && on_taps) || (land_rows > 0 && on_landmark_taps)) {
+        if (tap_rows > 0 && on_taps) {
             if (strata::rt::stream_sync(m.cs) != strata::rt::Ok) { err = std::string("prefill: ") + strata::rt::error_string(strata::rt::last_error()); return false; }
-            if (land_rows > 0 && on_landmark_taps && !on_landmark_taps(tap_land_dev_, land_rows, p0 + land_t0, tap_land_stride_, err)) return false;
-            if (tap_rows > 0 && on_taps && !on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
+            if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
         }
         if (on_chunk || on_stage_chunk) {
             const auto toc = Clock::now();

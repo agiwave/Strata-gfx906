@@ -83,13 +83,13 @@ Dflash2Drafter::~Dflash2Drafter() {
         if (e) strata::rt::graph_exec_destroy(e);
     auto fr = [](void* p) { if (p) strata::rt::free(p); };
     fr(d_kv_desc_); fr(kc_all_); fr(vc_all_);
-    for (int l = 0; l < kMaxLayers; ++l) { fr(kpool_[l]); fr(vpool_[l]); fr(kdraft_[l]); fr(vdraft_[l]); }
-    fr(pos_to_slot_); fr(d_sparse_slots_); fr(d_nlong_); fr(d_long_slots_tmp_); fr(ksparse_all_); fr(vsparse_all_); fr(fn_save_); fr(eagle_feat_); fr(fn_2br_);
+    for (int l = 0; l < kMaxLayers; ++l) { fr(kdraft_[l]); fr(vdraft_[l]); }
+    fr(fn_save_); fr(eagle_feat_); fr(fn_2br_);
     if (h_logq_) strata::rt::free_host(h_logq_);
     if (h_logd_) strata::rt::free_host(h_logd_);
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
     if (!blob_shared_) fr(blob_);
-    fr(landing_); dpend_.clear([](float* p) { strata::rt::free_host(p); }); fr(tag_); fr(d_meta_); fr(d_qsa_row_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
+    fr(landing_); dpend_.clear([](float* p) { strata::rt::free_host(p); }); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
@@ -456,29 +456,6 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     return true;
 }
 
-/// Stage the verifier's QSA selection row into the draft-device-local buffer (#10809).
-/// In a multi-GPU layer split the verifier lives on another card, so build_sparse_slots_kernel
-/// must never dereference a cross-device pointer directly. Returns the draft-local row, or
-/// nullptr so the kernel takes its existing landmark fallback instead of faulting.
-const int32_t* Dflash2Drafter::stage_qsa_row(const int32_t* sel_row_dev, int sel_cap) {
-    if (sel_row_dev == nullptr) return nullptr;
-    const int n = (sel_cap < 2064) ? sel_cap : 2064;
-    if (n <= 0) return nullptr;
-    strata::rt::PointerAttributes at{};
-    const bool known = (strata::rt::pointer_get_attributes(&at, sel_row_dev) == strata::rt::Ok);
-    const int pdev = known ? (int) at.device : -1;
-    (void) strata::rt::last_error();
-    if (known && pdev == device_) return sel_row_dev;   // already on the draft card: direct is fine
-    if (d_qsa_row_ == nullptr) return nullptr;
-    // Capture-safe async copy on the draft stream (becomes a graph memcpy node during capture).
-    if (strata::rt::memcpy_async(d_qsa_row_, sel_row_dev, sizeof(int32_t) * (size_t) n,
-                        strata::rt::CopyDefault, cs_) != strata::rt::Ok) {
-        (void) strata::rt::last_error();
-        return nullptr;
-    }
-    return d_qsa_row_;
-}
-
 bool Dflash2Drafter::alloc(std::string& err) {
     auto dev = [&](auto** p, size_t n) {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
@@ -594,48 +571,6 @@ bool Dflash2Drafter::alloc(std::string& err) {
             if (kc_tmp) strata::rt::free(kc_tmp);
             if (vc_tmp) strata::rt::free(vc_tmp);
             (void) strata::rt::last_error();
-        }
-    }
-    // R9700 / CUDA KQP Addition 1: 128K QSA-sparse BF16 drafter KV pool (strictly gated on active draft switch;
-    // solo drafter only - batch slot clones never receive QSA selection rows and copy_state_from only copies kring/vring/tag;
-    // gfx906 local: also gated on block8).
-    sparse_kv_on_ = false;
-    if (sparse_kv_on_) {
-        int def_long_cap = 24576;
-        const char* ce = std::getenv("STRATA_R9700_Q4_DF2_LONG_CAP");
-        long_cap_ = (ce && ce[0]) ? std::clamp(std::atoi(ce), 4096, 65536) : def_long_cap;
-        const char* le = std::getenv("STRATA_R9700_Q4_DF2_LOCAL_KEEP");
-        local_keep_ = (le && le[0]) ? std::clamp(std::atoi(le), 256, 2048) : 1912;
-        const char* me = std::getenv("STRATA_R9700_Q4_DF2_MAX_LONG");
-        max_long_keys_ = (me && me[0]) ? std::clamp(std::atoi(me), 32, 1024) : 128;
-        const size_t pool_bytes = (size_t) long_cap_ * (size_t) NKV_ * (size_t) HD_ * sizeof(uint16_t);
-        const size_t sp_elems = (size_t) L_ * (size_t) NKV_ * (size_t) max_long_keys_ * (size_t) HD_;
-        bool pok = true;
-        for (int l = 0; pok && l < L_; ++l) {
-            pok = strata::rt::malloc((void**) &kpool_[l], pool_bytes) == strata::rt::Ok &&
-                  strata::rt::malloc((void**) &vpool_[l], pool_bytes) == strata::rt::Ok;
-            if (pok) vram_ += 2 * (uint64_t) pool_bytes;
-        }
-        pok = pok && dev(&pos_to_slot_, (size_t) kPosMapCap) && dev(&d_sparse_slots_, 1024) &&
-              dev(&d_nlong_, 1) && dev(&d_long_slots_tmp_, 1024) && dev(&d_qsa_row_, 2064) &&
-              dev(&ksparse_all_, sp_elems) && dev(&vsparse_all_, sp_elems);
-        if (pok) {
-            strata::rt::memset(pos_to_slot_, 0xff, (size_t) kPosMapCap * sizeof(int32_t));
-            strata::rt::memset(d_nlong_, 0, sizeof(int32_t));
-            std::fprintf(stderr, "strata dflash2: R9700 128K QSA-sparse KV pool active (%d BF16 slots, %.1f MiB, local=%d + long<=%d)\n",
-                         long_cap_, (double) (2 * (uint64_t) L_ * pool_bytes) / 1048576.0, local_keep_, max_long_keys_);
-        } else {
-            (void) strata::rt::last_error();
-            for (int l = 0; l < L_; ++l) { if (kpool_[l]) strata::rt::free(kpool_[l]); if (vpool_[l]) strata::rt::free(vpool_[l]); kpool_[l] = vpool_[l] = nullptr; }
-            if (pos_to_slot_) { strata::rt::free(pos_to_slot_); pos_to_slot_ = nullptr; }
-            if (d_qsa_row_) { strata::rt::free(d_qsa_row_); d_qsa_row_ = nullptr; }
-            if (d_sparse_slots_) { strata::rt::free(d_sparse_slots_); d_sparse_slots_ = nullptr; }
-            if (d_nlong_) { strata::rt::free(d_nlong_); d_nlong_ = nullptr; }
-            if (d_long_slots_tmp_) { strata::rt::free(d_long_slots_tmp_); d_long_slots_tmp_ = nullptr; }
-            if (ksparse_all_) { strata::rt::free(ksparse_all_); ksparse_all_ = nullptr; }
-            if (vsparse_all_) { strata::rt::free(vsparse_all_); vsparse_all_ = nullptr; }
-            sparse_kv_on_ = false;
-            long_cap_ = 0;
         }
     }
       if (!block8) {
@@ -885,12 +820,7 @@ bool Dflash2Drafter::record_kv(int n, strata::rt::Stream cs, const uint8_t* xq, 
             const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
             gemm({kp.c_str(), vp.c_str()}, {kc_, vc_}, n, cs, xq, xd, /*prefer_tc=*/true);
             stamp("gemm:kp");
-            if (ring_bf16_ && sparse_kv_on_ && kpool_[l] != nullptr)
-                df2_kv_ring_bf16_dual(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_,
-                                      static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing,
-                                      kpool_[l], vpool_[l], long_cap_, d_meta_ + kMetaLongCursor, pos_to_slot_, kPosMapCap,
-                                      n, NKV_, eps_, cs, tag_, ep);
-            else if (ring_bf16_)
+            if (ring_bf16_)
                 df2_kv_ring_bf16(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing, n, NKV_, eps_, cs, tag_, ep);
             else
                 df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, static_cast<float*>(kring_[l]), static_cast<float*>(vring_[l]), kRing, n, NKV_, eps_, cs, tag_, ep);
@@ -969,14 +899,7 @@ bool Dflash2Drafter::record_block(strata::rt::Stream cs, std::string& err, bool 
             }
             if (fork_) strata::rt::stream_wait_event(cs, ev_ctx_[l], 0);   // the context update has written this layer's ring
             if (!skip_part("attn")) {
-                if (ring_bf16_ && sparse_kv_on_ && ksparse_all_ != nullptr) {
-                    const size_t sp_off = (size_t) l * (size_t) NKV_ * (size_t) max_long_keys_ * (size_t) HD_;
-                    df2_attention_bf16_sparse(qn_, static_cast<const uint16_t*>(kring_[l]), static_cast<const uint16_t*>(vring_[l]),
-                                              ksparse_all_ + sp_off, vsparse_all_ + sp_off, max_long_keys_, nullptr, d_nlong_, local_keep_,
-                                              nullptr, nullptr, nullptr, kblk_, v_, d_meta_ + kMetaAnchorPos, kRing, window_, NH_, NKV_,
-                                              part_, xqp_, xdp_, cs, tag_, d_meta_ + kMetaEpoch, causal);   // 1 branch (no max_chunks here: HIP only, kDf2MaxChunks)
-                }
-                else if (ring_bf16_)
+                if (ring_bf16_)
                     df2_attention_bf16(qn_, static_cast<const uint16_t*>(kring_[l]), static_cast<const uint16_t*>(vring_[l]), kblk_, v_, d_meta_ + kMetaAnchorPos, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs, tag_, d_meta_ + kMetaEpoch, causal, attn_chunks_);
                 else if (block_rows_ == kRows)
                     df2_attention(qn_, static_cast<const float*>(kring_[l]), static_cast<const float*>(vring_[l]), kblk_, v_, d_meta_ + kMetaAnchorPos, kRing, window_, NH_, NKV_, part_, xqp_, xdp_, cs, tag_, d_meta_ + kMetaEpoch, causal);
@@ -1486,55 +1409,6 @@ void Dflash2Drafter::invalidate_ring() {
     ++epoch_;
     ring_hi_ = 0;
     for (int64_t& t : slot_pos_) t = -1;
-    if (sparse_kv_on_) reset_long_pool(1);
-}
-
-void Dflash2Drafter::reset_long_pool(int prompt_stride) {
-    if (!sparse_kv_on_) return;
-    const OnDevice on_device(device_);
-    long_cursor_ = 0;
-    long_stride_ = std::max(1, prompt_stride);
-    qsa_sel_row_ = nullptr;
-    qsa_sel_cap_ = 0;
-    if (pos_to_slot_) strata::rt::memset_async(pos_to_slot_, 0xff, (size_t) kPosMapCap * sizeof(int32_t), cs_);
-    if (d_nlong_) strata::rt::memset_async(d_nlong_, 0, sizeof(int32_t), cs_);
-}
-
-bool Dflash2Drafter::context_long(const float* taps, int64_t n, int64_t pos0, int stride, std::string& err) {
-    if (!sparse_kv_on_ || n <= 0) return true;
-    if (!context_wait(err)) return false;
-    const OnDevice on_device(device_);
-    const int tap_n = (int) taps_.size() * N_;
-    if (!ensure_ctx_batch(err)) return false;
-    auto* cb = ctx_batch_;
-    const int B = std::min(cb->batch_b, 1024);
-    try {
-        for (int64_t r0 = 0; r0 < n; r0 += B) {
-            const int m = (int) std::min<int64_t>(B, n - r0);
-            const int slot0 = long_cursor_ % long_cap_;
-            kernels::df2_iota_pos_strided(cb->pos, d_long_slots_tmp_, (int32_t) (pos0 + r0 * stride), stride, slot0, long_cap_, m, cs_);
-            kernels::df2_quant_rows(taps + (size_t) r0 * (size_t) tap_n, tap_n, m, cb->xqc, cb->xdc, cs_);
-            gemm({"fc.weight"}, {cb->fcy}, m, cs_, cb->xqc, cb->xdc, /*prefer_tc=*/true);
-            kernels::df2_rms_quant(cb->fcy, f32("hidden_norm.weight"), nullptr, m, N_, eps_, cb->xqc, cb->xdc, cs_);
-            kernels::df2_rope_table_inv(cb->pos, m, rope_inv_, cb->rt, cs_);
-            for (int l = 0; l < L_; ++l) {
-                const std::string p = "layers." + std::to_string(l) + ".";
-                const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
-                gemm({kp.c_str(), vp.c_str()}, {cb->kc, cb->vc}, m, cs_, cb->xqc, cb->xdc, /*prefer_tc=*/true);
-                kernels::df2_kv_pool_write_bf16(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), cb->pos, d_long_slots_tmp_, cb->rt,
-                                                kpool_[l], vpool_[l], long_cap_, m, NKV_, eps_, pos_to_slot_, kPosMapCap, cs_);
-            }
-            long_cursor_ += m;
-        }
-    } catch (const std::exception& e) {
-        err = e.what();
-        return false;
-    }
-    if (strata::rt::stream_sync(cs_) != strata::rt::Ok) {
-        err = std::string("dflash2 context_long: ") + strata::rt::error_string(strata::rt::last_error());
-        return false;
-    }
-    return true;
 }
 
 void Dflash2Drafter::stash_push(Lineage&& l) {
@@ -1821,24 +1695,13 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                         const std::string p = "layers." + std::to_string(l) + ".";
                         const std::string kp = p + "self_attn.k_proj.weight", vp = p + "self_attn.v_proj.weight";
                         gemm({kp.c_str(), vp.c_str()}, {cb->kc, cb->vc}, m, cs_, cb->xqc, cb->xdc, /*prefer_tc=*/true);
-                        if (ring_bf16_ && sparse_kv_on_ && kpool_[l] != nullptr) {
-                            if (l == 0) {
-                                h_meta_[kMetaLongCursor] = long_cursor_ % long_cap_;
-                                std::atomic_thread_fence(std::memory_order_seq_cst);
-                                kernels::copy_i32_from_mapped(d_meta_ + kMetaLongCursor, m_meta_ + kMetaLongCursor, 1, cs_);
-                            }
-                            kernels::df2_kv_ring_bf16_dual(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), cb->pos, cb->rt,
-                                                           static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing,
-                                                           kpool_[l], vpool_[l], long_cap_, d_meta_ + kMetaLongCursor, pos_to_slot_, kPosMapCap,
-                                                           m, NKV_, eps_, cs_, tag_, d_meta_ + kMetaEpoch);
-                        } else if (ring_bf16_)
+                        if (ring_bf16_)
                             kernels::df2_kv_ring_bf16(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), cb->pos, cb->rt,
                                                       static_cast<uint16_t*>(kring_[l]), static_cast<uint16_t*>(vring_[l]), kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + kMetaEpoch);
                         else
                             kernels::df2_kv_ring(cb->kc, cb->vc, f32(p + "self_attn.k_norm.weight"), cb->pos, cb->rt,
                                                  static_cast<float*>(kring_[l]), static_cast<float*>(vring_[l]), kRing, m, NKV_, eps_, cs_, tag_, d_meta_ + kMetaEpoch);
                     }
-                    if (sparse_kv_on_) long_cursor_ += m;
                     for (int i = 0; i < m; ++i)
                         slot_pos_[(size_t) ((pos0 + r0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + r0 + i);
                 }
@@ -1860,8 +1723,6 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         const int m = (int) std::min<int64_t>(block_rows_, n - r0);
         for (int i = 0; i < m; ++i) h_meta_[i] = (int32_t) (pos0 + r0 + i);
         h_meta_[kMetaEpoch] = epoch_;
-        h_meta_[kMetaLongCursor] = sparse_kv_on_ ? (long_cursor_ % long_cap_) : -1;
-        if (sparse_kv_on_) long_cursor_ += m;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, kMetaWords, cs_);
         log_stage(pos0 + r0, m);
@@ -1881,8 +1742,6 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, s
     const OnDevice on_device(device_);
     for (int i = 0; i < (int) n; ++i) h_meta_[i] = (int32_t) (pos0 + i);
     h_meta_[kMetaEpoch] = epoch_;
-    h_meta_[kMetaLongCursor] = sparse_kv_on_ ? (long_cursor_ % long_cap_) : -1;
-    if (sparse_kv_on_) long_cursor_ += (int) n;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, kMetaWords, cs_);
     log_stage(pos0, (int) n);
@@ -2025,23 +1884,12 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     h_meta_[kMetaAnchorTok] = anchor;
     h_meta_[kMetaEpoch] = epoch_;
     h_meta_[kMetaAnchorPos] = (int32_t) s;
-    h_meta_[kMetaLongCursor] = (!wide && sparse_kv_on_) ? (long_cursor_ % long_cap_) : -1;
-    if (!wide && sparse_kv_on_) long_cursor_ += n_new;
     h_meta_[kMetaBlkTok] = anchor;
     for (int i = 1; i < block_rows_; ++i) h_meta_[kMetaBlkTok + i] = mask_token_;
     for (int i = 0; i < drafts_; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wide && !spec_ctx_hit) log_stage(pos0, n_new);
     if (timing_) strata::rt::event_record(ev_a_, cs_);
-    if (sparse_kv_on_ && d_sparse_slots_ != nullptr && d_nlong_ != nullptr && ksparse_all_ != nullptr) {
-        kernels::copy_i32_from_mapped(d_meta_ + kMetaAnchorPos, m_meta_ + kMetaAnchorPos, 1, cs_);
-        kernels::df2_build_sparse_slots(qsa_sel_row_, qsa_sel_cap_, pos_to_slot_, kPosMapCap,
-                                        d_meta_ + kMetaAnchorPos, local_keep_, max_long_keys_, long_stride_,
-                                        d_sparse_slots_, d_nlong_, cs_);
-        kernels::df2_gather_rope_sparse_kv(kpool_, vpool_, long_cap_, d_sparse_slots_, d_nlong_,
-                                           d_meta_ + kMetaAnchorPos, local_keep_, max_long_keys_, rope_inv_,
-                                           ksparse_all_, vsparse_all_, L_, NKV_, cs_);
-    }
     if (prof_) {   // the same round without its graph, an event after every stage
         strata::rt::stream_sync(cs_);
         for (strata::rt::Event e : prof_->ev) strata::rt::event_destroy(e);   // the stamps of context() calls are not a round
@@ -2369,12 +2217,8 @@ bool Dflash2Drafter::record_block_eagle(strata::rt::Stream cs, int n_prefix, std
             gemm({qp.c_str(), kp.c_str(), vp.c_str()}, {q_, k_, v_}, B, cs, xqp_, xdp_);
             df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B, NH_, NKV_, eps_, cs);
             if (ring_bf16_) {
-                const size_t sp_off = (size_t) l * (size_t) NKV_ * (size_t) max_long_keys_ * (size_t) HD_;
                 df2_attention_bf16_sparse(qn_, static_cast<const uint16_t*>(kring_[l]), static_cast<const uint16_t*>(vring_[l]),
-                                          (sparse_kv_on_ && ksparse_all_) ? (ksparse_all_ + sp_off) : nullptr,
-                                          (sparse_kv_on_ && vsparse_all_) ? (vsparse_all_ + sp_off) : nullptr,
-                                          (sparse_kv_on_ && ksparse_all_) ? max_long_keys_ : 0, nullptr,
-                                          (sparse_kv_on_ && ksparse_all_) ? d_nlong_ : nullptr, local_keep_,
+                                          nullptr, nullptr, 0, nullptr, nullptr, 0,
                                           kdraft_[l], vdraft_[l], d_meta_ + kMetaNDraftKv, kblk_, v_, d_meta_ + kMetaAnchorPos, kRing, window_, NH_, NKV_,
                                           part_, xqp_, xdp_, cs, tag_, d_meta_ + kMetaEpoch, causal);
             } else {
@@ -2533,12 +2377,8 @@ bool Dflash2Drafter::record_block_2branch(strata::rt::Stream cs, int n_prefix, b
                 strata::rt::memcpy_async(kdraft_[l], kblk_, dkv_b, strata::rt::CopyDeviceToDevice, cs);
                 strata::rt::memcpy_async(vdraft_[l], v_, dkv_b, strata::rt::CopyDeviceToDevice, cs);
             }
-            const size_t sp_off = (size_t) l * (size_t) NKV_ * (size_t) max_long_keys_ * (size_t) HD_;
             df2_attention_bf16_sparse(qn_, static_cast<const uint16_t*>(kring_[l]), static_cast<const uint16_t*>(vring_[l]),
-                                      (sparse_kv_on_ && ksparse_all_) ? (ksparse_all_ + sp_off) : nullptr,
-                                      (sparse_kv_on_ && vsparse_all_) ? (vsparse_all_ + sp_off) : nullptr,
-                                      (sparse_kv_on_ && ksparse_all_) ? max_long_keys_ : 0, nullptr,
-                                      (sparse_kv_on_ && ksparse_all_) ? d_nlong_ : nullptr, local_keep_,
+                                      nullptr, nullptr, 0, nullptr, nullptr, 0,
                                       use_eagle ? kdraft_[l] : nullptr, use_eagle ? vdraft_[l] : nullptr,
                                       use_eagle ? (d_meta_ + kMetaNDraftKv) : nullptr,
                                       kblk_, v_, d_meta_ + kMetaAnchorPos, kRing, window_, NH_, NKV_,
@@ -2619,7 +2459,7 @@ bool Dflash2Drafter::capture_2branch(int n_prefix, bool use_eagle, std::string& 
 
 bool Dflash2Drafter::draft_block_2branch(int64_t s0, const int32_t* pfx0, int64_t s1, const int32_t* pfx1, int n_prefix,
                                          strata::spec::TreePlan16& out0, strata::spec::TreePlan16& out1, std::string& err,
-                                         bool refresh_sparse_kv, bool use_eagle, int src_row0, int n_draft_kv) {
+                                         bool use_eagle, int src_row0, int n_draft_kv) {
     out0 = {}; out1 = {};
     { err = "dflash2: 2br not enabled"; return false; }
     if (!context_wait(err)) return false;
@@ -2645,15 +2485,6 @@ bool Dflash2Drafter::draft_block_2branch(int64_t s0, const int32_t* pfx0, int64_
     for (int i = n_prefix; i < block_rows_; ++i) { h_meta_[kMetaBlkTok + i] = mask_token_; h_meta_[kMetaBlkTok + block_rows_ + i] = mask_token_; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (timing_) strata::rt::event_record(ev_a_, cs_);
-    if (refresh_sparse_kv && sparse_kv_on_ && d_sparse_slots_ != nullptr && d_nlong_ != nullptr && ksparse_all_ != nullptr) {
-        kernels::copy_i32_from_mapped(d_meta_ + kMetaAnchorPos, m_meta_ + kMetaAnchorPos, 1, cs_);
-        kernels::df2_build_sparse_slots(qsa_sel_row_, qsa_sel_cap_, pos_to_slot_, kPosMapCap,
-                                        d_meta_ + kMetaAnchorPos, local_keep_, max_long_keys_, long_stride_,
-                                        d_sparse_slots_, d_nlong_, cs_);
-        kernels::df2_gather_rope_sparse_kv(kpool_, vpool_, long_cap_, d_sparse_slots_, d_nlong_,
-                                           d_meta_ + kMetaAnchorPos, local_keep_, max_long_keys_, rope_inv_,
-                                           ksparse_all_, vsparse_all_, L_, NKV_, cs_);
-    }
     if (prof_) {
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, kMetaWords, cs_);
         if (!record_block_2branch(cs_, n_prefix, eff_eagle, err)) return false;
@@ -2859,7 +2690,7 @@ bool Dflash2Drafter::can_draft_slots(const BatchSlotItem* items, int n_items) co
         const Dflash2Drafter* s = items[i].slot;
         if (s == nullptr || !s->bound_ || s->device_ != device_ || s->ring_bf16_ != ring_bf16_ ||
             s->L_ != L_ || s->N_ != N_ || s->NH_ != NH_ || s->NKV_ != NKV_ || s->HD_ != HD_ ||
-            s->I_ != I_ || s->tree_mode_ || s->sparse_kv_on_ || s->split_head_ || items[i].n_new < 1 ||
+            s->I_ != I_ || s->tree_mode_ || s->split_head_ || items[i].n_new < 1 ||
             items[i].out_drafts == nullptr) {
             return false;
         }
