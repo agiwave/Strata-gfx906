@@ -102,3 +102,16 @@ agierCompute（ACE）时参考。ACE 是唯一计算后端，以下条目不应�
   `ace_ops_dflash2.cpp` 中 7 个 unsupported 内核包装、`df2_tap_rows_strided_bf16` 共减 441 行。
 - 验证（CUDA 后端）：`test_compute_plan` 4751 全过；`test_modules` 830 全过；`test_module_kernels` 116/31、
   `test_module_bitwise` 42/7、`qwen4-block-test` 21/24，与基线失败集合一致，无回归。
+
+## 2026-12-28 简化第九批（任务1：decode/prefill 通用机制下沉到 engine scheduler）
+- 将模型无关的提示分块规划规则从 `src/modules/qwen4/prefill` 迁到 `include/strata/scheduler`：
+  `prefill_fit_out.hpp`、`prefill_equal_cut.hpp`、`prefill_loan.hpp`（统一 `strata::scheduler::*` 命名空间）。
+- 删除恒假的小卡提示路径（`pf_small_hip = true` 导致 `small_card_prompt_path` 恒返回空）、`spill_lm_auto` 死分支、
+  `pf_fused_override.hpp` 以及 `prompt_rules.hpp` 的冗余设备参数与 `own_only_user_named`。
+- 下沉 `borrowed_pool_tracker.hpp`（借用缓存写入追踪）、`decode_window.hpp`（验证窗口选择）、
+  `decode_batch_rows.hpp`（批次行布局与压缩）。
+- 将 `decode_window_planner.hpp`、`decode_batch_direct_slot.hpp`、`decode_batch_groups.hpp` 统一收拢到
+  `include/strata/scheduler`，使 batch/window 规划、准入与分组流水线成为 runtime 层能力。
+- 验证（CUDA 后端）：`test_compute_plan` 4751 全过；`test_modules` 830 全过；
+  `test_module_kernels` 116/31、`test_module_bitwise` 42/7、`qwen4-block-test` 21/24，与基线失败集合一致。
+- 提交：`0a45236`、`62cbf341a`、`efb79997c`。
