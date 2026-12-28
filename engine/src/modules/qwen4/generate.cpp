@@ -3,6 +3,7 @@
 #include "strata/platform/device_plan.hpp"
 #include "../../engine/runtime/llm/verbose_helper.hpp"
 #include "../../engine/runtime/llm/device_manager.hpp"
+#include "strata/engine/runtime/llm/trace.hpp"
 #include "strata/engine/runtime/llm/stdin_reader.hpp"
 
 using namespace strata::program::generate_detail;
@@ -12908,15 +12909,8 @@ int strata_program_generate_main(int argc, char** argv) {
         }
         // STRATA_TRACE=1: one stderr line per step of a request (the log shows where a request stops)
         const bool trace = ::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr;
-        auto tr = [&](const char* what, long long a = -1, long long b = -1) {
-            if (!trace) return;
-            static Clock::time_point t0;   // process-wide: the stages run on different threads
-            static bool t0_set = false;
-            if (!t0_set) { t0 = Clock::now(); t0_set = true; }
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            strata::runtime::llm::verbose_print( "strata trace: %s %lld %lld %.1f ms\n", what, a, b, ms);
-            std::fflush(stderr);
-        };
+        strata::runtime::llm::Tracer tracer;
+        auto tr = [&](const char* what, long long a = -1, long long b = -1) { tracer.trace(what, a, b); };
         {
             // what is left once everything is allocated: under WDDM a GPU filled to the brim does not fail, it pages -
             // and a page-in while the verify graph spins on a host flag stalls the request for good
