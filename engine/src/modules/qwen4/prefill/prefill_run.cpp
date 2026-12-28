@@ -215,36 +215,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             !core::shared_kv_prepare_write(*q->impl_->ss, pos0, n, (void*) q->impl_->cs, err))
             return false;
     }
-    constexpr bool lm_hip = true;
-    // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
-    // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
-    // Wave 3C: auto-enable layer-major double-buffered pp-pool on single-GPU multi-chunk prompts
-    // whenever >= 15% of experts spill to RAM/SSD (so each spilled expert streams once per super-chunk
-    // instead of once per chunk, across CUDA and HIP, Q4S and GGUF, with zero env vars).
-    auto spill_lm_auto = [&]() -> bool {
-        if (lm_hip || lm_env_explicit() || stage_count() != 1 || !impl_ || !impl_->g || !impl_->src || !impl_->cache || !impl_->host_res)
-            return false;
-        if (n < 2 * impl_->T) return false;
-        const int64_t n_layers = impl_->g->n_layers;
-        const int64_t n_expert = impl_->g->n_expert;
-        const int64_t total = n_layers * n_expert;
-        if (total <= 0) return false;
-        const auto& lay_a = strata::kernels::cpu::expert_layout();
-        int64_t non_res = 0;
-        uint64_t spilled_bytes = 0;
-        for (int64_t l = 0; l < n_layers; ++l) {
-            for (int64_t e = 0; e < n_expert; ++e) {
-                if (impl_->host_res[(size_t) (l * n_expert + e)] < 0) {
-                    ++non_res;
-                    spilled_bytes += (uint64_t) lay_a.blob_bytes(l);
-                }
-            }
-        }
-        return non_res * 100 >= total * 55 && spilled_bytes >= (4000ULL << 20);
-    };
+    // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere.
     if (hand_in_ == nullptr && impl_ && !strata::kernels::loop_adapter().loaded() &&
-        (strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026()) ||
-         spill_lm_auto())) {
+        strata::prefill_layer_major_resolve(lm_env_text())) {
         const bool by_default = !lm_env_explicit();
         for (Prefill* p = this; p != nullptr; p = p->next_) p->lm_by_default_ = by_default;
         std::string why;

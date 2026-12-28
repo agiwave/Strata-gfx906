@@ -25,7 +25,6 @@
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/core/run_manifest.hpp"
 #include "strata/artifact/gguf_reader.hpp"
-#include "strata/prefill/pf_fused_override.hpp"
 #include "staged_fo_rule.hpp"
 #include "ple_batch_cap.hpp"
 #include "strata/scheduler/prompt_rules.hpp"
@@ -149,7 +148,7 @@ inline std::vector<std::string>& own_only_switches() { return strata::prefill::o
 inline const bool g_own_only_defaults = [] {
     strata::prefill::own_only_build_flag() = true;      // (the engine's start-up rules ask own_only_build(): a build without MMQ has no MMQ kernels to go back to)
     strata::kernels::native_expert_i8_set_mmq_free();   // the int8 expert kernels are the default prompt-expert kernels here (i8_expert_rule.hpp, i8_switch_effective)
-    // a name that is already in the environment is the user's and is not recorded (the engine's rules read the record: own_only_user_named)
+    // a name that is already in the environment is the user's and is not recorded
     strata::prefill::own_only_apply_defaults(
         [](const char* k) { return std::getenv(k); },
         [](const char* k) {
@@ -429,8 +428,6 @@ inline int64_t g_ring_small_max = 0;
 // 8192 to 6144, but more experts stay resident).  A native pack likewise when the native kernels (moe_fused_iq.hpp)
 // take any of its layers: IQ2_XS, 4K / 32K, their first version at 384 slots -3% / -6% against MMQ, at 512 +8% / 0%.
 inline bool fused_ring_impl(bool allow_mxf) {
-    if (const int ov = strata::prefill::pf_fused_override().load(std::memory_order_relaxed); ov == 0 || ov == strata::prefill::kPfFusedKernelsOnly)
-        return false;   // the small-card prompt path decided on MMQ's layout
     if (strata::mixture_of_experts::peer_portable()) return false;   // multi-GPU: --peer-device keeps the MMQ path and its buffer sizes
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     // the Q2_0 pack: fused::enabled().  A native pack: native_supported() alone - it implies enabled() wherever the Q2_0
@@ -1705,7 +1702,7 @@ inline bool fused_layout(size_t T, bool src) {
 // default): MMQ's, for T tokens.
 struct MoeBufs { size_t gu, h, xq, hq; };
 // `tail` (>= 0, fused only): the MMQ rows a chunk below the floor may bring, in tokens (a lent layout sized for its
-// segment's own last chunk, loan_rules.hpp); -1: stream_all_min() - 1, as the start-up layout.
+// segment's own last chunk, scheduler/prefill_loan.hpp); -1: stream_all_min() - 1, as the start-up layout.
 inline MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
     if (!fused && pf_group_scratch()) {   // GU, H, Hq: one group's rows (Xq keeps every row: gate/up reads the layer's)
         const size_t gc = (size_t) group_cap_rows(T, n_expert);

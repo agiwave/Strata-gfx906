@@ -49,22 +49,6 @@ inline void own_only_apply_defaults(Get get, Set set, std::vector<std::string>& 
     }
 }
 
-/// Whether `name` is in the environment because the build put it there (own_only_apply_defaults ran for it) and not because the user named it.
-inline bool own_only_set_by_build(const char* name, const std::vector<std::string>& recorded) {
-    for (const std::string& k : recorded)
-        if (k == name) return true;
-    return false;
-}
-inline bool own_only_set_by_build(const char* name) { return own_only_set_by_build(name, own_only_recorded()); }
-
-/// A switch the USER named: its text (getenv's answer, nullptr = unset) is non-empty and the build did not put it there.  The start-up rules that step aside for
-/// a variable the user set (the small-card prompt path and STRATA_PF_FUSED) ask this instead of "is it non-empty", so that a build without MMQ, which sets
-/// STRATA_PF_FUSED=1 itself, does not look like a user who chose it.
-inline bool own_only_user_named(const char* name, const char* value, const std::vector<std::string>& recorded) {
-    return value != nullptr && value[0] != '\0' && !own_only_set_by_build(name, recorded);
-}
-inline bool own_only_user_named(const char* name, const char* value) { return own_only_user_named(name, value, own_only_recorded()); }
-
 /// The fused switches the Qwen3.6 engine's run() sets to "1" when they are unset (src/qwen35/q36_engine.cu), on both of its entries: `strata --model` (where prefill.cpp's
 /// start-up list above has already run) and the standalone strata-q36 (which does not link that list).  Always the K-quant, Q6_K and Q8_0 gate/up instances (this family's
 /// formats); in a build without MMQ also the Turing set-up, STRATA_PF_FUSED_SM75 (TUNE-0216: without it the standalone entry ran every Qwen3.6 layer of a Turing card on the

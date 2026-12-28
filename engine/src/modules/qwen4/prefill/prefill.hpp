@@ -97,7 +97,7 @@ public:
     /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
     /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
     /// `tail` (>= 0, a fused layout only): the MMQ rows, in tokens, the layout holds for a chunk below the stream floor
-    /// (loan_rules.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
+    /// (scheduler/prefill_loan.hpp: a lent layout is sized for its segment's own short last chunk, not for floor - 1); -1: floor - 1.
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err, int64_t tail = -1);
     // On the owning device, after graph capture and before lending any expert slots.
     uint64_t prepare_residency(int64_t chunk,execution::ExecutionBudget budget);

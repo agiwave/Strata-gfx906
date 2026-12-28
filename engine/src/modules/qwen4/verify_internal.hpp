@@ -238,7 +238,7 @@ inline int g_side_mixer() {
 // The value is read once.
 inline float g_route_prior() {
     static const char* const env_s = std::getenv("STRATA_ROUTE_PRIOR");
-    static const float lambda = strata::route_prior_resolve(env_s, false, false, 0.0);
+    static const float lambda = strata::route_prior_resolve(env_s);
     return lambda;
 }
 // The verify window's non-native router in one launch pair per layer (moe_route_window) instead of a pair per

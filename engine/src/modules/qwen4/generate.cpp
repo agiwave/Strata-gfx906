@@ -2812,7 +2812,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 }
                 chunk = best;
             } else {
-                chunk = strata::prefill::fit_out::fit_explicit_chunk(
+                chunk = strata::scheduler::fit_out::fit_explicit_chunk(
                     o.prefill_chunk, [&](int64_t c) { return all_fit(c, false); });
             }
             auto room_mib = [&](int i) -> int64_t { return (int64_t) ((parts[i].cap - parts[i].used) >> 20); };
@@ -7536,19 +7536,19 @@ int strata_program_generate_main(int argc, char** argv) {
     // overruns the tail and the chunk check in Prefill::run_impl must end the request with its error
     static const bool dbg_tail_noreuse = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_DBG_TAIL_NOREUSE"); return e != nullptr && e[0] == '1'; }();
     auto loan_chunk = [&](int64_t tokens, int64_t chunk) -> int64_t {
-        return loan_by_walk ? strata::prefill::loan_rules::walk_chunk(tokens, chunk, strata::prefill::Prefill::stream_all_min_tokens())
+        return loan_by_walk ? strata::scheduler::loan_rules::walk_chunk(tokens, chunk, strata::prefill::Prefill::stream_all_min_tokens())
                             : chunk;
     };
     // A build without MMQ (prefill.cpp STRATA_PF_OWN_ONLY): ONE GPU reads a segment longer than its chunk in n = ceil(tokens /
     // max_chunk) chunks of EQUAL size by default, also when today's last chunk would be under the stream floor (a sub-floor
     // remainder costs close to a full pass where most experts stream: RTX 5070 12 GB, Q2_0, 14,000-32,000 tokens, 0.923-1.001 of
-    // today's time; equal_cut_rule.hpp).  `one_gpu`: no layer split, no peer card, one slot, no head alias.  A layer split keeps
+    // today's time; scheduler/prefill_equal_cut.hpp).  `one_gpu`: no layer split, no peer card, one slot, no head alias.  A layer split keeps
     // today's cut, or with STRATA_PREFILL_EQUAL=1 the older opt-in rule below (#693); STRATA_PREFILL_EQUAL=0 keeps today's cut
     // everywhere.  `request_chunk` is unchanged (STRATA_SPLIT_SMALL_OWN uses it too).
-    static const strata::prefill::equal_cut::Cut equal_cut_one = strata::prefill::equal_cut::pick(::strata::program::RuntimeConfig::value("STRATA_PREFILL_EQUAL"), true);
-    static const strata::prefill::equal_cut::Cut equal_cut_split = strata::prefill::equal_cut::pick(::strata::program::RuntimeConfig::value("STRATA_PREFILL_EQUAL"), false);
+    static const strata::scheduler::equal_cut::Cut equal_cut_one = strata::scheduler::equal_cut::pick(::strata::program::RuntimeConfig::value("STRATA_PREFILL_EQUAL"), true);
+    static const strata::scheduler::equal_cut::Cut equal_cut_split = strata::scheduler::equal_cut::pick(::strata::program::RuntimeConfig::value("STRATA_PREFILL_EQUAL"), false);
     auto equal_chunk = [&](int64_t tokens, int64_t max_chunk, bool one_gpu) -> int64_t {
-        return strata::prefill::equal_cut::chunk(one_gpu ? equal_cut_one : equal_cut_split, tokens, max_chunk,
+        return strata::scheduler::equal_cut::chunk(one_gpu ? equal_cut_one : equal_cut_split, tokens, max_chunk,
                                                  strata::prefill::Prefill::stream_all_min_tokens());
     };
     // #2824: as below; a prompt with no host plan takes the cut above
@@ -7592,7 +7592,7 @@ int strata_program_generate_main(int argc, char** argv) {
         }
         return best;
     };
-    // `tail` (>= 0, a build without MMQ): the serve scan's tail-0 count (fit_out_rule.hpp), priced as that scan prices it, for
+    // `tail` (>= 0, a build without MMQ): the serve scan's tail-0 count (scheduler/prefill_fit_out.hpp), priced as that scan prices it, for
     // the RAM copy's lend region; 0.1.39's chunk keeps today's tail.  -1: today's count (every other caller).
     auto plan_lend = [&](int64_t& chunk, int64_t tail = -1) -> int64_t {
         auto slots_for = [&](int64_t c) -> int64_t {
@@ -7674,7 +7674,7 @@ int strata_program_generate_main(int argc, char** argv) {
             chunk = c;
             return slots_for(c);
         }
-        const int64_t picked = strata::prefill::fit_out::fit_explicit_chunk(
+        const int64_t picked = strata::scheduler::fit_out::fit_explicit_chunk(
             chunk, [&](int64_t c) { return slots_for(c) + g_lend_keep <= xcache.slots(); });
         if (picked > 0) { chunk = picked; return slots_for(picked); }
         return 0;
@@ -7869,15 +7869,14 @@ int strata_program_generate_main(int argc, char** argv) {
                                  "streamed ring %d slots\n", 100.0 * res_share, ring);
         }
     };
-    // fit_out_rule.hpp: what the serve scan knows when it picks its chunk, in ONE place: the scan below and the RAM copy's lend
+    // scheduler/prefill_fit_out.hpp: what the serve scan knows when it picks its chunk, in ONE place: the scan below and the RAM copy's lend
     // region, which is sized before it, count the same tail
-    auto fit_case = [&](int64_t chunk, bool small_path) -> strata::prefill::fit_out::ScanCase {
-        strata::prefill::fit_out::ScanCase sc;
+    auto fit_case = [&](int64_t chunk) -> strata::scheduler::fit_out::ScanCase {
+        strata::scheduler::fit_out::ScanCase sc;
         sc.auto_chunk = o.prefill_auto && strata::prefill::Prefill::ring_bytes_enabled();
         sc.one_gpu = stages.empty() && !multi_gpu && !peer.valid() && !o.prefill_head_alias && o.batch <= 1;
         sc.tail_loan = tail_loan_on;
-        sc.equal_cut = equal_cut_one == strata::prefill::equal_cut::Cut::equal;
-        sc.small_path = small_path;
+        sc.equal_cut = equal_cut_one == strata::scheduler::equal_cut::Cut::equal;
         sc.fused_at_chunk = strata::prefill::Prefill::tail_matters(chunk, srcp != nullptr);
         return sc;
     };
@@ -7893,11 +7892,11 @@ int strata_program_generate_main(int argc, char** argv) {
             // the serve scan may take the tail-0 chunk: the region holds its start-up loan (today's tail, the largest loan any
             // request takes at that chunk), so the scan's hard guard can take it when the RAM keeps it.  The small-card path is
             // decided later; its chunk is at most today's, which the region holds either way.
-            if (k > 0 && o.serve && strata::prefill::fit_out::scan_tail(fit_case(chunk, false)) == 0) {
+            if (k > 0 && o.serve && strata::scheduler::fit_out::scan_tail(fit_case(chunk)) == 0) {
                 int64_t c0 = o.prefill_chunk;
                 int64_t k0 = plan_lend(c0, 0) > 0 && c0 > chunk ? lend_slots(c0) : 0;
-                if (!strata::prefill::fit_out::loan_fits(k0, xcache.slots(), g_lend_keep, kAutoLendPct, false)) k0 = 0;   // the scan's start-up test
-                const int64_t kr = strata::prefill::fit_out::region_slots(k, k0, 0);
+                if (!strata::scheduler::fit_out::loan_fits(k0, xcache.slots(), g_lend_keep, kAutoLendPct, false)) k0 = 0;   // the scan's start-up test
+                const int64_t kr = strata::scheduler::fit_out::region_slots(k, k0, 0);
                 if (kr != k) { k = kr; region_chunk = c0; }
                 int64_t c1 = o.prefill_chunk;
                 (void) plan_lend(c1);   // the ring state as today's scan left it
@@ -8160,7 +8159,7 @@ int strata_program_generate_main(int argc, char** argv) {
         // #1683: with a RAM budget the lend region is kept after the ranked experts, as far as the budget reaches, so
         // the advice there is a larger budget, not a smaller chunk (the budget used to keep none of it whatever the chunk)
         // the loan the prompt path will really take: the region's chunk, or today's when the RAM keeps less than the region
-        // of a tail-0 chunk (the serve scan's guard then keeps today's chunk; fit_out_rule.hpp region_holds)
+        // of a tail-0 chunk (the serve scan's guard then keeps today's chunk; scheduler/prefill_fit_out.hpp region_holds)
         int64_t warn_chunk = region_chunk, warn_k = xcache.slots() - lend_from;
         if (region_chunk != region_today && src.resident_lent_slots() < warn_k) { warn_chunk = region_today; warn_k = region_today_k; }
         if (resident_ok && lend_from >= 0 && (o.prefill_chunk > 8192 || o.resident_budget > 0) && warn_k > 0 &&
@@ -8533,7 +8532,7 @@ int strata_program_generate_main(int argc, char** argv) {
                                                      (uint64_t) strata::kernels::cpu::expert_layout().max_blob, need);
         };
         auto on_part_device = [](int dev) { return strata::core::OnDevice(dev); };
-        // `tail` (>= 0): the lent fused layout's MMQ tail in tokens (loan_rules.hpp); -1: today's floor - 1
+        // `tail` (>= 0): the lent fused layout's MMQ tail in tokens (scheduler/prefill_loan.hpp); -1: today's floor - 1
         auto part_slots = [&](const PfPart& p, int64_t c, int64_t tail = -1) -> int64_t {
             return cache_slots_for(*p.cache, strata::program::split_part_figure(on_part_device, p.dev, [&] {
                 return strata::prefill::Prefill::bytes_needed(g, *p.ses, c, srcp != nullptr, tail);
@@ -8553,9 +8552,8 @@ int strata_program_generate_main(int argc, char** argv) {
         decide_split_ring();
         std::vector<PfPart> pf_parts;
         int64_t pf_plan_chunk = 0;   // #2824: the host-aware plan's chunk for prompts longer than o.prefill_chunk (0: none)
-        int64_t pf_fit_tail = -1;     // the tail the auto scan counts (fit_out_rule.hpp): -1 today's floor - 1, 0 after a tail-0 scan
+        int64_t pf_fit_tail = -1;     // the tail the auto scan counts (scheduler/prefill_fit_out.hpp): -1 today's floor - 1, 0 after a tail-0 scan
         int64_t pf_fit_small = 0;     // that scan's small_max (0.1.39's chunk): the request path's today's-cut limit after a tail-0 scan
-        bool pf_small_taken = false;  // the small-card prompt path was taken
         // The full-VRAM no-loan rule (owner 2026-12-18): when every expert already sits in a GPU tier, the prompt
         // path keeps its own buffers instead of borrowing cache slots.  A loan here evicts resident experts only to
         // re-read them from the file tier at the refill (the log: 2579 of 3192 CUDA0 experts resident between
@@ -8676,7 +8674,7 @@ int strata_program_generate_main(int argc, char** argv) {
             };
             auto scan = [&](const PfPart* only) -> int64_t {
                 if (!o.prefill_auto) {   // an explicit --prefill is the operator's number, and a loan of it only has to fit
-                    return strata::prefill::fit_out::fit_explicit_chunk(
+                    return strata::scheduler::fit_out::fit_explicit_chunk(
                         o.prefill_chunk, [&](int64_t c) { return fits(c, false, only); });
                 }
                 if (!strata::prefill::Prefill::ring_bytes_enabled()) return old_pick(only);   // STRATA_RING_BYTES=0
@@ -8697,45 +8695,6 @@ int strata_program_generate_main(int argc, char** argv) {
                 return std::max(c, small);   // never a smaller chunk than 0.1.39's
             };
             int64_t chunk = scan(nullptr);
-            // The small-card prompt path (strata::small_card_prompt_path; owner's yes 2026-11-02): this chunk is what the DEFAULT prompt path got from the cache.
-            // Below 8,192 tokens the default streams every expert again for every chunk, and the unfused experts plus (from two chunks) the layer-major walk
-            // read the same prompt 9-50% sooner (RESULTS-DF2MEM.md); the chunk is then sized again for that layout.  One CUDA card, a native pack, an auto
-            // chunk; STRATA_PF_FUSED / STRATA_PREFILL_LAYER_MAJOR set by the user win; STRATA_PF_SMALL=0 turns the rule off.
-            if (chunk > 0 && o.prefill_auto && !multi_gpu && stages.empty() && !(::strata::program::RuntimeConfig::value("STRATA_PF_SMALL") != nullptr && ::strata::program::RuntimeConfig::value("STRATA_PF_SMALL")[0] == '0')) {
-                constexpr bool pf_small_hip = true;
-                const char* fe = ::strata::program::RuntimeConfig::value("STRATA_PF_FUSED");
-                const char* le = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_LAYER_MAJOR");
-                // STRATA_PF_FUSED "set by the user": a build without MMQ puts STRATA_PF_FUSED=1 into the environment itself before main (prefill.cpp, own_only_switches.hpp),
-                // which is not a choice of the user's and must not switch the rule off; a value that was in the environment before that stays theirs
-                const strata::SmallCardPromptPath pp = strata::small_card_prompt_path(
-                    chunk, pf_small_hip, 1, strata::kernels::cpu::expert_layout().native, strata::qwen_defaults_026(),
-                    strata::prefill::own_only_user_named("STRATA_PF_FUSED", fe), le != nullptr && le[0] != '\0');
-                if (pp.any()) {
-                    const int64_t chunk_default = chunk;
-                    // MMQ's buffer layout (so the layer-major walk runs); the native fused kernels still run in the walk's groups and the streamed chunks
-                    // (pf_fused_override.hpp), unless STRATA_PF_SMALL_FUSED=0 keeps MMQ's kernels there as before (a build without MMQ has none: always the fused kernels)
-                    if (pp.fused_off) strata::prefill::pf_fused_override().store(strata::prefill::own_only_build() || strata::prefill::small_card_kernels_on(::strata::program::RuntimeConfig::value("STRATA_PF_SMALL_FUSED")) ? strata::prefill::kPfFusedKernelsOnly : 0);
-                    if (pp.layer_major) {
-                        setenv("STRATA_PREFILL_LAYER_MAJOR", "1", 0);
-                    }
-                    chunk = scan(nullptr);
-                    pf_small_taken = chunk > 0;
-                    if (chunk <= 0) {   // the unfused layout's buffers do not fit anywhere: keep the default path as it was
-                        strata::prefill::pf_fused_override().store(-1);
-                        if (pp.layer_major) {
-                            unsetenv("STRATA_PREFILL_LAYER_MAJOR");
-                        }
-                        chunk = scan(nullptr);
-                        std::fprintf(stderr, "strata serve: small expert cache: the unfused prompt path does not fit here; the default path stays (chunk %lld tokens)\n",
-                                     (long long) chunk);
-                    } else
-                    std::fprintf(stderr, "strata serve: small expert cache: the default prompt path would read in chunks of %lld tokens (under %lld), "
-                                         "so prompts are read the way that suits a card with little memory%s (chunk %lld tokens); STRATA_PF_SMALL=0 keeps the default path, "
-                                         "STRATA_PF_FUSED / STRATA_PREFILL_LAYER_MAJOR set by hand win\n",
-                                 (long long) chunk_default, (long long) strata::kSmallCardChunkBelow,
-                                 pp.layer_major ? " and, from two chunks, the layer-major walk" : "", (long long) chunk);
-                }
-            }
             // #448: a small card in a layer split caps every stage's chunk (an RTX 3080's 512-slot cache held a
             // 32 GB card's split to 512 tokens: prompts 6.2x slower, decode the same).  Named when it bites, so the
             // regression is one log line: each stage that cannot fund the chunk CUDA0 alone would read in.
@@ -8785,13 +8744,13 @@ int strata_program_generate_main(int argc, char** argv) {
                 pf_plan_chunk = chunk;
                 chunk = chunk_vram;
             }
-            // fit_out_rule.hpp: with the equal cut on one GPU and the request-sized tail loan, no layout above 0.1.39's chunk
+            // scheduler/prefill_fit_out.hpp: with the equal cut on one GPU and the request-sized tail loan, no layout above 0.1.39's chunk
             // carries a short tail, so the scan counts what those layouts carve: tail 0.  Today's chunk stays when the
             // host-aware plan planned a smaller one, when it would plan one for the larger chunk, and when the start-up
             // layout of the larger chunk (today's tail) would not keep the 128-slot floor.
             if (chunk > 0 && pf_plan_chunk == 0) {
-                namespace fo = strata::prefill::fit_out;
-                const fo::ScanCase sc = fit_case(chunk, pf_small_taken);   // pf_parts holds CUDA0 and every stage: one part iff stages.empty()
+                namespace fo = strata::scheduler::fit_out;
+                const fo::ScanCase sc = fit_case(chunk);   // pf_parts holds CUDA0 and every stage: one part iff stages.empty()
                 if (fo::scan_tail(sc) == 0) {
                     const int64_t small1 = old_pick(nullptr);   // today's tail (old_pick)
                     pf_fit_tail = 0;
@@ -12974,7 +12933,7 @@ int strata_program_generate_main(int argc, char** argv) {
         {
             // #6171: not while STRATA_ROUTE_PRIOR is on (the dummy token's paged-in experts would bias the first request's routing); STRATA_WINDOW_WARM=1 forces it
             static const bool warm_off = [] {
-                const float prior = strata::route_prior_resolve(::strata::program::RuntimeConfig::value("STRATA_ROUTE_PRIOR"), false, false, 0.0);
+                const float prior = strata::route_prior_resolve(::strata::program::RuntimeConfig::value("STRATA_ROUTE_PRIOR"));
                 return !strata::window_warm_on(::strata::program::RuntimeConfig::value("STRATA_WINDOW_WARM"), prior);
             }();
             if (!warm_off && o.spec >= 2 && n_stages == 1 && o.batch <= 0) {
@@ -20141,16 +20100,16 @@ int strata_program_generate_main(int argc, char** argv) {
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
                 // prompt needs, so a large chunk costs a short prompt nothing
-                // one GPU: equal chunks (equal_cut_rule.hpp), unless their loan would take more slots than today's cut
+                // one GPU: equal chunks (scheduler/prefill_equal_cut.hpp), unless their loan would take more slots than today's cut
                 const bool eq_one_gpu = pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
                                         !o.prefill_head_alias && o.batch <= 1;
                 int64_t want_full = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, eq_one_gpu));
-                // the equal chunk that kEqualMinChunk turned down (equal_cut_rule.hpp declined_equal; 0: none): kept below
+                // the equal chunk that kEqualMinChunk turned down (scheduler/prefill_equal_cut.hpp declined_equal; 0: none): kept below
                 // when today's cut, handed back for it, cannot be lent but the equal cut can (keep_equal)
                 int64_t pf_declined_eq = 0;
-                if (eq_one_gpu && equal_cut_one == strata::prefill::equal_cut::Cut::equal &&
+                if (eq_one_gpu && equal_cut_one == strata::scheduler::equal_cut::Cut::equal &&
                     (pf_plan_chunk <= 0 || pf_plan_chunk >= o.prefill_chunk))
-                    pf_declined_eq = strata::prefill::equal_cut::declined_equal(tokens, o.prefill_chunk,
+                    pf_declined_eq = strata::scheduler::equal_cut::declined_equal(tokens, o.prefill_chunk,
                                                                                 strata::prefill::Prefill::stream_all_min_tokens());
                 if (eq_one_gpu) {
                     const int64_t want_today = loan_chunk(tokens, planned_chunk(tokens, o.prefill_chunk, pf_plan_chunk, false));
@@ -20158,13 +20117,13 @@ int strata_program_generate_main(int argc, char** argv) {
                         const int64_t floor_eq = strata::prefill::Prefill::stream_all_min_tokens();
                         auto tail_eq = [&](int64_t w) -> int64_t {
                             return tail_loan_on && strata::prefill::Prefill::tail_matters(w, srcp != nullptr)
-                                       ? strata::prefill::loan_rules::segment_tail(tokens, w, floor_eq) : -1;
+                                       ? strata::scheduler::loan_rules::segment_tail(tokens, w, floor_eq) : -1;
                         };
                         // after a tail-0 scan only at or below 0.1.39's chunk: today's cut above it would carve the short tail the
-                        // scan did not count (fit_out_rule.hpp today_cut_ok)
-                        if (!strata::prefill::equal_cut::loan_ok(part_slots(pf_parts[0], want_full, tail_eq(want_full)),
+                        // scan did not count (scheduler/prefill_fit_out.hpp today_cut_ok)
+                        if (!strata::scheduler::equal_cut::loan_ok(part_slots(pf_parts[0], want_full, tail_eq(want_full)),
                                                                  part_slots(pf_parts[0], want_today, tail_eq(want_today))) &&
-                            strata::prefill::fit_out::today_cut_ok(pf_fit_tail, want_today, pf_fit_small))
+                            strata::scheduler::fit_out::today_cut_ok(pf_fit_tail, want_today, pf_fit_small))
                             want_full = want_today;
                     }
                 }
@@ -20181,7 +20140,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     return false;
                 }
                 bool any = false;
-                namespace lr = strata::prefill::loan_rules;
+                namespace lr = strata::scheduler::loan_rules;
                 using strata::prefill::Prefill;
                 const int64_t floor_t = Prefill::stream_all_min_tokens();
                 const bool tail_ok = tail_loan_on && pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
@@ -20230,7 +20189,7 @@ int strata_program_generate_main(int argc, char** argv) {
                             const int64_t eq_w = loan_chunk(tokens, pf_declined_eq);
                             const int64_t eq_tail = tail_for(eq_w);
                             const int64_t eq_need = part_slots(p, eq_w, eq_tail);
-                            if (strata::prefill::equal_cut::keep_equal(need_p, eq_need, lendable)) {
+                            if (strata::scheduler::equal_cut::keep_equal(need_p, eq_need, lendable)) {
                                 std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: the old cut's "
                                              "buffers do not fit the slots that can be lent, the equal cut's do\n",
                                              (long long) want_p, (long long) eq_w);
@@ -25120,23 +25079,23 @@ int strata_program_generate_main(int argc, char** argv) {
                     k = lend_slots(chunk);
                 }
             }
-            // one GPU: equal chunks (equal_cut_rule.hpp), unless their loan would take more slots than today's cut
+            // one GPU: equal chunks (scheduler/prefill_equal_cut.hpp), unless their loan would take more slots than today's cut
             const bool eq_one_gpu = !multi_gpu && !peer.valid() && !o.prefill_head_alias && o.batch <= 1;
             int64_t request_sized = loan_chunk(n_batched, equal_chunk(n_batched, chunk, eq_one_gpu));
             if (eq_one_gpu) {
                 const int64_t request_today = loan_chunk(n_batched, equal_chunk(n_batched, chunk, false));
                 if (request_sized != request_today &&
-                    !strata::prefill::equal_cut::loan_ok(lend_slots(request_sized), lend_slots(request_today)))
+                    !strata::scheduler::equal_cut::loan_ok(lend_slots(request_sized), lend_slots(request_today)))
                     request_sized = request_today;
-                // today's cut handed back for a short equal chunk (equal_cut_rule.hpp declined_equal), but its loan does not
+                // today's cut handed back for a short equal chunk (scheduler/prefill_equal_cut.hpp declined_equal), but its loan does not
                 // fit while the equal cut's does: keep the equal cut (keep_equal)
-                const int64_t declined = equal_cut_one == strata::prefill::equal_cut::Cut::equal
-                                             ? strata::prefill::equal_cut::declined_equal(n_batched, chunk,
+                const int64_t declined = equal_cut_one == strata::scheduler::equal_cut::Cut::equal
+                                             ? strata::scheduler::equal_cut::declined_equal(n_batched, chunk,
                                                                                           strata::prefill::Prefill::stream_all_min_tokens())
                                              : 0;
                 if (declined > 0) {
                     const int64_t eq_sized = loan_chunk(n_batched, declined);
-                    if (strata::prefill::equal_cut::keep_equal(lend_slots(request_sized), lend_slots(eq_sized),
+                    if (strata::scheduler::equal_cut::keep_equal(lend_slots(request_sized), lend_slots(eq_sized),
                                                                (int64_t) xcache.slots() - (int64_t) g_lend_keep)) {
                         std::fprintf(stderr, "strata generate: prompt chunk %lld -> %lld tokens: the old cut's buffers do not fit "
                                      "the slots that can be lent, the equal cut's do\n", (long long) request_sized, (long long) eq_sized);
