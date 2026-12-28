@@ -11,6 +11,7 @@
 #include "strata/module/module.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/platform/runtime.hpp"
+#include "block.hpp"  // feed_forward 模块私有头：DenseFfnDecodeArgs（本测试经 CMake 加入其 include 路径）
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -716,6 +717,74 @@ void register_spec_cases() {
     }
 }
 
+// ---- feed_forward：稠密 FFN（SwiGLU）decode，native 量化权重投影路径 ----
+//
+// out = down @ swiglu(gate @ x, up @ x)，三处投影均为 native GGUF Q8_0 块，走与生产一致的
+// native_mmvq 内核链：quantize_q8_1(x) -> mmvq(gate/up) -> swiglu_quantize_q8_1 -> mmvq(down)。
+// 权重为合成 Q8_0 块（scale/d 修补到合法小正数），经模块统一入口 invoke("feed_forward",
+// "dense_decode") 调用；哈希 gate/up 中间量与最终输出。
+
+void register_feed_forward_cases() {
+    add_case("ffn/decode_q80", "feed_forward", []() -> TestCase {
+        constexpr int64_t kNEmbd = 256, kNff = 512;
+        const QuantType qt{8, 32, "q8_0"};
+        auto arena = make_arena();
+        Rng r(0xA601);
+        // MMVQ 权重为 [n_out 行][n_in 列]：gate/up 为 [n_ff][n_embd]，down 为 [n_embd][n_ff]。
+        const std::vector<uint8_t> wgate = make_quant_weights(qt, static_cast<int>(kNEmbd),
+                                                              static_cast<int>(kNff), r);
+        const std::vector<uint8_t> wup = make_quant_weights(qt, static_cast<int>(kNEmbd),
+                                                            static_cast<int>(kNff), r);
+        const std::vector<uint8_t> wdown = make_quant_weights(qt, static_cast<int>(kNff),
+                                                              static_cast<int>(kNEmbd), r);
+        void* dg = arena->upload_bytes(wgate);
+        void* du = arena->upload_bytes(wup);
+        void* dd = arena->upload_bytes(wdown);
+        std::vector<float> x(static_cast<size_t>(kNEmbd));
+        fill_f(x, r, 0.4f);
+        float* dx = arena->upload(x);
+        float* dgate = arena->arr<float>(static_cast<size_t>(kNff), true);
+        float* dup = arena->arr<float>(static_cast<size_t>(kNff), true);
+        float* dout = arena->arr<float>(static_cast<size_t>(kNEmbd), true);
+        void* dxq8 = arena->arr<uint8_t>(native_q8_1_bytes(static_cast<int>(kNEmbd), 1), true);
+        void* dsq8 = arena->arr<uint8_t>(native_q8_1_bytes(static_cast<int>(kNff), 1), true);
+        const uint64_t wgate_bytes = wgate.size(), wup_bytes = wup.size(), wdown_bytes = wdown.size();
+        auto status = std::make_shared<std::uint32_t>(kInvalidArgument);
+        TestCase c;
+        c.name = "ffn/decode_q80";
+        c.block = "feed_forward";
+        c.run = [=]() {
+            strata::core::ModelGeometry g;
+            g.n_embd = kNEmbd;
+            g.n_ff = kNff;
+            strata::core::WeightRef wg, wu, wd;
+            wg.native_type = wu.native_type = wd.native_type = qt.type;
+            wg.native_data = dg;
+            wu.native_data = du;
+            wd.native_data = dd;
+            wg.ne0 = kNEmbd; wg.ne1 = kNff; wg.native_bytes = wgate_bytes;
+            wu.ne0 = kNEmbd; wu.ne1 = kNff; wu.native_bytes = wup_bytes;
+            wd.ne0 = kNff; wd.ne1 = kNEmbd; wd.native_bytes = wdown_bytes;
+            strata::feed_forward_module::DenseFfnDecodeArgs a{g};
+            a.wg = &wg; a.wu = &wu; a.wd = &wd;
+            a.x = dx; a.out = dout; a.gate = dgate; a.up = dup;
+            a.x_q8_1 = dxq8; a.swiglu_q8_1 = dsq8; a.stream = g_stream;
+            *status = invoke("feed_forward", "dense_decode", &a, g_stream);
+            if (*status == kOk && strata::rt::stream_sync(g_stream) != strata::rt::Ok)
+                check_rt("stream sync");
+        };
+        c.hash = [=]() {
+            if (*status != kOk) return std::string("ERR");
+            return hash_regions({
+                {dgate, static_cast<size_t>(kNff) * 4},
+                {dup, static_cast<size_t>(kNff) * 4},
+                {dout, static_cast<size_t>(kNEmbd) * 4},
+            });
+        };
+        return c;
+    });
+}
+
 // ---- runner ----
 
 std::string default_golden() { return "engine/tests/module/module_bitwise_golden.txt"; }
@@ -873,6 +942,7 @@ int main(int argc, char** argv) {
     register_gemm_cases();
     register_sampler_cases();
     register_spec_cases();
+    register_feed_forward_cases();
 
     const auto& list = specs();
     if (!child_name.empty()) {
