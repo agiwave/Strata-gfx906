@@ -460,7 +460,7 @@ int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 0 = the rest; per devic
     if (cls[dev] == 0) {
         int c = 0;
         strata::rt::DeviceProps p;
-        if (strata::rt::get_device_properties(&p, dev) == strata::rt::Ok && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName)) c = 1;
+        (void) p; (void) dev;
         (void) strata::rt::last_error();
         cls[dev] = c + 1;
     }

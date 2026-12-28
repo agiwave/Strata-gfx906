@@ -3,7 +3,6 @@
 #include "ace_runtime.h"
 #include "strata/platform/runtime.hpp"
 #include "strata/core/geometry.hpp"
-#include "strata/core/arch_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/verify_kernels.hpp"

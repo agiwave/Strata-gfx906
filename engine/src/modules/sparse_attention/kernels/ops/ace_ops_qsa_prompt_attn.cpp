@@ -488,52 +488,15 @@ std::atomic<bool> g_wmma_failed{false};
 // q4lite header.  The fast form takes the gfx11 matrix-core prompt attention below (another summation order than the
 // FP32 kernel: FP32-level, not bitwise); the exact form keeps the FP32 kernel.  A STRATA_HIP_WMMA the user set wins.
 int pa_halo_mode(int dev) {
-    static const int env = [] {
-        const char* e = std::getenv("STRATA_HALO_Q4");
-        if (!strata::core::halo_env_truthy(e)) return 0;
-        const char* x = std::getenv("STRATA_HALO_Q4_EXACT");
-        return strata::core::halo_env_truthy(x) ? 1 : 2;
-    }();
-    if (env == 0 || dev < 0 || dev >= 64) return 0;
-    static int ok[64] = {};   // per device: 0 unknown, 1 Strix Halo, 2 not
-    if (ok[dev] == 0) {
-        strata::rt::DeviceProps p{};
-        int integ = 0;
-        const bool got = strata::rt::get_device_properties(&p, dev) == strata::rt::Ok && strata::rt::device_get_attribute(&integ, strata::rt::DeviceAttr::Integrated, dev) == strata::rt::Ok;
-        (void) strata::rt::last_error();
-        ok[dev] = got && strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName) && (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) && integ == 1 ? 1 : 2;
-        if (ok[dev] == 1 && env == 2)
-            std::fprintf(stderr, "strata: STRATA_HALO_Q4: the prompt attention on matrix cores (int8 K/V) on the Strix Halo (%s, fast form)\n", p.gcnArchName);
-    }
-    return ok[dev] == 1 ? env : 0;
+    // 设备架构特化分支已移除，统一走通用 ACE 路径。
+    (void) dev;
+    return 0;
 }
 // the device's class: 1 gfx11 matrix-core part, 2 gfx12 (RDNA4), 3 anything else
 int hip_wmma_arch(int dev) {
-    static int arch[64] = {};
-    if (dev < 0 || dev >= 64) return 3;
-    if (arch[dev] == 0) {
-        strata::rt::DeviceProps prop{};
-        if (strata::rt::get_device_properties(&prop, dev) != strata::rt::Ok) { (void) strata::rt::last_error(); return 3; }
-        arch[dev] = std::strncmp(prop.gcnArchName, "gfx12", 5) == 0 ? 2
-                    : strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) ? 1 : 3;
-        const int mode = hip_wmma_mode_env();
-        const bool arch_fast = strata::core::q4_arch_fast();
-        static bool told = false;
-        if (!told && (mode >= 1 || arch[dev] == 2 || (arch_fast && arch[dev] == 1))) {
-            told = true;
-            const bool on = (arch[dev] == 2 && (mode >= 1 || STRATA_PA_GFX12_DEFAULT || (mode < 0 && arch_fast))) ||
-                            (arch[dev] == 1 && (mode >= 1 || (mode < 0 && arch_fast)));
-            if (mode >= 1 || on)
-                std::fprintf(stderr, "strata: %sthe prompt attention on matrix cores %s (%s)%s\n", mode >= 1 ? "STRATA_HIP_WMMA: " : "",
-                             !on ? "unavailable" : ((mode == 2 || (mode < 0 && arch_fast && !(arch[dev] == 2 && STRATA_PA_GFX12_DEFAULT))) ? "chosen per call" : "on"),
-                             prop.gcnArchName,
-                             mode >= 1 ? "" : " by default; STRATA_HIP_WMMA=0 turns it off");
-            else
-                std::fprintf(stderr, "strata: the prompt attention on matrix cores is off by default on Windows (opt-in until tested on Windows); "
-                                     "STRATA_HIP_WMMA=1 turns it on (%s)\n", prop.gcnArchName);
-        }
-    }
-    return arch[dev];
+    // 设备架构特化分支已移除，统一走通用 ACE 路径。
+    (void) dev;
+    return 3;
 }
 // auto: where the matrix-core kernel beats the FP32 one (gfx12 RDNA4; also gfx11 RDNA3 / gfx1151 Strix Halo under STRATA_HIP_WMMA=auto or STRATA_Q4_ARCH=1 fast).
 bool hip_wmma_auto_pick(int arch, int64_t n_q, int64_t cap) {

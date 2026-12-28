@@ -374,30 +374,9 @@ bool q4s_hw_i8_enabled() {
 }
 
 // Returns: 0 = scalar fallback, 1 = gfx11 (RDNA3/3.5) Wave32 WMMA, 2 = gfx1030/1031/1032 RDNA2, 3 = gfx12 (RDNA4) Wave32 WMMA
-int q4s_hw_arch_mode(int dev) {
-    static std::atomic<int> cached[kMaxDevices] = {};   // 0 unknown, 1 none, 2 gfx11, 3 rdna2, 4 gfx12
-    const int slot = dev & (kMaxDevices - 1);
-    int v = cached[slot].load(std::memory_order_acquire);
-    if (v == 0) {
-        strata::rt::DeviceProps p{};
-        int mode = 1;
-        if (strata::rt::get_device_properties(&p, dev) == strata::rt::Ok) {
-            if (strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName)) {
-                mode = 4;
-            } else if (strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName)) {
-                mode = 2;
-            } else if (strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1030") ||
-                       strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1031") ||
-                       strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1032")) {
-                mode = 3;
-            }
-        } else {
-            (void) strata::rt::last_error();
-        }
-        v = mode;
-        cached[slot].store(v, std::memory_order_release);
-    }
-    return v - 1;
+int q4s_hw_arch_mode(int) {
+    // 设备差异由 ACE 运行时屏蔽；宿主侧统一走通用（scalar）实现选择，不再按 GPU 架构分叉。
+    return 0;
 }
 
 bool q4s_hw_arch_ok(int dev) {

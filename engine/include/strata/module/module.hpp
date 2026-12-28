@@ -255,6 +255,9 @@ struct KernelOpArgs {
 // 统一获取接口：按计算模块 id 解析到模块入口（构建期扫描 src/modules/* 生成索引）。
 const ModuleInterface* get(ModuleId id) noexcept;
 const ModuleInterface& require(ModuleId id);
+// 模块枚举：框架级模型选择与编排遍历已链接模块，无需知道具体模型 id。
+std::size_t module_count() noexcept;
+const ModuleInterface* module_at(std::size_t index) noexcept;
 
 // 通过统一模块接口调用宿主桥接 op（过渡期用于把既有 C++ 宿主调用点统一路由到模块 compute）。
 // 模块实现按 op 契约解释 args；无状态/桥接块模块可使用空实例。

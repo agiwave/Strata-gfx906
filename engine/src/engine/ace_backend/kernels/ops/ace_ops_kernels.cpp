@@ -48,7 +48,9 @@ namespace {
 
 constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC, LR = strata::core::kCompiledGeometry.hc_lr;
 constexpr int KU = strata::core::kCompiledGeometry.n_expert_used;   // routed experts per token (10 for Flash-Next)
-constexpr int64_t FFC = strata::core::kCompiledGeometry.n_ff;   // the routed (and shared) expert width: 640 for Flash-Next
+constexpr int64_t FFC = strata::core::kCompiledGeometry.n_ff;
+constexpr int BLOB_GU_ROWS = 2 * (int) FFC, BLOB_ROW_GU = N / 4, BLOB_ROW_D = (int) FFC / 4,
+            BLOB_SC_GU = N / 64, BLOB_SC_D = (int) FFC / 64;   // the routed (and shared) expert width: 640 for Flash-Next
 constexpr int S = strata::core::kCompiledGeometry.ssm_state_size, HK = strata::core::kCompiledGeometry.ssm_k_heads, HV = strata::core::kCompiledGeometry.ssm_v_heads, C = strata::core::kCompiledGeometry.ssm_conv_channels;
 
 
@@ -264,7 +266,7 @@ inline bool gdn_chunked_auto(int64_t T) {   // unset: only on gfx12, only for lo
     static const int64_t lo_env = [] { const char* e = std::getenv("STRATA_GDN_CHUNKED_MIN"); return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : (int64_t) -1; }();
     static const bool gfx12_defaults = [] { const char* e = std::getenv("STRATA_GFX12_DEFAULTS"); return !(e != nullptr && e[0] == '0'); }();   // (the gfx12 defaults' one off switch)
     if (gdn_chunked_env() >= 0 || !gfx12_defaults) return false;
-    const int64_t lo = lo_env >= 0 ? lo_env : (((strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GDN", true)) || (strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_GDN", false))) ? (int64_t) kGdnW12MinT : (int64_t) 30000);
+    const int64_t lo = lo_env >= 0 ? lo_env : (int64_t) 30000;
     return T >= lo;
 }
 typedef _Float16 gw_h16 __attribute__((ext_vector_type(16)));
@@ -377,246 +379,9 @@ struct GwSplitChunk {
 
 // The opt-in chunked recurrence on gfx11 and gfx12 (STRATA_GDN_CHUNKED=1): false (nothing launched) on another part.  y, the
 // FP32 scratch of the other kernels (T x 6144 floats), holds T and P (1 KB per chunk and value head: T x 3 KB).
-bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* beta, const float* z, const float* gamma,
-                  float eps, float* y, uint16_t* y16, int64_t T, strata::rt::Stream s, int64_t ld16) {
-    if (T < kGdnWmmaMin || ld16 % 8 != 0) return false;   // the rows are stored 16 bytes at a time
-    // A layer-split worker can change devices: a process-wide answer for the first card can launch a trapping
-    // gfx11 kernel on a later gfx12 card.  Cache only the current thread's last device, as properties are not cheap.
-    static thread_local int last_device = -1;
-    static thread_local bool gfx11 = false, gfx12 = false;
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok) return false;
-    if (dev != last_device) {
-        strata::rt::DeviceProps p{};
-        if (strata::rt::get_device_properties(&p, dev) != strata::rt::Ok) return false;
-        gfx11 = strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
-        gfx12 = strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
-        last_device = dev;
-    }
-    if (!gfx11 && !gfx12) return false;
-    if (gfx12 && T < kGdnW12MinT) return false;
-    const bool halo_chunked = gfx11 && strata::core::halo_q4_fast();
-    if (gdn_chunked_env() < 0 && !(gfx12 && gdn_chunked_auto(T)) && !halo_chunked) return false;   // unset: gfx12 long chunks, or Strix Halo STRATA_HALO_Q4=1 fast mode
-    const int64_t nch = (T + GW_CK - 1) / GW_CK;
-    _Float16* tp = reinterpret_cast<_Float16*>(y);
-    if (gfx12) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_w12_prep_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HK, (unsigned) nch))), ::strata::rt::to_dim3((32 * GW_VPK)), (size_t)(0), (::strata::rt::Stream)(s), h, nullptr, gate, beta, tp, T);
-        static const bool lb = [] { const char* v = std::getenv("STRATA_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
-        if (lb)
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_w12_scan_kernel"), ::strata::rt::to_dim3((HV)), ::strata::rt::to_dim3((GW_NW * 32)), (size_t)(0), (::strata::rt::Stream)(s), state, h, nullptr, gate, beta, z, gamma,
-                                                                       reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
-        else
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_w12_scan_kernel"), ::strata::rt::to_dim3((HV)), ::strata::rt::to_dim3((GW_NW * 32)), (size_t)(0), (::strata::rt::Stream)(s), state, h, nullptr, gate, beta, z, gamma,
-                                                                        reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
-        return true;
-    }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_wmma_prep_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HK, (unsigned) nch))), ::strata::rt::to_dim3((32 * GW_VPK)), (size_t)(0), (::strata::rt::Stream)(s), h, gate, beta, tp, T);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_wmma_scan_kernel"), ::strata::rt::to_dim3((HV)), ::strata::rt::to_dim3((GW_NW * 32)), (size_t)(0), (::strata::rt::Stream)(s), state, h, gate, beta, z, gamma, reinterpret_cast<const unsigned*>(tp),
-                                                   eps, y16, T, ld16);
-    return true;
-}
-// STRATA_GDN_CHUNKED=1 on gfx12 with the conv folded in (gdn_wmma12f.inc; STRATA_GDN_FUSE=0 keeps conv and recurrence apart):
-// the work of gdn_conv + gdn_recurrence in three launches, no h buffer.  False (nothing launched) when the chunked path or
-// the fusion is off, the device is not gfx12, or the call is short / unaligned: the caller then runs the two entry points.
-bool gdn_fused_impl(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
-                    const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y, uint16_t* y16,
-                    int64_t T, void* stream, int64_t ld16, bool* out_bf16, int64_t qkv_ld = 0, int64_t z_ld = 0, bool qkv_bf16 = false, bool z_bf16 = false) {
-    static const bool on = [] {
-        const char* f = std::getenv("STRATA_GDN_FUSE");
-        return gdn_chunked_env() != 0 && (f == nullptr || std::atoi(f) != 0);   // (unset: the length gate below, gfx12 only)
-    }();
-    if (!on || T < kGdnWmmaMin) return false;
-    if (ld16 <= 0) ld16 = (int64_t) HV * S;
-    if (ld16 % 8 != 0) return false;
-    static thread_local int last_device = -1;
-    static thread_local bool gfx12 = false;
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok) return false;
-    if (dev != last_device) {
-        strata::rt::DeviceProps p{};
-        if (strata::rt::get_device_properties(&p, dev) != strata::rt::Ok) return false;
-        gfx12 = strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
-        last_device = dev;
-    }
-    if (!gfx12 || T < kGdnW12MinT) return false;
-    if (gdn_chunked_env() < 0 && !gdn_chunked_auto(T)) return false;   // unset: long chunks only
-    strata::rt::Stream s = (strata::rt::Stream) stream;
-    const int64_t nch = (T + GW_CK - 1) / GW_CK;
-    _Float16* tp = reinterpret_cast<_Float16*>(y);
-    _Float16* h16 = reinterpret_cast<_Float16*>(hbuf);   // the FP32 h buffer holds the FP16 one
-    static const bool r97_gdn_conv = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GDN_CONV", false);
-    static const bool r97_gdn_prep = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GDN_PREP", false);
-    const int64_t eff_qkv_ld = qkv_ld > 0 ? qkv_ld : (int64_t) C;
-    const int64_t eff_z_ld = z_ld > 0 ? z_ld : (int64_t) (HV * S);
-    if (qkv_bf16) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_conv_l2_h16_r9700_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(C / 512, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(s), history, qkv, conv_w, h16, T, l2eps, eff_qkv_ld);
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_conv_hist_bf16_kernel"), ::strata::rt::to_dim3((C / 128)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(s), history, reinterpret_cast<const uint16_t*>(qkv), T, eff_qkv_ld);
-    } else {
-        if (strata::core::r9700_pf_fast(dev) && r97_gdn_conv && (C % 512) == 0) {
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_conv_l2_h16_r9700_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(C / 512, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(s), history, qkv, conv_w, h16, T, l2eps, eff_qkv_ld);
-        } else {
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_conv_l2_h16_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(C / 128, (unsigned) ((T + CONV_TILE - 1) / CONV_TILE)))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(s), history, qkv, conv_w, h16, T, l2eps, eff_qkv_ld);
-        }
-         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gdn_conv_hist_kernel_v0), ::strata::rt::to_dim3((C / 128)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(s), history, qkv, T, eff_qkv_ld);
-    }
-    if (strata::core::r9700_pf_active(dev) && r97_gdn_prep) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_w12_prep_r9700_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HK, (unsigned) ((nch + 3) / 4)))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(s), nullptr, h16, gate, beta, tp, T);
-    } else {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_w12_prep_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HK, (unsigned) nch))), ::strata::rt::to_dim3((32 * GW_VPK)), (size_t)(0), (::strata::rt::Stream)(s), nullptr, h16, gate, beta, tp, T);
-    }
-    static const bool lb = [] { const char* v = std::getenv("STRATA_GDN_W12_LB"); return v == nullptr || std::atoi(v) != 0; }();
-    static const int r97_split = [] {
-        const char* v = std::getenv("STRATA_R9700_Q4_PF_GDN_SPLIT");
-        if (v != nullptr && v[0] != '\0') return std::atoi(v);
-        return 2;
-    }();
-    if (strata::core::r9700_pf_fast(dev) && (r97_split == 2 || r97_split == 4)) {
-        if (r97_split == 4) {
-            if (lb)  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_w12_scan_split_r9700_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HV, 4))), ::strata::rt::to_dim3(((GW_NW / 4) * 32)), (size_t)(0), (::strata::rt::Stream)(s), state, h16, gate, beta, reinterpret_cast<const unsigned*>(tp), y16, T, ld16);
-            else     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_w12_scan_split_r9700_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HV, 4))), ::strata::rt::to_dim3(((GW_NW / 4) * 32)), (size_t)(0), (::strata::rt::Stream)(s), state, h16, gate, beta, reinterpret_cast<const unsigned*>(tp), y16, T, ld16);
-        } else {
-            if (lb)  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_w12_scan_split_r9700_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HV, 2))), ::strata::rt::to_dim3(((GW_NW / 2) * 32)), (size_t)(0), (::strata::rt::Stream)(s), state, h16, gate, beta, reinterpret_cast<const unsigned*>(tp), y16, T, ld16);
-            else     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_w12_scan_split_r9700_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HV, 2))), ::strata::rt::to_dim3(((GW_NW / 2) * 32)), (size_t)(0), (::strata::rt::Stream)(s), state, h16, gate, beta, reinterpret_cast<const unsigned*>(tp), y16, T, ld16);
-        }
-        static const bool r97_y_bf16 = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", false);
-        const bool do_bf16 = (out_bf16 != nullptr) && (ld16 == (int64_t) HV * S) && r97_y_bf16;
-        if (do_bf16) {
-            if (z_bf16)  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_out_norm_warp4_h16_inplace_r9700_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HV / 8, (unsigned) T))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), z, gamma, eps, y16, ld16, eff_z_ld);
-            else         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_out_norm_warp4_h16_inplace_r9700_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HV / 8, (unsigned) T))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), z, gamma, eps, y16, ld16, eff_z_ld);
-            *out_bf16 = true;
-        } else {
-            if (z_bf16)  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_out_norm_warp4_h16_inplace_r9700_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HV / 8, (unsigned) T))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), z, gamma, eps, y16, ld16, eff_z_ld);
-            else         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_out_norm_warp4_h16_inplace_r9700_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(HV / 8, (unsigned) T))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), z, gamma, eps, y16, ld16, eff_z_ld);
-        }
-    } else if (lb)
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_w12_scan_kernel"), ::strata::rt::to_dim3((HV)), ::strata::rt::to_dim3((GW_NW * 32)), (size_t)(0), (::strata::rt::Stream)(s), state, nullptr, h16, gate, beta, z, gamma,
-                                                                  reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
-    else
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_w12_scan_kernel"), ::strata::rt::to_dim3((HV)), ::strata::rt::to_dim3((GW_NW * 32)), (size_t)(0), (::strata::rt::Stream)(s), state, nullptr, h16, gate, beta, z, gamma,
-                                                                   reinterpret_cast<const unsigned*>(tp), eps, y16, T, ld16);
-    check("gdn_conv_recurrence_fused");
-    return true;
-}
-
-
-// ---------------------------------------------------------------- MoE
-
-// Strata blob: gate/up codes [2 F][E / 4 B], down codes [E][F / 4 B], gate/up scales [2 F][E / 64] f16, down scales [E][F / 64] f16
-// (E = N, F = FFC: the compiled geometry's; Flash-Next 2560 and 640: [1280][640 B], [2560][160 B], [1280][40], [2560][10])
-constexpr int BLOB_GU_ROWS = 2 * (int) FFC, BLOB_ROW_GU = N / 4, BLOB_ROW_D = (int) FFC / 4, BLOB_SC_GU = N / 64, BLOB_SC_D = (int) FFC / 64;
-static_assert(N % 64 == 0 && FFC % 64 == 0, "the Strata Q2 blob holds whole 64-weight blocks");
-
-
-// The Volta prompt experts (gemm_iq_f16_grouped): SwiGLU of the gate/up product's rows (gate 0..n_ff, up n_ff..2 n_ff,
-// or interleaved) to the FP16 input of the down product, saturated as swiglu_il_kernel
-
-
-
-
-
-
-
-// W (X5): four columns per thread, one float4 load per slot; the per-element expression and the k order are unchanged
-// (bitwise equal to moe_combine_kernel). Needs 16-byte aligned Dm / shared / bo (N * 4 bytes per row is a multiple of 16).
-
-
-// moe_combine4_kernel with the expert rows as FP16 (fused::dm_f16_used(): the down kernels wrote 2,560 halves a row): the same fmaf order, the rows
-// widened to FP32 first.  Half the bytes of the layer's rows, read once.  (Round 0215, from the Strix dm16 patch.)
-
-
-// grid (n_u, ceil(N / 256)): one token of the group per block row, its rows summed in order
-
-
-// ---------------------------------------------------------------- QSA helpers
-
-// TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
-// no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
-// with it merely skipped at run time, the compiled default path changed its results).
-
-// STRATA_QSA_FUSE_NR (default on, =0 runs the chain below as before): rms_rows_kernel + rope_kernel (+ split_q_kernel for
-// the query) in ONE pass over a head's row.  The same arithmetic in the same order as the pair: the sum of squares goes
-// through the same block_sum, the scaled value is (s * x) * w as a float (the pair stored it and reloaded it), and a
-// rotated pair is rotated with rope_kernel's own expressions.  What changes is the traffic: the q chain read and wrote
-// the query heads' rows four times (split, norm read, norm write, rope read/write), this reads the source once and writes
-// the result once, and the rope runs in the block that already holds the row instead of 32-thread blocks.
-// Idea: halo-box/strix-llama.cpp #213 ("fused RMS norm + multi-section RoPE", MIT, The ggml authors); the kernel is ours.
-// in[t * in_ts + h * in_hs + d] -> out[t * out_ts + h * dim + d]; in and out may be the same buffer (a block reads its whole
-// row before it writes).  dim <= 256 and >= 64; the first 64 dims are rotated (pair, pair + 32).
-
-
-
-
-// one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
-// resident (table >= 0), and the host copy and the prompt path's staging pool (both identity layout) when given.
-
-
-
-
-
-// S23 (opt-in STRATA_HC_UPMIX=1, gfx11): the hyper-connection read's up projection with gr_mix_r as its epilogue.  The
-// up GEMM's FP32 output `gated` (T x 10240: 671 MB per 16K chunk) is never written or read back: a block computes a
-// tile of 64 tokens x 64 columns for all 4 streams on the matrix cores (BF16 in, FP32 accumulate over K = 320; the
-// lo16 and w_up tiles staged in LDS), and each lane already holds the 4 streams' values of its (token, column) - the
-// mix (x_c = R * rs * w, sum of x_c * sigmoid(gated_c), / 4) runs in registers, in gr_mix_r_kernel's order.  The
-// GEMM sums K in another order than hipBLASLt: rounding-level, hence opt-in and quality-gated.
-typedef __bf16 um_b16 __attribute__((ext_vector_type(16)));
-typedef float um_f8 __attribute__((ext_vector_type(8)));
-
-constexpr int UM_T = 256, UM_D = 16, UM_LD = LR + 8;   // a block: 256 tokens x 16 columns x the 4 streams
-
-// The FP16 prompt path (g_act_f16, STRATA_HIP_PROMPT_F16=1): lo16 holds FP16 bits, so the same product runs on the FP16 matrix-core
-// builtin; the BF16 w_up rows are converted to FP16 while they are staged (bf_to_hf_conv, the conversion the FP16 GEMM route applies;
-// a BF16 value is exact in FP16 above 6e-5).  FP32 accumulate, same K order as the BF16 kernel.
-typedef _Float16 um_h16 __attribute__((ext_vector_type(16)));
-
-
-// The block's w_up rows (16 columns x 4 streams x all 320 k) are staged in LDS once; each wave streams its own 16
-// tokens' lo16 rows from global memory (every A fragment feeds the 4 streams' WMMAs) - one barrier per block.
-
-
-// STRATA_R9700_Q4 (gfx1201): RDNA 4 wave32 WMMA fused HC up + gr_mix_r (eliminates 134 MB/sublayer `gated` write+read!).
-typedef __bf16   um_b8 __attribute__((ext_vector_type(8)));
-typedef _Float16 um_h8 __attribute__((ext_vector_type(8)));
-
-
-
-
-
-
-// STRATA_R9700_Q4 (gfx1201): 64-col coalesced fused HC up + gr_mix_r (3 CTAs/CU, 20 KiB LDS, 0 bank conflicts).
-// Cuts lo16 global traffic 4x (32 vs 128 N-blocks) and turns scalar 32B R16/mixed_h/mixed16 accesses into
-// 100% 128-byte cacheline-coalesced uint4 vector loads & stores with bit-exact FP32 epilogue!
-
-
-
-
-// STRATA_R9700_Q4 (gfx1201): Fused HC down projection + SiLU -> lo16 (BF16/FP16).
-// Eliminates FP32 m.lo global write+read and separate gr_silu kernel!
-// 128 tokens x 64 output cols per CTA, 256 threads (8 waves = 4 M-waves x 2 N-waves), BK=64:
-// sA[128][64] (16 KiB) + sB[64][64] (8 KiB) = 24 KiB LDS -> 2 CTAs/CU, 0 bank conflicts!
-
-
-bool gr_down_silu_gfx12_launch(const uint16_t* xn16, int64_t ldx, const uint16_t* wd, uint16_t* lo16, int64_t T, void* stream) {
-    if (T <= 0 || (LR % 64) != 0 || (D % 64) != 0) return false;
-    const strata::rt::Dim3 grid((unsigned) (LR / 64), (unsigned) ((T + 127) / 128));
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_down_silu_gfx12_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), xn16, ldx, wd, lo16, T);
-    check("gr_down_silu_gfx12");
-    return true;
-}
-
-// R9700 (gfx1201): Single-pass HC norm + down + SiLU directly from BF16 R16 + grs + w_norm -> lo16[T, LR].
-// BM=64, BN=256, BK=32: 2x4 warps (each warp computes 2x4 = 8 WMMA tiles -> 64 acc VGPRs -> ~120 VGPRs = 3 CTAs/CU!),
-// LDS = 20 KiB (3 CTAs/CU!), K-swizzled across CTAs to eliminate unpadded 16KiB-stride R16 GDDR6 channel camping!
-
-
-bool gr_norm_down_silu_r16_gfx12_launch(const uint16_t* R16, const float* rs, const float* w_norm,
-                                        const uint16_t* wd, uint16_t* lo16, int64_t T, void* stream) {
-    if (T <= 0 || LR != 256 || (N % 32) != 0) return false;
-    const unsigned blocks = (unsigned) ((T + 63) / 64);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_norm_down_silu_r16_kernel"), ::strata::rt::to_dim3((blocks)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R16, rs, w_norm, wd, lo16, T);
-    check("gr_norm_down_silu_r16");
-    return true;
-}
+// 旧原生架构专用 GDN/HC 路径已移除；统一由 ACE 内核执行，兼容入口返回 false。
+bool gdn_rec_wmma(float*, const float*, const float*, const float*, const float*, const float*,
+                  float, float*, uint16_t*, int64_t, strata::rt::Stream, int64_t) { return false; }
 }  // namespace
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
@@ -672,92 +437,20 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     if constexpr ((N & 3) == 0) {
-        if (T > 0 && strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_MIX4", false) &&
-            (((uintptr_t) R | (uintptr_t) w_norm | (uintptr_t) gated) & 15u) == 0 &&
-            (mixed == nullptr || (((uintptr_t) mixed) & 15u) == 0) &&
-            (mixed16 == nullptr || (((uintptr_t) mixed16) & 7u) == 0) &&
-            (mixed_h == nullptr || (((uintptr_t) mixed_h) & 7u) == 0) &&
-            (mixed16_lo == nullptr || (((uintptr_t) mixed16_lo) & 7u) == 0)) {
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_mix_r4_kernel"), ::strata::rt::to_dim3((blocks_for(T * (N / 4)))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, rs, w_norm, gated, mixed, mixed16, T, mixed_h, mixed16_lo);
-            check("gr_mix_r4");
-            return;
-        }
     }
      ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_mix_r_kernel_v0), ::strata::rt::to_dim3((blocks_for(T * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, rs, w_norm, gated, mixed, mixed16, T,
                                                                           mixed_h, mixed16_lo);
     check("gr_mix_r");
 }
-bool gr_norm_down_silu_r16(const uint16_t* R16, const float* rs, const float* w_norm, const uint16_t* wd,
-                           uint16_t* lo16, int64_t T, void* stream) {
-    if (!R16 || !rs || !w_norm || !wd || !lo16 || T <= 0 || LR != 256) return false;
-    if ((((uintptr_t) R16 | (uintptr_t) wd | (uintptr_t) w_norm) & 15u) != 0) return false;
-    if (!strata::core::r9700_pf_fast()) return false;
-    return gr_norm_down_silu_r16_gfx12_launch(R16, rs, w_norm, wd, lo16, T, stream);
-}
-bool gr_down_silu(const uint16_t* xn16, int64_t ldx, const uint16_t* wd, uint16_t* lo16, int64_t T, void* stream) {
-    if (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_HC_DOWN", false)) {
-        return gr_down_silu_gfx12_launch(xn16, ldx, wd, lo16, T, stream);
-    }
-    return false;
-}
-static int g_uc_swz = -1;   // gr_upmix_swz (tests)
-// STRATA_UC_SWZ=1 (opt-in): the grouped block order, on an sm_86 card in the q4_lite build with STRATA_Q4_OPT on
-static bool uc_swz_on(int dev) {
-    (void) dev;
-    return false;
-}
-bool gr_upmix_swz(int on) {
-    int dev = 0;
-    g_uc_swz = on;
-    return strata::rt::get_device(&dev) == strata::rt::Ok && uc_swz_on(dev);
-}
-bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
-              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool r16) {
-    // per card (#4431): a gfx11 + gfx12 layer split asks this from both; a process-wide answer made by the first card launched the gfx11 kernel on the other
-    static strata::core::PerDeviceFlag<> gfx11_dev;
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok) { strata::rt::last_error(); return false; }
-    const bool gfx11 = gfx11_dev.get(dev, [](int d) {
-        strata::rt::DeviceProps p;
-        return strata::rt::get_device_properties(&p, d) == strata::rt::Ok && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
-    });
-    if (T <= 0) return false;
-    if (gfx11) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_upmix_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)))), ::strata::rt::to_dim3((512)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-        check("gr_upmix");
-        return true;
-    }
-    static strata::core::PerDeviceFlag<> gfx12_dev;
-    const bool gfx12 = gfx12_dev.get(dev, [](int d) {
-        strata::rt::DeviceProps p;
-        return strata::rt::get_device_properties(&p, d) == strata::rt::Ok && strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
-    });
-    if (gfx12 || (strata::core::r9700_pf_fast(dev) && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_UPMIX", true)) || (strata::core::r9700_pf_exact(dev) && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_UPMIX", false))) {
-        static const bool upmix_d64 = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_UPMIX_D64", false);
-        if (upmix_d64) {
-            const strata::rt::Dim3 gd64(N / 64, (unsigned) ((T + 63) / 64));
-            if (r16)
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_upmix_d64_r9700_kernel"), ::strata::rt::to_dim3((gd64)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-            else
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_upmix_d64_r9700_kernel"), ::strata::rt::to_dim3((gd64)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-            check("gr_upmix_d64_r9700");
-            return true;
-        }
-        if (r16)
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_upmix_gfx12_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)))), ::strata::rt::to_dim3((512)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-        else
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_upmix_gfx12_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)))), ::strata::rt::to_dim3((512)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
-        check("gr_upmix_gfx12");
-        return true;
-    }
-    return false;
-}
-bool gr_upmix_r16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R16, const float* rs, const float* w_norm,
-                  float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
-    (void) lo16; (void) w_up; (void) R16; (void) rs; (void) w_norm; (void) mixed; (void) mixed16; (void) mixed_h;
-    (void) T; (void) stream;
-    return false;
-}
+// 设备专属 HC 快速路径已移除，统一走通用 ACE 路径。
+bool gr_norm_down_silu_r16(const uint16_t*, const float*, const float*, const uint16_t*,
+                           uint16_t*, int64_t, void*) { return false; }
+bool gr_down_silu(const uint16_t*, int64_t, const uint16_t*, uint16_t*, int64_t, void*) { return false; }
+bool gr_upmix_swz(int on) { (void) on; return false; }
+bool gr_upmix(const uint16_t*, const uint16_t*, const float*, const float*, const float*,
+              float*, uint16_t*, uint16_t*, int64_t, void*, bool) { return false; }
+bool gr_upmix_r16(const uint16_t*, const uint16_t*, const uint16_t*, const float*, const float*,
+                  float*, uint16_t*, uint16_t*, int64_t, void*) { return false; }
 bool is_gb10_sm121() {
     return false;
 }
@@ -767,7 +460,7 @@ bool pf_fuse_combine_write_on() {
         return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
-    return (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_COMB_WR", true)) || (strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_HC4", true));
+    return false;
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img, bool r16) {
@@ -780,15 +473,6 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
         return;
     }
     if constexpr ((N & 3) == 0) {
-        if (strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_HC4", true) &&
-            (eff_ldx & 3) == 0 && (((uintptr_t) R | (uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) == 0 &&
-            (xn16 == nullptr || (((uintptr_t) xn16) & 7u) == 0) &&
-            (xn16_lo == nullptr || (((uintptr_t) xn16_lo) & 7u) == 0)) {
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_exact_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, bo, nullptr, nullptr, nullptr, nullptr, nullptr, inj, inj_ld, w_norm_next,
-                eps, rs, xn16, xn16_lo, eff_ldx, f16img ? 1 : 0);
-            check("gr_write_norm_rs_exact_tok");
-            return;
-        }
     }
      ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_write_norm_rs_kernel_v0), ::strata::rt::to_dim3(((unsigned) (T * HC))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, bo, inj, inj_ld, w_norm_next, eps,
                                                                                     rs, xn16, xn16_lo, eff_ldx,
@@ -837,10 +521,6 @@ bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot
          ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
             eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
     } else {
-        if (strata::core::r9700_pf_exact()) {
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_exact_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next,
-                eps, rs, xn16, xn16_lo, eff_ldx, f16img ? 1 : 0);
-        } else
          ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
             eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
     }
@@ -1064,9 +744,6 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
         if (fused_mode < 0) {
             fused_mode = 1;   // ACE 移植只提供 conv+L2 的 gdn_conv_l2 内核，未设置时直接走它
         }
-        if (env_mode != 0 && strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_CONVW", true)) {
-            fused_mode = 2;
-        }
         const bool fused = fused_mode != 0;
         if (fused_mode >= 2) {
              ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_conv_w_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(C / 128, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), history, qkv, conv_w, h, T, eps);
@@ -1177,7 +854,7 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
                                const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
                                uint16_t* y16, int64_t T, void* stream, int64_t ld16, bool* out_bf16, int64_t qkv_ld, int64_t z_ld, bool qkv_bf16, bool z_bf16) {
-    return gdn_fused_impl(history, qkv, conv_w, hbuf, state, gate, beta, z, gamma, eps, l2eps, y, y16, T, stream, ld16, out_bf16, qkv_ld, z_ld, qkv_bf16, z_bf16);
+    return false;
 }
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream) {
@@ -1224,14 +901,6 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
     if constexpr ((FFC & 3) == 0) {
         if ((((uintptr_t) g | (uintptr_t) u) & 15u) == 0 && (((uintptr_t) h16) & 7u) == 0) {
             const int64_t n4 = n * (FFC / 4);
-            static const bool r97_sw_bf16 = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", false);
-            if (out_bf16 != nullptr && r97_sw_bf16 && strata::core::r9700_pf_fast()) {
-                 ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_swiglu_pair4_kernel_v0<true>), ::strata::rt::to_dim3((blocks_for(n4))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), reinterpret_cast<const float4*>(g), reinterpret_cast<const float4*>(u),
-                    reinterpret_cast<uint2*>(h16), n4);
-                *out_bf16 = true;
-                check("swiglu_pair");
-                return;
-            }
              ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_swiglu_pair4_kernel_v0<false>), ::strata::rt::to_dim3((blocks_for(n4))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), reinterpret_cast<const float4*>(g), reinterpret_cast<const float4*>(u),
                 reinterpret_cast<uint2*>(h16), n4);
             check("swiglu_pair");
@@ -1247,13 +916,6 @@ void swiglu_pair_interleaved(const float* gu, uint16_t* h16, int64_t n, void* st
     const int64_t n4 = n * (FFC / 4);
     const int64_t ld4 = (ld > 0 ? ld : 2 * FFC) / 4;
     const int64_t off4 = off / 4;
-    static const bool r97_sw_bf16 = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_W16_BF16", false);
-    if (out_bf16 != nullptr && r97_sw_bf16 && strata::core::r9700_pf_fast()) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("swiglu_pair4_interleaved_kernel"), ::strata::rt::to_dim3((blocks_for(n4))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), reinterpret_cast<const float4*>(gu), reinterpret_cast<uint2*>(h16), n, ld4, off4, sg_out, sg_col);
-        *out_bf16 = true;
-        check("swiglu_pair_interleaved");
-        return;
-    }
      ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("swiglu_pair4_interleaved_kernel"), ::strata::rt::to_dim3((blocks_for(n4))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), reinterpret_cast<const float4*>(gu), reinterpret_cast<uint2*>(h16), n, ld4, off4, sg_out, sg_col);
     check("swiglu_pair_interleaved");
 }
@@ -1533,14 +1195,13 @@ bool qsa_prompt_attn_q8_r9700(const float* q, const strata::kernels::QsaAttnPool
                               const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
                               const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
                               void* scratch_attn, void* stream) {
-    const int pa_q8_max_kv = strata::core::r9700_pf_sub_int("STRATA_R9700_Q4_PF_PA_Q8_MAXKV", 4096);
+    const int pa_q8_max_kv = 4096;
     if (n_q < 64 || max_kv <= 0 || max_kv > pa_q8_max_kv ||
         qf == nullptr || o16 == nullptr || scratch_attn == nullptr) return false;
     if (strata::kernels::qsa_pools_fp8(pools) || !pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale ||
         pools.k_q4 || pools.v_q4 || !pools.page_table) return false;
     if (s.head_dim != r9700_qsa_pa::PA_HD || s.n_head != s.n_head_kv * r9700_qsa_pa::PA_G ||
         s.idx_block != r9700_qsa_pa::PA_R || ld16 < s.n_head * r9700_qsa_pa::PA_HD || cap > 2056) return false;
-    if (!strata::core::r9700_pf_fast() || !strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PA_Q8", true)) return false;
 
     const int64_t n_grp = (n_q + r9700_qsa_pa::PA_QBLK - 1) / r9700_qsa_pa::PA_QBLK;
     uint32_t* u_cnt = reinterpret_cast<uint32_t*>(scratch_attn);
@@ -1562,14 +1223,13 @@ bool qsa_prompt_attn_q4_r9700(const float* q, const strata::kernels::QsaAttnPool
                               const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
                               const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
                               void* scratch_attn, void* stream) {
-    const int pa_q4_max_kv = strata::core::r9700_pf_sub_int("STRATA_R9700_Q4_PF_PA_Q4_MAXKV", 4096);
+    const int pa_q4_max_kv = 4096;
     if (n_q < 64 || max_kv <= 0 || max_kv > pa_q4_max_kv ||
         qf == nullptr || o16 == nullptr || scratch_attn == nullptr) return false;
     if (strata::kernels::qsa_pools_fp8(pools) || !pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale ||
         pools.k_q4 || pools.v_q4 || !pools.page_table) return false;
     if (s.head_dim != r9700_qsa_pa::PA_HD || s.n_head != s.n_head_kv * r9700_qsa_pa::PA_G ||
         s.idx_block != r9700_qsa_pa::PA_R || ld16 < s.n_head * r9700_qsa_pa::PA_HD || cap > 2056) return false;
-    if (!strata::core::r9700_pf_fast() || !strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PA_Q4", false)) return false;
 
     const int64_t n_grp = (n_q + r9700_qsa_pa::PA_QBLK4 - 1) / r9700_qsa_pa::PA_QBLK4;
     uint32_t* u_cnt = reinterpret_cast<uint32_t*>(scratch_attn);

@@ -46,7 +46,7 @@ inline int parse_ar_router_exact_mode(const char* v) noexcept {
 
 /// Process-wide cached mode read from STRATA_AR_ROUTER_EXACT (CUDA-only; always 0 on HIP/Metal/SYCL).
 inline int ar_router_exact_mode() noexcept {
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
     static const int mode = []() noexcept {
         const char* v = std::getenv("STRATA_AR_ROUTER_EXACT");
         if (v == nullptr || v[0] == '\0' || v[1] != '\0') return 0;

@@ -1,9 +1,8 @@
 // include/strata/artifact/model_family.hpp - which model family a GGUF holds, from its general.architecture.
 //
-// Strata was written for one model (Qwen3.8-Flash-Next, `qwen4exp`).  Qwen3.6-35B-A3B (`qwen35moe`) is a close
-// cousin (same tokenizer, the same Gated-DeltaNet + gated-attention 3:1 layer pattern, the same head dims), so the
-// reader, the geometry and the layout tables know both.  The ENGINE runs only the families `model_family_runs`
-// names; a recognised family it does not run yet is refused with `model_family_not_supported`, not mis-run.
+// Strata 通过 framework 模型绑定表与统一 ModuleInterface 支持多个模型族；
+// 当前二进制实际链接的根模块决定 `model_family_runs` 的结果，
+// 已识别但未链接的模型族由 `model_family_not_supported` 明确拒绝，不会被误跑。
 //
 // No dependencies: the GGUF reader (the architecture guard) and the core geometry both include this.
 #pragma once
@@ -79,24 +78,13 @@ inline const char* model_family_title(ModelFamily f) {
     }
 }
 
-/// Qwen3.6 and hy4-flash use separate engines from Flash-Next.
-inline bool model_family_runs(ModelFamily f) { return f == ModelFamily::Qwen4Exp; }
+/// 当前构建是否链接了可运行该模型族的根模块（由 framework 模型绑定表决定）。
+bool model_family_runs(ModelFamily f);
 
 /// The refusal for a recognised family the engine does not run (empty when it runs it).
-inline std::string model_family_not_supported(ModelFamily f) {
-    if (model_family_runs(f)) return {};
-    if (f == ModelFamily::Unknown) return "this is not a model family Strata knows";
-    if (f == ModelFamily::Hy4Flash)
-        return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
-               "') needs a build made with -DSTRATA_BUILD_HY4_FLASH=ON; this build does not run it yet. "
-               "`strata --families` lists what this build runs";
-    if (f == ModelFamily::MuseGlimmer)
-        return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
-               "') needs a CUDA build made with -DSTRATA_BUILD_GLIMMER=ON; this build does not run it yet. "
-               "`strata --families` lists what this build runs";
-    return std::string(model_family_title(f)) + " (architecture '" + model_family_arch(f) +
-           "') runs on the NVIDIA (CUDA) and AMD (HIP) builds of Strata; this build does not run it yet (the Intel "
-           "Arc / SYCL port is in development). Use a CUDA or HIP build, or a Qwen3.8-Flash-Next model file";
-}
+std::string model_family_not_supported(ModelFamily f);
+
+/// 当前构建可运行的 GGUF 架构清单（每行一个，与 `strata --families` 同源）。
+std::string model_family_runnable_list();
 
 }  // namespace strata

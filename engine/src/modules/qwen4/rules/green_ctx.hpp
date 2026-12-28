@@ -22,7 +22,7 @@
 
 
 #if !defined(STRATA_GREEN_CTX_FORCE_STUB) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && \
-    !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL) && \
+    !defined(STRATA_USE_SYCL) && !defined(STRATA_GPU_METAL) && \
     defined(CUDART_VERSION) && (CUDART_VERSION >= 12040) && defined(CUDA_VERSION) && (CUDA_VERSION >= 12040)
 #define STRATA_HAVE_CUDA_GREEN_CTX 1
 #include <dlfcn.h>

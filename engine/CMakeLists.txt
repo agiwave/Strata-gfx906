@@ -35,9 +35,7 @@ add_compile_definitions(
     STRATA_Q6K_EXPERTS=1
     STRATA_VERIFY_MAX_T=8
     STRATA_WITH_LOOP=1
-    STRATA_HIP_GFX906=1
     STRATA_ACE_BACKEND_DIR="${STRATA_ACE_BACKEND_DIR}"
-    STRATA_ACE_TARGET_ARCH="gfx906"
 )
 
 include_directories(BEFORE ${CMAKE_BINARY_DIR}/strata_geometry)
@@ -108,7 +106,7 @@ file(GLOB STRATA_ACE_OP_SOURCES CONFIGURE_DEPENDS
 )
 
 set(STRATA_HOST_SOURCES
-    src/engine/policy/arch_defaults.cpp
+    src/framework/bootstrap.cpp
     src/engine/scheduler/block_types.cpp
     src/engine/scheduler/conversation_file.cpp
     src/engine/scheduler/conversation_memory.cpp
@@ -121,7 +119,6 @@ set(STRATA_HOST_SOURCES
     src/engine/scheduler/layout.cpp
     src/engine/artifact/native_dense.cpp
     src/engine/artifact/native_head.cpp
-    src/engine/policy/nv_defaults.cpp
     src/engine/runtime/pinned.cpp
     src/engine/memory/remote_expert_opt.cpp
     src/engine/memory/remote_experts.cpp
@@ -129,6 +126,7 @@ set(STRATA_HOST_SOURCES
     src/engine/memory/weights.cpp
     src/engine/scheduler/plan.cpp
     src/engine/scheduler/prefill_plan.cpp
+    src/engine/scheduler/orchestrator.cpp
     src/engine/scheduler/model.cpp
     src/engine/scheduler/graph.cpp
     src/engine/scheduler/op_binding.cpp
@@ -144,11 +142,11 @@ set(STRATA_HOST_SOURCES
     src/engine/artifact/quant/dequant.cpp
     src/engine/artifact/quant/act_ref.cpp
     src/engine/artifact/quant/sk_codecs.cpp
-    src/engine/scheduler/nvfp4_decode_sm120_absent.cpp
     src/engine/artifact/strata_reader.cpp
     src/engine/artifact/q4lite/q4_file.cpp
     src/engine/ace_backend/ace_launch.cpp
     src/engine/scheduler/loop_adapter_stub.cpp
+    src/engine/scheduler/unsupported_paths.cpp
 )
 
 file(GLOB_RECURSE STRATA_ZSTD_SOURCES CONFIGURE_DEPENDS third_party/zstd-dec/common/*.c third_party/zstd-dec/decompress/*.c)
@@ -192,7 +190,7 @@ foreach(module_id IN LISTS STRATA_MODULE_IDS)
         "    {\"${module_id}\", &strata_module_entry_${module_id}},\n")
 endforeach()
 string(APPEND STRATA_MODULES_INDEX_CONTENT
-"};\n}  // namespace\n\nnamespace strata::module {\nconst ModuleInterface* get(ModuleId id) noexcept {\n    if (id == nullptr) return nullptr;\n    for (const Entry& e : kEntries) {\n        if (std::strcmp(e.id, id) == 0) return e.get();\n    }\n    return nullptr;\n}\n}  // namespace strata::module\n")
+"};\n}  // namespace\n\nnamespace strata::module {\nconst ModuleInterface* get(ModuleId id) noexcept {\n    if (id == nullptr) return nullptr;\n    for (const Entry& e : kEntries) {\n        if (std::strcmp(e.id, id) == 0) return e.get();\n    }\n    return nullptr;\n}\nstd::size_t module_count() noexcept { return sizeof(kEntries) / sizeof(kEntries[0]); }\nconst ModuleInterface* module_at(std::size_t index) noexcept { return index < module_count() ? kEntries[index].get() : nullptr; }\n}  // namespace strata::module\n")
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/modules_index.cpp" "${STRATA_MODULES_INDEX_CONTENT}")
 
@@ -216,7 +214,7 @@ string(APPEND STRATA_KERNEL_INDEX_CONTENT
 "};\n}  // namespace\n\nextern \"C\" const void* strata_ace_desc_lookup(const char* base, const char* tkey) {\n    if (!base) return nullptr;\n    if (!tkey) tkey = \"\";\n    for (const KernelModule& m : kKernelModules) {\n        const void* p = m.lookup(base, tkey);\n        if (p) return p;\n    }\n    if (std::getenv(\"STRATA_ACE_DEBUG\"))\n        std::fprintf(stderr, \"[ACE] unmapped kernel: %s<%s>\\n\", base, tkey);\n    return nullptr;\n}\n")
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/kernel_modules_index.cpp" "${STRATA_KERNEL_INDEX_CONTENT}")
 
-include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec ${CMAKE_CURRENT_SOURCE_DIR}/src/modules/qwen4/prefill ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/artifact/q4lite)
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd-dec ${CMAKE_CURRENT_SOURCE_DIR}/src/engine/artifact/q4lite)
 add_library(strata_objs OBJECT
     ${STRATA_HOST_SOURCES}
     ${STRATA_MODULE_SOURCES}
@@ -293,4 +291,17 @@ if(STRATA_BUILD_TESTS)
         INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
     )
     add_test(NAME module_bitwise COMMAND test_module_bitwise)
+
+    add_executable(test_multi_model
+        tests/module/test_multi_model.cpp
+        $<TARGET_OBJECTS:strata_objs>
+    )
+    target_include_directories(test_multi_model PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_BINARY_DIR}/strata_geometry)
+    target_compile_options(test_multi_model PRIVATE -O2)
+    target_link_libraries(test_multi_model PRIVATE ${STRATA_ACE_CORE} dl pthread)
+    set_target_properties(test_multi_model PROPERTIES
+        BUILD_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
+        INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
+    )
+    add_test(NAME multi_model COMMAND test_multi_model)
 endif()

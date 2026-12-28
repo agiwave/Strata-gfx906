@@ -3,6 +3,7 @@
 #include "model_session.hpp"
 #include "strata/module/module.hpp"
 #include "strata/platform/runtime.hpp"
+#include "strata/scheduler/orchestrator.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -154,9 +155,15 @@ std::uint32_t run_session_op(InstanceData* inst, const ComputeCall& call, bool p
     const int64_t n_vocab = inst->session.vocabulary_size();
     const std::uint64_t logits_bytes = static_cast<std::uint64_t>(n_vocab) * sizeof(float);
     if (call.outputs[0].bytes != 0 && call.outputs[0].bytes < logits_bytes) return kInvalidArgument;
-    int64_t pos0 = 0;
-    if (strata::rt::memcpy(&pos0, positions, sizeof(pos0), strata::rt::CopyDeviceToHost) != strata::rt::Ok)
-        return kRuntimeError;
+    int64_t pos0 = -1;
+    if (call.exec != nullptr) {
+        const auto* ctx = static_cast<const strata::scheduler::RoundExecContext*>(call.exec);
+        if (ctx->magic == strata::scheduler::kRoundExecContextMagic) pos0 = ctx->pos0;
+    }
+    if (pos0 < 0) {
+        if (strata::rt::memcpy(&pos0, positions, sizeof(pos0), strata::rt::CopyDeviceToHost) != strata::rt::Ok)
+            return kRuntimeError;
+    }
     if (call.stream != nullptr) inst->session.set_stream(call.stream);
     std::string err;
     const bool ok = prefill
@@ -172,8 +179,9 @@ std::uint32_t compute(Instance h, const ComputeCall& call) noexcept {
     if (!inst) return kInvalidArgument;
     switch (call.op) {
     case 1: {
-        if (!call.exec) return kInvalidArgument;
-        const auto* pa = static_cast<const ProgramArgs*>(call.exec);
+        const void* cli = call.args != nullptr ? call.args : call.exec;
+        if (!cli) return kInvalidArgument;
+        const auto* pa = static_cast<const ProgramArgs*>(cli);
         inst->run_status = strata_program_generate_main(pa->argc, pa->argv);
         return inst->run_status == 0 ? kOk : kRuntimeError;
     }

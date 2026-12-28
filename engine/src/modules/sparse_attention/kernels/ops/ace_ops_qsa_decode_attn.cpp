@@ -167,7 +167,7 @@ constexpr int kMergeU = 16;
 
 // The compat backend can target other architectures. Check the calling thread's current device,
 // caching only its last ordinal so a layer split or another thread cannot reuse the wrong answer.
-bool query_swizzle_gfx906_device() {
+bool query_swizzle_wave64_device() {
     static thread_local int cached_device = -1;
     static thread_local bool cached_supported = false;
     int device = -1;
@@ -185,7 +185,7 @@ bool query_swizzle_gfx906_device() {
             (void) strata::rt::last_error();
             return false;
         }
-        cached_supported = gfx_arch_is(prop.gcnArchName, "gfx906") && prop.warpSize == 64;
+        cached_supported = prop.warpSize == 64;
         cached_device = device;
     }
     return cached_supported;
@@ -277,7 +277,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
     }();
     const bool use_query_swizzle = kernel < 0 && query_swizzle && !lane_cell && kv_mode == 1 &&
-                                   query_swizzle_gfx906_device();
+                                   query_swizzle_wave64_device();
     static const bool query_swizzle_trace = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE_TRACE") != nullptr;
     static thread_local bool query_swizzle_said = false;
     if (query_swizzle_trace && !query_swizzle_said) {
@@ -443,7 +443,7 @@ bool qsa_decode_attn_slots(const float* q, const QsaAttnSlotPools& pools, const 
     static const bool query_swizzle = [] {
         const char* v = std::getenv("STRATA_GFX906_ATTN_QUERY_SWIZZLE"); return v && v[0] == '1';
     }();
-    if (query_swizzle && !lane_cell && kv_mode == 1 && query_swizzle_gfx906_device()) return false;
+    if (query_swizzle && !lane_cell && kv_mode == 1 && query_swizzle_wave64_device()) return false;
     const int n_chunks = (int) ((cap + CHUNK - 1) / CHUNK);
     const long long stride = (long long) qsa_decode_attn_scratch_floats(cap, s);
     float* part_acc = scratch;

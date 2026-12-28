@@ -18,92 +18,6 @@ int strata_program_generate_main(int argc, char** argv) {
         if (cli_exit) return cli_rc;
     }
     if (const int policy_rc = resolve_generate_device_policy(o); policy_rc != 0) return policy_rc;
-    const int arch_primary = [] {
-        const char* v = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
-        const int n = v != nullptr ? std::atoi(v) : 0;
-        return n > 0 ? n : 0;
-    }();
-    {   // gfx906 (MI50 / MI60 / Radeon VII): the measured exact speed switches are the defaults of this build
-        strata::rt::DeviceProps ad{};
-        if (strata::rt::get_device_properties(&ad, arch_primary) == strata::rt::Ok)
-            strata::core::apply_arch_defaults(ad.gcnArchName, ad.integrated != 0, o.batch, kMmqBuilt);
-        else (void) strata::rt::last_error();
-    }
-    {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
-        // any engine code reads its switches (they are read at first use), and the user's own settings are kept
-        strata::rt::DeviceProps ad{};
-        if (strata::rt::get_device_properties(&ad, arch_primary) == strata::rt::Ok) {
-            // an integrated Radeon (UMA / APU: the device property, not the name): the matrix-core prompt set is on by
-            // default.  Only when EVERY visible GPU is integrated and of the same architecture, so a box that also holds a
-            // discrete card (whichever the engine ends up using) keeps the old defaults.
-            bool all_igpu = ad.integrated != 0;
-            int ndev = 0;
-            if (all_igpu && strata::rt::get_device_count(&ndev) == strata::rt::Ok) {
-                for (int d = 1; d < ndev && d < 64; ++d) {
-                    strata::rt::DeviceProps od{};
-                    if (strata::rt::get_device_properties(&od, d) != strata::rt::Ok || od.integrated == 0 ||
-                        std::strncmp(od.gcnArchName, ad.gcnArchName, 7) != 0) { all_igpu = false; (void) strata::rt::last_error(); break; }
-                }
-            }
-            strata::core::apply_arch_defaults(ad.gcnArchName, all_igpu, o.batch, kMmqBuilt);
-            // UMA mode (021-minipc): the Radeon 780M's firmware (gc 11.0.1 MES) resets the GPU when the kernel evicts the queues of a
-            // process that has a dispatch in a barrier loop, and a registered host arena is what gets it evicted (notes-021-minipc.md).
-            // So its expert arena stays unregistered.  STRATA_UMA_REGISTER=1 (or STRATA_ARENA_PIN_GIB=0) registers it as before.
-            if (strata::core::igpu_uma_arena_default(ad.gcnArchName, all_igpu, false))
-                strata::core::arena_uma_no_register_flag().store(true);
-            // and on Linux the arena asks for no transparent huge pages there (arch_defaults.hpp, igpu_arena_no_thp_default)
-            if (strata::core::igpu_arena_no_thp_default(ad.gcnArchName, all_igpu, false))
-                strata::core::arena_no_thp_flag().store(true);
-            // and before READY it waits until its own KFD eviction counter has been quiet for 2 s (kfd_settle.hpp)
-            if (strata::core::igpu_kfd_settle_default(ad.gcnArchName, all_igpu, false))
-                strata::core::kfd_settle_flag().store(true);
-            // and the KFD is not provoked while our queues are busy (kfd_quiet.hpp): the same device class, HIP under Linux only
-            if (strata::core::igpu_kfd_settle_default(ad.gcnArchName, all_igpu, false)) {
-                strata::core::kfd_quiet::class_flag().store(true);
-                // NOREG: the expert arena takes the unregistered path above (UMA mode) by default on the Radeon 780M class only (every
-                // GPU node gfx1103, kfd_quiet.hpp nodes_in_noreg_class), without mlock: with the arena registered, the first request reset
-                // the 780M on its first start (p2006, 11-15, three fixes in); unregistered, 12 of 12 starts ran clean.  gfx1150 and gfx1151
-                // keep the registered arena.  STRATA_ARENA_PIN_GIB set by the user (or STRATA_UMA_REGISTER=1) wins; STRATA_KFD_QUIET_NOREG=0
-                // registers.
-                const bool noreg_cls =
-                    strata::core::kfd_quiet::nodes_in_noreg_class(strata::core::kfd_quiet::read_topology("/sys/class/kfd/kfd/topology/nodes"));
-                if (strata::core::kfd_quiet::noreg_default(noreg_cls, ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET"), ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET_NOREG"),
-                                                           ::strata::program::RuntimeConfig::value("STRATA_UMA_REGISTER"))) {
-                    strata::core::arena_uma_no_register_flag().store(true);
-                    strata::core::kfd_quiet::noreg_flag().store(true);
-                    if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-                        std::fprintf(stderr, "strata trace: kfd quiet: expert arena not registered with the driver, no mlock (%s)\n",
-                                     strata::core::arena_no_register() ? "in effect" : "STRATA_ARENA_PIN_GIB set: registered as it says");
-                }
-                if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr && strata::core::kfd_quiet::on(strata::core::kfd_quiet::Fix::Load))
-                    std::fprintf(stderr, "strata trace: kfd quiet: load order active (check first, settle after the expert cache, first prompt's buffers at init)\n");
-                if (strata::core::kfd_quiet::on(strata::core::kfd_quiet::Fix::Exit)) {
-                    int cur = 0;
-                    if (strata::rt::get_device(&cur) != strata::rt::Ok) { cur = 0; (void) strata::rt::last_error(); }
-                    kfdq_exit::install(cur);
-                    if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-                        std::fprintf(stderr, "strata trace: kfd quiet: stop on SIGTERM / SIGINT / SIGHUP drains the GPU first (at most 3 s)\n");
-                }
-            }
-            // and the file cache of the model files is given back while the expert arena is read and after it (page_cache_drop.hpp):
-            // the little free memory left beside the arena, the GPU's buffers and that cache is what makes the kernel's proactive compaction run
-            if (strata::core::igpu_cache_drop_default(ad.gcnArchName, all_igpu, false))
-                strata::core::arena_cache_drop_flag().store(true);
-            // gfx1151 on Windows (#1630 capped a bare `--prefill auto` at 6144 for a 7900 XTX's commit charge): the Strix Halo has its
-            // 8192 chunk back.  IQ3_S, 8K prompt: 691 -> 787 tok/s (one chunk streams 1,785 experts instead of 2,782), 64K 713 -> 748;
-            // 4K is one chunk already.  STRATA_GFX1151_CHUNK=0 (or STRATA_GFX1151_DEFAULTS=0) keeps 6144.
-            
-            
-            // 0.2.8: the Strix Halo prompt path keeps its own buffers instead of lending cache slots.  A lent slot's expert
-            // is re-read from the host arena during every chunk, and on this box that copy runs at ~0.5 GB/s (the arena is
-            // unregistered in UMA mode): measured on strix, engine 0.1.52, IQ3_S, 2026-10-27 - 823 slots = 2.75 s of a
-            // 3.3 s 4K prompt, 1,408 slots = 5.5 s of a 6.1 s 8K prompt.  Without lending every expert stays in the cache
-            // (24,576 slots) and the prompt reads VRAM only; the buffers' VRAM is reserved up front instead (the cache
-            // still fits: 46.84 GiB of experts against a 63.6 GB carve-out).  STRATA_PREFILL_BORROW=1 keeps 0.2.7's
-            // lending, STRATA_GFX1151_DEFAULTS=0 turns the whole gfx1151 block off.
-            
-        } else (void) strata::rt::last_error();
-    }
     bool self_commit_held_back = false;   // #6160: STRATA_BATCH_SELF_COMMIT left out of the stack for STRATA_PIPED_MTP (decided below)
     if (!o.prefill_cap_warn.empty() && !o.prefill_cap_warn_skip)
         std::fprintf(stderr, "strata: WARNING --prefill %s: prompt chunks of 8192 tokens or more crashed the engine "
@@ -961,17 +875,6 @@ int strata_program_generate_main(int argc, char** argv) {
         if (strata::kernels::cpu::hadamard_spec().any()) {
             std::fprintf(stderr, "strata generate: APR pack: Hadamard-folded experts (block %d)\n",
                          strata::kernels::cpu::hadamard_spec().block);
-            int dev = 0;
-            strata::rt::DeviceProps p{};
-            if (strata::rt::get_device(&dev) == strata::rt::Ok && strata::rt::get_device_properties(&p, dev) == strata::rt::Ok) {
-                std::string arch(p.gcnArchName);
-                if (const size_t colon = arch.find(':'); colon != std::string::npos) arch.resize(colon);
-                if (arch != "gfx1151" && arch != "gfx1201")
-                    std::fprintf(stderr, "strata generate: warning: Hadamard-folded experts are validated end to end "
-                                         "on gfx1151 and gfx1201 among AMD GPUs, not yet on %s\n", arch.c_str());
-            } else {
-                (void) strata::rt::last_error();
-            }
         }
     }
     const bool native_pack = strata::kernels::cpu::expert_layout().native;
@@ -2026,8 +1929,8 @@ int strata_program_generate_main(int argc, char** argv) {
             const bool explicit_peer = !o.ple_device.empty() && !explicit_cpu;
             if (!explicit_cpu) {
                 const strata::platform::DevicePlan plan = explicit_peer
-                    ? plan_qwen4_ple(true, budget, ple_bytes, 0, true)
-                    : plan_qwen4_ple(true, budget, ple_bytes, cold_bytes, false);
+                    ? plan_ple_placement(true, budget, ple_bytes, 0, true)
+                    : plan_ple_placement(true, budget, ple_bytes, cold_bytes, false);
                 const bool fits = plan.ple_owner == 0;
                 if (explicit_peer && !fits) {
                     std::fprintf(stderr, "strata generate: device plan places PLE on %s; cold device #%d budget %llu B is smaller than the PLE table (%llu B); raise the budget or use --ple-device cpu\n",
@@ -4597,7 +4500,7 @@ int strata_program_generate_main(int argc, char** argv) {
         if (piped_mtp) {
             std::fprintf(stderr, "strata generate: STRATA_BATCH_SELF_COMMIT left off: it would turn STRATA_PIPED_MTP off\n");
         } else {
-            strata::core::apply_self_commit_default();
+            if (std::getenv("STRATA_BATCH_SELF_COMMIT") == nullptr) setenv("STRATA_BATCH_SELF_COMMIT", "1", 0);
             std::fprintf(stderr, "strata generate: STRATA_BATCH_SELF_COMMIT back on: STRATA_PIPED_MTP does not run here\n");
         }
     }
@@ -4816,42 +4719,9 @@ int strata_program_generate_main(int argc, char** argv) {
                                      o.draft_model.c_str(), df2.tap_layers().size(), (int) g.n_layers);
                         return 1;
                     }
-                    // Per card class, from the measured A/Bs (notes-dflash2-p1.md, RESULTS-CONF.md 11-08; the numbers are in core/draft_cap.hpp): Strix Halo 8, Blackwell cc 12.0 with
-                    // at least 48 GB 8, other Blackwell 6; a 12 GB NVIDIA card is slower with DFlash2 than with the MTP at every cap but code, which only the user can know.
-                    // Recommend, never force: the window is capped for the card unless --draft-cap says otherwise, and a small NVIDIA card gets one plain line.
-                    strata::rt::DeviceProps dp{};
-                    if (strata::rt::get_device_properties(&dp, df2.device()) == strata::rt::Ok) {
-                        const bool uma = strata::kernels::gfx_arch_is_gfx1151(dp.gcnArchName);
-                        const int cc_major = 0;
-                        const int cc_minor = 0;
-                        const size_t card_bytes = 0;
-                        
-                        
-                        const int bw_deep = strata::core::dflash2_deep_cap(true, cc_major, cc_minor, card_bytes, (int) strata::kernels::kWindowMaxT);
-                        const char* bw_chain_env = ::strata::program::RuntimeConfig::value("STRATA_BW_DF2_CHAIN");
-                        const bool bw_chain = bw_chain_env != nullptr && bw_chain_env[0] != '\0' && bw_chain_env[0] != '0';
-                        if (bw_deep >= 17 && strata::spec::BwDeepSpec::enabled_env() && o.draft_cap == 0) {
-                            o.bw_deep_spec = true;
-                            const int df2_base_cap = strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes);
-                            if (!bw_chain) {
-                                // Keep DFlash2's S_mtp at the measured card sweet spot (--spec 6..8) while widening
-                                // SuffixDrafter LOOK windows and LOOK tail extensions up to T=17 (K=16 drafts).
-                                if (o.mtp_max_t == 0) o.mtp_max_t = (df2_base_cap > 0) ? std::min(o.spec, df2_base_cap) : o.spec;
-                                if (o.suffix_draft > 0 && o.lookup_max_t < bw_deep) o.lookup_max_t = bw_deep;
-                            }
-                            if (o.spec < bw_deep) o.spec = bw_deep;
-                            strata::spec::SuffixDrafter::set_v3_default(true);
-                            std::fprintf(stderr, "strata generate: --draft dflash2: Blackwell adaptive deep speculation active (S_mtp=%d, LOOK T<=%d, DFlash2+LOOK%s)\n",
-                                         o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, bw_deep, bw_chain ? "+chain" : "");
-                        }
-                        const int cap = o.draft_cap > 0 ? o.draft_cap
-                            : (o.bw_deep_spec ? strata::spec::BwDeepSpec::kMaxT
-                               : (false));
-                        if (cap > 0 && o.spec > cap) {
-                            std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (%s; --draft-cap N changes it)\n", cap,
-                                         o.draft_cap > 0 ? "as asked" : "the width measured best on this card");
-                            o.spec = cap;
-                        }
+                    if (o.draft_cap > 0 && o.spec > o.draft_cap) {
+                        std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (--draft-cap N)\n", o.draft_cap);
+                        o.spec = o.draft_cap;
                     }
                 } else if (df2_solo) {
                     const bool oom_like = err.find("out of memory") != std::string::npos ||
@@ -5109,10 +4979,6 @@ int strata_program_generate_main(int argc, char** argv) {
         if (!named) strata::rt::last_error();
         const char* name = named && p.name[0] ? p.name : "(an unnamed GPU)";
         std::fprintf(stderr, "strata generate: GPU %d: %s (%s)\n", dev, name, named ? p.gcnArchName : "?");
-        // integrated gfx11 (kfd_quiet.hpp, LOAD): the hyper-connection check now, before the expert arena exists and before the warm
-        // thread starts, instead of in Verifier::init after the 7.7 GiB expert cache was allocated (it then finds it done).  Its
-        // result depends on the card and STRATA_HC_SPLIT only (random weights, compared bit for bit), so it is the same here.
-        if (named && strata::core::kfd_quiet::load_moves().hc_check_early) strata::kernels::fused_gr_check();
         // the first prompt's one-time hipBLAS library loads (about 2.5 s).
         // #6254: on Windows HIP (observed on RX 9060 XT gfx1200 cold boots), running rocBLAS's first-ever
         // code-object load on a background thread concurrently with main-thread HIP runtime calls (hipHostRegister /
@@ -6031,44 +5897,7 @@ int strata_program_generate_main(int argc, char** argv) {
             }
         }
     }
-    // LEND (kfd_quiet.hpp), integrated gfx11 under Linux: the prompt path keeps its own buffers instead of lending cache slots, the
-    // rule of the Strix Halo on Windows (0.2.8, above) for this class.  Every lent slot is copied back from the host arena after each
-    // prompt: 1,967 slots (2.53 GiB) on p2006, +1.1-1.4 s on every short prompt with the arena unregistered (11-15).  Decided HERE,
-    // after the cache was sized as with a loan, so the cache keeps the slots it gets today (--expert-cache N or the auto size); the
-    // own buffers then must fit in what the driver reports free beside it (AUTO NO-BORROW's arithmetic), else the loan stays.  The
-    // chunk is the one the loan would have used (no drop to 2,048).  Off by default (kNoLendDefaultOn); STRATA_KFD_QUIET_LEND=1 turns
-    // it on, =0 or STRATA_PREFILL_BORROW=1 keeps the loan.
-    if (pf_borrow && o.prefill_chunk > 0 &&
-        strata::core::kfd_quiet::lend_rule_on(strata::core::kfd_quiet::class_flag().load(std::memory_order_relaxed), ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET"),
-                                              ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET_LEND"), ::strata::program::RuntimeConfig::value("STRATA_PREFILL_BORROW"))) {
-        const bool one_gpu = !multi_gpu && stages.empty() && !peer_on(o) &&
-                             std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; });
-        uint64_t cache_b = 0;
-        if (!sized_slots.empty())
-            for (const int64_t sb : sized_slots) cache_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
-        else
-            cache_b = (uint64_t) std::max(o.expert_cache, 0) * (uint64_t) nibble_max_slot_bytes();
-        const int64_t own_mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk, srcp != nullptr) >> 20) + 64;
-        const size_t fb = strata::core::device_free_bytes();
-        const int64_t room_mib = fb > cache_b ? (int64_t) ((fb - cache_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) : 0;
-        const strata::core::kfd_quiet::NoLend nl = strata::core::kfd_quiet::no_lend_pick(true, pf_borrow, one_gpu, o.prefill_chunk, room_mib, own_mib);
-        if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-            std::fprintf(stderr, "strata trace: kfd quiet: prompt path without a loan: %s (own buffers %lld MiB for a %lld-token chunk, %lld MiB free "
-                                 "beside the %d-slot cache and the %d MiB reserve, %lld kept)\n",
-                         nl.no_lend ? "yes" : !one_gpu ? "no, not one GPU" : !nl.fits ? "no, they do not fit" : "no",
-                         (long long) own_mib, (long long) o.prefill_chunk, (long long) room_mib, o.expert_cache, o.vram_reserve_mib,
-                         (long long) strata::core::kfd_quiet::kNoLendKeepMib);
-        if (nl.no_lend) {
-            o.no_prefill_borrow = true;
-            pf_borrow = false;
-            o.prefill_auto = false;
-            o.prefill_chunk = nl.chunk;
-        }
-    }
-    // STRATA_R9700_Q4 (gfx1201, discrete >=30 GiB): when free VRAM beside the expert cache easily fits the prompt
-    // path's own buffers (+3 GiB headroom), keep all resident experts in VRAM instead of borrowing & refilling slots
-    // every request (-1.93 s at 128K in --serve, 100% bit-exact!). STRATA_R9700_Q4_PF_NO_BORROW=0 restores the loan.
-    
+
     // #533: --vram-elastic: the caches in physical segments (the VRAM command resizes them between requests).  Serve
     // mode, no helper caches; a layer split resizes every card's segmented cache with its own reserve (address-stable
     // per-card arenas).  Anything else keeps the one cudaMalloc, said once.
@@ -6228,10 +6057,6 @@ int strata_program_generate_main(int argc, char** argv) {
             std::fprintf(stderr, "                 PROFILE, ranked by routing frequency, no eviction.\n");
         }
     }
-    // integrated gfx11 (kfd_quiet.hpp, LOAD): the expert cache's GPU memory was just allocated (7.7 GiB on a 780M) and the kernel moves
-    // pages after such a step; the profile fill, the graph capture and the first GPU work wait until the process's KFD eviction
-    // counter has been quiet for 2 s (at most 10 s; nothing where the counter cannot be read; STRATA_NO_KFD_SETTLE=1 also turns it off)
-    if (strata::core::kfd_quiet::load_moves().settle_after_cache) strata::core::kfd_settle::settle_before_ready();
     // ---- R4.2e: fill the tier from the profile.  This is the only place the plan is applied, and it runs
     // ONCE: with `slots` pairs and `slots` slots the cache is full when this returns, so the decode-time
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
@@ -13734,8 +13559,6 @@ int strata_program_generate_main(int argc, char** argv) {
             return true;
         };
         sp.should_stop = [&] { return stop_req.load(); };
-        kfdq_exit::g_stop.store(&stop_req);   // EXIT (kfd_quiet.hpp): a signal ends the running request like STOP (nothing without the handler)
-        // A layer split: the later stages look at STOP too.  They read each chunk the first stage hands on, so a cancelled prompt
         // waited for the last stage to finish its chunk (2x P100, 8192-token chunks: ~12 s of a 24 s stop).  The set of
         // checkpoint parts at a position is kept only when every stage made its part, so a stage that stops early leaves none.
         // STRATA_STOP_STAGES=0: only the first stage looks (as before).
@@ -14031,24 +13854,6 @@ int strata_program_generate_main(int argc, char** argv) {
         }
         strata::core::pin_sim_report("at READY");
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
-        // integrated gfx11 (kfd_quiet.hpp, LOAD): one staged copy each way on the null stream (the stream of the lent refill and of
-        // the cache's blocking fills), from and into pageable memory, so that the runtime makes its staging buffer and copy path now,
-        // before the settle below, and not inside the first request (p2006: +10-15 MiB of GTT in 3-5 steps there, every mode).  The
-        // device buffer is kept for the run (a free later would be one more driver event); nothing reads it.  Failures are ignored.
-        if (strata::core::kfd_quiet::load_moves().staged_copy_warm) {
-            static void* warm_dev = nullptr;
-            const size_t wn = strata::core::kfd_quiet::kStagedWarmBytes;
-            if (warm_dev == nullptr && strata::rt::malloc(&warm_dev, wn) != strata::rt::Ok) warm_dev = nullptr;
-            if (warm_dev != nullptr) {
-                std::vector<unsigned char> wh(wn, 0);
-                if (strata::rt::memcpy(warm_dev, wh.data(), wn, strata::rt::CopyHostToDevice) == strata::rt::Ok)
-                    (void) strata::rt::memcpy(wh.data(), warm_dev, wn, strata::rt::CopyDeviceToHost);
-            }
-            (void) strata::rt::last_error();
-            if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-                std::fprintf(stderr, "strata trace: kfd quiet: staged copy before READY %s\n", warm_dev != nullptr ? "done" : "skipped (no device memory)");
-        }
-        strata::core::kfd_settle::settle_before_ready();   // integrated gfx11 under Linux: until the kernel has stopped moving the registered arena (nothing elsewhere)
         strata::core::manifest::instance().write("ready");   // STRATA_MANIFEST (a no-op unless it is set)
         // ---- window warm-up (lane DRAFT-COSTS): the first run of a window width builds its graph / pipeline (srv118 CUDA: a capture; Metal: the first execution), so a
         // width that the policy first picks inside a long request pays it there (M5 Max, IQ3_S: +60 ms on the first five-row lookup round, in the timed code request in 5 of 8 launches
@@ -26788,7 +26593,6 @@ int strata_program_generate_main(int argc, char** argv) {
                          n, n == 1 ? "" : "s", std::chrono::duration<double>(Clock::now() - ts).count(),
                          idle_ok ? "" : " (stopped waiting for the background writer)");
         }
-        kfdq_exit::g_stop.store(nullptr);   // the flag goes with this scope
         return 0;
     }
 

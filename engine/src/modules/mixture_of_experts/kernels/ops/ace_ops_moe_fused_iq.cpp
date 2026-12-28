@@ -822,38 +822,7 @@ const DevInfo& dev_info() {
 // opt-in on top of STRATA_PF_FUSED=1: STRATA_PF_FUSED_KQ=1 takes UD-Q4_K_XL's formats (the output differs from the FP16
 // expert path's at rounding level; KL-gated, see aurora_s23.md)
 bool kq_on() {
-    // The explicit switch is process-wide; the default depends on the current device and must not be
-    // frozen by whichever GPU happened to call first.
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED_KQ");
-        return (v != nullptr && v[0] != '\0') ? (v[0] == '1' ? 1 : 0) : -1;
-    }();
-    if (env >= 0) return env == 1;
-    if (strata::core::rdna23_rx7900xt() && !strata::core::rdna23_exact()) return true;
-    if (!strata::core::halo_q4_fast()) return false;   // Linux: the gfx1151 default only under the Strix Halo switch (STRATA_HALO_Q4=1 fast form)
-    // Round 0215 (STRIX-FIT): on a Strix Halo (gfx1151) under Windows (Linux: STRATA_HALO_Q4=1 fast form) the K-quant experts of UD-Q4_K_XL (Q4_K / Q5_K gate/up, Q5_1 / Q8_0 down)
-    // take the fused matrix-core kernels (the F16 ones with STRATA_PF_F16=1, which the gfx1151 prompt set turns on) by default.
-    // STRATA_PF_FUSED_KQ=0 or STRATA_GFX1151_DEFAULTS=0 keeps the earlier route.
-    // kq_on() is asked per layer and prompt chunk: the device answer is read once per device (0 unknown, else 1 + answer), as 0.1.75.1's whole-answer
-    // cache did, and not with a cudaGetDeviceProperties on every call.
-    static const bool gfx1151_off = [] {
-        const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
-        return off != nullptr && off[0] == '0';
-    }();
-    if (gfx1151_off) return false;
-    static std::atomic<int> per_dev[64] = {};
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 64) { strata::rt::last_error(); return false; }
-    int cached = per_dev[dev].load(std::memory_order_relaxed);
-    if (cached == 0) {
-        strata::rt::DeviceProps prop;
-        bool is1151 = false;
-        if (strata::rt::get_device_properties(&prop, dev) == strata::rt::Ok) is1151 = strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
-        else strata::rt::last_error();
-        cached = 1 + (is1151 ? 1 : 0);
-        per_dev[dev].store(cached, std::memory_order_relaxed);
-    }
-    return cached == 2;
+    // gfx1151/RDNA3 专属 K-quant 融合路径已移除；统一由通用 ACE MoE 路径处理。
     return false;
 }
 // STRATA_PF_F16=1 (gfx11): the formats native_f16_kernel takes (the K-quants are moe_f16_kq.cu's)

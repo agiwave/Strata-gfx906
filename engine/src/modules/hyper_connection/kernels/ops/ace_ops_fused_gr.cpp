@@ -2090,11 +2090,6 @@ void fused_gr_persist_init() {
                              "(this card runs %d)\n", dev, prop.warpSize);
         return;
     }
-    if (strata::kernels::gfx_arch_is_gfx12(prop.gcnArchName) || strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName)) {
-        std::fprintf(stderr, "strata hc: CUDA%d: STRATA_HC_PERSIST=1 is off here: gfx11 / gfx12 have no s_memrealtime for the barrier "
-                             "timeout (written and measured for gfx1030; an R9700 saw no gain from it, #2226)\n", dev);
-        return;
-    }
     const int mp = prop.multiProcessorCount;   // only for the confirmation line (WGPs on RDNA)
     bool ok = strata::rt::malloc((void**) &st.part, (size_t) kFusedGrMaxT * hcp::NR * hcp::NB * sizeof(float)) == strata::rt::Ok &&
               strata::rt::malloc((void**) &st.ssp, (size_t) kFusedGrMaxT * hcp::NB * sizeof(float)) == strata::rt::Ok &&

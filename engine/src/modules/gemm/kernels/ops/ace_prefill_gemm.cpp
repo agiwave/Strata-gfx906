@@ -6,7 +6,6 @@
 #include "strata/platform/runtime.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
-#include "strata/core/arch_defaults.hpp"
 #include "strata/quant/host_blocks.hpp"
 
 #include <algorithm>
@@ -316,18 +315,7 @@ bool prompt_f16() {
     }
     if (const int8_t c = cached[dev].load(std::memory_order_relaxed)) return c == 2;
     const char* e = std::getenv("STRATA_HIP_PROMPT_F16");
-    ::strata::rt::DeviceProps p{};
-    if (::strata::rt::get_device_properties(&p, dev) != ::strata::rt::Ok) {
-        (void) ::strata::rt::last_error();
-        p.arch[0] = 0;
-        p.integrated = 0;
-    }
-#if defined(_WIN32)
-    constexpr bool kWin = true;
-#else
-    constexpr bool kWin = false;
-#endif
-    const bool on = strata::core::prompt_f16_resolve(e, p.arch, p.integrated != 0, kWin);
+    const bool on = (e != nullptr && e[0] == '1');
     cached[dev].store(on ? 2 : 1, std::memory_order_relaxed);
     return on;
 }

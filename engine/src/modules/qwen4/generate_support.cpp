@@ -131,78 +131,6 @@ void crash_bt_handler(int sig) {
 // device, drops the arena's registration only when the device finished, and then ends the process by the same signal (the same
 // wait status as before).  Installed only once the card is known to be of that class, only for a signal whose action is still the
 // default (nohup's ignored SIGHUP stays ignored); no signal mask is changed.  A second signal during the stop ends it at once.
-namespace kfdq_exit {
-
-void handler(int sig) {
-    if (strata::core::kfd_quiet::on_signal((int) g_count) == strata::core::kfd_quiet::OnSignal::DefaultAction) {
-        signal(sig, SIG_DFL);
-        raise(sig);
-        return;
-    }
-    g_count = g_count + 1;
-    const unsigned char b = (unsigned char) sig;
-    (void) !write(g_pipe[1], &b, 1);
-}
-
-[[noreturn]] void stop_and_end(int sig) {
-    using clk = std::chrono::steady_clock;
-    const clk::time_point base = clk::now();
-    auto now = [&] { return std::chrono::duration<double>(clk::now() - base).count(); };
-    auto stop = [] { if (std::atomic<bool>* f = g_stop.load()) f->store(true); };
-    auto release = [](int ms) { return strata::core::release_gpu_waits_within(ms); };
-    auto drain = [](int ms) {
-        struct Shared { std::mutex mu; std::condition_variable cv; bool done = false, ok = false; };
-        auto sh = std::make_shared<Shared>();
-        std::thread([sh] {   // may never return on a GPU that hangs: the wait below is bounded, the process ends anyway
-            (void) strata::rt::set_device(g_dev);
-            const bool ok = strata::rt::device_sync() == strata::rt::Ok;
-            std::lock_guard<std::mutex> lk(sh->mu);
-            sh->done = true;
-            sh->ok = ok;
-            sh->cv.notify_all();
-        }).detach();
-        std::unique_lock<std::mutex> lk(sh->mu);
-        sh->cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return sh->done; });
-        return sh->done && sh->ok;
-    };
-    int ranges = 0;
-    auto unreg = [&] { ranges = strata::core::unregister_arena_ranges(); };
-    const strata::core::kfd_quiet::TeardownResult r =
-        strata::core::kfd_quiet::teardown(stop, release, drain, unreg, now, strata::core::kfd_quiet::kExitBoundS);
-    if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-        std::fprintf(stderr, "strata trace: kfd quiet: signal %d: waits released %s, device drained %s, %d arena ranges unregistered, %.0f ms\n",
-                     sig, r.released ? "yes" : "no", r.drained ? "yes" : "no", ranges, now() * 1000.0);
-    std::fflush(stdout);
-    std::fflush(stderr);
-    signal(sig, SIG_DFL);
-    raise(sig);
-    _exit(128 + sig);
-}
-
-void install(int dev) {
-    g_dev = dev;
-    if (pipe2(g_pipe, O_CLOEXEC) != 0) return;
-    std::thread([] {
-        strata::platform::name_this_thread("strata-stop");
-        unsigned char b = 0;
-        for (;;) {
-            const ssize_t n = read(g_pipe[0], &b, 1);
-            if (n == 1) stop_and_end((int) b);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return;
-        }
-    }).detach();
-    for (int sig : {SIGTERM, SIGINT, SIGHUP}) {
-        struct sigaction old{};
-        if (sigaction(sig, nullptr, &old) != 0 || (old.sa_flags & SA_SIGINFO) || old.sa_handler != SIG_DFL) continue;
-        struct sigaction sa{};
-        sa.sa_handler = handler;
-        sigemptyset(&sa.sa_mask);
-        sa.sa_flags = SA_RESTART;
-        (void) sigaction(sig, &sa, nullptr);
-    }
-}
-}  // namespace kfdq_exit
 
 
 // STRATA_PIPE_BYIELD_NODRAIN=1 (read once; off by default): with the pipelined groups, a BYIELD that reaches the main
@@ -1177,7 +1105,7 @@ void uma_refuse_chunk_if_full(int64_t chunk, bool borrows, double cache_gib) {
         if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr) std::fprintf(stderr, "strata trace: the launch probe passed with a %lld-token chunk\n", (long long) chunk);
         return;
     }
-    const int64_t next = strata::core::gfx12_chunk_step_down(chunk);
+    const int64_t next = chunk > 16384 ? 16384 : 8192;
     std::fprintf(stderr, "strata generate: a %lld-token prompt chunk does not fit beside the %.1f GiB expert cache on this GPU (%s): use --prefill auto:%lld, or a smaller --expert-cache\n",
                  (long long) chunk, cache_gib, why.c_str(), (long long) next);
     std::fflush(stderr);
@@ -1536,10 +1464,7 @@ bool pcie_auto_split_ok() {
 // 0.1.43: the HIP defaults of the decode speed push (route tail skip, measured PCIe share) were measured on gfx1201 (Radeon AI PRO
 // R9700) and apply on gfx1200 / gfx1201 only; every other AMD part (gfx11, gfx906, ...) keeps its earlier behaviour.  CUDA: always true.
 [[maybe_unused]] bool decode_defaults_arch_ok() {
-    int dev = 0;
-    strata::rt::DeviceProps p{};
-    return strata::rt::get_device(&dev) == strata::rt::Ok && strata::rt::get_device_properties(&p, dev) == strata::rt::Ok &&
-           strata::kernels::gfx_arch_is_gfx12_wmma(p.gcnArchName);
+    return false;
 }
 
 /// 0.1.44: the pipelined decode puts the drafter on the first stage's card by default where it was measured (gfx12; the HIP builds
@@ -1557,34 +1482,18 @@ bool pcie_auto_split_ok() {
 /// STRATA_PCIE_FRAC_DEFAULT=old restores the old share; the HIP-only gate keeps every CUDA build on its own measured
 /// values.
 [[maybe_unused]] bool pcie_share_gfx12_default() {
-    if (decode_defaults_arch_ok()) return true;
-    int dev = 0;
-    strata::rt::DeviceProps p{};
-    const bool ok11 = strata::rt::get_device(&dev) == strata::rt::Ok && strata::rt::get_device_properties(&p, dev) == strata::rt::Ok &&
-                      !p.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(p.gcnArchName) &&
-                      !strata::core::gfx11_defaults_disabled(false);
-    (void) strata::rt::last_error();
-    return ok11;
+    return false;
 }
 
 // HIP outside gfx12: the same refinement, opt-in with STRATA_PCIE_FRAC_DEFAULT=auto (#2224), and on by default on discrete
 // gfx103x (#4007) and discrete RDNA3 (gfx1100 / gfx1101 / gfx1102; STRATA_GFX11_DEFAULTS=0 or STRATA_PCIE_FRAC_DEFAULT=old turns it off).
 [[maybe_unused]] bool pcie_auto_fork_arch_ok() {
     static const bool on = [] {
-        int dev = 0;
-        strata::rt::DeviceProps p{};
-        const char* arch = nullptr;
-        if (strata::rt::get_device(&dev) == strata::rt::Ok && strata::rt::get_device_properties(&p, dev) == strata::rt::Ok) arch = p.gcnArchName;
-        else (void) strata::rt::last_error();
         const char* pfd = ::strata::program::RuntimeConfig::value("STRATA_PCIE_FRAC_DEFAULT");
-        if ((pfd == nullptr || pfd[0] == '\0') && strata::kernels::gfx_arch_is_discrete_rdna3(arch) &&
-            strata::core::gfx11_defaults_disabled(false))
-            return false;
-        return strata::pcie_auto_hip_default(arch, spill_discrete_gpu(), strata::qwen_defaults_026(), pfd);
+        return pfd != nullptr && std::strcmp(pfd, "auto") == 0;
     }();
     return on;
-}
-double probe_pcie_h2d_gbps(std::string* samples) {
+}double probe_pcie_h2d_gbps(std::string* samples) {
     constexpr size_t kBytes = 32ull << 20;
     constexpr int kBursts = 6;
     constexpr int kWakeCopies = 8;   // 8 x 32 MiB = 256 MiB continuous DMA train (0 extra VRAM) to wake ASPM / P8 links

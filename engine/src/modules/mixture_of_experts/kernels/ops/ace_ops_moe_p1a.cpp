@@ -93,15 +93,7 @@ inline bool p1a_fast_flags() {
     if (env >= 0) return env == 1;
     // FL=3 (IL+DB, 32 KB LDS) wins on discrete gfx1100/1101/1102 (54..96 CUs), whereas 40-CU Strix Halo (gfx1151)
     // measured ~2.5% faster with FL=0 (16 KB LDS, 2x wave occupancy) at 0.000000e+00 KL.
-    static int arch_fl3[64] = {};
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 64) return false;
-    if (arch_fl3[dev] == 0) {
-        strata::rt::DeviceProps prop{};
-        arch_fl3[dev] = (strata::rt::get_device_properties(&prop, dev) == strata::rt::Ok &&
-                         !prop.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(prop.gcnArchName)) ? 2 : 1;
-    }
-    return arch_fl3[dev] == 2;
+    return false;
 }
 
 void gate_up(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t work_bound,

@@ -21,7 +21,7 @@
 #include <cstring>
 
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__) && !defined(HIP_VERSION) && \
-    !defined(STRATA_ENABLE_HIP) && !defined(GGML_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(STRATA_ENABLE_HIP) && !defined(GGML_USE_HIP) && \
     !defined(STRATA_ENABLE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && \
     (defined(__CUDACC__) || defined(CUDART_VERSION) || defined(CUDA_VERSION))
 #define STRATA_BW_Q4_CUDA_RUNTIME 1

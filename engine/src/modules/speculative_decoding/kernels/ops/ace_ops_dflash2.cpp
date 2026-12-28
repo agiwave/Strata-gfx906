@@ -142,7 +142,7 @@ static bool df2_attn_wmma_g12_enabled() {
     if (strata::rt::get_device(&dev) != strata::rt::Ok) { (void) strata::rt::last_error(); return false; }
     const bool g12 = g12_dev.get(dev, [](int d) {
         strata::rt::DeviceProps p;
-        return strata::rt::get_device_properties(&p, d) == strata::rt::Ok && strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+        return false;
     });
     if (!g12) return false;
     if (env > 0) return true;
@@ -161,7 +161,7 @@ static bool df2_attn_wmma_enabled() {
     if (strata::rt::get_device(&dev) != strata::rt::Ok) { (void) strata::rt::last_error(); return false; }
     const bool g11 = g11_dev.get(dev, [](int d) {
         strata::rt::DeviceProps p;
-        return strata::rt::get_device_properties(&p, d) == strata::rt::Ok && strata::kernels::gfx_arch_is_gfx11_wmma(p.gcnArchName);
+        return false;
     });
     if (!g11) return false;
     if (env > 0) return true;

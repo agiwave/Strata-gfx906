@@ -6,7 +6,6 @@
 
 #include "qwen4_blocks.hpp"
 
-#include "strata/core/arch_defaults.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/memory/kv_format.hpp"
 #include "strata/platform/runtime.hpp"
@@ -1744,19 +1743,6 @@ int qwen4_block_main(int argc, char** argv) {
                      strata::rt::error_string(strata::rt::last_error()));
         return 1;
     }
-    strata::rt::DeviceProps props;
-    const int arch_primary = [] {
-        const char* v = std::getenv("STRATA_PRIMARY_DEVICE");
-        const int n = v != nullptr ? std::atoi(v) : 0;
-        return n > 0 ? n : 0;
-    }();
-    if (strata::rt::get_device_properties(&props, arch_primary) != strata::rt::Ok) {
-        std::fprintf(stderr, "qwen4_blocks: get_device_properties failed: %s\n",
-                     strata::rt::error_string(strata::rt::last_error()));
-        return 1;
-    }
-    const char* arch = props.arch[0] ? props.arch : props.gcnArchName;
-    apply_arch_defaults(arch, props.integrated != 0, 2, true);
     // 与生产 `--native` 预设一致的开关（verify/serve 路径都按这些开关走）。
     gr_set_native_mmvf(true);
     ple_set_native_bf16(true);

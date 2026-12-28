@@ -6,7 +6,6 @@
 #include "ace_runtime.h"
 #include "strata/ace/kernel_registry.hpp"
 #include "strata/platform/runtime.hpp"
-#include "strata/core/arch_defaults.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -28,17 +27,7 @@ bool ace_prefill_f16_active() {
     const int c = cached[dev].load(std::memory_order_relaxed);
     if (c != 0) return c == 2;
     const char* e = std::getenv("STRATA_HIP_PROMPT_F16");
-    ::strata::rt::DeviceProps p{};
-    if (::strata::rt::get_device_properties(&p, dev) != ::strata::rt::Ok) {
-        p.arch[0] = 0;
-        p.integrated = 0;
-    }
-#if defined(_WIN32)
-    constexpr bool kWin = true;
-#else
-    constexpr bool kWin = false;
-#endif
-    const bool on = strata::core::prompt_f16_resolve(e, p.arch, p.integrated != 0, kWin);
+    const bool on = (e != nullptr && e[0] == '1');
     cached[dev].store(on ? 2 : 1, std::memory_order_relaxed);
     return on;
 }

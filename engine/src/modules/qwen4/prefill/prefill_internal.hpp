@@ -48,9 +48,6 @@
 #include "strata/kernels/dflash2.hpp"
 #include "warm_policy.hpp"
 #include "share_rules.hpp"
-#include "strata/core/arch_defaults.hpp"
-#include "strata/core/gfx11_extra.hpp"
-#include "../rules/kfd_quiet.hpp"   // LOAD: the first prompt's buffers at init (integrated gfx11, Linux HIP)
 #include "../rules/pf_alias.hpp"
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)

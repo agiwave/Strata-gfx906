@@ -130,31 +130,14 @@ constexpr int WITER_R97 = 8;
 
 // the WMMA kernel needs gfx12 (gfx1200/gfx1201) or gfx11 (gfx110x/gfx115x: the other fragment layout) code objects
 bool sel_gfx12_device() {
-    static int ok[64] = {};   // per device: 0 unknown, 1 yes, 2 no
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 64) { strata::rt::last_error(); return false; }
-    if (ok[dev] == 0) {
-        strata::rt::DeviceProps prop;
-        ok[dev] = (strata::rt::get_device_properties(&prop, dev) == strata::rt::Ok &&
-                   (std::strncmp(prop.gcnArchName, "gfx1200", 7) == 0 || std::strncmp(prop.gcnArchName, "gfx1201", 7) == 0 ||
-                    strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName)))
-                      ? 1 : 2;
-        strata::rt::last_error();
-    }
-    return ok[dev] == 1;
+    // 设备架构特化分支已移除，统一走通用 ACE 路径。
+    return false;
 }
 
 // RDNA2 (gfx1030-gfx1036): the FP32 tiled scorer's tiling measured there
 bool sel_gfx103_device() {
-    static int ok[64] = {};   // per device: 0 unknown, 1 yes, 2 no
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 64) { strata::rt::last_error(); return false; }
-    if (ok[dev] == 0) {
-        strata::rt::DeviceProps prop;
-        ok[dev] = (strata::rt::get_device_properties(&prop, dev) == strata::rt::Ok && std::strncmp(prop.gcnArchName, "gfx103", 6) == 0) ? 1 : 2;
-        strata::rt::last_error();
-    }
-    return ok[dev] == 1;
+    // 设备架构特化分支已移除，统一走通用 ACE 路径。
+    return false;
 }
 
 // the tail block n_bid of each query: exactly block_scores_kernel's arithmetic for that block
@@ -338,19 +321,8 @@ constexpr int TS_BR = 512;   // key blocks per CTA
 // 131K tokens) and 3.6-4.4x faster in the scorer stage, +8% (131K) to +15% (230K) on a prompt read.  Other wave32 parts have no measurement.
 // Returns 0 (not offered), 1 (gfx1100: only on request), 2 (gfx12: the default).
 int scores_thread_arch() {
-    int device = -1;
-    if (strata::rt::get_device(&device) != strata::rt::Ok) { strata::rt::last_error(); return 0; }
-    static thread_local int cached_device = -1;
-    static thread_local int arch = 0;
-    if (device != cached_device) {
-        strata::rt::DeviceProps properties{};
-        arch = 0;
-        if (strata::rt::get_device_properties(&properties, device) == strata::rt::Ok)
-            arch = gfx_arch_is_gfx12(properties.gcnArchName) ? 2 : gfx_arch_is_discrete_rdna3(properties.gcnArchName) ? 1 : 0;
-        cached_device = device;
-        strata::rt::last_error();
-    }
-    return arch;
+    // 设备架构特化分支已移除，统一走通用 ACE 路径。
+    return 0;
 }
 
 // STRATA_HALO_Q4=1 (the Strix Halo switch, OFF by default; STRATA_HALO_Q4_EXACT=1 its exact form): 0 off, 1 exact, 2 fast
@@ -358,24 +330,8 @@ int scores_thread_arch() {
 // hipDeviceAttributeIntegrated == 1 (a gfx1100 / gfx1201 / 32-CU part keeps every default here).  The same rule as
 // q4lite/q4_halo.hpp, kept local so the shared kernels need no q4lite header.
 int qsa_halo_mode() {
-    static const int env = [] {
-        const char* e = std::getenv("STRATA_HALO_Q4");
-        if (!strata::core::halo_env_truthy(e)) return 0;
-        const char* x = std::getenv("STRATA_HALO_Q4_EXACT");
-        return strata::core::halo_env_truthy(x) ? 1 : 2;
-    }();
-    if (env == 0) return 0;
-    static int ok[64] = {};   // per device: 0 unknown, 1 Strix Halo, 2 not
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 64) { strata::rt::last_error(); return 0; }
-    if (ok[dev] == 0) {
-        strata::rt::DeviceProps p{};
-        int integ = 0;
-        const bool got = strata::rt::get_device_properties(&p, dev) == strata::rt::Ok && strata::rt::device_get_attribute(&integ, strata::rt::DeviceAttr::Integrated, dev) == strata::rt::Ok;
-        strata::rt::last_error();
-        ok[dev] = got && gfx_arch_is_gfx1151(p.gcnArchName) && (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) && integ == 1 ? 1 : 2;
-    }
-    return ok[dev] == 1 ? env : 0;
+    // 设备架构特化分支已移除，统一走通用 ACE 路径。
+    return 0;
 }
 // STRATA_HALO_Q4: the prompt's exact scorer (block_scores_thread_kernel, the warp kernel's bits) from this many live blocks
 // up on the Strix Halo (default 1024 blocks = 4K tokens; STRATA_HALO_Q4_SCORES_MIN overrides).  The gfx12 default above

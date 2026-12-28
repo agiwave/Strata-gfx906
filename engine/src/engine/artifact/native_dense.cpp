@@ -3,7 +3,6 @@
 #include "strata/quant/host_blocks.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/core/dense_arena.hpp"
-#include "strata/core/gfx11_extra.hpp"
 #include "strata/core/run_manifest.hpp"
 #include <cstdlib>
 #include "strata/core/weights.hpp"

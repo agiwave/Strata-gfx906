@@ -41,14 +41,7 @@ inline bool parse_bool_env(const char* v) {
 }
 
 inline bool shared_idx_pool_enabled() {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
     return false;
-#else
-    static const bool on = [] {
-        return parse_bool_env(std::getenv("STRATA_SHARED_IDX_POOL"));
-    }();
-    return on;
-#endif
 }
 
 inline constexpr bool shared_idx_pool_eligible(int64_t idx_block, int64_t page_size, int64_t idx_dim,

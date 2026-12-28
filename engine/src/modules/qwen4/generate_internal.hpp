@@ -1,6 +1,7 @@
 // src/program/generate_internal.hpp - generate.cpp 拆分出的共享 helper / 类型 / 全局声明（内部头）。
 #pragma once
 #include "strata/platform/runtime.hpp"
+#include "strata/core/default_flags.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
 #include "prefill/terminal.hpp"
@@ -32,23 +33,16 @@
 #include "strata/platform/io_priority.hpp"
 #include "rules/adapt_async_default.hpp"
 #include "rules/async_promo.hpp"
-#include "strata/core/arch_defaults.hpp"
 #include "strata/core/r9700_q4_pf.hpp"
 #include "rules/prompt_checkpoint_grid.hpp"
 #include "rules/reader_room.hpp"
 #include "rules/residency_trim.hpp"
-#include "strata/core/kfd_settle.hpp"
-#include "rules/kfd_quiet.hpp"
 #include "rules/kpack_path.hpp"
-#include "rules/volta_forever.hpp"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
 #include "strata/core/page_cache_drop.hpp"
-#include "strata/core/gfx11_extra.hpp"
-#include "strata/core/gfx12_chunk.hpp"
 #include "rules/nv_chunk.hpp"
 #include "rules/device_hits_plan.hpp"
-#include "strata/core/nv_defaults.hpp"
 #include "rules/watchdog_limits.hpp"
 #include "rules/adapt_coverage_rules.hpp"
 #include "rules/low_vram_rules.hpp"
@@ -437,18 +431,6 @@ inline const bool crash_bt_installed = [] {
 // device, drops the arena's registration only when the device finished, and then ends the process by the same signal (the same
 // wait status as before).  Installed only once the card is known to be of that class, only for a signal whose action is still the
 // default (nohup's ignored SIGHUP stays ignored); no signal mask is changed.  A second signal during the stop ends it at once.
-namespace kfdq_exit {
-inline std::atomic<std::atomic<bool>*> g_stop{nullptr};   // the serve loop's STOP flag while it exists
-inline int g_pipe[2] = {-1, -1};
-inline volatile sig_atomic_t g_count = 0;
-inline int g_dev = 0;
-
-void handler(int sig) ;
-
-[[noreturn]] void stop_and_end(int sig) ;
-
-void install(int dev) ;
-}  // namespace kfdq_exit
 
 
 // STRATA_PIPE_BYIELD_NODRAIN=1 (read once; off by default): with the pipelined groups, a BYIELD that reaches the main
@@ -1766,7 +1748,7 @@ struct NibbleCache {
 bool peer_on(const Options& o) ;
 
 /// 多设备通用放置求解（冷专家与 PLE 作为普通资源交给 DevicePlan）。
-strata::platform::DevicePlan plan_qwen4_ple(bool has_peer, uint64_t peer_budget, uint64_t ple_bytes,
+strata::platform::DevicePlan plan_ple_placement(bool has_peer, uint64_t peer_budget, uint64_t ple_bytes,
                                             uint64_t cold_expert_bytes, bool prefer_peer);
 
 /// 进程级启动准备（环境变量/IO/版本与诊断入口）；exit_now 表示调用方应立即返回该退出码。

@@ -46,27 +46,8 @@ inline unsigned grid_pad_rule(unsigned blocks, unsigned waves_per_block, unsigne
 /// The current device's wave slots and wave size, 0 slots where the padding is off (cached per device ordinal).
 struct GridPadDevice { unsigned slots = 0, wave = 32; };
 inline GridPadDevice grid_pad_device() {
-    static const bool enabled = [] {
-        const char* v = std::getenv("STRATA_GRID_PAD");
-        return v && std::strcmp(v, "1") == 0;
-    }();
-    if (!enabled) return {};
-    static thread_local GridPadDevice cache[16];
-    static thread_local bool known[16] = {};
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 16) return {};
-    if (!known[dev]) {
-        strata::rt::DeviceProps p;
-        GridPadDevice d;
-        if (strata::rt::get_device_properties(&p, dev) == strata::rt::Ok && gfx_arch_is_gfx12(p.gcnArchName) &&
-            p.multiProcessorCount > 0 && p.warpSize > 0) {
-            d.slots = unsigned(p.multiProcessorCount) * 64u;   // HIP counts WGPs on gfx12: 32 on the R9700 -> 2048
-            d.wave = unsigned(p.warpSize);
-        }
-        cache[dev] = d;
-        known[dev] = true;
-    }
-    return cache[dev];
+    // 设备相关的 wave 槽位补零规则已移除：grid 尺寸统一由 ACE 后端决定。
+    return {};
 }
 
 inline unsigned grid_pad(unsigned blocks, unsigned threads_per_block) {

@@ -19,7 +19,7 @@
 #include "strata/core/r9700_q4.hpp"
 #include "strata/kernels/window_limits.hpp"
 
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) &&      (defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>))
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) &&      (defined(__CUDACC__) || defined(STRATA_ENABLE_CUDA) || defined(CUDART_VERSION) || __has_include(<cuda_runtime.h>))
 #include "strata/core/kqp_cuda.hpp"
 #define STRATA_R9700_DRAFT_CUDA_BUILT 1
 #endif

@@ -2121,21 +2121,6 @@ int i8_switch_raw() {
     return s;
 }
 int i8_switch_state() { return strata::kernels::i8_switch_effective(i8_switch_raw(), g_i8_mmq_free.load(std::memory_order_relaxed)); }
-// the current device's gcnArchName, read once per device (a HIP card; "" on a CUDA card)
-const char* i8_device_gcn() {
-    static std::mutex mu;
-    static char names[16][64];
-    static bool done[16];
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 16) return "";
-    std::lock_guard<std::mutex> lk(mu);
-    if (!done[dev]) {
-        strata::rt::DeviceProps p{};
-        if (strata::rt::get_device_properties(&p, dev) == strata::rt::Ok) std::snprintf(names[dev], sizeof(names[dev]), "%s", p.gcnArchName);
-        done[dev] = true;
-    }
-    return names[dev];
-}
 // TUNE-0216: the Volta rule of the int8 kernels (i8_expert_rule.hpp, i8_tile_two_blocks; the global grid of I8Smem GG) - on for a compute capability 7.0 card unless
 // STRATA_I8_SM70=0; the multiprocessor's shared memory and the per-block reservation read once per device.  A HIP card: off.
 struct I8Volta {
@@ -2164,10 +2149,10 @@ int native_expert_i8_probe_launch(size_t bytes) noexcept {
 bool native_expert_i8_prompt(const NativeExpertLayout& L, int64_t group_entries) noexcept {
     const int st = i8_switch_state();
     if (st == 0 || group_entries < kI8MinGroupEntries) return false;   // before any device query
-    return i8_expert_takes(st, i8_device_gcn(), group_entries, native_expert_i8_supported(L));
+    return i8_expert_takes(st, nullptr, group_entries, native_expert_i8_supported(L));
 }
 
-bool native_expert_i8_by_default() noexcept { return i8_expert_class_default(i8_switch_raw(), i8_device_gcn(), g_i8_mmq_free.load(std::memory_order_relaxed)); }
+bool native_expert_i8_by_default() noexcept { return i8_expert_class_default(i8_switch_raw(), nullptr, g_i8_mmq_free.load(std::memory_order_relaxed)); }
 void native_expert_i8_set_mmq_free() noexcept { g_i8_mmq_free.store(true, std::memory_order_relaxed); }
 // The P100 class rule (i8_expert_rule.hpp, i8_chunk_default_allows; declared in prefill.cpp, the one caller): is the int8 DEFAULT of this process the one that gives way to the FP16
 // path from the stream floor up?  True only on a Tesla P100 (compute capability 6.0) in a build without MMQ with STRATA_EXPERT_I8 not set; a set value, a build with MMQ, any other
@@ -2182,8 +2167,7 @@ bool native_expert_i8_floor_gated() noexcept {
 int native_expert_i8_few_rows_limit() noexcept {
     static const char* const text = std::getenv("STRATA_I8_FEWROWS");
     if (i8_switch_state() == 0) return 0;
-    int major = 0, minor = 0;
-    return i8_fewrows_limit(text, i8_fewrows_class_default(major, minor));
+    return i8_fewrows_limit(text, kI8FewRowsDefault);
 }
 
 size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, int64_t n_ff) {
@@ -2194,7 +2178,7 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
     static const char* const q4_opt_env = std::getenv("STRATA_Q4_OPT");   // q4_opt_lossy: q4_opt_enabled() but not under STRATA_HALO_Q4_EXACT=1 on the Strix Halo; gfx1030 / 1031 / 1032 need only no "0" and no EXACT switch (#9647)
     const bool q4_d12_ok = (strata::core::q4_opt_lossy() && (!strata::core::rdna23_exact() || q4_opt_env != nullptr)) || (L.d_type == 12 && !(q4_opt_env != nullptr && q4_opt_env[0] == '0') &&
-                           !strata::core::rdna23_exact() && !strata::core::q4_arch_exact() && gfx_arch_is_gfx103x_i8(i8_device_gcn()));
+                           !strata::core::rdna23_exact() && !strata::core::q4_arch_exact());
     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block

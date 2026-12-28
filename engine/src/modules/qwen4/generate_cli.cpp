@@ -6,7 +6,7 @@ namespace strata::program::generate_detail {
 
 // 多设备通用放置：将冷专家与 PLE 作为普通资源交给同一套 DevicePlan 求解器，
 // 不再在 qwen4 中手写 budget/冷专家/PLE 的专属判断。
-strata::platform::DevicePlan plan_qwen4_ple(bool has_peer, uint64_t peer_budget, uint64_t ple_bytes,
+strata::platform::DevicePlan plan_ple_placement(bool has_peer, uint64_t peer_budget, uint64_t ple_bytes,
                                             uint64_t cold_expert_bytes, bool prefer_peer) {
     using namespace strata::platform;
     std::vector<DeviceCapabilities> topo;
@@ -87,7 +87,7 @@ int prepare_generate_process(int argc, char** argv, bool& exit_now) {
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
-            std::printf("qwen4exp\n");
+            std::printf("%s\n", strata::model_family_runnable_list().c_str());
             exit_now = true;
             return 0;
         }
@@ -142,33 +142,10 @@ int prepare_generate_process(int argc, char** argv, bool& exit_now) {
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; staging instead of pin-in-place (see above)
     else if (::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP") && ::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP")[0] == '1')
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
-    // XFER (kfd_quiet.hpp): on an integrated gfx11 (every GPU node of the KFD topology a gfx1103 / gfx1150 / gfx1151: the class is
-    // read from the topology files, since the device properties need HIP up) and on a discrete RDNA2 card (#9873: every GPU node a
-    // gfx1030 / gfx1031 / gfx1032) the same setting by default, so that no pageable source of a copy (the check's vectors at load,
-    // the lent refill's blobs without a registered arena) becomes a userptr the kernel can move under a running dispatch, and on
-    // RDNA2 so that tens of GB of expert complement do not exhaust the IOMMU through KFD SVM DMA mappings in Translated mode.
-    // A value the caller set wins; STRATA_KFD_QUIET(_XFER)=0 sets nothing.
-    {
-        const auto nodes = strata::core::kfd_quiet::read_topology("/sys/class/kfd/kfd/topology/nodes");
-        const bool cls = strata::core::kfd_quiet::nodes_in_class(nodes) || strata::core::kfd_quiet::nodes_in_rdna2_class(nodes);
-        if (const char* v = strata::core::kfd_quiet::xfer_value(cls, ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET"), ::strata::program::RuntimeConfig::value("STRATA_KFD_QUIET_XFER"),
-                                                               ::strata::program::RuntimeConfig::value("GPU_PINNED_MIN_XFER_SIZE"))) {
-            setenv("GPU_PINNED_MIN_XFER_SIZE", v, 0);
-            if (::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr)
-                std::fprintf(stderr, "strata trace: kfd quiet: GPU_PINNED_MIN_XFER_SIZE=%s (pageable copies staged by the runtime)\n", v);
-        }
-    }
     {   // #5060: a package built against a kpack ROCm carries rocBLAS's device code in <exe folder>/kpack; point the kpack loader at it
         // (kpack_path.hpp).  No such folder (every release package) = nothing set; a value the caller set wins.
         const std::string kp = strata::core::kpack_path::apply(strata::core::kpack_path::exe_dir());
         if (!kp.empty() && ::strata::program::RuntimeConfig::value("STRATA_TRACE") != nullptr) std::fprintf(stderr, "strata trace: ROCM_KPACK_PATH=%s\n", kp.c_str());
-    }
-    // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM — EXCEPT when
-    // running on sm_70 (V100 / Titan V) through the volta-forever libcuda shim, where EAGER forces multi-minute JIT
-    // translation of unused sm_80+/sm_90+/sm_120 kernels (volta_forever.hpp switches the default to LAZY).
-    if (strata::core::apply_default_cuda_module_loading()) {
-        std::fprintf(stderr, "strata: volta-forever detected (%s): setting CUDA_MODULE_LOADING=LAZY\n",
-                     strata::core::volta_forever_version_str() ? strata::core::volta_forever_version_str() : "env");
     }
     if (launch_blocking())
         std::fprintf(stderr, "warning: CUDA_LAUNCH_BLOCKING=1: the verify windows cannot run with blocking launches, so "
@@ -975,7 +952,7 @@ int resolve_generate_device_policy(Options& o) {
                 }
                 if (ple_bytes > 0) {
                     const strata::platform::DevicePlan plan =
-                        plan_qwen4_ple(true, o.hip_budget_bytes, ple_bytes, 0, true);
+                        plan_ple_placement(true, o.hip_budget_bytes, ple_bytes, 0, true);
                     if (plan.ple_owner != 0) {
                         std::fprintf(stderr, "strata generate: device plan places PLE on %s; cold device budget %llu B is smaller than the PLE table (%llu B); raise the budget or use --ple-device cpu\n",
                                      plan.describe().c_str(), (unsigned long long) o.hip_budget_bytes,
