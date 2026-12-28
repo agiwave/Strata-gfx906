@@ -26,7 +26,6 @@ int strata_program_generate_main(int argc, char** argv) {
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
     strata::spec::SuffixDrafter::set_v2_default(false);   // REVIEW-NV M3: the released suffix index unless R9700/KQP-AMD or the main card takes the #8211 defaults (below)
     strata::spec::SuffixDrafter::set_v3_default(false);
-    strata::spec::SuffixDrafter::set_sam_default(false);     // 128K Incremental SAM (off unless STRATA_R9700_Q4=1 or STRATA_KQP_R9700/STRIX)
     const bool user_device_hits_env = (std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr);
     bool auto_device_hits_env = false;
     {   // 多设备能力快照：ACE 按设备后端 JIT/翻译内核，Strata 不再按单一编译架构拒绝设备；
@@ -22945,14 +22944,7 @@ int strata_program_generate_main(int argc, char** argv) {
             
             if (sfx_on) {
                 sfx.reset();
-                if (sfx.sam_mode() && !ids.empty()) {
-                    std::vector<int32_t> ids32(ids.size());
-                    for (size_t i = 0; i < ids.size(); ++i) ids32[i] = (int32_t) ids[i];
-                    
-                    sfx.append(ids32.data(), ids32.size());
-                } else {
-                    for (int64_t t : ids) sfx.append((int32_t) t);
-                }
+                for (int64_t t : ids) sfx.append((int32_t) t);
                 sfx.set_prompt_len(ids.size());
             }
             if (o.lookup_chain > 0) {

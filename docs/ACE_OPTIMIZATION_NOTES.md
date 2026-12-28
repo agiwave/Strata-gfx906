@@ -65,3 +65,8 @@ agierCompute（ACE）时参考。ACE 是唯一计算后端，以下条目不应�
 - 删除 `wmma_gemm.h`（RDNA3 WMMA FP16/BF16 GEMM 声明，无调用）及 include。
 - 删除 DFlash2 `df2_attn_wmma_g12_enabled` / `df2_attn_wmma_enabled` 与 gfx11/gfx12 WMMA attention 发射分支，`df2_attention_rows` 统一走 ACE `ace_kref_attn_part_kernel_v0`；`df2_bf16_ring_supported` 返回 false；BF16/gfx12 sparse 入口明确报错不再指向设备内核。
 - 删除 QSA prompt attention 的 `qsa_hip_wmma_active`、`qsa_prompt_attn_matrix_cores_gfx12` 设备命名桩及声明；`gfx12_iq2s_default` 改为 false。
+
+## 2026-12-28 简化第五批（SAM/R9700 与选择器设备分支）
+- 删除 `SuffixDrafter` 的 128K Incremental SAM 引擎（`SamEngine`、`SamProposal`/`SamBranch`、`STRATA_R9700_Q4_SAM` 默认与 `sam_mode_` 分支）；保留原有 n-gram 后缀路径。SAM 的 O(1) 摊还后缀自动机与多分支概率标定思路属于 R9700 专用优化，后续若需要应由 ACE/引擎通用调度层按数据规模统一实现。
+- 清理 `ace_ops_qsa_select.cpp` 中 gfx11/gfx12 WMMA 宏与常量、`sel_gfx12_device`/`sel_gfx103_device` 卡型判断、`rdna2_tiles` 双分支、`STRATA_SELECT_WMMA`/`STRATA_HALO_Q4_SELECT_WMMA` 开关与 `hip_wmma_used` 死分支；SIMT 选择统一使用 32/64 分块。
+- `vmm.hpp` 去掉 Linux gfx103 特例判断（该 VMM 层已是纯运行时能力查询的桩）。

@@ -21,7 +21,7 @@ inline bool hip_vmm_enabled(const char* gcn_arch, bool linux_host, bool win_host
         if (env[0] == '1') return true;
     }
     if (win_host) return false;
-    if (linux_host && gcn_arch != nullptr && std::strncmp(gcn_arch, "gfx103", 6) == 0) return false;
+    (void) gcn_arch; (void) linux_host;
     return true;
 }
 

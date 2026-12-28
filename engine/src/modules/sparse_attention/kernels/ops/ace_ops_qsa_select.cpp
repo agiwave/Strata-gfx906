@@ -81,58 +81,6 @@ constexpr int TC_KS = IDX_DIM + 4;               // key row stride
 //   a lane ends up with 8 consecutive blocks of ONE query, written as one run.  No LDS for keys: a lane reads its
 //   32-byte slice of the key row from global (the 16 query tiles of a launch re-read them from L2); the queries are
 //   split once per CTA into LDS.
-// gfx11 (RDNA3 / RDNA3.5) has the same instruction with another fragment layout: a lane holds all 16 k of its row
-// (A) or column (B) - lanes 16..31 repeat lanes 0..15 - and D[2i + l/16][l%16]; SEL_KL is the k per lane, SEL_KOFF(g)
-// the first, SEL_ROW(i, g) the D row of element i.  Same products, same order per element as on gfx12.
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) ||      defined(__gfx1151__) || defined(__gfx1152__)
-#define STRATA_SEL_GFX12 0
-#define STRATA_SEL_GFX11 1
-#else
-#define STRATA_SEL_GFX12 0
-#define STRATA_SEL_GFX11 0
-#endif
-constexpr int SEL_KL = 8;
-#define SEL_KOFF(g) ((g) * 8)
-#define SEL_ROW(i, g) ((g) * 8 + (i))
-constexpr int WQT = 16;                    // queries per CTA (the N of one WMMA)
-constexpr int WITER = 4;                   // key tiles per warp (the CTA covers 4 warps * WITER * 16 blocks)
-constexpr int WQS = IDX_DIM + 8;           // bf16 elements per LDS row: 272 bytes, conflict-free 16-byte reads
-
-
-// the bf16 pieces of x as fp32 bit patterns whose upper 16 bits are the bf16 (lower 16 are zero)
-
-
-
-
-
-
-// ---- R9700 (gfx1201, STRATA_R9700_Q4=1): FP16 WMMA block scorers (32,768 B LDS -> 2 CTAs/CU!) ----
-// 1-slice FP16 WMMA: WQT=32 (8 waves = 2 Q-tiles x 4 B-tiles), 1 WMMA vs 6 BF16 WMMAs (6x less compute!),
-// 0-bank-conflict XOR-swizzled sq[4][32][128] (exact 32,768 B, register-only nb_q/hi_nbid via warp shuffle!).
-// 2-slice FP16 WMMA (exact mode / fallback): WQT=16 (4 waves), hi+lo FP16 (21-bit FP32-exact), 3 WMMAs, exact 32,768 B LDS.
-
-
-constexpr int WQT_R97 = 32;
-constexpr int WITER_R97 = 8;
-
-
-
-
-
-
-
-// the WMMA kernel needs gfx12 (gfx1200/gfx1201) or gfx11 (gfx110x/gfx115x: the other fragment layout) code objects
-bool sel_gfx12_device() {
-    // 设备架构特化分支已移除，统一走通用 ACE 路径。
-    return false;
-}
-
-// RDNA2 (gfx1030-gfx1036): the FP32 tiled scorer's tiling measured there
-bool sel_gfx103_device() {
-    // 设备架构特化分支已移除，统一走通用 ACE 路径。
-    return false;
-}
-
 // the tail block n_bid of each query: exactly block_scores_kernel's arithmetic for that block
 
 
@@ -152,15 +100,11 @@ bool sel_gfx103_device() {
 
 // The FP32 tiled scores and the tail block; false when the grid does not fit.  `rdna2_tiles`: gfx103x's tiling.
 static bool block_scores_simt(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps,
-                              int64_t nq, int64_t max_blocks, int64_t reach, float* scores, strata::rt::Stream stream,
-                              bool rdna2_tiles) {
-    const int64_t qt = 32, nb = rdna2_tiles ? 128 : 64;
+                              int64_t nq, int64_t max_blocks, int64_t reach, float* scores, strata::rt::Stream stream) {
+    const int64_t qt = 32, nb = 64;
     const strata::rt::Dim3 grid((unsigned) ((reach + nb - 1) / nb), (unsigned) ((nq + qt - 1) / qt));
     if (grid.y > 65535) return false;
-    if (rdna2_tiles)
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_scores_simt_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(stream), pooled, q_idx, steps, nq, max_blocks, reach, scores);
-    else
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_scores_simt_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(stream), pooled, q_idx, steps, nq, max_blocks, reach, scores);
+     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_scores_simt_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(stream), pooled, q_idx, steps, nq, max_blocks, reach, scores);
      ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_scores_tail_kernel"), ::strata::rt::to_dim3(((unsigned) nq)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)(stream), dead, q_idx, steps, max_blocks, scores);
     const strata::rt::Error e = strata::rt::last_error();
     if (e != strata::rt::Ok) { std::fprintf(stderr, "qsa_block_scores (simt): %s\n", strata::rt::error_string(e)); std::exit(1); }
@@ -576,20 +520,6 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
-    // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
-    // kernel (254/256 queries the same), so the default keeps the warp kernel; every other target keeps it too (false)
-    static const bool wmma_env = [] {
-        const char* v = std::getenv("STRATA_SELECT_WMMA");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
-    // STRATA_HALO_Q4 fast form + STRATA_HALO_Q4_SELECT_WMMA=1 (opt-in; STRATA_SELECT_WMMA unset): the same WMMA scorer on the
-    // Strix Halo (not bitwise: a few cells flip at the cut-off).  Off by default: the Halo switch keeps the exact scorer.
-    static const bool halo_wmma_sub = [] {
-        const char* s = std::getenv("STRATA_HALO_Q4_SELECT_WMMA");
-        return std::getenv("STRATA_SELECT_WMMA") == nullptr && s != nullptr && s[0] == '1';
-    }();
-    const int r9700_sel = 0;
-    const bool wmma_on = wmma_env || (halo_wmma_sub && qsa_halo_mode() == 2);
     // any HIP card: the FP32 tiled scorer, opt-in as on CUDA (STRATA_SELECT_SIMT=1; another summation order than the
     // warp kernel, so the default keeps the warp kernel).  RX 6900 XT, 256 queries at 128K: 2.71 -> 0.587 ms
     // STRATA_SELECT_SIMT=2 (#2071): block_scores_simt2_kernel, 32 x 128 tiles with the next K chunk in registers (the same
@@ -609,18 +539,17 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const char* v = std::getenv("STRATA_SELECT_ALT_MIN_TOKENS");
         return v != nullptr && v[0] != 0 ? (int64_t) std::atoll(v) : (int64_t) -1;
     }();
-    if (simt_v != 0 || wmma_on) {
+    if (simt_v != 0) {
         const int64_t reach_all = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         const int64_t min_tok = alt_min_env >= 0 ? alt_min_env : (simt_env < 0 && simt_v == 2 ? (int64_t) 28672 : (int64_t) 0);
         if (reach_all * R < min_tok) return false;
     }
     if (simt_v!=0) {
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-        const bool rdna2 = sel_gfx103_device();
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
             std::fprintf(stderr, "qsa select: FP32 tiled scorer (STRATA_SELECT_SIMT=%d), tiles %s\n", simt_v,
-                         simt_v == 2 ? "simt2 32x128 (#2071)" : rdna2 ? "32/128/16/8 (gfx103x)" : "32/64/32/4");
+                         simt_v == 2 ? "simt2 32x128 (#2071)" : "32/64/32/4");
         if (simt_v == 2) {
             const strata::rt::Dim3 grid((unsigned) ((reach + 127) / 128), (unsigned) ((nq + 31) / 32));
             if (grid.y > 65535) return false;
@@ -634,7 +563,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             return true;
         }
         strata::dispatch::Stats::get().note("qsa_pf_simt1");
-        return block_scores_simt(pooled, dead, q_idx, steps, nq, max_blocks, reach, scores, (strata::rt::Stream) stream, rdna2);
+        return block_scores_simt(pooled, dead, q_idx, steps, nq, max_blocks, reach, scores, (strata::rt::Stream) stream);
     }
 }
 
@@ -945,20 +874,13 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
      ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("k_qsa_sample_threshold"), ::strata::rt::to_dim3(((unsigned) nq)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), pooled, q_idx, steps, max_blocks, target_cands, d_theta, d_cnt, d_fail);
 
     // Pass 2: Tiled scan filtering score >= theta_i - 1e-4 in registers -> global shortlist
-    bool use_tc = false;
-    bool hip_wmma_used = false;
-    
-    if (!hip_wmma_used) {
+    {
         const strata::rt::Dim3 grid((unsigned) ((reach + 255) / 256), (unsigned) nq);
          ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("k_qsa_fp32_shortlist"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), pooled, dead, q_idx, steps, nq, max_blocks, reach, d_theta, d_shortlist, d_cnt);
     }
 
     // Pass 3: 4-pass 8-bit radix cutoff on packed (ordered_fp32(score) << 32) | (~block_id)
-    if (exact || hip_wmma_used) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("k_qsa_radix64_expand"), ::strata::rt::to_dim3(((unsigned) nq)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), d_shortlist, d_cnt, steps, cap, ids, d_fail);
-    } else {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("k_qsa_radix64_expand"), ::strata::rt::to_dim3(((unsigned) nq)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), d_shortlist, d_cnt, steps, cap, ids, d_fail);
-    }
+    ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("k_qsa_radix64_expand"), ::strata::rt::to_dim3(((unsigned) nq)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), d_shortlist, d_cnt, steps, cap, ids, d_fail);
 
     // Automatic on-GPU fallback for any query that overflowed/underflowed shortlist (0 D2H sync!)
      ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("k_qsa_lsa_fallback"), ::strata::rt::to_dim3(((unsigned) nq)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), pooled, dead, q_idx, steps, max_blocks, cap, d_fail, ids);
