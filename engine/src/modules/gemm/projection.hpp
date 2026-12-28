@@ -34,7 +34,7 @@ bool native_proj(strata::prefill::Gemm& gm, const core::WeightRef* w, const uint
                  const uint16_t* X_bf16 = nullptr);
 
 bool bf16_proj(strata::prefill::Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T,
-               const std::string& name, std::string& err, int64_t ldy = 0, const uint16_t* X_lo = nullptr,
-               int64_t ldx = 0, void* stream = nullptr, bool x_f16 = false);
+               const std::string& name, std::string& err, int64_t ldy = 0, int64_t ldx = 0,
+               void* stream = nullptr);
 
 }  // namespace strata::gemm

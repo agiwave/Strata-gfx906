@@ -6,9 +6,9 @@
  * 两个内核共用 64x64 分块和 (16,16,1) 线程块，每线程 4x4 输出：
  *  - ace_prefill_gemm: float 共享 tile（行距 17 去 bank 冲突）+ 标量 k_fma 通用路径，
  *    支持任意 K 尾块与 BF16/FP16 权重/激活组合；每个输出按 K 顺序标量 fma，位级不变。
- *  - ace_prefill_gemm_f16: 双 FP16 特化路径，直接把 16B 全局载入的打包 half2 写入
- *    共享内存（行距 9），用 k_f16x2_dot 做打包 f16 点积累加；共享占用仅 4.6 KB，
- *    且省去逐元素解包/广播写回，K 需为 16 的倍数（宿主按条件选择）。
+ *  - ace_prefill_gemm_f16: 打包 FP16 MMA 路径（flags 同样区分 X/W 源格式，BF16
+ *    源在载入共享内存时转成 FP16），共享占用仅 4.6 KB，K 需为 16 的倍数
+ *    （宿主按条件选择）。
  */
 #include "ace.h"
 
@@ -192,7 +192,8 @@ ACE_KERNEL(ace_prefill_gemm_f16,
     void ace_prefill_gemm_f16(const unsigned short* x, const unsigned short* w, float* y,
                               long long ldx, long long ldy, long long nt, long long N, long long K,
                               float beta, int flags) {
-        (void) flags;
+        const int x_f16 = flags & 1;
+        const int w_f16 = (flags >> 1) & 1;
         const int tx = LID_X;
         const int ty = LID_Y;
         const int lid = ty * 16 + tx;
@@ -217,71 +218,39 @@ ACE_KERNEL(ace_prefill_gemm_f16,
         const long long grow_b = bn + brow;
         const int sbase_b = brow * LD + bsub;
         for (long long k0 = 0; k0 < K; k0 += 64) {
+            unsigned int va[16];
+            unsigned int vb[8];
+            for (int j = 0; j < 16; ++j) va[j] = 0;
+            for (int j = 0; j < 8; ++j) vb[j] = 0;
             if (k0 + 64 <= K) {
-                unsigned int va0 = 0; unsigned int va1 = 0; unsigned int va2 = 0; unsigned int va3 = 0;
-                unsigned int va4 = 0; unsigned int va5 = 0; unsigned int va6 = 0; unsigned int va7 = 0;
-                unsigned int va8 = 0; unsigned int va9 = 0; unsigned int va10 = 0; unsigned int va11 = 0;
-                unsigned int va12 = 0; unsigned int va13 = 0; unsigned int va14 = 0; unsigned int va15 = 0;
                 if (grow_a < nt && x != 0) {
                     const unsigned short* p = x + grow_a * ldx + k0 + (lid & 1) * 32;
-                    if ((((unsigned long long)p) & 15ULL) == 0ULL) {
+                    if (x_f16 && ((((unsigned long long) p) & 15ULL) == 0ULL)) {
                         const unsigned int* p4 = (const unsigned int*) p;
-                        k_vload4u_a(p4, 0, va0, va1, va2, va3);
-                        k_vload4u_a(p4, 1, va4, va5, va6, va7);
-                        k_vload4u_a(p4, 2, va8, va9, va10, va11);
-                        k_vload4u_a(p4, 3, va12, va13, va14, va15);
+                        k_vload4u_a(p4, 0, va[0], va[1], va[2], va[3]);
+                        k_vload4u_a(p4, 1, va[4], va[5], va[6], va[7]);
+                        k_vload4u_a(p4, 2, va[8], va[9], va[10], va[11]);
+                        k_vload4u_a(p4, 3, va[12], va[13], va[14], va[15]);
                     } else {
                         for (int j = 0; j < 16; ++j) {
                             const unsigned int z = (unsigned int) p[j * 2] | ((unsigned int) p[j * 2 + 1] << 16);
-                            if (j == 0) va0 = z;
-                            if (j == 1) va1 = z;
-                            if (j == 2) va2 = z;
-                            if (j == 3) va3 = z;
-                            if (j == 4) va4 = z;
-                            if (j == 5) va5 = z;
-                            if (j == 6) va6 = z;
-                            if (j == 7) va7 = z;
-                            if (j == 8) va8 = z;
-                            if (j == 9) va9 = z;
-                            if (j == 10) va10 = z;
-                            if (j == 11) va11 = z;
-                            if (j == 12) va12 = z;
-                            if (j == 13) va13 = z;
-                            if (j == 14) va14 = z;
-                            if (j == 15) va15 = z;
+                            va[j] = strata_ace_cvt16x2_f16(z, x_f16);
                         }
                     }
                 }
-                unsigned int* da = sha + sbase_a;
-                k_vstore4u_a(da, 0, va0, va1, va2, va3);
-                k_vstore4u_a(da, 1, va4, va5, va6, va7);
-                k_vstore4u_a(da, 2, va8, va9, va10, va11);
-                k_vstore4u_a(da, 3, va12, va13, va14, va15);
-                unsigned int vb0 = 0; unsigned int vb1 = 0; unsigned int vb2 = 0; unsigned int vb3 = 0;
-                unsigned int vb4 = 0; unsigned int vb5 = 0; unsigned int vb6 = 0; unsigned int vb7 = 0;
                 if (grow_b < N && w != 0) {
                     const unsigned short* p = w + grow_b * K + k0 + (lid & 3) * 16;
-                    if ((((unsigned long long)p) & 15ULL) == 0ULL) {
+                    if (w_f16 && ((((unsigned long long) p) & 15ULL) == 0ULL)) {
                         const unsigned int* p4 = (const unsigned int*) p;
-                        k_vload4u_a(p4, 0, vb0, vb1, vb2, vb3);
-                        k_vload4u_a(p4, 1, vb4, vb5, vb6, vb7);
+                        k_vload4u_a(p4, 0, vb[0], vb[1], vb[2], vb[3]);
+                        k_vload4u_a(p4, 1, vb[4], vb[5], vb[6], vb[7]);
                     } else {
                         for (int j = 0; j < 8; ++j) {
                             const unsigned int z = (unsigned int) p[j * 2] | ((unsigned int) p[j * 2 + 1] << 16);
-                            if (j == 0) vb0 = z;
-                            if (j == 1) vb1 = z;
-                            if (j == 2) vb2 = z;
-                            if (j == 3) vb3 = z;
-                            if (j == 4) vb4 = z;
-                            if (j == 5) vb5 = z;
-                            if (j == 6) vb6 = z;
-                            if (j == 7) vb7 = z;
+                            vb[j] = strata_ace_cvt16x2_f16(z, w_f16);
                         }
                     }
                 }
-                unsigned int* db = shb + sbase_b;
-                k_vstore4u_a(db, 0, vb0, vb1, vb2, vb3);
-                k_vstore4u_a(db, 1, vb4, vb5, vb6, vb7);
             } else {
                 for (int j = 0; j < 16; ++j) {
                     unsigned int z = 0;
@@ -290,8 +259,9 @@ ACE_KERNEL(ace_prefill_gemm_f16,
                         const unsigned short* p = x + grow_a * ldx + col;
                         if (col + 1 < K) z = (unsigned int) p[0] | ((unsigned int) p[1] << 16);
                         else if (col < K) z = (unsigned int) p[0];
+                        z = strata_ace_cvt16x2_f16(z, x_f16);
                     }
-                    sha[sbase_a + j] = z;
+                    va[j] = z;
                 }
                 for (int j = 0; j < 8; ++j) {
                     unsigned int z = 0;
@@ -300,10 +270,19 @@ ACE_KERNEL(ace_prefill_gemm_f16,
                         const unsigned short* p = w + grow_b * K + col;
                         if (col + 1 < K) z = (unsigned int) p[0] | ((unsigned int) p[1] << 16);
                         else if (col < K) z = (unsigned int) p[0];
+                        z = strata_ace_cvt16x2_f16(z, w_f16);
                     }
-                    shb[sbase_b + j] = z;
+                    vb[j] = z;
                 }
             }
+            unsigned int* da = sha + sbase_a;
+            unsigned int* db = shb + sbase_b;
+            k_vstore4u_a(da, 0, va[0], va[1], va[2], va[3]);
+            k_vstore4u_a(da, 1, va[4], va[5], va[6], va[7]);
+            k_vstore4u_a(da, 2, va[8], va[9], va[10], va[11]);
+            k_vstore4u_a(da, 3, va[12], va[13], va[14], va[15]);
+            k_vstore4u_a(db, 0, vb[0], vb[1], vb[2], vb[3]);
+            k_vstore4u_a(db, 1, vb[4], vb[5], vb[6], vb[7]);
             BARRIER();
             for (int kk = 0; kk < 4; ++kk) {
                 const unsigned int* bp = &shb[wn * 32 * LD + kk * 8];
@@ -348,14 +327,5 @@ ACE_KERNEL(ace_prefill_gemm_f16,
     }
 )
 
-ACE_KERNEL(ace_bf16_to_f16,
-    void ace_bf16_to_f16(const unsigned short* in, unsigned short* out, long long n) {
-        const long long i = (long long)BID_X * BSIZE_X + LID_X;
-        if (i >= n) return;
-        out[i] = k_f32_to_f16(k_bf16_to_f32(in[i]));
-    }
-)
-
 ace_kernel_t strata_ace_get_ace_prefill_gemm(void) { return _ace_get_ace_prefill_gemm(); }
 ace_kernel_t strata_ace_get_ace_prefill_gemm_f16(void) { return _ace_get_ace_prefill_gemm_f16(); }
-ace_kernel_t strata_ace_get_ace_bf16_to_f16(void) { return _ace_get_ace_bf16_to_f16(); }

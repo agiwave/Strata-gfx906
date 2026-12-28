@@ -31,7 +31,6 @@ struct SharedExpertGateArgs {
     strata::prefill::Gemm& gemm;
     const core::LayerView& v;
     const uint16_t* mixed_bf = nullptr;
-    const uint16_t* mixed_bf_lo = nullptr;
     float* sg = nullptr;
     float* temp = nullptr;   ///< 未对齐 sg 时的临时输出
     int64_t T = 0;

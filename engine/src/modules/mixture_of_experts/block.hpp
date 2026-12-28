@@ -54,7 +54,6 @@ struct MoeRouterArgs {
     strata::prefill::Gemm& gemm;
     const core::LayerView& v;
     const uint16_t* mixed_bf = nullptr;
-    const uint16_t* mixed_bf_lo = nullptr;
     float* logits = nullptr;
     int32_t* ids = nullptr;
     float* weights = nullptr;

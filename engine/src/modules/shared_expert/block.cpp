@@ -29,9 +29,6 @@ bool shared_expert_gate_prefill(const SharedExpertGateArgs& args) {
     const bool misaligned = (reinterpret_cast<uintptr_t>(args.sg) & 7u) != 0;
     float* dst = misaligned ? args.temp : args.sg;
     args.gemm.bf16(args.mixed_bf, (const uint16_t*) w->data, dst, args.T, 1, strata::core::kCompiledGeometry.n_embd);
-    if (args.mixed_bf_lo)
-        args.gemm.bf16(args.mixed_bf_lo, (const uint16_t*) w->data, dst, args.T, 1,
-                       strata::core::kCompiledGeometry.n_embd, 0, 1.0f);
     if (misaligned && strata::rt::memcpy_async(args.sg, dst, (size_t) args.T * sizeof(float),
                                                strata::rt::CopyDeviceToDevice, cs) != strata::rt::Ok) {
         *args.err = std::string(args.where) + " copy failed";

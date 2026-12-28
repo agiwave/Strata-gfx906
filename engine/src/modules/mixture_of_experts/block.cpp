@@ -117,8 +117,7 @@ bool moe_router_prefill(const MoeRouterArgs& args) {
         *args.err = args.v.name("ffn_gate_inp.weight") + " is missing";
         return false;
     }
-    if (!bf16_proj(args.gemm, w, args.mixed_bf, args.logits, args.T, args.v.name("ffn_gate_inp.weight"), *args.err, 0,
-                   args.mixed_bf_lo))
+    if (!bf16_proj(args.gemm, w, args.mixed_bf, args.logits, args.T, args.v.name("ffn_gate_inp.weight"), *args.err, 0))
         return false;
     strata::prefill::route(args.logits, args.ids, args.weights, args.T, args.n_expert, cs);
     return true;

@@ -51,7 +51,7 @@ std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
         const auto* a = static_cast<const strata::per_layer_embedding::PlePrefillBatchArgs*>(call.args);
         if (!a->gemm || !a->pw || !a->err) return kInvalidArgument;
         return strata::per_layer_embedding::ple_prefill_batch(*a->gemm, a->region, *a->pw, a->emb_base, a->r_base, a->hist,
-                                                 a->rows, a->step, a->low_part, a->n_embd, a->r_stride,
+                                                 a->rows, a->step, a->n_embd, a->r_stride,
                                                  a->stream, *a->err, a->where)
                    ? kOk
                    : kRuntimeError;

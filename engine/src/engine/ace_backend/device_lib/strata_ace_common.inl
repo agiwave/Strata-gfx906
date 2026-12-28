@@ -28,13 +28,11 @@
         int exact_t;   /* 9s：gr_down_staged_kernel<MAX_T,true> 的 EXACT_T */
         int max_t;     /* 9s：staged 模板常量 MAX_T（k0 = BID_Y * max_t） */
     } strata_ace_gr_t;
-    /* 9f：prefill 超连接族打包参数（宿主侧由 ace_gateway 适配层逐字段填充；
-     * act_f16 对应原生设备全局 g_act_f16：0=act16 走 bf()，1=act16 走 hf_sat()）。 */
+    /* 9f：prefill 超连接族打包参数（16 位激活统一为 FP16）。 */
     typedef struct {
         const float* lo;
         unsigned int* lo16;
         long long n4;
-        int act_f16;
     } strata_ace_gr_silu4_t;
     typedef struct {
         const float* R;
@@ -45,8 +43,6 @@
         unsigned short* mixed16;
         long long Tn;
         unsigned short* mixed_h;
-        unsigned short* mixed16_lo;
-        int act_f16;
     } strata_ace_gr_mix_t;
     typedef struct {
         float* R;
@@ -57,10 +53,7 @@
         float eps;
         float* rs_out;
         unsigned short* xn16;
-        unsigned short* xn16_lo;
         long long ldx;
-        int f16img;
-        int act_f16;
     } strata_ace_gr_wnr_t;
     /* 9i：RopeTab 镜像（native_rope.cu / prefill kernels.cu 按值参数） */
     typedef struct {
@@ -218,6 +211,14 @@
         if (f > 65504.0f && !inf) f = 65504.0f;
         else if (f < -65504.0f && !inf) f = -65504.0f;
         return k_f32_to_f16(f);
+    }
+    /* 32 位打包的两个 16 位值：is_f16 非 0 原样返回 FP16 位型，为 0 时把 BF16 位型转成 FP16 位型。 */
+    unsigned int strata_ace_cvt16x2_f16(unsigned int z, int is_f16) {
+        if (is_f16) return z;
+        float f0;
+        float f1;
+        k_bf16x2_to_f32(z, f0, f1);
+        return (unsigned int) k_f32_to_f16(f0) | ((unsigned int) k_f32_to_f16(f1) << 16);
     }
     /* 8 个 bf16（打包在一个 uint4 的 4 个 u32）与 8 个 float 的 fma 链，
      * 顺序与原生 dot8u / unpack8 逐位一致。 */

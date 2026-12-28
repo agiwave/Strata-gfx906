@@ -20,18 +20,6 @@ void strata_ace_kernels_devlib_pullin(void);
 
 namespace strata { namespace ace {
 
-bool ace_prefill_f16_active() {
-    static std::atomic<int> cached[64];
-    int dev = ::strata::rt::current_device();
-    if (dev < 0 || dev >= 64) return true;
-    const int c = cached[dev].load(std::memory_order_relaxed);
-    if (c != 0) return c == 2;
-    const char* e = std::getenv("STRATA_HIP_PROMPT_F16");
-    const bool on = (e != nullptr && e[0] == '1');
-    cached[dev].store(on ? 2 : 1, std::memory_order_relaxed);
-    return on;
-}
-
 struct LookupStat {
     std::atomic<unsigned long long> hit{0};
     std::atomic<unsigned long long> miss{0};
@@ -39,10 +27,6 @@ struct LookupStat {
 static LookupStat g_lookup;
 
 } }  // namespace strata::ace
-
-extern "C" int strata_ace_prefill_f16_active(void) {
-    return strata::ace::ace_prefill_f16_active() ? 1 : 0;
-}
 
 void strata_ace_runtime_init() {
     static std::once_flag once;

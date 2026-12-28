@@ -608,21 +608,6 @@ inline int ring_slots(size_t T) {
 // and taken through this one place, so the bytes the prompt path borrows cover every buffer it writes.
 inline int stage_slots(size_t T) { return std::max(ring_slots(T), stage_grp()); }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
-// The BF16-weight projections (hyper-connection, SSM alpha/beta, indexer, router, shared gate, PLE key/value) take
-// BF16 activations here and FP32 ones in decode. STRATA_PREFILL_BF16X2=1 adds each activation's BF16 remainder as a
-// second GEMM (Y = W.hi + W.lo, ~16 mantissa bits): a router that picks its top 10 from the same x decode would.
-// 2 = all but the hyper-connection's; 1 = the hyper-connection's too (its activations are 10240 wide and its up
-// projection writes as much: slower); 0 (the default: opt-in, it changes the prompt path's numbers) = off.
-// `f16_io`: the stage's FP16 prompt path (Prefill::init decides it once per stage, on the stage's own device): FP16
-// activations carry 11 mantissa bits, so the BF16 low part does not apply there.
-inline int bf16x2_mode(bool f16_io) {
-    static const int v = [] {
-        const char* e = std::getenv("STRATA_PREFILL_BF16X2");
-        return e != nullptr ? std::atoi(e) : 0;
-    }();
-    return f16_io ? 0 : v;
-}
-inline bool bf16x2(bool f16_io) { return bf16x2_mode(f16_io) != 0; }
 // STRATA_HANDOFF_PIPE=P (opt-in, 2..16; unset/0/1 = the one copy): a layer split hands a chunk's rows on in P row pieces.
 // The stage records an event when its chunk's work is done and one after each piece's copy into the pinned hand-off
 // buffer, waits on the host only for the first (what on_stage_chunk's checkpoint parts and the error check need), and
@@ -710,59 +695,6 @@ inline bool pf_dm16() {
     if (env >= 0) return env == 1;
     return false;
 }
-// STRATA_PF_R16 (CUDA opt-in =1, default 0): keep the 4-stream hyper-connection residual R in scaled FP16 (R * 0.25f)
-// across layers 1..L-1, halving all 78 HC read+write DRAM hops (clean-room MIT).
-[[maybe_unused]] inline bool pf_r16() {
-    return false;
-}
-// STRATA_PF_SG_DOT (CUDA opt-in =1, default 0): vectorized BF16 dot-product kernel for shared-expert scalar gate m.sg.
-[[maybe_unused]] inline bool pf_sg_dot() {
-    return false;
-}
-// STRATA_PF_FUSE_INJECT (CUDA opt-in =1, =2 live parity check vs bf16_proj, default 0): fuse next half's HC inject
-// dot product (xn16 @ wi^T) into gr_write_norm_rs_tok_kernel, skipping the separate bf16_proj GEMM over xn16.
-[[maybe_unused]] inline int pf_fuse_inject_mode() {
-    return 0;
-}
-// STRATA_PF_MXFP8_HCDOWN=1 (requires STRATA_PF_MXFP8=1 + STRATA_PF_R16=1 + STRATA_PF_FUSE_INJECT=1, CUDA sm_120):
-// Fuse xn -> MXFP8 (E4M3 + swizzled UE8M0) directly into gr_write_norm_rs_r16_inject (zero-VRAM aliased onto m.xn16),
-// halving xn write DRAM bandwidth in hc write and eliminating quant_16_to_mxfp8 before hc_down.
-[[maybe_unused]] inline bool pf_mxfp8_hcdown() {
-    return false;
-}
-inline bool hc_upmix() {
-    static const int env = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1; }();
-    if (env >= 0) return env == 1;
-    return false;
-}
-inline bool bf16x2_hc(bool f16_io) { return bf16x2_mode(f16_io) == 1; }
-// S23 (opt-in STRATA_CVEC_FUSE=1): a steered layer's FFN write + control vector + the next half's norm in one pass
-// over R (gr_write_cvec_norm_rs; bitwise the gr_write + cvec_apply + gr_norm_rs it replaces)
-// S23 (opt-in STRATA_PF_HCDOWN=1, on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the hyper-connection read's down and
-// inject projections as one WMMA GEMM over xn16 (strata_pf_hcdown_bf16), xn16 written with token stride
-// 10240 + 64.  Rounding-level (another k order than hipBLASLt): quality-gated.
-inline bool pf_hcdown() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN"); return e && e[0] == '1'; }();
-    return v;
-}
-constexpr int64_t XN_PAD = 64;
-// S (opt-in STRATA_HCD_EXACT=1, on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the HC down projection by a WMMA kernel with
-// hipBLASLt's own k order (bitwise: strata_pf_hcdown_exact_bf16), xn16 written with token stride 10240 + 64 (the inject
-// projection stays on hipBLASLt, reading that stride)
-inline bool hcd_exact() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_HCD_EXACT"); return e && e[0] == '1'; }();
-    return v;
-}
-inline bool hc_pad() { return pf_hcdown() || hcd_exact(); }
-// STRATA_QSA_FUSE_NR (default on, =0 runs rms_rows + rope [+ split_q] as separate kernels): the QSA layer's K, query and
-// indexer-query norm + rotary in one pass each (strata::prefill::rms_rope_rows; the same bits as the chain it replaces).
-// STRATA_QSA_FUSE_GATE (default on, =0 keeps the separate gate_attn pass): the attention output gate sigmoid(gate) * O in the
-// epilogue of the matrix-core prompt attention (qsa_prompt_attn_batch_gated; the same bits as gate_attn).  Only where that
-// kernel runs and the output is not rotated back (kv_rot / hybrid K8V4 rotate it before the gate).
-inline bool cvec_fuse() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_CVEC_FUSE"); return e && e[0] == '1'; }();
-    return v;
-}
 // S23 (opt-in STRATA_PF_PAD=1 with STRATA_PF_GEMM=1): the FP16 activations of the two K 6144 projections (ssm_out's
 // y_h, attn_output's attn_h) with row stride 6144 + 64, so the GEMM's rows do not camp on the memory channels (the
 // 4 KB-multiple stride; Gemm::native pads the weight the same way).  Same bits.
@@ -783,12 +715,6 @@ inline bool pf_pad() {
     return v;
 }
 constexpr int64_t ZV_PAD = 64;
-
-// F-1: STRATA_GR_UNFUSED=1 keeps the FP32 copy of the normalized rows (gr_norm + gr_mix), the A/B arm
-inline bool gr_unfused() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_GR_UNFUSED"); return e && e[0] == '1'; }();
-    return v;
-}
 
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
@@ -1347,18 +1273,13 @@ struct Prefill::Impl {
     int64_t persistent_rows = 0;
     residency::Layout resident_layout{};
     // chunk buffers
-    uint16_t *Rb16 = nullptr;   // R9700 (HIP, STRATA_R9700_Q4=1 fast form): BF16 hyper-connection residual
-    float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr, *inj_next = nullptr;
-    uint16_t* R16 = nullptr;
+    float *emb = nullptr, *R = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr, *inj_next = nullptr;
     float *R_anchor = nullptr, *R_mprev = nullptr, *R_m0 = nullptr;   // Looped adapter residual checkpoints
     float *cd_omega = nullptr;                                         // Looped adapter per-token LoopCD omega [T]
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
     uint16_t *mixed_bf = nullptr, *mixed_h = nullptr;
-    bool f16_io = false;   // HIP, STRATA_HIP_PROMPT_F16=1: this stage's 16-bit GEMMs run FP16 in and out (set in init)
-    bool xn_f16 = false;   // Turing, BF16 on FP16 tensor cores: xn16 written as the FP16 values the GEMM would convert
-    uint16_t *xn16_lo = nullptr, *lo16_lo = nullptr, *mixed_bf_lo = nullptr;   // bf16x2(): the BF16 GEMMs' low parts
     float* bo = nullptr;
     // GDN
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
@@ -1933,13 +1854,12 @@ inline bool pf_hc_region() {
         if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
         return strata::core::pf_alias_hc_region_default(strata::core::pf_alias_enabled(), false);
     }();
-    return on && !gr_unfused();
+    return on;
 }
-inline uint64_t hc_set_bytes(size_t T, bool f16_io) {
+inline uint64_t hc_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); a.take<float>(T * LR, ok); a.take<uint16_t>(T * LR, ok);
+    a.take<uint16_t>(T * D, ok); a.take<float>(T * LR, ok); a.take<uint16_t>(T * LR, ok);
     a.take<float>(T * D, ok);
-    if (bf16x2_hc(f16_io)) { a.take<uint16_t>(T * D, ok); a.take<uint16_t>(T * LR, ok); }
     return a.used;
 }
 // #136 P3: a layout whose chunks run the fused experts (STRATA_PF_FUSED=1, the Q2_0 pack, a streamed chunk of

@@ -58,7 +58,6 @@ struct GdnMixerArgs {
     const core::LayerView& v;
     const uint16_t* mixed_h = nullptr;
     const uint16_t* mixed_bf = nullptr;
-    const uint16_t* mixed_bf_lo = nullptr;
     float* qkv = nullptr;
     float* z = nullptr;
     float* ab = nullptr;

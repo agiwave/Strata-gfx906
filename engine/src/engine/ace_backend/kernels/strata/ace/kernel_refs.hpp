@@ -1587,6 +1587,15 @@ struct ace_kernref_to_bf16_kernel_v0 {
 };
 inline constexpr ace_kernref_to_bf16_kernel_v0 ace_kref_to_bf16_kernel_v0{};
 
+struct ace_kernref_to_f16_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("to_f16_kernel",
+            ::strata::ace::detail::join_keys());
+        return d;
+    }
+};
+inline constexpr ace_kernref_to_f16_kernel_v0 ace_kref_to_f16_kernel_v0{};
+
 struct ace_kernref_topk_merge_kernel_v0 {
     operator const void*() const {
         static const void* const d = ::strata::ace::detail::lookup_cached("topk_merge_kernel",

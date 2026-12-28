@@ -239,7 +239,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     } else if (native_bf16) {
         bf16_gemv_fp32_mmvf(emb, w.value_bf16, value_dst, n_embd, n_embd, stream);
     } else {
-         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_to_bf16_kernel_v0), ::strata::rt::to_dim3(((n_embd + THREADS - 1) / THREADS)), ::strata::rt::to_dim3((THREADS)), (size_t)(0), (::strata::rt::Stream)(st), emb, d_emb16, n_embd);
+         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_to_f16_kernel_v0), ::strata::rt::to_dim3(((n_embd + THREADS - 1) / THREADS)), ::strata::rt::to_dim3((THREADS)), (size_t)(0), (::strata::rt::Stream)(st), emb, d_emb16, n_embd);
          ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_gemv_kernel"), ::strata::rt::to_dim3(((n_embd + THREADS - 1) / THREADS)), ::strata::rt::to_dim3((THREADS)), (size_t)(0), (::strata::rt::Stream)(st), d_emb16, w.value_bf16, value_dst,
                                                                               n_embd, n_embd);
     }

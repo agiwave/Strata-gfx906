@@ -133,8 +133,7 @@ bool native_proj(strata::prefill::Gemm& gm, const core::WeightRef* w, const uint
 }
 
 bool bf16_proj(strata::prefill::Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T,
-               const std::string& name, std::string& err, int64_t ldy, const uint16_t* X_lo, int64_t ldx,
-               void* stream, bool x_f16) {
+               const std::string& name, std::string& err, int64_t ldy, int64_t ldx, void* stream) {
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) {
         err = "prefill: " + name + " is not a resident BF16 tensor";
         return false;
@@ -169,9 +168,8 @@ bool bf16_proj(strata::prefill::Gemm& gm, const core::WeightRef* w, const uint16
     const bool ct = g_cold.begin();
     const bool transient_w = (w->hc_q8 != nullptr || w->q8_scale != nullptr);
     gm.set_bf16_nocache(transient_w);
-    gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx, x_f16);
+    gm.bf16(X, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 0.0f, ldx);
     if (ct) g_cold.end("bf16", name, T, w->ne1, w->ne0);
-    if (X_lo) gm.bf16(X_lo, wb, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy, 1.0f);
     if (transient_w) gm.set_bf16_nocache(false);
     return true;
 }

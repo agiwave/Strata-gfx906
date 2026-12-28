@@ -1,7 +1,6 @@
 /* 由混合 ACE_KERNEL 编译单元按模块拆分：模块私有 ACE 内核与 getter。 */
 #include "ace.h"
 #include <math.h>
-extern "C" int strata_ace_prefill_f16_active(void);
 
 ACE_KERNEL(ace_df2_gemm_rows_r1,
     void ace_df2_gemm_rows_r1(strata_ace_df2segs_t segs, const signed char* xq,

@@ -396,9 +396,6 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
         ld_kv > 0 ? ld_kv : 512, storage STRATA_KVF8_ARG);
     check("kv_append");
 }
-void set_act_f16(bool on) {
-    (void) on;   // ACE 内核每次启动按设备/环境决定激活镜像格式（见 ACE 适配器）
-}
 void set_f16_range(bool on) {
     (void) on;   // FP16 范围统计仅在 ACE 内核诊断路径中启用，宿主侧无需设备符号
 }
@@ -409,313 +406,53 @@ bool f16_range_read(float& max_abs, unsigned long long& over, bool reset) {
 }
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("to_f16_kernel"), ::strata::rt::to_dim3(((unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), x, y, n);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_to_f16_kernel_v0), ::strata::rt::to_dim3(((unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), x, y, n);
     check("to_f16");
 }
 void round_f16(const float* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("round_f16_kernel"), ::strata::rt::to_dim3(((unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), x, y, n);
+     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("round_f16_kernel"), ::strata::rt::to_dim3(((unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), x, y, n);
     check("round_f16");
 }
-void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo) {
-    if (n <= 0) return;
-     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_to_bf16_kernel_v0), ::strata::rt::to_dim3(((unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), x, y, ylo, n);
-    check("to_bf16");
-}
-
-void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream,
-             uint16_t* xn16_lo, bool f16img) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_norm_kernel"), ::strata::rt::to_dim3(((unsigned) (T * HC))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, w_norm, eps, xn, xn16, xn16_lo, f16img ? 1 : 0);
-    check("gr_norm");
-}
 void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
-                uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_norm_rs_kernel_v0), ::strata::rt::to_dim3(((unsigned) (T * HC))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, w_norm, eps, rs, xn16, xn16_lo,
-                                                                                ldx > 0 ? ldx : D, f16img ? 1 : 0);
+                int64_t ldx) {
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_norm_rs_kernel_v0), ::strata::rt::to_dim3(((unsigned) (T * HC))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), R, w_norm, eps, rs, xn16,
+                                                                                ldx > 0 ? ldx : D);
     check("gr_norm_rs");
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
-              int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
-    if constexpr ((N & 3) == 0) {
-    }
-     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_mix_r_kernel_v0), ::strata::rt::to_dim3((blocks_for(T * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, rs, w_norm, gated, mixed, mixed16, T,
-                                                                          mixed_h, mixed16_lo);
+              int64_t T, void* stream, uint16_t* mixed_h) {
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_mix_r_kernel_v0), ::strata::rt::to_dim3((blocks_for(T * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), R, rs, w_norm, gated, mixed, mixed16, T,
+                                                                          mixed_h);
     check("gr_mix_r");
 }
-// 设备专属 HC 快速路径已移除，统一走通用 ACE 路径。
-bool gr_norm_down_silu_r16(const uint16_t*, const float*, const float*, const uint16_t*,
-                           uint16_t*, int64_t, void*) { return false; }
-bool gr_down_silu(const uint16_t*, int64_t, const uint16_t*, uint16_t*, int64_t, void*) { return false; }
-bool gr_upmix_swz(int on) { (void) on; return false; }
-bool gr_upmix(const uint16_t*, const uint16_t*, const float*, const float*, const float*,
-              float*, uint16_t*, uint16_t*, int64_t, void*, bool) { return false; }
-bool gr_upmix_r16(const uint16_t*, const uint16_t*, const uint16_t*, const float*, const float*,
-                  float*, uint16_t*, uint16_t*, int64_t, void*) { return false; }
-bool is_gb10_sm121() {
-    return false;
-}
-bool pf_fuse_combine_write_on() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_PF_FUSE_COMBINE_WRITE");
-        return v && v[0] ? (v[0] != '0' ? 1 : 0) : -1;
-    }();
-    if (env >= 0) return env != 0;
-    return false;
-}
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
-                      float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img, bool r16) {
+                      float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx) {
     if (T <= 0) return;
     const int64_t eff_ldx = ldx ? ldx : D;
-    if (r16) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, bo, nullptr, nullptr, nullptr, nullptr, nullptr, inj, inj_ld, w_norm_next, nullptr,
-            eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
-        check("gr_write_norm_rs_r16");
-        return;
-    }
-    if constexpr ((N & 3) == 0) {
-    }
-     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_write_norm_rs_kernel_v0), ::strata::rt::to_dim3(((unsigned) (T * HC))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, bo, inj, inj_ld, w_norm_next, eps,
-                                                                                    rs, xn16, xn16_lo, eff_ldx,
-                                                                                    f16img ? 1 : 0);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_write_norm_rs_kernel_v0), ::strata::rt::to_dim3(((unsigned) (T * HC))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), R, bo, inj, inj_ld, w_norm_next, eps,
+                                                                                    rs, xn16, eff_ldx);
     check("gr_write_norm_rs");
-}
-bool gr_write_norm_rs_inject(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
-                             const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
-                             int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img, bool r16) {
-    if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || xn16_lo != nullptr) return false;
-    const int64_t eff_ldx = ldx ? ldx : D;
-    if constexpr ((N & 3) != 0) return false;
-    if ((eff_ldx & 3) != 0 || (((uintptr_t) R) & (r16 ? 7u : 15u)) != 0 ||
-        (((uintptr_t) bo | (uintptr_t) w_norm_next) & 15u) != 0 ||
-        (((uintptr_t) xn16 | (uintptr_t) w_inj_next) & 7u) != 0) return false;
-    if (r16) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, bo, nullptr, nullptr, nullptr, nullptr, nullptr, inj, inj_ld, w_norm_next, w_inj_next,
-            eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0);
-    } else {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, bo, nullptr, nullptr, nullptr, nullptr, nullptr, inj, inj_ld, w_norm_next, w_inj_next,
-            eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0);
-    }
-    check("gr_write_norm_rs_inject");
-    return true;
-}
-bool gr_combine_f32_write_norm_rs(float* R, const float* Dm, const int32_t* slot, const float* w, const float* shared,
-                                  const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
-                                  float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
-                                  uint16_t* xn16_lo, int64_t ldx, bool f16img, bool dm16, bool r16) {
-    if (T <= 0) return false;
-    const int64_t eff_ldx = ldx ? ldx : D;
-    if constexpr ((N & 3) != 0) return false;
-    if ((eff_ldx & 3) != 0 ||
-        (((uintptr_t) R) & (r16 ? 7u : 15u)) != 0 ||
-        (((uintptr_t) shared | (uintptr_t) w_norm_next) & 15u) != 0 ||
-        (((uintptr_t) Dm) & (dm16 ? 7u : 15u)) != 0 ||
-        (((uintptr_t) xn16) & 7u) != 0 || (xn16_lo != nullptr && (((uintptr_t) xn16_lo) & 7u) != 0)) return false;
-    if (r16) {
-        if (dm16)
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
-                eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
-        else
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
-                eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
-    } else if (dm16) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
-            eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
-    } else {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, nullptr,
-            eps, rs, xn16, xn16_lo, nullptr, eff_ldx, f16img ? 1 : 0);
-    }
-    check("gr_combine_f32_write_norm_rs");
-    return true;
-}
-bool gr_combine_f32_write_norm_rs_inject(float* R, const float* Dm, const int32_t* slot, const float* w,
-                                         const float* shared, const float* sg, const float* inj, int64_t inj_ld,
-                                         const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
-                                         uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
-                                         uint16_t* xn16_lo, int64_t ldx, bool f16img, bool dm16, bool r16) {
-    if (T <= 0 || w_inj_next == nullptr || inj_next_out == nullptr || xn16_lo != nullptr) return false;
-    const int64_t eff_ldx = ldx ? ldx : D;
-    if constexpr ((N & 3) != 0) return false;
-    if ((eff_ldx & 3) != 0 ||
-        (((uintptr_t) R) & (r16 ? 7u : 15u)) != 0 ||
-        (((uintptr_t) shared | (uintptr_t) w_norm_next) & 15u) != 0 ||
-        (((uintptr_t) Dm) & (dm16 ? 7u : 15u)) != 0 ||
-        (((uintptr_t) xn16 | (uintptr_t) w_inj_next) & 7u) != 0) return false;
-    if (r16) {
-        if (dm16)
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
-                eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0);
-        else
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
-                eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0);
-    } else if (dm16) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
-            eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0);
-    } else {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_norm_rs_tok_kernel"), ::strata::rt::to_dim3(((unsigned) T)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, nullptr, Dm, slot, w, shared, sg, inj, inj_ld, w_norm_next, w_inj_next,
-            eps, rs, xn16, nullptr, inj_next_out, eff_ldx, f16img ? 1 : 0);
-    }
-    check("gr_combine_f32_write_norm_rs_inject");
-    return true;
-}
-bool gr_combine_f16_write_norm_rs(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
-                                  const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
-                                  float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
-                                  uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-    (void) R; (void) Dm16; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
-    (void) w_norm_next; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
-    return false;
-}
-bool gr_combine_f16_write_norm_rs_inject(float* R, const uint16_t* Dm16, const int32_t* slot, const float* w,
-                                         const float* shared, const float* sg, const float* inj, int64_t inj_ld,
-                                         const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
-                                         uint16_t* xn16, float* inj_next_out, int64_t T, void* stream,
-                                         uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-    (void) R; (void) Dm16; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
-    (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn16; (void) inj_next_out; (void) T;
-    (void) stream; (void) xn16_lo; (void) ldx; (void) f16img;
-    return false;
-}
-void gr_f32_to_r16(const float* R, uint16_t* R16, int64_t n, void* stream) {
-    (void) R; (void) R16; (void) n; (void) stream;
-}
-void gr_r16_to_f32(const uint16_t* R16, float* R, int64_t n, void* stream) {
-    (void) R16; (void) R; (void) n; (void) stream;
-}
-void gr_r16_tap_rows(const uint16_t* R16, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {
-    (void) R16; (void) out; (void) out_stride; (void) n_embd; (void) hc; (void) rows; (void) stream;
-}
-void gr_norm_rs_r16(const uint16_t* R16, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T,
-                    void* stream, int64_t ldx, bool f16img) {
-    (void) R16; (void) w_norm; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) ldx; (void) f16img;
-}
-void gr_mix_r_r16(const uint16_t* R16, const float* rs, const float* w_norm, const float* gated, float* mixed,
-                  uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h) {
-    (void) R16; (void) rs; (void) w_norm; (void) gated; (void) mixed; (void) mixed16; (void) T; (void) stream; (void) mixed_h;
-}
-void gr_write_r16(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream) {
-    (void) R16; (void) bo; (void) inj; (void) inj_ld; (void) T; (void) stream;
-}
-bool gr_write_norm_rs_r16(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
-                          float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx) {
-    (void) R16; (void) bo; (void) inj; (void) inj_ld; (void) w_norm_next; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) ldx;
-    return false;
-}
-bool gr_write_norm_rs_r16_inject(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
-                                 const uint16_t* w_inj_next, float eps, float* rs, uint16_t* xn16, float* inj_next_out,
-                                 int64_t T, void* stream, int64_t ldx) {
-    (void) R16; (void) bo; (void) inj; (void) inj_ld; (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn16; (void) inj_next_out; (void) T; (void) stream; (void) ldx;
-    return false;
-}
-bool gr_combine_f32_write_norm_rs_r16(uint16_t* R16, const float* Dm, const int32_t* slot, const float* w, const float* shared,
-                                      const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
-                                      float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx) {
-    (void) R16; (void) Dm; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld; (void) w_norm_next; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) ldx;
-    return false;
-}
-bool gr_combine_f32_write_norm_rs_r16_inject(uint16_t* R16, const float* Dm, const int32_t* slot, const float* w,
-                                             const float* shared, const float* sg, const float* inj, int64_t inj_ld,
-                                             const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
-                                             uint16_t* xn16, float* inj_next_out, int64_t T, void* stream, int64_t ldx) {
-    (void) R16; (void) Dm; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld; (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn16; (void) inj_next_out; (void) T; (void) stream; (void) ldx;
-    return false;
-}
-bool gr_combine_f16_write_norm_rs_r16(uint16_t* R16, const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
-                                      const float* sg, const float* inj, int64_t inj_ld, const float* w_norm_next,
-                                      float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx) {
-    (void) R16; (void) Dm16; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld; (void) w_norm_next; (void) eps; (void) rs; (void) xn16; (void) T; (void) stream; (void) ldx;
-    return false;
-}
-bool gr_combine_f16_write_norm_rs_r16_inject(uint16_t* R16, const uint16_t* Dm16, const int32_t* slot, const float* w,
-                                             const float* shared, const float* sg, const float* inj, int64_t inj_ld,
-                                             const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
-                                             uint16_t* xn16, float* inj_next_out, int64_t T, void* stream, int64_t ldx) {
-    (void) R16; (void) Dm16; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld; (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn16; (void) inj_next_out; (void) T; (void) stream; (void) ldx;
-    return false;
-}
-bool gr_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld,
-                                       const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
-                                       uint8_t* xn_fp8, uint8_t* xn_sf, float* inj_next_out, int64_t T, void* stream) {
-    (void) R16; (void) bo; (void) inj; (void) inj_ld; (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs;
-    (void) xn_fp8; (void) xn_sf; (void) inj_next_out; (void) T; (void) stream;
-    return false;
-}
-bool gr_combine_f16_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const uint16_t* Dm16, const int32_t* slot,
-                                                   const float* w, const float* shared, const float* sg,
-                                                   const float* inj, int64_t inj_ld, const float* w_norm_next,
-                                                   const uint16_t* w_inj_next, float eps, float* rs, uint8_t* xn_fp8,
-                                                   uint8_t* xn_sf, float* inj_next_out, int64_t T, void* stream) {
-    (void) R16; (void) Dm16; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
-    (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn_fp8; (void) xn_sf; (void) inj_next_out;
-    (void) T; (void) stream;
-    return false;
-}
-bool gr_combine_f32_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const float* Dm, const int32_t* slot,
-                                                   const float* w, const float* shared, const float* sg,
-                                                   const float* inj, int64_t inj_ld, const float* w_norm_next,
-                                                   const uint16_t* w_inj_next, float eps, float* rs, uint8_t* xn_fp8,
-                                                   uint8_t* xn_sf, float* inj_next_out, int64_t T, void* stream) {
-    (void) R16; (void) Dm; (void) slot; (void) w; (void) shared; (void) sg; (void) inj; (void) inj_ld;
-    (void) w_norm_next; (void) w_inj_next; (void) eps; (void) rs; (void) xn_fp8; (void) xn_sf; (void) inj_next_out;
-    (void) T; (void) stream;
-    return false;
 }
 void gr_write_cvec_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l,
                            const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs,
-                           uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_cvec_norm_rs_kernel"), ::strata::rt::to_dim3(((unsigned) (T * HC))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, xn16_lo, ldx > 0 ? ldx : D, f16img ? 1 : 0);
+                           uint16_t* xn16, int64_t T, void* stream, int64_t ldx) {
+     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_cvec_norm_rs_kernel"), ::strata::rt::to_dim3(((unsigned) (T * HC))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, ldx > 0 ? ldx : D);
     check("gr_write_cvec_norm_rs");
 }
-void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
+void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream) {
     if (T <= 0) return;
-    if constexpr ((LR & 3) == 0) {
-        if (!lo16_lo && (((uintptr_t) lo) & 15u) == 0 && (((uintptr_t) lo16) & 7u) == 0) {
-            const int64_t n4 = T * (LR / 4);
-             ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_silu4_kernel_v0), ::strata::rt::to_dim3((blocks_for(n4))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), reinterpret_cast<const float4*>(lo), reinterpret_cast<uint2*>(lo16), n4);
-            check("gr_silu");
-            return;
-        }
-    }
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_silu_kernel"), ::strata::rt::to_dim3((blocks_for(T * LR))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), lo, lo16, lo16_lo, T * LR);
+    const int64_t n4 = T * (LR / 4);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_silu4_kernel_v0), ::strata::rt::to_dim3((blocks_for(n4))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), reinterpret_cast<const float4*>(lo), reinterpret_cast<uint2*>(lo16), n4);
     check("gr_silu");
 }
-void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
-            uint16_t* mixed_h, uint16_t* mixed16_lo) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_mix_kernel"), ::strata::rt::to_dim3((blocks_for(T * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), xn, gated, mixed, mixed16, T, mixed_h, mixed16_lo);
-    check("gr_mix");
-}
 void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_write_kernel_v0), ::strata::rt::to_dim3((blocks_for(T * D))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R, bo, inj, inj_ld, T);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_write_kernel_v0), ::strata::rt::to_dim3((blocks_for(T * D))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), R, bo, inj, inj_ld, T);
     check("gr_write");
 }
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_broadcast_kernel_v0), ::strata::rt::to_dim3((blocks_for(T * D))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), e, R, T);
+     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_gr_broadcast_kernel_v0), ::strata::rt::to_dim3((blocks_for(T * D))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((::strata::rt::Stream) stream), e, R, T);
     check("gr_broadcast");
-}
-void gr_broadcast_r16(const float* e, uint16_t* R16, int64_t T, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_broadcast_r16_kernel"), ::strata::rt::to_dim3((blocks_for(T * D))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), e, R16, T);
-    check("gr_broadcast_r16");
-}
-void gr_norm_rs_rb16(const uint16_t* R16, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, int64_t ldx, bool f16img) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_norm_rs_rb16_kernel"), ::strata::rt::to_dim3(((unsigned) (T * HC))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R16, w_norm, eps, rs, xn16, ldx ? ldx : D, f16img ? 1 : 0);
-    check("gr_norm_rs_rb16");
-}
-void gr_mix_r_rb16(const uint16_t* R16, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_mix_r_rb16_kernel"), ::strata::rt::to_dim3((blocks_for(T * N))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R16, rs, w_norm, gated, mixed, mixed16, mixed_h, T);
-    check("gr_mix_r_rb16");
-}
-void gr_write_rb16(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream) {
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gr_write_rb16_kernel"), ::strata::rt::to_dim3((blocks_for(T * D))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), R16, bo, inj, inj_ld, T);
-    check("gr_write_rb16");
-}
-void r16_to_f32(const uint16_t* src, float* dst, int64_t n, void* stream) {
-    const int64_t n4 = n / 4;
-    if (n4 > 0)  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("r16_to_f32_kernel"), ::strata::rt::to_dim3((blocks_for(n4))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), src, dst, n4);
-    check("r16_to_f32");
-}
-void f32_to_r16(const float* src, uint16_t* dst, int64_t n, void* stream) {
-    const int64_t n4 = n / 4;
-    if (n4 > 0)  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("f32_to_r16_kernel"), ::strata::rt::to_dim3((blocks_for(n4))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), src, dst, n4);
-    check("f32_to_r16");
 }
 void gdn_gates(const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream) {
     if (T <= 0) return;

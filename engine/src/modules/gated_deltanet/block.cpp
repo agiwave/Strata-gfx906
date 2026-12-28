@@ -189,10 +189,10 @@ bool gdn_prefill_mixer(const GdnMixerArgs& args) {
                      x_bf16)) return false;
     if (!native_proj(args.gemm, wg, args.mixed_h, args.z, args.n, v.name("attn_gate.weight"), *args.err, 0, 0,
                      x_bf16)) return false;
-    if (!bf16_proj(args.gemm, wa, args.mixed_bf, args.ab, args.n, v.name("ssm_alpha.weight"), *args.err, 2 * kHv,
-                   args.mixed_bf_lo)) return false;
+    if (!bf16_proj(args.gemm, wa, args.mixed_bf, args.ab, args.n, v.name("ssm_alpha.weight"), *args.err,
+                   2 * kHv)) return false;
     if (!bf16_proj(args.gemm, wb, args.mixed_bf, args.ab + kHv, args.n, v.name("ssm_beta.weight"), *args.err,
-                   2 * kHv, args.mixed_bf_lo)) return false;
+                   2 * kHv)) return false;
     args.timing.mark(BlockStage::Conv);
     strata::prefill::gdn_gates(args.ab, (const float*) wdt->data, (const float*) wsa->data, args.gate, args.beta,
                                args.n, cs);

@@ -1,7 +1,6 @@
 /* 由混合 ACE_KERNEL 编译单元按模块拆分：模块私有 ACE 内核与 getter。 */
 #include "ace.h"
 #include <math.h>
-extern "C" int strata_ace_prefill_f16_active(void);
 
 ACE_KERNEL(ace_apply_rope,
     void ace_apply_rope(const float* x, float* out, int rows, int width, int n_rot,

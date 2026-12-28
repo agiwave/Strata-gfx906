@@ -43,7 +43,7 @@ bool ple_decode_token(const PleDecodeArgs& args, bool& pending_ffn, std::string&
 }
 
 bool ple_prefill_batch(strata::prefill::Gemm& gemm, uint8_t* region, const strata::kernels::PleWeights& pw,
-                       const float* emb_base, float* r_base, float* hist, int64_t rows, int64_t step, bool low_part,
+                       const float* emb_base, float* r_base, float* hist, int64_t rows, int64_t step,
                        int64_t n_embd, int64_t r_stride, void* stream, std::string& err, const char* where) {
     constexpr int64_t HD = strata::kernels::NG_HC_DIM;
     for (int64_t s0 = 0; s0 < rows; s0 += step) {
@@ -60,19 +60,11 @@ bool ple_prefill_batch(strata::prefill::Gemm& gemm, uint8_t* region, const strat
         float* val = carve_f((size_t) nb * n_embd);
         float* gate = carve_f((size_t) nb * 4);
         uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * n_embd / 2);
-        uint16_t* e16_lo = low_part ? (uint16_t*) carve_f((size_t) nb * n_embd / 2) : nullptr;
         const float* emb = emb_base + s0 * n_embd;
-        if (pw.key_bf16 != nullptr) {
-            strata::prefill::to_bf16(emb, e16, nb * n_embd, stream, e16_lo);
-            gemm.bf16(e16, pw.key_bf16, key, nb, HD, n_embd);
-            if (e16_lo) gemm.bf16(e16_lo, pw.key_bf16, key, nb, HD, n_embd, 0, 1.0f);
-        } else {
-            strata::prefill::to_f16(emb, e16, nb * n_embd, stream);
-            gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, n_embd);
-            strata::prefill::to_bf16(emb, e16, nb * n_embd, stream, e16_lo);
-        }
+        strata::prefill::to_f16(emb, e16, nb * n_embd, stream);
+        if (pw.key_bf16 != nullptr) gemm.bf16(e16, pw.key_bf16, key, nb, HD, n_embd);
+        else gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, n_embd);
         gemm.bf16(e16, pw.value_bf16, val, nb, n_embd, n_embd);
-        if (e16_lo) gemm.bf16(e16_lo, pw.value_bf16, val, nb, n_embd, n_embd, 0, 1.0f);
         try {
             strata::kernels::native_ple_postops_batch(key, r_base + s0 * r_stride, val, hist, pw, qn, gated, gate,
                                                       (int) nb, stream);

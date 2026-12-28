@@ -91,7 +91,8 @@ void launch_prefill_gemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t
     if (T <= 0 || N <= 0 || K <= 0) return;
     if (ldx <= 0) ldx = K;
     if (ldy <= 0) ldy = N;
-    const bool f16_kernel = ((flags & 3) == 3) && ((K & 15) == 0);
+    // 打包 FP16 MMA 内核按 flags 在载入时把 BF16 源转成 FP16，只要 K 是 16 的倍数就走它。
+    const bool f16_kernel = (K & 15) == 0;
     const void* desc = ::strata::ace::detail::lookup_cached(f16_kernel ? "ace_prefill_gemm_f16" : "ace_prefill_gemm", "");
     if (!desc) {
         ::strata::rt::set_error(ACE_ERROR_NOT_SUPPORTED);
@@ -159,32 +160,13 @@ bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
 
 void* Gemm::ensure_handle_nows() { return stream_; }
 
-bool Gemm::bf16_converts_x() const { return f16_io_; }
-
-bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
-    (void) X; (void) ldx; (void) W; (void) Y; (void) T; (void) N; (void) K;
-    return false;
-}
-
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
-                float beta, int64_t ldx, bool x_f16) {
+                float beta, int64_t ldx) {
     if (ldy <= 0) ldy = N;
     if (ldx <= 0) ldx = K;
-    const int xf = (x_f16 || f16_io_) ? 1 : 0;
-    // prompt_f16 (STRATA_HIP_PROMPT_F16): X is the FP16 image; convert the BF16 weight to FP16 in the
-    // dequant scratch and take the packed FP16 GEMM (ace_prefill_gemm_f16) instead of the scalar mixed path.
-    if (f16_io_ && xf == 1 && scratch_ != nullptr && N > 0 && K > 0 && scratch_elems_ >= N * K) {
-        const long long elems = N * K;
-        const void* cvt = ::strata::ace::detail::lookup_cached("ace_bf16_to_f16", "");
-        if (cvt != nullptr) {
-            ::strata::rt::launch_kernel(cvt, ::strata::rt::Dim3((unsigned) ((elems + 255) / 256), 1, 1),
-                                        ::strata::rt::Dim3(256, 1, 1), 0, (::strata::rt::Stream) stream_,
-                                        W, scratch_, elems);
-            launch_prefill_gemm(X, scratch_, Y, T, N, K, ldx, ldy, beta, 3, stream_);
-            return;
-        }
-    }
-    launch_prefill_gemm(X, W, Y, T, N, K, ldx, ldy, beta, xf, stream_);
+    // 打包 FP16 MMA 内核在载入共享内存时按 flags 解码 X/W 源格式（BF16 或 FP16），
+    // 所以 BF16 权重无需先转存 FP16 缓存。
+    launch_prefill_gemm(X, W, Y, T, N, K, ldx, ldy, beta, 1, stream_);
 }
 
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
@@ -197,10 +179,6 @@ void Gemm::f16_impl(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, i
                     float beta, bool from_native) {
     (void) from_native;
     f16(X, W, Y, T, N, K, ldy, beta);
-}
-
-void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
-    f16(X, W, Y, T, N, K, ldy, 0.0f);
 }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
@@ -217,15 +195,11 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     }
     const int64_t rows_per_pass = scratch_elems_ / K;
     const uint16_t* xptr = X_bf16 ? X_bf16 : X;
-    /* f16_io_（STRATA_HIP_PROMPT_F16）：本阶段的 16 位激活统一是 FP16 位型，X_bf16 指向的也是
-     * FP16 图像而非 BF16；此时必须把 x_f16 标志置 1，否则 GEMM 会把 FP16 位型当 BF16 解码，
-     * 激活被放大成 1e10 量级并在后续归一化/门控中产生 NaN。 */
-    const int xf = (X_bf16 && !f16_io_) ? 0 : 1;
     int64_t n0 = 0;
     while (n0 < N) {
         const int64_t n = std::min(N - n0, rows_per_pass);
         strata::kernels::dequant_f16(ggml_type, W_blocks, n0, n, K, scratch_, stream_);
-        launch_prefill_gemm(xptr, scratch_, Y + n0, T, n, K, ldx, ldy, beta, xf | 2, stream_);
+        launch_prefill_gemm(xptr, scratch_, Y + n0, T, n, K, ldx, ldy, beta, 3, stream_);
         n0 += n;
     }
 }
@@ -305,21 +279,6 @@ void Gemm::f16_with_handle(void* h, const uint16_t* X, const uint16_t* W, float*
 }
 
 void gemm_set_dense_f32(int mode) { (void) mode; }
-
-bool prompt_f16() {
-    constexpr int kMaxDev = 64;
-    static std::atomic<int8_t> cached[kMaxDev] = {};
-    int dev = 0;
-    if (::strata::rt::get_device(&dev) != ::strata::rt::Ok || dev < 0 || dev >= kMaxDev) {
-        (void) ::strata::rt::last_error();
-        return false;
-    }
-    if (const int8_t c = cached[dev].load(std::memory_order_relaxed)) return c == 2;
-    const char* e = std::getenv("STRATA_HIP_PROMPT_F16");
-    const bool on = (e != nullptr && e[0] == '1');
-    cached[dev].store(on ? 2 : 1, std::memory_order_relaxed);
-    return on;
-}
 
 bool gemm_dequant_side() { return false; }
 

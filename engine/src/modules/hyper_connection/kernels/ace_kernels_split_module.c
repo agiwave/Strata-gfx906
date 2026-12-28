@@ -1,7 +1,6 @@
 /* 由混合 ACE_KERNEL 编译单元按模块拆分：模块私有 ACE 内核与 getter。 */
 #include "ace.h"
 #include <math.h>
-extern "C" int strata_ace_prefill_f16_active(void);
 
 ACE_KERNEL(ace_gr_norm_split_fast,
     void ace_gr_norm_split_fast(strata_ace_gr_t m) {
@@ -438,10 +437,10 @@ ACE_KERNEL(ace_gr_silu4,
         const float v1 = x1 / (1.0f + strata_ace_exp_fast(-x1));
         const float v2 = x2 / (1.0f + strata_ace_exp_fast(-x2));
         const float v3 = x3 / (1.0f + strata_ace_exp_fast(-x3));
-        const unsigned short h0 = a.act_f16 ? strata_ace_hf_sat(v0) : strata_ace_bf16_from_f32(v0);
-        const unsigned short h1 = a.act_f16 ? strata_ace_hf_sat(v1) : strata_ace_bf16_from_f32(v1);
-        const unsigned short h2 = a.act_f16 ? strata_ace_hf_sat(v2) : strata_ace_bf16_from_f32(v2);
-        const unsigned short h3 = a.act_f16 ? strata_ace_hf_sat(v3) : strata_ace_bf16_from_f32(v3);
+        const unsigned short h0 = strata_ace_hf_sat(v0);
+        const unsigned short h1 = strata_ace_hf_sat(v1);
+        const unsigned short h2 = strata_ace_hf_sat(v2);
+        const unsigned short h3 = strata_ace_hf_sat(v3);
         a.lo16[i * 2] = (unsigned int)h0 | ((unsigned int)h1 << 16);
         a.lo16[i * 2 + 1] = (unsigned int)h2 | ((unsigned int)h3 << 16);
     }
@@ -461,11 +460,7 @@ ACE_KERNEL(ace_gr_mix_r,
         }
         s /= 4.0f;
         if (a.mixed) a.mixed[i] = s;
-        if (a.mixed16) {
-            const unsigned short h = a.act_f16 ? strata_ace_hf_sat(s) : strata_ace_bf16_from_f32(s);
-            a.mixed16[i] = h;
-            if (a.mixed16_lo) a.mixed16_lo[i] = strata_ace_bf_lo(s, h);
-        }
+        if (a.mixed16) a.mixed16[i] = strata_ace_hf_sat(s);
         if (a.mixed_h) a.mixed_h[i] = k_f32_to_f16(s);
     }
 )
@@ -504,10 +499,7 @@ ACE_KERNEL(ace_gr_write_norm_rs,
         for (int k = 0; k < 8; ++k) {
             const int d = LID_X + 256 * k;
             const float y = v[k] * rs * a.w[(long long)c * 2048 + d];
-            const unsigned short h = a.act_f16 ? strata_ace_hf_sat(y) : strata_ace_bf16_from_f32(y);
-            const unsigned short o = a.f16img ? strata_ace_bf_to_hf_conv(h) : h;
-            a.xn16[xo + d] = o;
-            if (a.xn16_lo) a.xn16_lo[xo + d] = strata_ace_bf_lo(y, h);
+            a.xn16[xo + d] = strata_ace_hf_sat(y);
         }
     }
 )
@@ -536,8 +528,7 @@ ACE_KERNEL(ace_gr_write,
 
 ACE_KERNEL(ace_gr_norm_rs,
     void ace_gr_norm_rs(const float* R, const float* w, float eps, float* rs_out,
-                        unsigned short* xn16, unsigned short* xn16_lo,
-                        long long ldx, int f16img) {
+                        unsigned short* xn16, long long ldx) {
         ACE_SHARED(float, sh, 32);
         const long long row = (long long)BID_X;
         const int c = (int)(row % 4);
@@ -557,39 +548,7 @@ ACE_KERNEL(ace_gr_norm_rs,
         if (LID_X == 0) rs_out[row] = rs;
         for (int d = LID_X; d < 2048; d += BSIZE_X) {
             const float val = r[d] * rs * w[c * 2048 + d];
-            const unsigned short h = strata_ace_bf16_from_f32(val);
-            xn16[xo + d] = f16img ? strata_ace_bf_to_hf_conv(h) : h;
-            if (xn16_lo) xn16_lo[xo + d] = strata_ace_bf_lo(val, h);
-        }
-    }
-)
-
-ACE_KERNEL(ace_gr_norm_rs_f16,
-    void ace_gr_norm_rs_f16(const float* R, const float* w, float eps, float* rs_out,
-                            unsigned short* xn16, unsigned short* xn16_lo,
-                            long long ldx, int f16img) {
-        ACE_SHARED(float, sh, 32);
-        const long long row = (long long)BID_X;
-        const int c = (int)(row % 4);
-        const float* r = R + row * 2048ll;
-        const long long xo = (row / 4) * ldx + (long long)c * 2048ll;
-        float ss = 0.0f;
-        for (int d = LID_X; d < 2048; d += BSIZE_X) ss += r[d] * r[d];
-        float v = strata_ace_warp_sum_xor(ss);
-        BARRIER();
-        if ((LID_X & 31) == 0) sh[LID_X >> 5] = v;
-        BARRIER();
-        float t = (LID_X < 8) ? sh[LID_X] : 0.0f;
-        if ((LID_X >> 5) == 0) t = strata_ace_warp_sum_xor(t);
-        if (LID_X == 0) sh[0] = t;
-        BARRIER();
-        const float rs = krsqrt(sh[0] / 2048.0f + eps);
-        if (LID_X == 0) rs_out[row] = rs;
-        for (int d = LID_X; d < 2048; d += BSIZE_X) {
-            const float val = r[d] * rs * w[c * 2048 + d];
-            const unsigned short h = strata_ace_hf_sat(val);
-            xn16[xo + d] = f16img ? strata_ace_bf_to_hf_conv(h) : h;
-            if (xn16_lo) xn16_lo[xo + d] = strata_ace_bf_lo(val, h);
+            xn16[xo + d] = strata_ace_hf_sat(val);
         }
     }
 )
@@ -965,11 +924,7 @@ ace_kernel_t strata_ace_get_gr_broadcast(void) { return _ace_get_ace_gr_broadcas
 
 ace_kernel_t strata_ace_get_gr_write(void) { return _ace_get_ace_gr_write(); }
 
-ace_kernel_t strata_ace_get_gr_norm_rs(void) {
-    return strata_ace_prefill_f16_active() ? _ace_get_ace_gr_norm_rs_f16() : _ace_get_ace_gr_norm_rs();
-}
-
-ace_kernel_t strata_ace_get_gr_norm_rs_f16(void) { return _ace_get_ace_gr_norm_rs_f16(); }
+ace_kernel_t strata_ace_get_gr_norm_rs(void) { return _ace_get_ace_gr_norm_rs(); }
 
 ace_kernel_t strata_ace_get_gr_norm_fast(void) { return _ace_get_ace_gr_norm_fast(); }
 

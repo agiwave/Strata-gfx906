@@ -24,8 +24,6 @@ constexpr float kEps = 1e-6f;
 constexpr int64_t kHDim = strata::core::kCompiledGeometry.n_embd;
 constexpr int64_t kHc = strata::core::kCompiledGeometry.hc;
 constexpr int64_t kD = kHDim * kHc;
-constexpr int64_t kLr = strata::core::kCompiledGeometry.hc_lr;
-constexpr int64_t kXnPad = 64;
 
 const core::WeightRef* need_weight(const core::LayerView& v, const char* suffix, std::string& err) {
     const core::WeightRef* r = v.get(suffix);
@@ -61,55 +59,13 @@ bool hc_prefill_read(const HcReadArgs& args) {
         wd = &wd_q8;
         wu = &wu_q8;
     }
-    const int64_t ldx = args.hc_pad && T >= std::max<int64_t>(args.switch_min_t, 64) && !args.gr_unfused &&
-                                !args.xn16_lo
-                            ? kD + kXnPad
-                            : kD;
-    const bool xf16 = args.xn_f16 && !args.xn16_lo && ldx == kD;
-    if (args.gr_unfused) {
-        strata::prefill::gr_norm(args.R, (const float*) wn->data, kEps, args.xn, args.xn16, T, cs, args.xn16_lo,
-                                 xf16);
-    } else {
-        strata::prefill::gr_norm_rs(args.R, (const float*) wn->data, kEps, args.rs, args.xn16, T, cs, args.xn16_lo,
-                                    ldx, xf16);
-    }
-    bool hcd = false, hdown = false;
-    if (wd->q8_scale == nullptr && ldx != kD && !args.pf_hcdown) {
-        hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == kD && wd->ne1 == kLr &&
-                args.gemm.bf16_hcd_exact(args.xn16, ldx, (const uint16_t*) wd->data, args.lo, T, kLr, kD);
-    } else if (wd->q8_scale == nullptr && ldx != kD) {
-        if (wd->kind != core::WeightKind::Bf16InF32 || !wd->data || wd->ne0 != kD || wd->ne1 != kLr ||
-            wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != kD || wi->ne1 != kHc ||
-            !strata_pf_hcdown_bf16(args.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, kLr,
-                                   kHc, args.lo, args.inj, T, kD, cs)) {
-            err = "prefill (suffix batch): STRATA_PF_HCDOWN failed";
-            return false;
-        }
-        hcd = true;
-    }
-    if (!hcd && !hdown &&
-        !bf16_proj(args.gemm, wd, args.xn16, args.lo, T, sd, err, 0, args.xn16_lo, ldx != kD ? ldx : 0, cs, xf16))
-        return false;
-    strata::prefill::gr_silu(args.lo, args.lo16, T, cs, args.lo16_lo);
-    bool upmixed = false;
-    if (wu->q8_scale == nullptr && args.hc_upmix && T >= std::max(args.switch_min_t, args.hc_upmix_min_t) &&
-        !args.gr_unfused && !args.lo16_lo && !args.mixed_bf_lo && wu->kind == core::WeightKind::Bf16InF32 &&
-        wu->data && wu->ne0 == kLr && wu->ne1 == kD) {
-        upmixed = strata::prefill::gr_upmix(args.lo16, (const uint16_t*) wu->data, args.R, args.rs,
-                                            (const float*) wn->data, args.mixed, args.mixed_bf, args.mixed_h, T, cs);
-    }
-    if (!upmixed && !bf16_proj(args.gemm, wu, args.lo16, args.gated, T, su, err, 0, args.lo16_lo, 0, cs)) return false;
-    if (!hcd && !bf16_proj(args.gemm, wi, args.xn16, args.inj, T, si, err, 0, args.xn16_lo, ldx != kD ? ldx : 0, cs,
-                           xf16))
-        return false;
-    if (!upmixed) {
-        if (args.gr_unfused)
-            strata::prefill::gr_mix(args.xn, args.gated, args.mixed, args.mixed_bf, T, cs, args.mixed_h,
-                                    args.mixed_bf_lo);
-        else
-            strata::prefill::gr_mix_r(args.R, args.rs, (const float*) wn->data, args.gated, args.mixed, args.mixed_bf,
-                                      T, cs, args.mixed_h, args.mixed_bf_lo);
-    }
+    strata::prefill::gr_norm_rs(args.R, (const float*) wn->data, kEps, args.rs, args.xn16, T, cs);
+    if (!bf16_proj(args.gemm, wd, args.xn16, args.lo, T, sd, err)) return false;
+    strata::prefill::gr_silu(args.lo, args.lo16, T, cs);
+    if (!bf16_proj(args.gemm, wu, args.lo16, args.gated, T, su, err)) return false;
+    if (!bf16_proj(args.gemm, wi, args.xn16, args.inj, T, si, err)) return false;
+    strata::prefill::gr_mix_r(args.R, args.rs, (const float*) wn->data, args.gated, args.mixed, args.mixed_bf,
+                              T, cs, args.mixed_h);
     if (wd_q8.data) {
         core::NativeDense::hc_bf16_release(cs, 0, 0);
         core::NativeDense::hc_bf16_release(cs, 1, 0);

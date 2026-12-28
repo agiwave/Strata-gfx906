@@ -414,32 +414,15 @@ int gr_rms_norm_w1024_filter(const void*, const size_t grid[3], const size_t blo
 
 
 /* ===========================================================================
- * 9f：prefill 超连接族（prefill/kernels.cu：gr_silu4 / gr_mix_r /
- * gr_write_norm_rs）。ACE 内核烘入 q4_lite 编译几何（N=2048、HC=4、D=8192）。
- * 三内核的 act16 用原生零开销的 bf16 路径（g_act_f16==0）；prompt_f16 生效时
- * （STRATA_HIP_PROMPT_F16 或 gfx10x 默认）act16 改为 hf_sat，filter 拒绝并
- * 回退原生。判定与 prefill/gemm.cu prompt_f16() 一致。
- * 9m 起 to_bf16 / gr_norm_rs 由 getter 依据本开关选择 bf16 / hf_sat 实现。 */
-bool ace_prefill_f16_active() {
-    static std::atomic<int> cached[64];
-    int dev = ::strata::rt::current_device();
-    if (dev < 0 || dev >= 64) return true;
-    const int c = cached[dev].load(std::memory_order_relaxed);
-    if (c != 0) return c == 2;
-    const char* e = std::getenv("STRATA_HIP_PROMPT_F16");
-    const bool on = (e != nullptr && e[0] == '1');
-    cached[dev].store(on ? 2 : 1, std::memory_order_relaxed);
-    return on;
-}
+ * 9f：prefill 超连接族（gr_silu4 / gr_mix_r / gr_write_norm_rs）。
+ * ACE 内核烘入 q4_lite 编译几何（N=2048、HC=4、D=8192）；16 位激活统一为 FP16。 */
 
-
-/* 三个内核的 ACE 打包参数（字段布局必须与 ace_kernels.c 的
+/* 三个内核的 ACE 打包参数（字段布局必须与 ace_kernels_split_module.c 的
  * strata_ace_gr_silu4_t / strata_ace_gr_mix_t / strata_ace_gr_wnr_t 一致）。 */
 struct AceGrSilu4Args {
     const float* lo;
     unsigned int* lo16;
     long long n4;
-    int act_f16;
 };
 
 struct AceGrMixArgs {
@@ -451,8 +434,6 @@ struct AceGrMixArgs {
     unsigned short* mixed16;
     long long Tn;
     unsigned short* mixed_h;
-    unsigned short* mixed16_lo;
-    int act_f16;
 };
 
 struct AceGrWnrArgs {
@@ -464,10 +445,7 @@ struct AceGrWnrArgs {
     float eps;
     float* rs_out;
     unsigned short* xn16;
-    unsigned short* xn16_lo;
     long long ldx;
-    int f16img;
-    int act_f16;
 };
 
 static_assert(sizeof(AceGrSilu4Args) <= sizeof(AceGrArgs), "gr_silu4 packed args fit scratch");
@@ -482,7 +460,6 @@ void adapt_gr_silu4(void** args, void* scratch) {
     d->lo = *(const float* const*)args[0];
     d->lo16 = *(unsigned int* const*)args[1];
     d->n4 = *(const long long*)args[2];
-    d->act_f16 = ace_prefill_f16_active() ? 1 : 0;
     args[0] = scratch;
 }
 
@@ -497,8 +474,6 @@ void adapt_gr_mix_r(void** args, void* scratch) {
     d->mixed16 = *(unsigned short* const*)args[5];
     d->Tn = *(const long long*)args[6];
     d->mixed_h = *(unsigned short* const*)args[7];
-    d->mixed16_lo = *(unsigned short* const*)args[8];
-    d->act_f16 = ace_prefill_f16_active() ? 1 : 0;
     args[0] = scratch;
 }
 
@@ -513,10 +488,7 @@ void adapt_gr_write_norm_rs(void** args, void* scratch) {
     d->eps = *(const float*)args[5];
     d->rs_out = *(float* const*)args[6];
     d->xn16 = *(unsigned short* const*)args[7];
-    d->xn16_lo = *(unsigned short* const*)args[8];
-    d->ldx = *(const long long*)args[9];
-    d->f16img = *(const int*)args[10];
-    d->act_f16 = ace_prefill_f16_active() ? 1 : 0;
+    d->ldx = *(const long long*)args[8];
     args[0] = scratch;
 }
 
@@ -551,8 +523,8 @@ int gr_mix_r_filter(const void*, const size_t grid[3], const size_t block[3],
 }
 
 
-/* gr_write_norm_rs_kernel(R, bo, inj, inj_ld, w, eps, rs_out, xn16, xn16_lo,
- *                         ldx, f16img)：grid=(T*HC)、256；几何 N=2048、HC=4。 */
+/* gr_write_norm_rs_kernel(R, bo, inj, inj_ld, w, eps, rs_out, xn16, ldx)：
+ * grid=(T*HC)、256；几何 N=2048、HC=4。 */
 int gr_write_norm_rs_filter(const void*, const size_t grid[3], const size_t block[3],
                             void** args, size_t shared_mem, void*) {
     if (!args || !args[0] || !args[1] || !args[2] || !args[4] || !args[6] || !args[7]) return 0;
@@ -562,7 +534,7 @@ int gr_write_norm_rs_filter(const void*, const size_t grid[3], const size_t bloc
     if (g.n_embd != 2048 || g.hc != 4) return 0;
     if (grid[0] < 4 || (grid[0] % 4) != 0) return 0;
     const long long inj_ld = *(const long long*)args[3];
-    const long long ldx = *(const long long*)args[9];
+    const long long ldx = *(const long long*)args[8];
     if (inj_ld < 1 || ldx < 1) return 0;
     return 1;
 }
@@ -607,7 +579,7 @@ int gr_norm_rs_filter(const void*, const size_t grid[3], const size_t block[3],
     if (strata::core::kCompiledGeometry.n_embd != 2048 || strata::core::kCompiledGeometry.hc != 4) return 0;
     if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
     if (grid[0] < 4 || (grid[0] % 4) != 0 || grid[1] != 1 || grid[2] != 1) return 0;
-    const long long ldx = *(const long long*)args[6];
+    const long long ldx = *(const long long*)args[5];
     return ldx >= 2048 ? 1 : 0;
 }
 
@@ -628,8 +600,8 @@ int gr_norm_rs_filter(const void*, const size_t grid[3], const size_t block[3],
 
     static const int gr_write_args[5] = {0, 0, 0, (int)sizeof(long long), (int)sizeof(long long)};
 
-    static const int gr_norm_rs_args[8] = {0, 0, (int)sizeof(float), 0, 0, 0,
-                                           (int)sizeof(long long), (int)sizeof(int)};
+    static const int gr_norm_rs_args[6] = {0, 0, (int)sizeof(float), 0, 0,
+                                           (int)sizeof(long long)};
 
     /* 9f：prefill 超连接族（经适配器打包为单个按值结构参数） */
     static const int gr_silu4_args[1] = {(int)sizeof(AceGrSilu4Args)};
@@ -668,7 +640,7 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_gr_write_norm_rs, ACE_DTYPE_FLOAT32, gr_write_norm_rs_args, 1, adapt_gr_write_norm_rs, gr_write_norm_rs_filter, false },
     { strata_ace_get_gr_broadcast, ACE_DTYPE_FLOAT32, gr_broadcast_args, 3, nullptr, gr_broadcast_filter, false },
     { strata_ace_get_gr_write, ACE_DTYPE_FLOAT32, gr_write_args, 5, nullptr, gr_write_filter, false },
-    { strata_ace_get_gr_norm_rs, ACE_DTYPE_FLOAT32, gr_norm_rs_args, 8, nullptr, gr_norm_rs_filter, false },
+    { strata_ace_get_gr_norm_rs, ACE_DTYPE_FLOAT32, gr_norm_rs_args, 6, nullptr, gr_norm_rs_filter, false },
 };
 
 static const DescKey kKeys[] = {

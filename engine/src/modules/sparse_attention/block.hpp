@@ -35,7 +35,6 @@ struct QsaMixerArgs {
     const strata::kernels::QsaShapes& s;
     const uint16_t* mixed_h = nullptr;
     const uint16_t* mixed_bf = nullptr;
-    const uint16_t* mixed_bf_lo = nullptr;
     float* Kc = nullptr;
     float* Vc = nullptr;
     float* Qf = nullptr;

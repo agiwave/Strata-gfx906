@@ -64,7 +64,7 @@ std::uint32_t compute(Instance, const ComputeCall& call) noexcept {
         const auto* x = static_cast<const float*>(in_ptr(call, 0));
         auto* y = static_cast<uint16_t*>(out_ptr(call, 0));
         if (!x || !y || a->n < 0) return kInvalidArgument;
-        strata::prefill::to_bf16(x, y, a->n, stream);
+        strata::prefill::to_f16(x, y, a->n, stream);
         return kOk;
     }
     case 2: {  // native_qsa_rms_norm_weighted: [rows, cols] 行独立归一化并乘 gamma[cols]

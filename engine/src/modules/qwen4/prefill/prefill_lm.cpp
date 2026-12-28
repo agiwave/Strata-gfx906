@@ -399,7 +399,7 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
     if (!tap_layers_.empty()) return decline("DFlash2 taps active");
     if (kva_config().on) return decline("STRATA_KVA active");
     if (m.pp || helper_ != nullptr || strata::mixture_of_experts::peer_portable()) return decline("peer GPU active");
-    if (pf_r16() || pf_dm16() || strata::kernels::cvec().n_embd != 0) return decline("r16/dm16/cvec active");
+    if (pf_dm16() || strata::kernels::cvec().n_embd != 0) return decline("dm16/cvec active");
     if (!staged_group_entry_on() ||!staged_group_gather() ||cpu_pool_ != nullptr ||ws::mode() != 0 ||fused::p1a_wanted() ||fused::h11p_wanted()         
               )
         return decline("non-fused expert mode active");
@@ -550,10 +550,10 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
     static const bool kv_host_dma = core::kv_host_dma_on(std::getenv("STRATA_KV_HOST_DMA"), true);
 
     // Helper: run exact run_impl HC read for a single slice of length `T_s` starting at residual `R_s`,
-    // writing to `mixed_out` (nullable when half == 0), `mixed_h_out`, `mixed_bf_out`, `mixed_bf_lo_out`, `inj_out`.
+    // writing to `mixed_out` (nullable when half == 0), `mixed_h_out`, `mixed_bf_out`, `inj_out`.
     auto run_hc_read = [&](int64_t l, int half, const core::LayerView& v, const float* R_s, int64_t T_s,
                            float* mixed_out, uint16_t* mixed_h_out, uint16_t* mixed_bf_out,
-                           uint16_t* mixed_bf_lo_out, float* inj_out) -> bool {
+                           float* inj_out) -> bool {
         (void) l;
         HcReadArgs ha{m.gemm, v};
         ha.half = half;
@@ -562,23 +562,12 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
         ha.mixed = mixed_out;
         ha.mixed_h = mixed_h_out;
         ha.mixed_bf = mixed_bf_out;
-        ha.mixed_bf_lo = mixed_bf_lo_out;
         ha.inj = inj_out;
-        ha.xn = m.xn;
         ha.xn16 = m.xn16;
-        ha.xn16_lo = m.xn16_lo;
         ha.rs = m.grs;
         ha.lo = m.lo;
         ha.lo16 = m.lo16;
-        ha.lo16_lo = m.lo16_lo;
         ha.gated = m.gated;
-        ha.xn_f16 = m.xn_f16;
-        ha.gr_unfused = gr_unfused();
-        ha.hc_pad = hc_pad();
-        ha.pf_hcdown = pf_hcdown();
-        ha.hc_upmix = hc_upmix();
-        ha.switch_min_t = pf_switch_min_t();
-        ha.hc_upmix_min_t = 0;
         ha.stream = cs;
         ha.err = &err;
         return strata::module::invoke("hyper_connection", "prefill_read", &ha) == strata::module::kOk;
@@ -703,11 +692,11 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     if (ple_batch) {
                         const strata::kernels::PleWeights& pw = m.ss->ple.w;
                         constexpr int64_t HD = strata::kernels::NG_HC_DIM;
-                        const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
+                        const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
                         const int64_t SB = std::min<int64_t>(sl.n, (int64_t) (m.region_bytes / per_token));
                         {
                             strata::per_layer_embedding::PlePrefillBatchArgs pa{&m.gemm, m.region, &pw, emb_s, R_s,
-                                                                    ss_cur.ple_hist, sl.n, SB, bf16x2(m.f16_io),
+                                                                    ss_cur.ple_hist, sl.n, SB,
                                                                     N, D, cs, &err, "prefill PLE (suffix batch)"};
                             if (strata::module::invoke("per_layer_embedding", "prefill_batch", &pa) !=
                                 strata::module::kOk)
@@ -733,14 +722,13 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                 for (const SuffixSlice& sl : sb.slices) {
                     core::SessionState& ss_cur = *ss_of(sl.seg_idx);
                     float* R_s = m.R + sl.off * D;
-                    if (!run_hc_read(l, 0, v, R_s, sl.n, nullptr, m.mixed_h, m.mixed_bf, m.mixed_bf_lo, m.inj)) return false;
+                    if (!run_hc_read(l, 0, v, R_s, sl.n, nullptr, m.mixed_h, m.mixed_bf, m.inj)) return false;
                     ss_cur.flush_gdn_deferred_layer(gdn_index, cs);
                     float* state = ss_cur.gdn_state + (size_t) (gdn_index - ss_cur.gdn_ord0) * gdn_floats;
                     float* conv = state + strata::model::state_schema_from_geometry(g).recurrent_floats;
                     GdnMixerArgs ga{m.gemm, g, v};
                     ga.mixed_h = m.mixed_h;
                     ga.mixed_bf = m.mixed_bf;
-                    ga.mixed_bf_lo = m.mixed_bf_lo;
                     ga.qkv = m.qkv; ga.z = m.z; ga.ab = m.ab; ga.gate = m.gate; ga.beta = m.beta;
                     ga.hbuf = m.hbuf; ga.y = m.y; ga.y_h = m.y_h; ga.bo = m.bo;
                     ga.state = state; ga.conv = conv; ga.n = sl.n;
@@ -760,9 +748,9 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
                     float* R_s = m.R + sl.off * D;
                     const int32_t* steps_s_dev = m.steps_dev + sl.off * strata::kernels::kStepCount;
                     const int32_t* steps_s_host = m.steps_host.data() + sl.off * strata::kernels::kStepCount;
-                    if (!run_hc_read(l, 0, v, R_s, sl.n, nullptr, m.mixed_h, m.mixed_bf, m.mixed_bf_lo, m.inj)) return false;
+                    if (!run_hc_read(l, 0, v, R_s, sl.n, nullptr, m.mixed_h, m.mixed_bf, m.inj)) return false;
                     QsaMixerArgs qa{m.gemm, g, v, st, s};
-                    qa.mixed_h = m.mixed_h; qa.mixed_bf = m.mixed_bf; qa.mixed_bf_lo = m.mixed_bf_lo;
+                    qa.mixed_h = m.mixed_h; qa.mixed_bf = m.mixed_bf;
                     qa.Kc = m.Kc; qa.Vc = m.Vc; qa.Qf = m.Qf; qa.q_idx = m.q_idx; qa.idx_raw = m.idx_raw;
                     qa.q = m.q; qa.attn = m.attn; qa.attn_h = m.attn_h; qa.attn_scratch = m.attn_scratch;
                     qa.bo = m.bo; qa.sel_scores = m.sel_scores; qa.sel_ids = m.sel_ids;
@@ -794,22 +782,20 @@ bool Prefill::run_suffix_batch(const std::vector<Seg>& segs, std::string& err) {
             for (const SuffixSlice& sl : sb.slices) {
                 if (!run_hc_read(l, 1, v, m.R + sl.off * D, sl.n,
                                  m.mixed + sl.off * N, m.mixed_h + sl.off * N, m.mixed_bf + sl.off * N,
-                                 m.mixed_bf_lo ? m.mixed_bf_lo + sl.off * N : nullptr,
                                  m.inj + sl.off * HC))
                     return false;
             }
             // Phase 1b: Router + Shared Expert per slice at exact M=S_i (0-ULP cuBLAS parity).
             for (const SuffixSlice& sl : sb.slices) {
                 const uint16_t* mbf_s = m.mixed_bf + sl.off * N;
-                const uint16_t* mbf_lo_s = m.mixed_bf_lo ? (m.mixed_bf_lo + sl.off * N) : nullptr;
                 const uint16_t* mh_s = m.mixed_h + sl.off * N;
                 MoeRouterArgs ra{m.gemm, v};
-                ra.mixed_bf = mbf_s; ra.mixed_bf_lo = mbf_lo_s; ra.logits = m.logits;
+                ra.mixed_bf = mbf_s; ra.logits = m.logits;
                 ra.ids = m.ids + sl.off * K; ra.weights = m.w + sl.off * K;
                 ra.T = sl.n; ra.n_expert = NE; ra.stream = cs; ra.err = &err;
                 if (strata::module::invoke("mixture_of_experts", "router_prefill", &ra) != strata::module::kOk) return false;
                 SharedExpertGateArgs sga{m.gemm, v};
-                sga.mixed_bf = mbf_s; sga.mixed_bf_lo = mbf_lo_s; sga.sg = m.sg + sl.off; sga.temp = m.logits;
+                sga.mixed_bf = mbf_s; sga.sg = m.sg + sl.off; sga.temp = m.logits;
                 sga.T = sl.n; sga.where = "prefill (suffix batch): shared gate"; sga.stream = cs; sga.err = &err;
                 if (strata::module::invoke("shared_expert", "gate_prefill", &sga) != strata::module::kOk) return false;
                 SharedExpertArgs sa{m.gemm, v};
@@ -1728,14 +1714,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     const auto tp = Clock::now();
                     const strata::kernels::PleWeights& pw = m.ss->ple.w;
                     constexpr int64_t HD = strata::kernels::NG_HC_DIM;
-                    const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
+                    const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
                     const int64_t ple_cap = ple_batch_cap();
                     if (ple_cap > 0) ple_batch_cap_log_once(ple_cap);
                     const int64_t SB = ple_batch_size(T, m.region_bytes, per_token, ple_cap);
                     if (SB <= 0) { err = "prefill PLE: scratch region too small for one token"; return false; }
                     {
                         strata::per_layer_embedding::PlePrefillBatchArgs pa{&m.gemm, m.region, &pw, m.ple_emb, m.R,
-                                                                ssp->ple_hist, T, SB, bf16x2(m.f16_io), N, D,
+                                                                ssp->ple_hist, T, SB, N, D,
                                                                 cs, &err, "prefill PLE"};
                         if (strata::module::invoke("per_layer_embedding", "prefill_batch", &pa) !=
                             strata::module::kOk)
@@ -1790,16 +1776,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     // the stream is not optional: under STRATA_HC_REQ8 bf16_proj expands the int8 codes into one static
                     // scratch per call site, on the stream it is given.  Omitted, the GEMMs below read it out of order.
                     pt.mark(kPfHc, cs);
-                    if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, cs, m.xn16_lo);
-                    else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs, m.xn16_lo);
+                    if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, cs);
                     normed = false;
-                    if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, 0, cs)) return false;
-                    gr_silu(m.lo, m.lo16, T, cs, m.lo16_lo);
-                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, cs)) return false;
-                    if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, 0, cs)) return false;
-                    if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h, m.mixed_bf_lo);
-                    else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h,
-                                  m.mixed_bf_lo);
+                    if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, 0, cs)) return false;
+                    gr_silu(m.lo, m.lo16, T, cs);
+                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, 0, cs)) return false;
+                    if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, 0, cs)) return false;
+                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, cs, m.mixed_h);
                     if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                         core::NativeDense::hc_bf16_release(cs, 0, 0);
                         core::NativeDense::hc_bf16_release(cs, 1, 0);
@@ -1820,7 +1803,6 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         GdnMixerArgs ga{m.gemm, g, v};
                         ga.mixed_h = m.mixed_h;
                         ga.mixed_bf = m.mixed_bf;
-                        ga.mixed_bf_lo = m.mixed_bf_lo;
                         ga.qkv = m.qkv; ga.z = m.z; ga.ab = m.ab; ga.gate = m.gate; ga.beta = m.beta;
                         ga.hbuf = m.hbuf; ga.y = m.y; ga.y_h = m.y_h; ga.bo = m.bo;
                         ga.state = state; ga.conv = conv; ga.n = T;
@@ -1838,7 +1820,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         // ======================= QSA (run_impl's, without its debug dumps) =======================
                         const core::QsaState& st = ssp->qsa_states[qsa_index];
                         QsaMixerArgs qa{m.gemm, g, v, st, s};
-                        qa.mixed_h = m.mixed_h; qa.mixed_bf = m.mixed_bf; qa.mixed_bf_lo = m.mixed_bf_lo;
+                        qa.mixed_h = m.mixed_h; qa.mixed_bf = m.mixed_bf;
                         qa.Kc = m.Kc; qa.Vc = m.Vc; qa.Qf = m.Qf; qa.q_idx = m.q_idx; qa.idx_raw = m.idx_raw;
                         qa.q = m.q; qa.attn = m.attn; qa.attn_h = m.attn_h; qa.attn_scratch = m.attn_scratch;
                         qa.bo = m.bo; qa.sel_scores = m.sel_scores; qa.sel_ids = m.sel_ids;
@@ -1869,7 +1851,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         // ======================= the FFN half: router + shared expert now, the experts later =========
                         pt.mark(kPfRouter, cs);
                         MoeRouterArgs ra{m.gemm, v};
-                        ra.mixed_bf = m.mixed_bf; ra.mixed_bf_lo = m.mixed_bf_lo; ra.logits = m.logits;
+                        ra.mixed_bf = m.mixed_bf; ra.logits = m.logits;
                         ra.ids = lb.ids + t0 * K; ra.weights = lb.w + t0 * K;
                         ra.T = T; ra.n_expert = m.g->n_expert; ra.stream = cs; ra.err = &err;
                         if (strata::module::invoke("mixture_of_experts", "router_prefill", &ra) != strata::module::kOk) return false;
@@ -1879,7 +1861,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         sa.proj_x_bf16 = true; sa.allow_h16_bf16 = true; sa.stream = cs; sa.err = &err;
                         if (strata::module::invoke("shared_expert", "prefill", &sa) != strata::module::kOk) return false;
                         SharedExpertGateArgs sga{m.gemm, v};
-                        sga.mixed_bf = m.mixed_bf; sga.mixed_bf_lo = m.mixed_bf_lo; sga.sg = m.sg; sga.temp = m.logits;
+                        sga.mixed_bf = m.mixed_bf; sga.sg = m.sg; sga.temp = m.logits;
                         sga.T = T; sga.where = "prefill: shared gate"; sga.stream = cs; sga.err = &err;
                         if (strata::module::invoke("shared_expert", "gate_prefill", &sga) != strata::module::kOk) return false;
                         MoeSharedInitArgs sia;
@@ -1888,18 +1870,10 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         break;   // the FFN half's write waits for the experts (the next layer, or the final pass)
                     }
                     // ---- the attention half's write, fused with the FFN half's norm (run_impl's F-2)
-                    const core::WeightRef* wnn = nullptr;
-                    if (!gr_unfused()) {
-                        wnn = need(v, "hc_ffn_norm.weight", err);
-                        if (!wnn) return false;
-                    }
-                    if (wnn) {
-                        gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs,
-                                         m.xn16_lo);
-                        normed = true;
-                    } else {
-                        gr_write(m.R, m.bo, m.inj, HC, T, cs);
-                    }
+                    const core::WeightRef* wnn = need(v, "hc_ffn_norm.weight", err);
+                    if (!wnn) return false;
+                    gr_write_norm_rs(m.R, m.bo, m.inj, HC, (const float*) wnn->data, EPS, m.grs, m.xn16, T, cs);
+                    normed = true;
                 }
                 if (!lb.r_dev) {   // down on the copy stream once this sub-chunk's work is done
                     strata::rt::event_record(lb.ev_done[c & 1], cs);

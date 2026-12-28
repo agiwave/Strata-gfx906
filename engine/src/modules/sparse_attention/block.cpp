@@ -327,10 +327,10 @@ bool qsa_prefill_mixer(const QsaMixerArgs& args) {
                      proj_bf16)) return false;
     if (!native_proj(args.gemm, wq, args.mixed_h, args.Qf, n, v.name("attn_q.weight"), *args.err, 0, 0,
                      proj_bf16)) return false;
-    if (!bf16_proj(args.gemm, wik, args.mixed_bf, args.idx_raw, n, v.name("indexer.k_proj.weight"), *args.err, 0,
-                   args.mixed_bf_lo)) return false;
-    if (!bf16_proj(args.gemm, wiq, args.mixed_bf, args.q_idx, n, v.name("indexer.q_proj.weight"), *args.err, 0,
-                   args.mixed_bf_lo)) return false;
+    if (!bf16_proj(args.gemm, wik, args.mixed_bf, args.idx_raw, n, v.name("indexer.k_proj.weight"), *args.err, 0))
+        return false;
+    if (!bf16_proj(args.gemm, wiq, args.mixed_bf, args.q_idx, n, v.name("indexer.q_proj.weight"), *args.err, 0))
+        return false;
     if (qsa_fuse_nr()) {
         strata::prefill::rms_rope_rows(args.Kc, kKvW, kHeadDim, args.Kc, kKvW, (const float*) wkn->data, n, kNKv,
                                        kHeadDim, kEps, p0, strata::kernels::rope_scaling(), cs);

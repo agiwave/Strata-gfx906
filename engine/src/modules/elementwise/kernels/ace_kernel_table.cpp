@@ -46,6 +46,7 @@ ace_kernel_t strata_ace_get_broadcast_streams(void);
 ace_kernel_t strata_ace_get_broadcast_batch(void);
 ace_kernel_t strata_ace_get_history_batch(void);
 ace_kernel_t strata_ace_get_to_bf16(void);
+ace_kernel_t strata_ace_get_to_f16(void);
 ace_kernel_t strata_ace_get_copy_from_mapped_multi(void);
 ace_kernel_t strata_ace_get_signal_done(void);
 ace_kernel_t strata_ace_get_doorbell_wait(void);
@@ -95,7 +96,7 @@ int to_bf16_filter(const void*, const size_t grid[3], const size_t block[3],
     if (!args[0] || !args[1] || !*(void* const*)args[0] || !*(void* const*)args[1]) return 0;
     if (block[0] != 256 || block[1] != 1 || block[2] != 1) return 0;
     if (grid[1] != 1 || grid[2] != 1) return 0;
-    const long long n = *(const long long*)args[3];
+    const long long n = *(const long long*)args[2];
     if (n <= 0) return 0;
     long long blocks = (n + 255) / 256;
     if (blocks > 4096) blocks = 4096;
@@ -299,7 +300,7 @@ int history_batch_filter(const void*, const size_t grid[3], const size_t block[3
 
     static const int history_batch_args[3] = {0, 0, (int)sizeof(int)};
 
-    static const int to_bf16_args[4] = {0, 0, 0, (int)sizeof(long long)};
+    static const int to_bf16_args[3] = {0, 0, (int)sizeof(long long)};
 
 
 int signal_done_filter(const void*, const size_t grid[3], const size_t block[3],
@@ -419,7 +420,7 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_broadcast_streams, ACE_DTYPE_FLOAT32, broadcast_streams_args, 4, nullptr, broadcast_streams_filter, false },
     { strata_ace_get_broadcast_batch, ACE_DTYPE_FLOAT32, broadcast_batch_args, 4, nullptr, broadcast_batch_filter, false },
     { strata_ace_get_history_batch, ACE_DTYPE_FLOAT32, history_batch_args, 3, nullptr, history_batch_filter, false },
-    { strata_ace_get_to_bf16, ACE_DTYPE_FLOAT32, to_bf16_args, 4, nullptr, to_bf16_filter, false },
+    { strata_ace_get_to_bf16, ACE_DTYPE_FLOAT32, to_bf16_args, 3, nullptr, to_bf16_filter, false },
     { strata_ace_get_copy_from_mapped_multi, ACE_DTYPE_FLOAT32, copy_from_mapped_multi_args, 1, adapt_copy_from_mapped_multi, nullptr, true },
     { strata_ace_get_signal_done, ACE_DTYPE_FLOAT32, signal_done_args, 2, nullptr, signal_done_filter, false },
     { strata_ace_get_doorbell_wait, ACE_DTYPE_FLOAT32, doorbell_wait_args, 2, nullptr, doorbell_wait_filter, false },
@@ -435,6 +436,7 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_sums_to_f16, ACE_DTYPE_FLOAT32, sums_to_f16_args, 3, nullptr, nullptr, false },
     { strata_ace_get_f16_to_f32_wide, ACE_DTYPE_FLOAT32, f16_to_f32_wide_args, 3, nullptr, nullptr, false },
     { strata_ace_get_copy_f4, ACE_DTYPE_FLOAT32, copy_f4_args, 3, nullptr, nullptr, false },
+    { strata_ace_get_to_f16, ACE_DTYPE_FLOAT32, to_bf16_args, 3, nullptr, to_bf16_filter, false },
 };
 
 static const DescKey kKeys[] = {
@@ -469,6 +471,7 @@ static const DescKey kKeys[] = {
     { "sums_to_f16_kernel", "", 28 },
     { "f16_to_f32_wide_kernel", "", 29 },
     { "copy_f4_kernel", "", 30 },
+    { "to_f16_kernel", "", 31 },
 };
 
 }  // namespace

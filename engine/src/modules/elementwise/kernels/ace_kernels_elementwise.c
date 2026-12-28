@@ -1,35 +1,26 @@
 /* 共享计算模块 elementwise 的通用 ACE 内核：数据搬运、RoPE、广播与逐元素操作。 */
 #include "ace.h"
 #include <math.h>
-extern "C" int strata_ace_prefill_f16_active(void);
 
 ACE_KERNEL(ace_to_bf16,
-    void ace_to_bf16(const float* x, unsigned short* y, unsigned short* ylo, long long n) {
+    void ace_to_bf16(const float* x, unsigned short* y, long long n) {
         for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < n;
              i += (long long)GRID_X * BSIZE_X) {
-            const float val = x[i];
-            const unsigned short h = strata_ace_bf16_from_f32(val);
-            y[i] = h;
-            if (ylo) ylo[i] = strata_ace_bf_lo(val, h);
+            y[i] = strata_ace_bf16_from_f32(x[i]);
         }
     }
 )
 
-
-
-ACE_KERNEL(ace_to_bf16_f16,
-    void ace_to_bf16_f16(const float* x, unsigned short* y, unsigned short* ylo, long long n) {
+ACE_KERNEL(ace_to_f16,
+    void ace_to_f16(const float* x, unsigned short* y, long long n) {
         for (long long i = (long long)BID_X * BSIZE_X + LID_X; i < n;
              i += (long long)GRID_X * BSIZE_X) {
-            const float val = x[i];
-            const unsigned short h = strata_ace_hf_sat(val);
-            y[i] = h;
-            if (ylo) ylo[i] = strata_ace_bf_lo(val, h);
+            y[i] = strata_ace_hf_sat(x[i]);
         }
     }
 )
 
-ace_kernel_t strata_ace_get_to_bf16_f16(void) { return _ace_get_ace_to_bf16_f16(); }
+ace_kernel_t strata_ace_get_to_f16(void) { return _ace_get_ace_to_f16(); }
 
 ACE_KERNEL(ace_copy_from_mapped,
     void ace_copy_from_mapped(float* dst, const volatile float* src, long long n4) {
@@ -283,9 +274,7 @@ ACE_KERNEL(ace_iota_pos,
 
 ace_kernel_t strata_ace_get_iota_pos(void) { return _ace_get_ace_iota_pos(); }
 
-ace_kernel_t strata_ace_get_to_bf16(void) {
-    return strata_ace_prefill_f16_active() ? _ace_get_ace_to_bf16_f16() : _ace_get_ace_to_bf16();
-}
+ace_kernel_t strata_ace_get_to_bf16(void) { return _ace_get_ace_to_bf16(); }
 
 /* 跨设备/宿主交互原语：doorbell、映射缓冲拷贝与 peer 分组规划。
  * 全部为普通 C 语义，不依赖 CUDA/HIP 专有内建，可在各 ACE 后端统一执行。 */
