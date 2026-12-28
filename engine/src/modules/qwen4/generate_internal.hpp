@@ -1586,7 +1586,7 @@ struct PcieAuto {
         const double r = blob_bytes / (tc * 1e-6) / 1e9;
         const double f = strata::pcie_share_for_fast(
             link_gbps, r, pcie_share_max(),
-            strata::pcie_k_rule_default(spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_K_RULE")),
+            strata::pcie_k_rule_default(strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_K_RULE")),
             pcie_fast_link_enabled());
         *tc_us = tc;
         *rate = r;

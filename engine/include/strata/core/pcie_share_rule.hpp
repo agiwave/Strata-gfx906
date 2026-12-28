@@ -1,70 +1,50 @@
 #pragma once
-// The decode miss split between the CPU pool and the PCIe link (PcieAuto): the share of a layer's missed experts the link carries is
-// link / (link + k R), R the CPU pool's rate in GB/s of expert bytes, rounded to 0.05 and kept between 0.10 and a ceiling.
-// 0.2.10.1 (HYBRID, round 0211): the ceiling is 0.95 and k falls with R, on a discrete card; STRATA_PCIE_SHARE_MAX and STRATA_PCIE_K_RULE
-// set either by hand, STRATA_PCIE_AUTO_SPLIT=0/1 decides whether a CUDA layer split refines its shares too.  #4007: on by default on discrete
-// Pure functions, no GPU.
+// PCIe share rules for MoE expert miss handling.
+// ACE handles all devices uniformly; device-specific branching is removed.
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-#include <cstring>
 
 namespace strata {
 
-/// The shipped ceiling and the 0.95 of the rule that follows the pool.
 inline constexpr double kPcieCeilingShipped = 0.60;
 inline constexpr double kPcieCeilingFollow  = 0.95;
 
-/// The factor k.  1.85 (shipped; fits a strong pool whose reads compete with the uploads for RAM bandwidth) at R >= 30 GB/s of expert bytes,
-/// falling linearly to 0.8 at R <= 12 (a compute-bound weak pool: 4 workers settled best at 0.85 where 1.85 gave 0.70).  k_rule false: 1.85.
 inline double pcie_pool_k(double r, bool k_rule) {
     if (!k_rule || r >= 30.0) return 1.85;
     if (r <= 12.0) return 0.8;
     return 0.8 + (r - 12.0) / 18.0 * (1.85 - 0.8);
 }
 
-/// The share for a link of `link` GB/s against a pool of `r` GB/s, rounded to 0.05, between 0.10 and `ceiling`.
 inline double pcie_share_for(double link, double r, double ceiling, bool k_rule) {
     const double raw = link / (link + pcie_pool_k(r, k_rule) * r);
     return std::min(ceiling, std::max(0.10, std::round(raw * 20.0) / 20.0));
 }
 
-/// Does PcieAuto also refine a layer split's shares?  `env` is STRATA_PCIE_AUTO_SPLIT (nullptr when unset): an explicit value wins either way.
-/// Unset: on for a discrete CUDA card (2 x RTX PRO 6000, 12 GB per card: +12% decode), off on HIP (opt-in; measured on 2 x R9700 with mixed
-/// results), off on an integrated GPU and under the master switch 026.
-inline bool pcie_auto_split_default(bool hip_build, bool discrete, bool v026, const char* env) {
+/// Auto-split: env wins, else enabled unless v026 compat mode.
+inline bool pcie_auto_split_default(bool v026, const char* env) {
     if (env != nullptr && env[0] != 0) return std::atoi(env) != 0;
-    return !hip_build && discrete && !v026;
+    return !v026;
 }
 
-/// The pool-rate factor on?  STRATA_PCIE_K_RULE (nullptr unset) wins; unset: on for a discrete card, off for an integrated GPU (its "link" is the
-/// shared memory, not PCIe) and under the master switch 026.
-inline bool pcie_k_rule_default(bool discrete, bool v026, const char* env) {
+/// K-rule: env wins, else enabled unless v026 compat mode.
+inline bool pcie_k_rule_default(bool v026, const char* env) {
     if (env != nullptr && env[0] != 0) return std::atoi(env) != 0;
-    return discrete && !v026;
+    return !v026;
 }
 
-/// `env` 为 STRATA_PCIE_FRAC_DEFAULT：仅显式 "auto" 开启。
-inline bool pcie_auto_hip_default(const char* /*gcn_arch*/, bool /*discrete*/, bool /*v026*/, const char* env) {
-    return env != nullptr && env[0] != 0 && std::strcmp(env, "auto") == 0;
-}
-
-/// The ceiling.  STRATA_PCIE_SHARE_MAX (nullptr unset) wins (clamped 0.10..1.0); unset: 0.95 on a discrete card, 0.60 otherwise.
-inline double pcie_share_ceiling(bool discrete, bool v026, const char* env) {
+/// Share ceiling: env wins (clamped 0.10..1.0), else follow ceiling unless v026.
+inline double pcie_share_ceiling(bool v026, const char* env) {
     if (env != nullptr && env[0] != 0) return std::min(1.0, std::max(0.10, std::atof(env)));
-    return discrete && !v026 ? kPcieCeilingFollow : kPcieCeilingShipped;
+    return v026 ? kPcieCeilingShipped : kPcieCeilingFollow;
 }
 
-/// Opt-in STRATA_PCIE_FAST_LINK=1: on a discrete GPU with a fast PCIe link (>= 20 GB/s H2D),
-/// allow PcieAuto and the start-up rule to jump to pcie_frac = 1.0 (0 CPU experts) instead of
-/// stopping at kPcieCeilingFollow (0.95) or splitting misses across the CPU pool (which pays a
-/// per-layer CPU barrier/dispatch stall on partial-VRAM MoE packs like IQ3_S and UD-Q4_K_XL).
-/// Slow links (e.g. PCIe x4/x2 < 20 GB/s), integrated GPUs, and STRATA_DEFAULTS=026 stay unchanged.
 inline constexpr double kPcieFastLinkMinGbps = 20.0;
 inline constexpr double kPcieFastLinkRatio   = 0.75;
 
-inline bool pcie_fast_link_on(bool discrete, bool v026, const char* env) {
-    return discrete && !v026 && env != nullptr && env[0] != 0 && std::atoi(env) != 0;
+/// Fast-link: opt-in via env, no device gating.
+inline bool pcie_fast_link_on(const char* env) {
+    return env != nullptr && env[0] != 0 && std::atoi(env) != 0;
 }
 
 inline double pcie_share_for_fast(double link, double r, double ceiling, bool k_rule, bool fast_link) {

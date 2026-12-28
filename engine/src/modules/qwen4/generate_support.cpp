@@ -1439,8 +1439,7 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
 /// (strata/core/pcie_share_rule.hpp), STRATA_PCIE_AUTO_SPLIT=0 restores the fixed probe share; HIP stays opt-in (=1), as does an integrated GPU.
 bool pcie_auto_split_ok() {
     static const bool on = [] {
-        const bool hip = true;
-        return strata::pcie_auto_split_default(true, spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_AUTO_SPLIT"));
+        return strata::pcie_auto_split_default(strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_AUTO_SPLIT"));
     }();
     return on;
 }
@@ -1632,15 +1631,15 @@ strata::kernels::cpu::PoolAffinity measure_pool_affinity(strata::core::ExpertSou
 /// GPU (Strix Halo and the other APUs, whose "link" is the shared memory) and STRATA_DEFAULTS=026 keep 0.60 and 1.85.  STRATA_PCIE_SHARE_MAX /
 /// STRATA_PCIE_K_RULE=0 or 1 set either by hand.
 double pcie_share_max() {
-    static const double v = strata::pcie_share_ceiling(spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_SHARE_MAX"));
+    static const double v = strata::pcie_share_ceiling(strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_SHARE_MAX"));
     return v;
 }
 double pcie_pool_k(double r) {
-    static const bool on = strata::pcie_k_rule_default(spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_K_RULE"));
+    static const bool on = strata::pcie_k_rule_default(strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_K_RULE"));
     return strata::pcie_pool_k(r, on);
 }
 bool pcie_fast_link_enabled() {
-    static const bool on = strata::pcie_fast_link_on(spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_FAST_LINK"));
+    static const bool on = strata::pcie_fast_link_on(::strata::program::RuntimeConfig::value("STRATA_PCIE_FAST_LINK"));
     return on;
 }
 

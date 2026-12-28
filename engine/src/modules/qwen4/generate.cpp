@@ -11562,8 +11562,7 @@ int strata_program_generate_main(int argc, char** argv) {
             : (total_expert_pairs_moe > 0 ? (double) live_gpu_slots_moe / (double) total_expert_pairs_moe : 0.0);
         const char* pfd_serve = ::strata::program::RuntimeConfig::value("STRATA_PCIE_FRAC_DEFAULT");
         const bool pfd_old_serve = pfd_serve != nullptr && std::strcmp(pfd_serve, "old") == 0;
-        const bool k_rule_serve = strata::pcie_k_rule_default(
-            spill_discrete_gpu(), strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_K_RULE"));
+        const bool k_rule_serve = strata::pcie_k_rule_default(strata::qwen_defaults_026(), ::strata::program::RuntimeConfig::value("STRATA_PCIE_K_RULE"));
         strata::core::CpuMoeActivationInput moe_in;
         moe_in.cfg                = cpu_exp_cfg;
         moe_in.pool_frac          = moe_pool_frac;
@@ -26200,7 +26199,7 @@ int strata_program_generate_main(int argc, char** argv) {
             cli_in.user_device_hits   = user_device_hits_env && (::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS") != nullptr &&
                                         std::atoi(::strata::program::RuntimeConfig::value("STRATA_VERIFY_DEVICE_HITS")) != 0);
             cli_in.auto_device_hits   = auto_device_hits_env;
-            cli_in.k_rule_on          = strata::pcie_k_rule_default(spill_discrete_gpu(), strata::qwen_defaults_026(),
+            cli_in.k_rule_on          = strata::pcie_k_rule_default(strata::qwen_defaults_026(),
                                                                     ::strata::program::RuntimeConfig::value("STRATA_PCIE_K_RULE"));
             cli_in.fallback_pcie_frac = o.pcie_frac;
             cli_in.thr.share_ceiling  = pcie_share_max();
