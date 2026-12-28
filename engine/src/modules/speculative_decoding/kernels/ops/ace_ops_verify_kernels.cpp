@@ -821,21 +821,6 @@ bool router_gemv_and_plan_256x8_enabled() { return false; }
 bool router_gemv_and_plan_256x8(const float*, int64_t, const uint16_t*, float*, int64_t, const uint16_t*, float*, int64_t,
                                 int32_t*, float*, int, bool, const int32_t*, const uint8_t*, const unsigned long long*,
                                 long long, int32_t*, long long, uint32_t*, uint32_t*, void*) { return false; }
-void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
-                        const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
-                        long long capx, void* stream) {
-    if (n_entries > kResidentPlanNarrow) {
-        if (kResidentPlanMax > kResidentPlanNarrow && n_entries <= kResidentPlanMax)
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("resident_hits_plan_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((kResidentPlanMax)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
-        else {
-            std::fprintf(stderr, "resident_hits_plan: %d entries, at most %d\n", n_entries, kResidentPlanMax);
-            std::exit(1);
-        }
-    } else {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("resident_hits_plan_kernel"), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((kResidentPlanNarrow)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
-    }
-    check("resident_hits_plan");
-}
 void resident_plan_pcie(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
                         const unsigned long long* host_alias_layer, int max_m, int32_t* plan, long long capx,

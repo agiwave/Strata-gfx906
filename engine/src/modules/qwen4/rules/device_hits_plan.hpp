@@ -18,10 +18,6 @@
 
 namespace strata::core {
 
-inline bool device_hits_env_on(const char* env) {
-    return env != nullptr && std::atoi(env) != 0;
-}
-
 inline bool device_pcie_fill_env_on(const char* env) {
     return env != nullptr && std::atoi(env) != 0;
 }
@@ -167,55 +163,6 @@ inline bool build_device_pcie_fill_plan(const int32_t* ids, int n_entries, int k
 
 inline bool route_tail_renorm_env_on(const char* env) {
     return env != nullptr && std::atoi(env) != 0;
-}
-
-/// Host reference of `kernels::resident_hits_plan` (and `expert_pool_dispatch_multi` when `fetches == 0`):
-/// groups distinct resident experts (`0 <= e < n_expert && res_layer[e] >= 0`) in first-occurrence routing order,
-/// emits their ascending entry indices into `dst[0..hit_entries)` and token indices into `tok[0..hit_entries)`,
-/// writes `counts = {hit_groups, hit_entries, 0}`, `start[hit_groups] = hit_entries`, and `start2[0] = hit_entries`.
-inline void build_device_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
-                                   uintptr_t cache_base, const unsigned long long* slot_off, long long blob,
-                                   int32_t* plan, long long capx) {
-    int32_t* counts = plan;
-    int32_t* start = plan + 4;
-    int32_t* dst = start + capx + 1;
-    int32_t* tok = dst + capx;
-    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-    unsigned long long* ptr = reinterpret_cast<unsigned long long*>(plan + ptr_off);
-    int32_t* start2 = plan + ptr_off + 4 * capx;
-
-    int groups = 0;
-    int entries = 0;
-    for (int i = 0; i < n_entries; ++i) {
-        const int32_t e = ids[i];
-        if (e < 0 || e >= n_expert) continue;
-        const int32_t slot = res_layer[e];
-        if (slot < 0) continue;
-        bool seen = false;
-        for (int j = 0; j < i; ++j) {
-            if (ids[j] == e) {
-                seen = true;
-                break;
-            }
-        }
-        if (seen) continue;
-        ptr[groups] = (unsigned long long) cache_base +
-                      (slot_off != nullptr ? slot_off[slot] : (unsigned long long) slot * (unsigned long long) blob);
-        start[groups] = entries;
-        for (int m = i; m < n_entries; ++m) {
-            if (ids[m] == e) {
-                dst[entries] = m;
-                tok[entries] = m / k;
-                ++entries;
-            }
-        }
-        ++groups;
-    }
-    start[groups] = entries;
-    start2[0] = entries;
-    counts[0] = groups;
-    counts[1] = entries;
-    counts[2] = 0;
 }
 
 /// Host reference of `kernels::route_tail_renorm`: for a window of `n_tok` rows (`k` routed experts per row), any
