@@ -28,39 +28,27 @@ inline int min_i32(int a, int b) { return a < b ? a : b; }
 }  // namespace swarm_mtp_detail
 
 inline bool mtp_direct_admit_env() {
-#if defined(STRATA_GPU_METAL)
-    return false;
-#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_MTP_DIRECT_ADMIT");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
-#endif
 }
 
 inline bool mtp_prefix_cascade_env() {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
-    return false;
-#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_MTP_PREFIX_CASCADE");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
-#endif
 }
 
 inline int64_t mtp_shared_kv_cells_env() {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
-    return 0;
-#else
     static const int64_t n = [] {
         const char* v = std::getenv("STRATA_MTP_SHARED_KV_CELLS");
         return (v != nullptr && v[0] != '\0') ? (int64_t) std::atoll(v) : (int64_t) 0;
     }();
     return n > 0 ? n : (int64_t) 0;
-#endif
 }
 
 /// Compute pooled cell capacity for the 1-layer MTP SharedKvArena.

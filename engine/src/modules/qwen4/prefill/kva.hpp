@@ -40,13 +40,8 @@
 
 namespace strata::prefill {
 
-/// Does this build have the state-only late-layer path?  CUDA and HIP: yes.  The Metal engine compiles prefill.cpp
-/// against its own kernel library, which has none.
-#if defined(STRATA_GPU_METAL)
-inline constexpr bool kKvaBackend = false;
-#else
+/// ACE handles all devices uniformly.
 inline constexpr bool kKvaBackend = true;
-#endif
 
 /// The reason decline() gives for a model whose shape KVA was not measured on (prefill.cpp prints it with the numbers).
 inline constexpr const char* kKvaShapeReason = "this model's shape is not one KVA was measured on";

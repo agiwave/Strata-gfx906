@@ -25,14 +25,10 @@ inline bool ckpt_cow_parse(const char* env) {
     return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 
-/// Process-wide STRATA_CKPT_COW toggle (strictly default OFF; disabled on Metal/SYCL).
+/// Process-wide STRATA_CKPT_COW toggle (strictly default OFF).
 inline bool ckpt_cow_enabled() {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
-    return false;
-#else
     static const bool on = ckpt_cow_parse(std::getenv("STRATA_CKPT_COW"));
     return on;
-#endif
 }
 
 /// Immutable ref-counted backing for ConversationCheckpoint's large byte vectors (~118 MiB each).

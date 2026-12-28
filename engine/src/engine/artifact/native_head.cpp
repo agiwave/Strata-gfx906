@@ -138,7 +138,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         // repacked Q6_K / SM60 layouts rewrite the weights in place and stay in VRAM.
         strata::rt::Error status = ask_host ? strata::rt::ErrorMemory : strata::rt::malloc(&weights, bytes);
         bool discrete = false;
-        { int d = 0; strata::rt::DeviceProps pr{}; if (strata::rt::get_device(&d) == strata::rt::Ok && strata::rt::get_device_properties(&pr, d) == strata::rt::Ok) discrete = strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0); else (void) strata::rt::last_error(); }
+        { int d = 0; strata::rt::DeviceProps pr{}; if (strata::rt::get_device(&d) == strata::rt::Ok && strata::rt::get_device_properties(&pr, d) == strata::rt::Ok) discrete = strata::spill_allowed(false, pr.integrated != 0); else (void) strata::rt::last_error(); }
         if (status != strata::rt::Ok && discrete && std::getenv("STRATA_HEAD_HOST_OFF") == nullptr && !strata::kernels::native_q6_k_packed_enabled()) {
             (void) strata::rt::last_error();
             void* hp = nullptr;
@@ -214,7 +214,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
 bool NativeHead::to_host(std::string& err) {
     if (is_split() || weights_ == nullptr || host_ != nullptr || (type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) || (type_ == 8 && strata::core::env_flag_is_exact_1(std::getenv("STRATA_Q8_SM60")))) return false;   // (repacked/split stays in VRAM)
     if (bitplane_) { strata::kernels::vhead_bitplane_destroy(bitplane_); bitplane_ = nullptr; ++bitplane_gen_; }
-    { int d = 0; strata::rt::DeviceProps pr{}; if (strata::rt::get_device(&d) != strata::rt::Ok || strata::rt::get_device_properties(&pr, d) != strata::rt::Ok || !strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0)) { (void) strata::rt::last_error(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
+    { int d = 0; strata::rt::DeviceProps pr{}; if (strata::rt::get_device(&d) != strata::rt::Ok || strata::rt::get_device_properties(&pr, d) != strata::rt::Ok || !strata::spill_allowed(false, pr.integrated != 0)) { (void) strata::rt::last_error(); return false; } }   // (Q6_K / Q8_0 may be repacked in place: those stay)
     void* hp = nullptr;
     void* dp = nullptr;
     if (strata::rt::host_alloc(&hp, bytes_, strata::rt::HostAllocMapped | strata::rt::HostAllocPortable) != strata::rt::Ok) {

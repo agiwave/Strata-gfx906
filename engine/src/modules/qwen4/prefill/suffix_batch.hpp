@@ -31,17 +31,13 @@ inline constexpr bool suffix_batch_parse(const char* env) noexcept {
     return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 
-/// Process-wide STRATA_SUFFIX_BATCH_PREFILL toggle (strictly default OFF; disabled on Metal/SYCL).
+/// Process-wide STRATA_SUFFIX_BATCH_PREFILL toggle (strictly default OFF).
 inline bool suffix_batch_enabled() {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
-    return false;
-#else
     static const bool on = [] {
         const char* v = std::getenv("STRATA_SUFFIX_BATCH_PREFILL");
         return v != nullptr && v[0] == '1' && suffix_batch_parse(v);
     }();
     return on;
-#endif
 }
 
 /// View over a token sequence (int64_t ids, matching generate.cpp's prompt representation).
