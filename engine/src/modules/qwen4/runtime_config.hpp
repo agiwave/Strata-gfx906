@@ -1,6 +1,6 @@
 #pragma once
 #include "strata/execution/runtime_policy.hpp"
-#include "rules/window_rule.hpp"
+#include "strata/scheduler/decode_window.hpp"
 #include "prefill/routed_stream.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
 #include <atomic>
@@ -126,8 +126,8 @@ public:
         s.lookup_skip=number("STRATA_DF2_LOOKUP_SKIP");
         s.shadow_skip=number("STRATA_DF2_SHADOW_SKIP");
         if(lookup("STRATA_DRAFT_COPY"))s.copy=flag("STRATA_DRAFT_COPY");
-        s.confidence=spec::parse_mtp_tau(lookup("STRATA_MTP_CONF_TAU"));
-        s.stochastic=spec::parse_mtp_tau(lookup("STRATA_MTP_STOCH_TAU"));
+        s.confidence=scheduler::decode_window::parse_mtp_tau(lookup("STRATA_MTP_CONF_TAU"));
+        s.stochastic=scheduler::decode_window::parse_mtp_tau(lookup("STRATA_MTP_STOCH_TAU"));
         if(auto list=lookup("STRATA_DRAFT_PROPOSERS"))s.proposers=list;
         s.counts=flag("STRATA_DRAFT_COUNTS");
         const int planner=number("STRATA_BATCH_WINDOW_PLANNER").value_or(0);

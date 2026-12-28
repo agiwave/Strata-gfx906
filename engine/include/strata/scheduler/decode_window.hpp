@@ -1,4 +1,4 @@
-// include/strata/spec/window_rule.hpp - which rule picks a round's verify window, by the round's ACTIVE draft source.
+// include/strata/scheduler/decode_window.hpp - 按本轮活跃草稿源选择验证窗口（模型无关）。
 //
 // `use_mtp` means "the MTP layer is loaded"; with DFlash2 it stays true because the MTP is the fallback.  The decisions below
 // read what the MTP chain just produced (the cost-aware rule's `chain_rows`, the draft probabilities), so they apply only when
@@ -12,7 +12,7 @@
 #include <algorithm>
 
 #include "strata/execution/runtime_policy.hpp"
-namespace strata::spec {
+namespace strata::scheduler::decode_window {
 
 struct WindowRuleIn {
     bool use_mtp = false;        ///< the MTP layer is loaded (a fallback beside DFlash2 counts)
@@ -147,4 +147,4 @@ inline int choose_window(const WindowRuleIn& in) {
 
 // (An opt-in calibrated DFlash2 window gate, STRATA_DF2_GATE / STRATA_DF2_ROW_MS, was removed in 0.2.13: it measured 2.7-4.9% slower.)
 
-}  // namespace strata::spec
+}  // namespace strata::scheduler::decode_window

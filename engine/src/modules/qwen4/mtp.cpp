@@ -13,7 +13,7 @@
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
-#include "rules/window_rule.hpp"
+#include "strata/scheduler/decode_window.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -2213,8 +2213,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
     // Opt-in cumulative confidence early-stop (STRATA_MTP_CONF_TAU / STRATA_MTP_STOCH_TAU; default 0 = off).
     float eff_tau = 0.0f;
-    const float env_conf = strata::spec::mtp_conf_tau_env();
-    const float env_stoch = strata::spec::mtp_stoch_tau_env();
+    const float env_conf = strata::scheduler::decode_window::mtp_conf_tau_env();
+    const float env_stoch = strata::scheduler::decode_window::mtp_stoch_tau_env();
     if (env_conf > 0.0f || env_stoch > 0.0f) {
         if (!chain_rule_) {
             if (cp && h_q_ != nullptr) {
@@ -2238,7 +2238,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 eff_tau = env_conf;
             }
         }
-        strata::spec::mtp_round_cum_tau() = eff_tau;
+        strata::scheduler::decode_window::mtp_round_cum_tau() = eff_tau;
     }
 
     strata::rt::GraphExec cond_exec = nullptr;
@@ -2404,7 +2404,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         float cum_p = 1.0f;
         auto keep_going = [&](int prev_j, float p_prev) -> bool {
             if (chain_rule_) return chain_rule_(prev_j, p_prev);
-            return strata::spec::mtp_continue_draft(p_prev, min_p, eff_tau, cum_p);
+            return strata::scheduler::decode_window::mtp_continue_draft(p_prev, min_p, eff_tau, cum_p);
         };
         for (int j = 1; j < max_steps && keep_going(j - 1, pj); ++j) {
             if (dt) strata::rt::event_record(g_dt.eb[j], cs_);

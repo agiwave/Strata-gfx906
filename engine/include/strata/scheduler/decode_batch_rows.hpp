@@ -8,7 +8,7 @@
 
 #include <cstdint>
 
-namespace strata::core {
+namespace strata::scheduler::batch_rows {
 
 /// nullptr when the layout is valid, else why not.  `rows[t]` is row t's slot, `pos[t]` its position.  `n_slots`: the
 /// slots the verifier holds; `max_t`: its window capacity; `via_handoff`: the stage hands its rows on or takes them from
@@ -60,4 +60,4 @@ inline void batch_repack_handoff(int old_count, int count, const int* source, in
     }
 }
 
-}  // namespace strata::core
+}  // namespace strata::scheduler::batch_rows

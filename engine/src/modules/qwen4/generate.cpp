@@ -13328,7 +13328,7 @@ int strata_program_generate_main(int argc, char** argv) {
             const char* e = ::strata::program::RuntimeConfig::value("STRATA_DF2_LOOKUP_SKIP");
             return (e != nullptr && e[0] != '\0') ? std::max(0, std::atoi(e)) : 6;
         }();
-        const int batch_shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
+        const int batch_shadow_skip_min = strata::scheduler::decode_window::df2_shadow_skip_min(8);
         const bool batch_snap_on = batch_wide_df2 &&
                                    ([] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_BATCH_SNAP"); return !(e != nullptr && e[0] == '0'); }());
         std::vector<strata::spec::SuffixDrafter> batch_sfx;
@@ -14581,7 +14581,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     bool take_sfx = false;
                     int sfx_pick_extra = 0;
                     if (sfx_n >= 2 && sfx_m >= 3 && sfx_tok != nullptr) {
-                        const bool may_skip = !q.draft_ready && (df2_max == 0 || strata::spec::skip_draft_for_shadow_lookup(
+                        const bool may_skip = !q.draft_ready && (df2_max == 0 || strata::scheduler::decode_window::skip_draft_for_shadow_lookup(
                                    true,batch_df2_skip_min,batch_shadow_skip_min,sfx_n,sfx_m,sfx_src));
                         batch_sfx_policy.set_context(q.p);
                         const int t_df2 = 1+(q.draft_ready?df2_snapped:std::min(df2_max,(int)strata::core::Dflash2Drafter::kDrafts));
@@ -15375,7 +15375,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     bool skip_df2_for_sfx = false;
                     if (batch_sfx_on && (batch_df2_skip_min > 0 || batch_shadow_skip_min != 0) && batch_df2_defer) {
                         const BatchSfxProbe& pr = probe_batch_sfx(b, (int) strata::kernels::kVerifyMaxT - 1);
-                        if (strata::spec::skip_draft_for_shadow_lookup(true, batch_df2_skip_min, batch_shadow_skip_min, pr.k, pr.match, pr.src)) {
+                        if (strata::scheduler::decode_window::skip_draft_for_shadow_lookup(true, batch_df2_skip_min, batch_shadow_skip_min, pr.k, pr.match, pr.src)) {
                             skip_df2_for_sfx = true;
                         }
                     }
@@ -16499,7 +16499,7 @@ int strata_program_generate_main(int argc, char** argv) {
             auto pipe_retain_rows = [&](PGroup& G, bool bare) -> bool {
                 int source[strata::kernels::kVerifyMaxT];
                 const int old_S = G.S;
-                G.S = strata::core::batch_select_rows(G.rows, G.tok, G.pos, old_S, source, [&](int b, int j) {
+                G.S = strata::scheduler::batch_rows::batch_select_rows(G.rows, G.tok, G.pos, old_S, source, [&](int b, int j) {
                     return bs[(size_t) b].active && (!bare || G.forced || j == 0);
                 });
                 if (G.S == old_S) return true;
@@ -16845,7 +16845,7 @@ int strata_program_generate_main(int argc, char** argv) {
                             // Keep the normal contiguous graph when it fits. Under pressure
                             // remove interior holes as well as optional fixed-layout padding.
                             int source[strata::kernels::kVerifyMaxT];
-                            G.S = strata::core::batch_select_rows(G.rows, G.tok, G.pos, G.S, source,
+                            G.S = strata::scheduler::batch_rows::batch_select_rows(G.rows, G.tok, G.pos, G.S, source,
                                 [&](int b, int) { return bs[(size_t) b].active; });
                             G.fixed = false;
                             G.compact = true;
@@ -22925,8 +22925,8 @@ int strata_program_generate_main(int argc, char** argv) {
                 }
                 return sfx_cached_k;
             };
-            const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
-            const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
+            const int df2_skip_min = strata::scheduler::decode_window::df2_lookup_skip_min(0);
+            const int shadow_skip_min = strata::scheduler::decode_window::df2_shadow_skip_min(8);
             bool df2_deferred = false;
             int sam_skip_fail_streak = 0;
             int sam_skip_cooldown = 0;
@@ -22934,14 +22934,14 @@ int strata_program_generate_main(int argc, char** argv) {
             int64_t dfr_pos = 0;
             int32_t dfr_anchor = 0;
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min, or R9700 high-certainty SAM fast-skip):
-            // the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
+            // the next round's DFlash2 draft is deferred to that round's start (scheduler/decode_window.hpp)
             auto defer_df2 = [&](int a_) -> bool {
                 if (o.suffix_draft <= 0 ||!req_df2         ) return false;
                 
                 if (df2_skip_min <= 0 && shadow_skip_min == 0) return false;
                 const int ks = sfx_propose_once(S_look - 1);
                 
-                if (!strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx_cached_match, sfx_cached_src)) return false;
+                if (!strata::scheduler::decode_window::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx_cached_match, sfx_cached_src)) return false;
                 df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                 return true;
             };
@@ -23177,13 +23177,13 @@ int strata_program_generate_main(int argc, char** argv) {
                 } else {
                     const bool req_draft_on = draft_on && !solo_mtp_oom_skip;
                     T = req_draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
-                    {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp), as in the CLI loop: the MTP chain's cost rule
+                    {   // the window rule of this request's ACTIVE source (scheduler/decode_window.hpp), as in the CLI loop: the MTP chain's cost rule
                         // and probabilities do not govern DFlash2's candidates, though the MTP may stay loaded beside it
-                        strata::spec::WindowRuleIn wr;
+                        strata::scheduler::decode_window::WindowRuleIn wr;
                         wr.use_mtp = use_mtp && !solo_mtp_oom_skip; wr.draft_on = req_draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
-                        T = strata::spec::choose_window(wr);
+                        T = strata::scheduler::decode_window::choose_window(wr);
                     }
                     
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
@@ -23597,7 +23597,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
                 // (never on a first window: a merged one holds prompt tokens, not drafts)
                 if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
-                else if (strata::spec::mtp_q_applies(use_mtp, req_df2, use_mtp && active_mtp().prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(active_mtp().spec_q(), T_mtp - 1);   // only candidates the MTP drew
+                else if (strata::scheduler::decode_window::mtp_q_applies(use_mtp, req_df2, use_mtp && active_mtp().prob(), from_sfx, first_window, T_mtp)) ver.set_spec_q(active_mtp().spec_q(), T_mtp - 1);   // only candidates the MTP drew
                 const auto decode_pool_fn = use_mtp && active_mtp().prob() ? invariant_win_pool_fn : win_pool_fn;
                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
                 if (any_shared_kv() && shared_kv_min_free_pages() < (int64_t) T)
@@ -26092,9 +26092,9 @@ int strata_program_generate_main(int argc, char** argv) {
             }
             return sfx_cached_k;
         };
-        // DFlash2 with a long suffix match: the draft of the next round is deferred (spec/window_rule.hpp)
-        const int df2_skip_min = strata::spec::df2_lookup_skip_min(0);
-        const int shadow_skip_min = strata::spec::df2_shadow_skip_min(8);
+        // DFlash2 with a long suffix match: the draft of the next round is deferred (scheduler/decode_window.hpp)
+        const int df2_skip_min = strata::scheduler::decode_window::df2_lookup_skip_min(0);
+        const int shadow_skip_min = strata::scheduler::decode_window::df2_shadow_skip_min(8);
         bool df2_deferred = false;
         int dfr_n = 0;
         int64_t dfr_pos = 0;
@@ -26117,9 +26117,9 @@ int strata_program_generate_main(int argc, char** argv) {
         // the next round's drafts after a commit: the MTP chain, or the DFlash2 block from the committed rows' taps
         auto draft_next = [&](int T_, int a_) -> bool {
             if (use_df2) {
-                if (o.suffix_draft > 0 && (df2_skip_min > 0 || shadow_skip_min != 0) && !first_window) {   // a long suffix or ShadowSam match: no draft now (spec/window_rule.hpp); the next round decides
+                if (o.suffix_draft > 0 && (df2_skip_min > 0 || shadow_skip_min != 0) && !first_window) {   // a long suffix or ShadowSam match: no draft now (scheduler/decode_window.hpp); the next round decides
                     const int ks = sfx_propose_once(o.spec - 1);
-                    if (strata::spec::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx_cached_match, sfx_cached_src)) {
+                    if (strata::scheduler::decode_window::skip_draft_for_shadow_lookup(true, df2_skip_min, shadow_skip_min, ks, sfx_cached_match, sfx_cached_src)) {
                         df2_deferred = true; dfr_n = a_ + 1; dfr_pos = p; dfr_anchor = outv[(size_t) a_];
                         return true;
                     }
@@ -26225,13 +26225,13 @@ int strata_program_generate_main(int argc, char** argv) {
                 T = proposal.T; from_sfx = proposal.from_sfx;
                 std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
             } else {
-            {   // the window rule of the round's ACTIVE source (spec/window_rule.hpp): the MTP chain's cost rule and probabilities do not
+            {   // the window rule of the round's ACTIVE source (scheduler/decode_window.hpp): the MTP chain's cost rule and probabilities do not
                 // govern DFlash2's candidates, though the MTP may stay loaded beside it as the fallback (use_mtp)
-                strata::spec::WindowRuleIn wr;
+                strata::scheduler::decode_window::WindowRuleIn wr;
                 wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
                 wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
-                T = strata::spec::choose_window(wr);
+                T = strata::scheduler::decode_window::choose_window(wr);
             }
             
             if (first_window     ) T = 1;
@@ -26365,7 +26365,7 @@ int strata_program_generate_main(int argc, char** argv) {
             }
             if (gated_proposal) ver.set_spec_proposal(proposal.n_q ? proposal.mu.data() : nullptr, proposal.n_q);
             // the MTP's q lists judge only candidates the MTP drew: DFlash2's are a deterministic pick (exact-match path)
-            else if (strata::spec::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
+            else if (strata::scheduler::decode_window::mtp_q_applies(use_mtp, spec_uses_df2, use_mtp && mtp.prob(), from_sfx, first_window, T_mtp) && o.spec_corrupt <= 0)
                 ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
             const auto decode_pool_fn = use_mtp && mtp.prob() ? &drive_pool_multi_invariant : &drive_pool_multi;
             DraftControl::Ticket cli_ticket{};

@@ -1,4 +1,4 @@
-// include/strata/prefill/pp_pool_tracker.hpp - Touched-byte & staging-slot tracker for borrowed ExpertCache loans.
+// include/strata/scheduler/borrowed_pool_tracker.hpp - 借用缓存区间与暂存槽的写入追踪器（模型无关）。
 //
 // Invariant (learned from NemoChonk 0.1.88 / #10519):
 // When Prefill borrows tail slots of ExpertCache for its workspace and staging ring, EVERY single write into the
@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace strata::prefill {
+namespace strata::scheduler {
 
 class PpPoolTracker {
 public:
@@ -144,4 +144,4 @@ private:
     std::atomic<uint8_t> stg_touched_[kMaxTrackedSlots]{};
 };
 
-}  // namespace strata::prefill
+}  // namespace strata::scheduler

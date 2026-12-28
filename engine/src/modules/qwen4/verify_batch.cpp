@@ -848,7 +848,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     // the row layout: a slot may own a contiguous group of rows (--batch-mtp), also across the stages of a layer split,
     // whose hand-off buffers hold kVerifyNarrowT rows, or set_handoff_rows' (a stage that hands rows on or takes them); a
     // batch window keeps kVerifyMaxT rows (the row tables below) when max_t is longer (--lookup-max-t)
-    if (const char* why = batch_rows_error(rows, S, pos, (int) slots_.size(), std::min(max_t_, kVerifyMaxT), hbase,
+    if (const char* why = strata::scheduler::batch_rows::batch_rows_error(rows, S, pos, (int) slots_.size(), std::min(max_t_, kVerifyMaxT), hbase,
                                            next_ != nullptr || lb_ > 0, handoff_rows_ > 0 ? handoff_rows_ : kVerifyNarrowT)) {
         err = why;
         return false;
@@ -1406,7 +1406,7 @@ bool Verifier::batch_repack_rows(const int* rows, int S, int hbase, const int* s
         // Only the last completed stage still has a live handoff. It can be mapped host
         // memory or peer VRAM. Use one idle residual row as scratch for overlapping moves.
         float* hand = hand_out_ + hbase * handoff_floats(g);
-        batch_repack_handoff(old_S, S, source, g.n_embd, g.hc, [&](int64_t dst, int64_t src, int64_t width) {
+        strata::scheduler::batch_rows::batch_repack_handoff(old_S, S, source, g.n_embd, g.hc, [&](int64_t dst, int64_t src, int64_t width) {
             copy(R_, hand + src, width);
             copy(hand + dst, R_, width);
         });

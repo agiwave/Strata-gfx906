@@ -12,7 +12,7 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #include "prefill.hpp"
-#include "pp_pool_tracker.hpp"
+#include "strata/scheduler/borrowed_pool_tracker.hpp"
 #include "residency.hpp"
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/core/tap_plan.hpp"
@@ -1133,7 +1133,7 @@ struct Prefill::Impl {
     bool borrowed = false, borrow_spill = false;
     uint8_t* borrow_base = nullptr;
     uint64_t borrow_cap = 0, borrow_used = 0;
-    PpPoolTracker pp_tracker;
+    strata::scheduler::PpPoolTracker pp_tracker;
     uint8_t* slab = nullptr;
     uint64_t slab_size = 0;
     strata::rt::Stream cs = nullptr, copy = nullptr;

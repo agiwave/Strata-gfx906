@@ -6,7 +6,7 @@
 #include "strata/platform/runtime.hpp"
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
-#include "rules/batch_rows.hpp"
+#include "strata/scheduler/decode_batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/scheduler/prompt_rules.hpp"
