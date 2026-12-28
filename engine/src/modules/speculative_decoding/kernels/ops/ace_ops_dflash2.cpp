@@ -116,49 +116,6 @@ typedef _Float16 df2_h8 __attribute__((ext_vector_type(8)));
 
 
 
-// Native RDNA4 gfx1201 Wave32 FP16 WMMA DFlash2 attention with optional BF16 KV ring (STRATA_R9700_Q4=1)
-
-
-static bool df2_attn_wmma_g12_enabled() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_DFLASH_WMMA");
-        if (v == nullptr || v[0] == '\0') return -1;
-        return v[0] != '0' ? 1 : 0;
-    }();
-    if (env == 0) return false;
-    static strata::core::PerDeviceFlag<> g12_dev;
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok) { (void) strata::rt::last_error(); return false; }
-    const bool g12 = g12_dev.get(dev, [](int d) {
-        strata::rt::DeviceProps p;
-        return false;
-    });
-    if (!g12) return false;
-    if (env > 0) return true;
-    return false;
-}
-
-static bool df2_attn_wmma_enabled() {
-    static const int env = [] {
-        const char* v = std::getenv("STRATA_DFLASH_WMMA");
-        if (v == nullptr || v[0] == '\0') return -1;
-        return v[0] != '0' ? 1 : 0;
-    }();
-    if (env == 0) return false;
-    static strata::core::PerDeviceFlag<> g11_dev;
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok) { (void) strata::rt::last_error(); return false; }
-    const bool g11 = g11_dev.get(dev, [](int d) {
-        strata::rt::DeviceProps p;
-        return false;
-    });
-    if (!g11) return false;
-    if (env > 0) return true;
-    const char* off11 = std::getenv("STRATA_GFX11_DEFAULTS");
-    const char* woff11 = std::getenv("STRATA_GFX11_WMMA_DEFAULTS");
-    return !(off11 != nullptr && off11[0] == '0') && !(woff11 != nullptr && woff11[0] == '0');
-}
-
 // Clean-room MIT sm_80+ BF16 Tensor Core DFlash2 attention (Ampere RTX 3090 + Blackwell RTX 5090).
 // Uses PTX mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 for both S = Q * K^T (all 128 threads active)
 // and O = O * corr + P * V, keeping exact FP32 online softmax and full FP32 dynamic range via BF16 operands.
@@ -346,10 +303,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
 }
 
 bool df2_bf16_ring_supported() {
-    if (const char* e = std::getenv("STRATA_DF2_BF16_RING"); e && e[0] == '0') return false;
-    // FP32 KV ring (~2 MiB across 5 layers) fits 100% in gfx1201's 64 MiB L3 cache and avoids BF16 unpack ALU.
-    const char* e = std::getenv("STRATA_DF2_BF16_RING");
-    return (e && e[0] == '1') && df2_attn_wmma_g12_enabled();
+    return false;
 }
 
 int df2_attn_part_chunks(int kv_heads) {
@@ -381,17 +335,8 @@ void df2_attention_rows(const float* q, const float* kring, const float* vring, 
     const int nsplit = block_rows / 8;
     const strata::rt::Dim3 grid(groups * nsplit, kDf2MaxChunks);
     strata::rt::Stream st = (strata::rt::Stream) stream;
-    if (block_rows == kDf2Rows && g_attn_variant == 0 && df2_attn_wmma_g12_enabled()) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("attn_part_wmma_gfx12_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(groups, kDf2MaxChunks))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
-        check("attn_part_wmma_gfx12");
-    } else if (block_rows == kDf2Rows && g_attn_variant == 0 && df2_attn_wmma_enabled()) {
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("attn_part_wmma_gfx11_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3(groups, kDf2MaxChunks))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
-        check("attn_part_wmma_gfx11");
-    } else
-    {
-         ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_attn_part_kernel_v0), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal, block_rows, q_heads);
-        check("attn_part");
-    }
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_attn_part_kernel_v0), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal, block_rows, q_heads);
+    check("attn_part");
     ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_attn_merge_kernel_v0<false>), strata::rt::Dim3(groups * block_rows * 4), strata::rt::Dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd, block_rows);
     check("attn_merge");
 }
@@ -409,11 +354,7 @@ void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* v
         throw std::invalid_argument("df2_attention_bf16: each KV head must serve whole groups of four query heads");
     const int groups_per_kv = groups / kv_heads;
     const strata::rt::Dim3 grid(groups, kDf2MaxChunks);
-    strata::rt::Stream st = (strata::rt::Stream) stream;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("attn_part_wmma_gfx12_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, tag, epoch, causal);
-    check("attn_part_wmma_gfx12_bf16");
-    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_attn_merge_kernel_v0<false>), strata::rt::Dim3(groups * 32), strata::rt::Dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd, kDf2Rows);
-    check("attn_merge_bf16");
+    throw std::runtime_error("df2_attention_bf16: unsupported (device-specific WMMA path removed)");
 }
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
@@ -860,13 +801,7 @@ void df2_attention_bf16_sparse(const float* q, const uint16_t* kring, const uint
         throw std::invalid_argument("df2_attention_bf16_sparse: invalid head geometry");
     const int groups_per_kv = groups / kv_heads;
     const strata::rt::Dim3 grid(groups, kDf2MaxChunks, (unsigned) n_branches);
-    strata::rt::Stream st = (strata::rt::Stream) stream;
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("attn_part_wmma_gfx12_sparse_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), q, kring, vring, kpool, vpool, pool_cap, sparse_slots, n_long_ptr, local_keep,
-        kdraft, vdraft, n_draft_kv_ptr, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv,
-        part, tag, epoch, causal);
-    check("attn_part_wmma_gfx12_sparse");
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("attn_merge_sparse_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) (groups * 32), (unsigned) n_branches))), ::strata::rt::to_dim3((strata::rt::Dim3(HD))), (size_t)(0), (::strata::rt::Stream)(st), part, anchor_pos, n_long_ptr, local_keep, n_draft_kv_ptr, window, static_cast<int8_t*>(xq), xd);
-    check("attn_merge_sparse");
+    throw std::runtime_error("df2_attention_bf16_sparse: unsupported (device-specific WMMA path removed)");
 }
 
 void df2_eagle_gather_quant(const float* fn, const int32_t* src_row0_ptr, const int32_t* n_prefix_ptr, int N,

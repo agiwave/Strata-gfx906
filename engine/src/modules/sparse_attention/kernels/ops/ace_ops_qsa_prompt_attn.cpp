@@ -20,8 +20,6 @@ bool qsa_prompt_attn_batch_gated(const float*, const QsaAttnPools&, const int32_
     return false;
 }
 
-bool qsa_hip_wmma_active() { return false; }
-
 bool qsa_decode_attn_split(const float*, const QsaAttnPools&, const int32_t*, const int32_t*,
                            int64_t, const QsaShapes&, float*, uint64_t, float*, int64_t, void*) {
     return false;
@@ -39,6 +37,5 @@ void qsa_prompt_attn_set_imma(int on) {
 }
 
 bool qsa_prompt_attn_matrix_cores_requested() { return false; }
-bool qsa_prompt_attn_matrix_cores_gfx12() { return false; }
 
 }  // namespace strata::kernels

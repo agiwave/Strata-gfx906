@@ -49,7 +49,6 @@
 #endif
 #include "per_device_cache.hpp"
 #include "mmq_resident_sort.hpp"
-#include "wmma_gemm.h"
 #include "strata/core/kv_host_dma.hpp"
 #include "../mtp.hpp"
 #include "../rules/pinned_ring.hpp"

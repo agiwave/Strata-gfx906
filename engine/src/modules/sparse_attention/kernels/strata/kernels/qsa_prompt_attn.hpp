@@ -40,7 +40,6 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 /// HIP only (false in every other build): the prompt attention runs on the RDNA4 matrix cores on the current device -
 /// the default on gfx12 (STRATA_HIP_WMMA=0 turns it off), STRATA_HIP_WMMA=1 on gfx11 as well.  The prompt path sizes its
 /// expert ring for it (prefill.cpp).
-bool qsa_hip_wmma_active();
 
 /// STRATA_QSA_SPLIT_ATTN=1 (the idea of fork Eddoursul fd23d91): `qsa_decode_attn_batch`'s decode
 /// attention through the int8 tensor-core kernel above with each query's cells split among up to 20 blocks, merged with
@@ -61,6 +60,5 @@ void qsa_prompt_attn_set_imma(int on);
 bool qsa_prompt_attn_matrix_cores_requested();
 /// The same, and the device is a gfx12 (RDNA4) part.  The deeper prompt staging ring (a1e6ef324, measured on an R9700) follows this one, so the Strix Halo (gfx1151, which
 /// has the matrix-core attention on by default on Windows) keeps the 96-slot ring of 0.2.10.
-bool qsa_prompt_attn_matrix_cores_gfx12();
 
 }  // namespace strata::kernels

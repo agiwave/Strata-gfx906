@@ -33,12 +33,7 @@ namespace strata::prefill::fused {
 bool native_supported(int, int) { return false; }
 
 bool gfx12_iq2s_default() {
-    static const bool on = [] {
-        const char* v = std::getenv("STRATA_PF_FUSED_IQ2S");
-        const char* all = std::getenv("STRATA_PF_FUSED");
-        return !(v != nullptr && v[0] == '0') && !(all != nullptr && all[0] == '0');
-    }();
-    return on;
+    return false;
 }
 
 void quantize_act_native(const float*, int64_t rows, int64_t cols, void*, void*) {

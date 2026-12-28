@@ -60,3 +60,8 @@ agierCompute（ACE）时参考。ACE 是唯一计算后端，以下条目不应�
 - 新增 `engine/include/strata/scheduler/prompt_rules.hpp`，保留仍有用的通用提示规则（prefill layer-major、route prior、window warm、small-card prompt path）。
 - 简化 `pcie_share_rule.hpp`，仅显式 `STRATA_PCIE_FRAC_DEFAULT=auto` 开启；`grid_pad.hpp` 简化为恒等返回。
 - 验证：`strata` 与 `test_modules` 构建通过（曾遇 GCC ICE，按先 `-j 2` 两次、后 `-j 1` 策略重试）；`ctest` 5/5；`bisect_math.sh ""` 基线 4。
+
+## 2026-12-28 简化第四批（剩余设备路径 stub/C++ 分支）
+- 删除 `wmma_gemm.h`（RDNA3 WMMA FP16/BF16 GEMM 声明，无调用）及 include。
+- 删除 DFlash2 `df2_attn_wmma_g12_enabled` / `df2_attn_wmma_enabled` 与 gfx11/gfx12 WMMA attention 发射分支，`df2_attention_rows` 统一走 ACE `ace_kref_attn_part_kernel_v0`；`df2_bf16_ring_supported` 返回 false；BF16/gfx12 sparse 入口明确报错不再指向设备内核。
+- 删除 QSA prompt attention 的 `qsa_hip_wmma_active`、`qsa_prompt_attn_matrix_cores_gfx12` 设备命名桩及声明；`gfx12_iq2s_default` 改为 false。
