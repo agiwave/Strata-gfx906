@@ -29,6 +29,7 @@
 #include "staged_group_rule.hpp"
 #include "staged_fo_rule.hpp"
 #include "ple_batch_cap.hpp"
+#include "strata/core/sm120_series.hpp"   // prefill_layer_major_resolve (pure rule helper)
 #include "share_own_rule.hpp"
 #include "fp16_rows_rule.hpp"
 #include "dense_mmq_notice.hpp"
@@ -99,7 +100,6 @@
 #include "routed_stream.hpp"
 #include "../../mixture_of_experts/peer_expert_tier.hpp"
 #include "strata/core/expert_nibble.hpp"
-#include "strata/core/sm120_series.hpp"
 
 namespace strata::kernels {   // the P100 class rule's entry point (iq_kernels.cu; Metal: stubs_i8.cpp); declared here so that no kernel object's header changes
 bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default gives way to the FP16 path from stream_all_min() tokens up (Tesla P100, build without MMQ)
@@ -145,26 +145,10 @@ using strata::mixture_of_experts::moe_shared_init_batch;
 
 namespace strata::prefill {
 namespace prefill_detail {
-// STRATA_PLE_BATCH for the prompt path: the user's variable wins; unset, it is on except for an engine built with CUDA 12.8 on a compute capability 12.0 card
-// (sm120_series.hpp ple_batch_default), which says so once.
+// STRATA_PLE_BATCH for the prompt path: the user's variable wins; unset: on.
 inline bool ple_batch_enabled() {
-    constexpr int kRt = 0;
-    constexpr bool kHip = true;
     static const char* env = std::getenv("STRATA_PLE_BATCH");
-    int dev = 0, major = 0, minor = 0;
-    if (env == nullptr && !kHip) {
-        if (strata::rt::get_device(&dev) == strata::rt::Ok) {
-            strata::rt::device_get_attribute(&major, strata::rt::DeviceAttr::ComputeMajor, dev);
-            strata::rt::device_get_attribute(&minor, strata::rt::DeviceAttr::ComputeMinor, dev);
-        }
-        (void) strata::rt::last_error();
-    }
-    const bool on = strata::ple_batch_resolve(env, kRt, kHip, major, minor);
-    static std::atomic<bool> said{false};
-    if (!on && env == nullptr && !said.exchange(true))
-        std::fprintf(stderr, "strata prefill: the batched PLE post-ops are off by default here: this engine was built with CUDA 12.8, whose build faults in the prompt path on a "
-                             "compute capability 12.0 card (issues #220, #224). Use an engine built with CUDA 13.0 or newer; STRATA_PLE_BATCH=1 turns it on anyway.\n");
-    return on;
+    return env == nullptr ? true : std::atoi(env) != 0;
 }
 // Such an engine takes Strata's fused kernels wherever they exist for the card and the layer's formats, so the opt-in switches of those
 // kernels are on by default here (a switch the user set, either value, is kept); every other layer takes the FP16 path.  Set before main(),
