@@ -157,6 +157,131 @@
                         k_f16_to_f32(strata_ace_ld_u16(q8blk));
         return d * (float)sumi;
     }
+
+    /* ---- 非 Q8_0 量化类型的 wave MMVQ 点积（对齐参考 native_mmvq.cu 逐字表达式）---- */
+
+    /* K_BYTE_PERM：与 __byte_perm 同语义的可移植实现（参考 hip_compat/intrinsics.hpp：
+     * 每个选择子 nibble 取模 7，0-3 取 x 的字节，4-7 取 y 的字节）。纯表达式宏，多端统一。
+     * Q2_0 用它把 2-bit 码展开为带符号字节。 */
+#define K_BYTE_PERM_NIB_(x, y, s, k) \
+    ((((s) >> (4 * (k))) & 7u) < 4u \
+        ? (((x) >> (8u * (((s) >> (4 * (k))) & 7u))) & 0xffu) \
+        : (((y) >> (8u * ((((s) >> (4 * (k))) & 7u) - 4u))) & 0xffu))
+#define K_BYTE_PERM(x, y, s) ((unsigned int)( \
+        K_BYTE_PERM_NIB_(x, y, s, 0) | \
+        (K_BYTE_PERM_NIB_(x, y, s, 1) << 8) | \
+        (K_BYTE_PERM_NIB_(x, y, s, 2) << 16) | \
+        (K_BYTE_PERM_NIB_(x, y, s, 3) << 24)))
+
+    /* Q4_0（18B：d@0, qs@2；32 元素/块）：small_q8_dot(Q40Block)，iqs ∈ {0,2}。 */
+    float strata_ace_dot_q40(const unsigned char* row, const unsigned char* xq, int kbx, int iqs) {
+        const unsigned char* b = row + (size_t)kbx * 18;
+        const unsigned char* q8 = xq + (size_t)kbx * 36;
+        int sumi = 0;
+        for (int i = 0; i < 2; ++i) {
+            const int v = (int)strata_ace_ld_u32(b + 2 + 4 * (iqs + i));
+            const int vi0 = (v >> 0) & 0x0f0f0f0f;
+            const int vi1 = (v >> 4) & 0x0f0f0f0f;
+            sumi = strata_ace_dp4a(vi0, (int)strata_ace_ld_u32(q8 + 4 + 4 * (iqs + i)), sumi);
+            sumi = strata_ace_dp4a(vi1, (int)strata_ace_ld_u32(q8 + 4 + 4 * (iqs + i + 4)), sumi);
+        }
+        const float dsx = k_f16_to_f32(strata_ace_ld_u16(q8));
+        const float dsy = k_f16_to_f32(strata_ace_ld_u16(q8 + 2));
+        const float d = k_f16_to_f32(strata_ace_ld_u16(b));
+        return d * (sumi * dsx - 4 * dsy);
+    }
+
+    /* Q5_0（22B：d@0, qh@2, qs@6）：small_q8_dot(Q50Block)，iqs ∈ {0,2}。 */
+    float strata_ace_dot_q50(const unsigned char* row, const unsigned char* xq, int kbx, int iqs) {
+        const unsigned char* b = row + (size_t)kbx * 22;
+        const unsigned char* q8 = xq + (size_t)kbx * 36;
+        const int vh_all = (int)strata_ace_ld_u32(b + 2);
+        int sumi = 0;
+        for (int i = 0; i < 2; ++i) {
+            const int vl = (int)strata_ace_ld_u32(b + 6 + 4 * (iqs + i));
+            const int vh = vh_all >> (4 * (iqs + i));
+            int vi0 = (vl >> 0) & 0x0f0f0f0f;
+            vi0 |= (vh << 4) & 0x00000010;
+            vi0 |= (vh << 11) & 0x00001000;
+            vi0 |= (vh << 18) & 0x00100000;
+            vi0 |= (vh << 25) & 0x10000000;
+            sumi = strata_ace_dp4a(vi0, (int)strata_ace_ld_u32(q8 + 4 + 4 * (iqs + i)), sumi);
+            int vi1 = (vl >> 4) & 0x0f0f0f0f;
+            vi1 |= (vh >> 12) & 0x00000010;
+            vi1 |= (vh >> 5) & 0x00001000;
+            vi1 |= (vh << 2) & 0x00100000;
+            vi1 |= (vh << 9) & 0x10000000;
+            sumi = strata_ace_dp4a(vi1, (int)strata_ace_ld_u32(q8 + 4 + 4 * (iqs + i + 4)), sumi);
+        }
+        const float dsx = k_f16_to_f32(strata_ace_ld_u16(q8));
+        const float dsy = k_f16_to_f32(strata_ace_ld_u16(q8 + 2));
+        const float d = k_f16_to_f32(strata_ace_ld_u16(b));
+        return d * (sumi * dsx - 8 * dsy);
+    }
+
+    /* IQ4_NL（18B：d@0, qs@2）：small_q8_dot(IQ4NLBlock)；码本查表复用 iq4xs 的
+     * 64-bit 表常量（v.x=低 nibble 字节 ↔ 激活字 iqs+i，v.y=高 nibble ↔ iqs+i+4）。 */
+    float strata_ace_dot_iq4nl(const unsigned char* row, const unsigned char* xq, int kbx, int iqs) {
+        const unsigned char* b = row + (size_t)kbx * 18;
+        const unsigned char* q8 = xq + (size_t)kbx * 36;
+        int sumi = 0;
+        for (int i = 0; i < 2; ++i) {
+            unsigned int lo, hi;
+            strata_ace_iq4xs_pair(strata_ace_ld_u32(b + 2 + 4 * (iqs + i)), &lo, &hi);
+            sumi = strata_ace_dp4a((int)lo, (int)strata_ace_ld_u32(q8 + 4 + 4 * (iqs + i)), sumi);
+            sumi = strata_ace_dp4a((int)hi, (int)strata_ace_ld_u32(q8 + 4 + 4 * (iqs + i + 4)), sumi);
+        }
+        const float d = k_f16_to_f32(strata_ace_ld_u16(b)) * k_f16_to_f32(strata_ace_ld_u16(q8));
+        return d * (float)sumi;
+    }
+
+    /* Q2_0（18B：d@0, qs@2；64 元素/块 = 2 个 Q8_1 块）：q2_q8_dot，iqs ∈ {0,1}。
+     * 2-bit 码经 K_BYTE_PERM 展开为 (c-1) 带符号字节（gfx906 实证与 CPU 反量化逐元素一致）。 */
+    float strata_ace_dot_q20(const unsigned char* row, const unsigned char* xq, int kbx, int iqs) {
+        const unsigned char* b = row + (size_t)kbx * 18;
+        const unsigned char* q8 = xq + (size_t)(kbx * 2 + iqs) * 36;
+        int sumi = 0;
+        for (int j = 0; j < 4; ++j) {
+            int q = (int)strata_ace_ld_u16(b + 2 + 8 * iqs + 2 * j);
+            if (q >= 0x8000) q -= 0x10000;   /* int16 符号扩展 */
+            const int u = (int)strata_ace_ld_u32(q8 + 4 + 8 * j);
+            const int v = (int)strata_ace_ld_u32(q8 + 4 + 8 * j + 4);
+            const unsigned int qe = K_BYTE_PERM(0x020100ffu, 0x020100ffu, (unsigned int)q >> 0);
+            const unsigned int qo = K_BYTE_PERM(0x020100ffu, 0x020100ffu, (unsigned int)q >> 2);
+            const unsigned int qx = K_BYTE_PERM(qe, qo, 0x5140u);
+            const unsigned int qy = K_BYTE_PERM(qe, qo, 0x7362u);
+            sumi = strata_ace_dp4a(u, (int)qx, sumi);
+            sumi = strata_ace_dp4a(v, (int)qy, sumi);
+        }
+        const float d2 = k_f16_to_f32(strata_ace_ld_u16(b));
+        const float d8 = k_f16_to_f32(strata_ace_ld_u16(q8));
+        return d2 * d8 * (float)sumi;
+    }
+
+    /* Q3_K（110B：hmask@0, qs@32, scales@96, d@108；256 元素/块）：q3_q8_dot，iqs ∈ 0..15。
+     * vil/vih 字节域 [-4,3]，vsubss4 不触发饱和，与参考 __vsubss4 逐位一致。 */
+    float strata_ace_dot_q3k(const unsigned char* row, const unsigned char* xq, int kbx, int iqs) {
+        const unsigned char* b = row + (size_t)kbx * 110;
+        const int bq8_offset = 4 * (iqs / 8);
+        const int scale_offset = iqs - iqs % 8 + (iqs % 8) / 4;
+        const int vl = (int)strata_ace_ld_u32(b + 32 + 4 * iqs);
+        const int vh = ~((int)strata_ace_ld_u32(b + 4 * (iqs % 8))) >> bq8_offset;
+        float sumf = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            const int isc = scale_offset + 2 * i;
+            const int sc_low = ((int)b[96 + isc % 8] >> (4 * (isc / 8))) & 0xf;
+            const int sc_high = (((int)b[96 + 8 + isc % 4] >> (2 * (isc / 4))) & 3) << 4;
+            const int sc = (sc_low | sc_high) - 32;
+            const int vil = (vl >> (2 * i)) & 0x03030303;
+            const int vih = ((vh >> i) << 2) & 0x04040404;
+            const int vi = strata_ace_vsubss4(vil, vih);
+            const unsigned char* q8blk = xq + (size_t)(kbx * 8 + bq8_offset + i) * 36;
+            const int u = (int)strata_ace_ld_u32(q8blk + 4 + 4 * (iqs % 8));
+            const float d8 = k_f16_to_f32(strata_ace_ld_u16(q8blk));
+            sumf += d8 * (strata_ace_dp4a(vi, u, 0) * sc);
+        }
+        return k_f16_to_f32(strata_ace_ld_u16(b + 108)) * sumf;
+    }
     /* ---- 9a（MoE decode 族）helper ---- */
     /* 精确 expf：gate_attn / gate_kernel / route / route_w64 / conv_residual 的原生
      * expf 语义（区别于 strata_ace_exp_fast 的 __expf 近似）。GPU 侧为 HIP 设备

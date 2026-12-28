@@ -1680,3 +1680,99 @@ ace_kernel_t strata_ace_get_mmvq_wave_q80_nc4_r1(void) { return _ace_get_ace_mmv
 ace_kernel_t strata_ace_get_mmvq_wave_q80_nc5_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc5_r1(); }
 ace_kernel_t strata_ace_get_mmvq_wave_q80_nc6_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc6_r1(); }
 ace_kernel_t strata_ace_get_mmvq_wave_q80_nc8_r1(void) { return _ace_get_ace_mmvq_wave_q80_nc8_r1(); }
+
+/* ============================================================================
+ * 运行时 ncols 的 wave MMVQ：非 Q8_0 的 9 种 GGUF 类型每类型一个内核（第 6 实参
+ * ncols 按值传入），grid=(ceil(n_out/4))、block=256、无共享内存。各列相互独立，
+ * 运行时 ncols 不改变每列的累加顺序（与 Q8_0 的编译期 NC 实例化同一语义）。
+ *
+ * lane 映射沿用 Q8_0 wave 内核的位一致归约：s = lane % SUBS 决定负责的块内子点积
+ * （SUBS 整除 32），块索引 u 跨步 64/SUBS；32-lane 后端以交错步长 32/SUBS 的双 pass
+ * tmp[0]/tmp[1] 覆盖逻辑 lane l 与 l+32 的块序列，tmp[0]+tmp[1] 后再做 32-lane 归约，
+ * 与 wave64 的 XOR 蝶形 off=32,16,..,1 归约树逐位一致。
+ *
+ * 点积表达式由设备库 helper（strata_ace_dot_*）逐字对齐参考 native_mmvq.cu 的
+ * small_q8_dot / q2_q8_dot / q3_q8_dot / q4/q5/q6/iq4xs 点积实现。
+ * ============================================================================ */
+#define DEF_MMVQ_DYN(NAME, SUBS, ELEMS, BYTES, IQS, DOT) \
+ACE_KERNEL(NAME, \
+    void NAME(const unsigned char* w, const unsigned char* x, float* y, \
+              int n_in, int n_out, int ncols) { \
+        const int blocks_per_row = n_in / (ELEMS); \
+        const int x_stride = (n_in / 32) * 36; \
+        if (k_wave_size() >= 64) { \
+            const int lane = (int)(LID_X & 63); \
+            const int row0 = (int)(BID_X * 4 + (LID_X >> 6)); \
+            if (row0 >= n_out) return; \
+            const int s = lane % (SUBS); \
+            const int iqs = (IQS); \
+            const int base = lane / (SUBS); \
+            const unsigned char* wrow = w + (long long)row0 * blocks_per_row * (long long)(BYTES); \
+            float tmp[16]; \
+            for (int j = 0; j < ncols; ++j) tmp[j] = 0.0f; \
+            for (int u = base; u < blocks_per_row; u += 64 / (SUBS)) { \
+                for (int j = 0; j < ncols; ++j) { \
+                    const unsigned char* xcol = x + (long long)j * x_stride; \
+                    tmp[j] += DOT(wrow, xcol, u, iqs); \
+                } \
+            } \
+            for (int j = 0; j < ncols; ++j) { \
+                float v = tmp[j]; \
+                for (int off = 32; off > 0; off >>= 1) \
+                    v += k_shuffle_xor_w(v, off, 64); \
+                if (lane == 0) y[(long long)j * n_out + row0] = v; \
+            } \
+            return; \
+        } \
+        const int lane = (int)(LID_X & 31); \
+        const int row0 = (int)(BID_X * 8 + (LID_X >> 5)); \
+        if (row0 >= n_out) return; \
+        const int s = lane % (SUBS); \
+        const int iqs = (IQS); \
+        const int base = lane / (SUBS); \
+        const unsigned char* wrow = w + (long long)row0 * blocks_per_row * (long long)(BYTES); \
+        float tmp[2][16]; \
+        for (int p = 0; p < 2; ++p) \
+            for (int j = 0; j < ncols; ++j) tmp[p][j] = 0.0f; \
+        int pass = 0; \
+        for (int u = base; u < blocks_per_row; u += 32 / (SUBS), pass ^= 1) { \
+            for (int j = 0; j < ncols; ++j) { \
+                const unsigned char* xcol = x + (long long)j * x_stride; \
+                tmp[pass][j] += DOT(wrow, xcol, u, iqs); \
+            } \
+        } \
+        for (int j = 0; j < ncols; ++j) { \
+            float v = tmp[0][j] + tmp[1][j]; \
+            v = k_subgroup_reduce_sum(v, 32); \
+            if (lane == 0) y[(long long)j * n_out + row0] = v; \
+        } \
+    } \
+)
+
+/* GGUF 类型 → (SUBS, 块元素数, 块字节数, iqs 映射, 点积 helper)：
+ *   Q4_0/Q5_0/IQ4_NL：32 元素/块，2 个子点积（iqs=2s，各 16 元素）；
+ *   Q3_K：256 元素/块，16 个子点积（iqs=s，各 16 元素）；
+ *   Q4_K/Q5_K：256 元素/块，16 个子点积（iqs=2s，各 16 元素）；
+ *   Q6_K：256 元素/块，32 个子点积（iqs=s，各 8 元素）；
+ *   IQ4_XS：256 元素/块，8 个子点积（iqs=4s，各 32 元素）；
+ *   Q2_0：64 元素/块，2 个子点积（iqs=s，各 32 元素）。 */
+DEF_MMVQ_DYN(ace_mmvq_dyn_q4_0,   2,  32,  18, 2 * (s), strata_ace_dot_q40)
+DEF_MMVQ_DYN(ace_mmvq_dyn_q5_0,   2,  32,  22, 2 * (s), strata_ace_dot_q50)
+DEF_MMVQ_DYN(ace_mmvq_dyn_q3_k,   16, 256, 110, (s),    strata_ace_dot_q3k)
+DEF_MMVQ_DYN(ace_mmvq_dyn_q4_k,   16, 256, 144, 2 * (s), strata_ace_dot_q4k)
+DEF_MMVQ_DYN(ace_mmvq_dyn_q5_k,   16, 256, 176, 2 * (s), strata_ace_dot_q5k)
+DEF_MMVQ_DYN(ace_mmvq_dyn_q6_k,   32, 256, 210, (s),    strata_ace_dot_q6k)
+DEF_MMVQ_DYN(ace_mmvq_dyn_iq4_nl, 2,  32,  18, 2 * (s), strata_ace_dot_iq4nl)
+DEF_MMVQ_DYN(ace_mmvq_dyn_iq4_xs, 8,  256, 136, 4 * (s), strata_ace_dot_iq4xs)
+DEF_MMVQ_DYN(ace_mmvq_dyn_q2_0,   2,  64,  18, (s),    strata_ace_dot_q20)
+#undef DEF_MMVQ_DYN
+
+ace_kernel_t strata_ace_get_mmvq_dyn_q4_0(void) { return _ace_get_ace_mmvq_dyn_q4_0(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_q5_0(void) { return _ace_get_ace_mmvq_dyn_q5_0(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_q3_k(void) { return _ace_get_ace_mmvq_dyn_q3_k(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_q4_k(void) { return _ace_get_ace_mmvq_dyn_q4_k(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_q5_k(void) { return _ace_get_ace_mmvq_dyn_q5_k(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_q6_k(void) { return _ace_get_ace_mmvq_dyn_q6_k(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_iq4_nl(void) { return _ace_get_ace_mmvq_dyn_iq4_nl(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_iq4_xs(void) { return _ace_get_ace_mmvq_dyn_iq4_xs(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_q2_0(void) { return _ace_get_ace_mmvq_dyn_q2_0(); }

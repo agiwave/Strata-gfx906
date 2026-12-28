@@ -1139,6 +1139,18 @@ struct ace_kernref_mmvq_wave_q80_r1_v0 {
 template <int NCOLS>
 inline constexpr ace_kernref_mmvq_wave_q80_r1_v0<NCOLS> ace_kref_mmvq_wave_q80_r1_v0{};
 
+/* 运行时 ncols 的 wave MMVQ（每 GGUF 类型一个内核）：键 = 类型号，第 6 实参 ncols 按值。 */
+template <int TYPE>
+struct ace_kernref_mmvq_dyn_kernel_v0 {
+    operator const void*() const {
+        static const void* const d = ::strata::ace::detail::lookup_cached("native_mmvq_dyn_kernel",
+            ::strata::ace::detail::join_keys(::strata::ace::detail::value_key(TYPE)));
+        return d;
+    }
+};
+template <int TYPE>
+inline constexpr ace_kernref_mmvq_dyn_kernel_v0<TYPE> ace_kref_mmvq_dyn_kernel_v0{};
+
 template <int NCOLS, int R, int L, bool STREAM = false>
 struct ace_kernref_native_q8_0_packed_wave_kernel_v0 {
     operator const void*() const {

@@ -719,6 +719,36 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
 #define STRATA_WAVE_MMVQ(...) \
     if (!g_wave_off) { wave_launch<__VA_ARGS__>(weights, x_q8_1, y, n_in, n_out, ncols, stream); launch_check(); return; }
 
+/* 非 Q8_0 的 9 种类型：运行时 ncols 的 dyn wave 内核（每类型一个，键 = GGUF 类型号；
+ * 编译期 NC×R 组合空间过大，且各列相互独立、运行时 ncols 不改变每列累加顺序）。
+ * grid=(ceil(n_out/4))、block=256，与 Q8_0 wave 内核同一几何约定。 */
+template <int TYPE>
+void wave_launch_dyn_t(const void* weights, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int ncols, strata::rt::Stream s) {
+    const unsigned blocks = unsigned((std::size_t(n_out) + 4 - 1) / 4);
+    ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_mmvq_dyn_kernel_v0<TYPE>),
+        ::strata::rt::to_dim3(blocks), ::strata::rt::to_dim3(256), (size_t)(0), s,
+        weights, x_q8_1, y, n_in, n_out, ncols);
+}
+bool wave_launch_dyn(int ggml_type, const void* weights, const void* x_q8_1, float* y,
+                     int n_in, int n_out, int ncols, void* stream) {
+    const auto s = static_cast<strata::rt::Stream>(stream);
+    switch (ggml_type) {
+    case 2: wave_launch_dyn_t<2>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 6: wave_launch_dyn_t<6>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 11: wave_launch_dyn_t<11>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 12: wave_launch_dyn_t<12>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 13: wave_launch_dyn_t<13>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 14: wave_launch_dyn_t<14>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 20: wave_launch_dyn_t<20>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 23: wave_launch_dyn_t<23>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 42: wave_launch_dyn_t<42>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    default: return false;
+    }
+}
+#define STRATA_WAVE_MMVQ_DYN(TYPE) \
+    if (!g_wave_off && wave_launch_dyn(TYPE, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
+
 template<typename Weight, int Qi>
 void small_mmvq(const void* weights, const void* x_q8_1, float* y,
                 int n_in, int n_out, int ncols, void* stream) {
@@ -1516,7 +1546,7 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
     if (rdna_kq_mmvq(13, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
-    STRATA_WAVE_MMVQ(Q5KTraits)
+    STRATA_WAVE_MMVQ_DYN(13)
     if (ncols > 1) {
         launch_multi<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -1584,7 +1614,7 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    STRATA_WAVE_MMVQ(Q20Traits)
+    STRATA_WAVE_MMVQ_DYN(42)
     if (ncols > 1) {
         launch_multi<Q20Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -1624,7 +1654,7 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    STRATA_WAVE_MMVQ(Q3KTraits)
+    STRATA_WAVE_MMVQ_DYN(11)
     if (ncols > 1) {
         launch_multi<Q3KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -1665,7 +1695,7 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
     if (rdna_kq_mmvq(23, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
-    STRATA_WAVE_MMVQ(IQ4XSTraits)
+    STRATA_WAVE_MMVQ_DYN(23)
     if (ncols > 1) {
         launch_multi<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -1706,7 +1736,7 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
     if (rdna_kq_mmvq(12, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
-    STRATA_WAVE_MMVQ(Q4KTraits)
+    STRATA_WAVE_MMVQ_DYN(12)
     if (ncols > 1) {
         launch_multi<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -1809,7 +1839,7 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_stream(stream);
     if (q6k_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6K_TC_EXACT=1|2 (0-ULP)
     if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
-    STRATA_WAVE_MMVQ(Q6KTraits)
+    STRATA_WAVE_MMVQ_DYN(14)
     if (ncols > 1) {
         launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
@@ -1843,6 +1873,13 @@ void native_q6_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, 32);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    STRATA_WAVE_MMVQ_DYN(2)
     small_mmvq<Q40Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
@@ -1853,6 +1890,13 @@ void native_q4_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q5_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, 32);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    STRATA_WAVE_MMVQ_DYN(6)
     small_mmvq<Q50Block, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
@@ -2099,6 +2143,13 @@ bool native_q8_0_tc_exact_w32_multi(const void* x_q8_1, int n_in, int ncols,
 
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+    validate_shape(n_in, ncols, 32);
+    if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+    validate_pointer(weights);
+    validate_pointer(x_q8_1);
+    validate_pointer(y);
+    validate_stream(stream);
+    STRATA_WAVE_MMVQ_DYN(20)
     small_mmvq<IQ4NLBlock, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 

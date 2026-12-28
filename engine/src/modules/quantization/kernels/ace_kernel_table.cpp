@@ -145,6 +145,15 @@ ace_kernel_t strata_ace_get_i8_t23_gu1_tm3_nr0(void);
 ace_kernel_t strata_ace_get_i8_t23_gu1_tm3_nr1(void);
 ace_kernel_t strata_ace_get_i8_t23_gu1_tm4_nr0(void);
 ace_kernel_t strata_ace_get_i8_t23_gu1_tm4_nr1(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_q4_0(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_q5_0(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_q3_k(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_q4_k(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_q5_k(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_q6_k(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_iq4_nl(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_iq4_xs(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_q2_0(void);
 namespace strata { namespace ace { namespace {
 
 
@@ -159,6 +168,23 @@ int mmvq_wave_q80_filter(const void*, const size_t grid[3], const size_t block[3
     const int n_in = *(const int*)args[3];
     const int n_out = *(const int*)args[4];
     if (n_in <= 0 || n_in % 32 != 0 || n_out <= 0) return 0;
+    if (grid[0] != (size_t)((n_out + 3) / 4) || grid[1] != 1 || grid[2] != 1) return 0;
+    return 1;
+}
+
+/* 9 种非 Q8_0 类型的运行时-ncols wave MMVQ：grid=(ceil(n_out/4))，block=256，无共享内存；
+ * 第 6 实参 ncols 按值（1..16，与内核 tmp[16] 上限一致）；n_in 须为 32 的倍数
+ * （各类型的更细对齐由宿主 validate_shape 先行校验）。 */
+int mmvq_dyn_filter(const void*, const size_t grid[3], const size_t block[3],
+                    void** args, size_t shared_mem, void*) {
+    if (!args || !args[0] || !args[1] || !args[2]) return 0;
+    if (!*(void* const*)args[0] || !*(void* const*)args[1] || !*(void* const*)args[2]) return 0;
+    if (block[0] != 256 || block[1] != 1 || block[2] != 1 || shared_mem != 0) return 0;
+    const int n_in = *(const int*)args[3];
+    const int n_out = *(const int*)args[4];
+    const int ncols = *(const int*)args[5];
+    if (n_in <= 0 || n_in % 32 != 0 || n_out <= 0) return 0;
+    if (ncols < 1 || ncols > 16) return 0;
     if (grid[0] != (size_t)((n_out + 3) / 4) || grid[1] != 1 || grid[2] != 1) return 0;
     return 1;
 }
@@ -399,6 +425,8 @@ int embed_rows_filter(const void*, const size_t grid[3], const size_t block[3],
 
     static const int mmvq_wave_q80_args[5] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int)};
 
+    static const int mmvq_dyn_args[6] = {0, 0, 0, (int)sizeof(int), (int)sizeof(int), (int)sizeof(int)};
+
     static const int swiglu_quantize_args[4] = {0, 0, 0, (int)sizeof(int)};
 
     static const int swiglu_q8_1_entries_args[6] = {0, 0, 0, 0, (int)sizeof(int), 0};
@@ -537,6 +565,15 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_i8_t23_gu1_tm3_nr1, ACE_DTYPE_FLOAT32, i8_expert_args, 1, adapt_i8_tm3, i8_expert_filter, true },
     { strata_ace_get_i8_t23_gu1_tm4_nr0, ACE_DTYPE_FLOAT32, i8_expert_args, 1, adapt_i8_tm4, i8_expert_filter, true },
     { strata_ace_get_i8_t23_gu1_tm4_nr1, ACE_DTYPE_FLOAT32, i8_expert_args, 1, adapt_i8_tm4, i8_expert_filter, true },
+    { strata_ace_get_mmvq_dyn_q4_0, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_q5_0, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_q3_k, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_q4_k, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_q5_k, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_q6_k, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_iq4_nl, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_iq4_xs, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_q2_0, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
 };
 
 static const DescKey kKeys[] = {
@@ -654,6 +691,15 @@ static const DescKey kKeys[] = {
     { "i8_kernel", "23,1,3,1,0", 111 },
     { "i8_kernel", "23,1,4,0,0", 112 },
     { "i8_kernel", "23,1,4,1,0", 113 },
+    { "native_mmvq_dyn_kernel", "2", 114 },
+    { "native_mmvq_dyn_kernel", "6", 115 },
+    { "native_mmvq_dyn_kernel", "11", 116 },
+    { "native_mmvq_dyn_kernel", "12", 117 },
+    { "native_mmvq_dyn_kernel", "13", 118 },
+    { "native_mmvq_dyn_kernel", "14", 119 },
+    { "native_mmvq_dyn_kernel", "20", 120 },
+    { "native_mmvq_dyn_kernel", "23", 121 },
+    { "native_mmvq_dyn_kernel", "42", 122 },
 };
 
 }  // namespace
