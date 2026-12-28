@@ -7,6 +7,7 @@
 #include <iostream>
 #include <memory>
 #include <vector>
+#include <string>
 
 namespace strata::models {
 
@@ -27,6 +28,9 @@ struct Qwen4Model::Impl {
     
     // 计算流
     strata::rt::Stream stream_ = nullptr;
+    
+    // 位置跟踪
+    int64_t current_pos_ = 0;
     
     bool initialized = false;
 };
@@ -94,12 +98,10 @@ bool Qwen4Model::load(const std::string& path) {
     
     // 5. 构建 WeightTable
     // TODO: 实际需要完整的权重加载逻辑
-    // 参考 generate.cpp 中的 weights.load() 调用
     impl_->weight_table_ = std::make_unique<strata::core::WeightTable>();
     
     // 6. 初始化会话状态
     // TODO: 实际需要调用 session_init_meta
-    // 需要 max_cells, k 等参数
     
     impl_->session_initialized = true;
     impl_->initialized = true;
@@ -121,17 +123,40 @@ bool Qwen4Model::forward(
         return false;
     }
     
-    // TODO: 实现完整的前向传播
-    // 实际应该:
-    // 1. 准备输入数据（embeddings）
-    // 2. 调用 strata::core::session_token() 或 session_loop()
-    //    - session_token(tables, geometry, pos, pos_base, session_state, parts, stream, sync, err)
-    // 3. 获取输出 logits
-    // 4. 采样 token
+    // 实际实现应该调用 session_token()
+    // 但需要完整的初始化（WeightTable, SessionState 等）
+    // 这里使用简化版
+    
+    std::string err;
+    
+    // TODO: 准备输入数据
+    // const float* parts = ...;  // 输入 embeddings
+    
+    // TODO: 调用 session_token
+    /*
+    bool ok = strata::core::session_token(
+        *impl_->weight_table_,
+        impl_->geometry_,
+        impl_->current_pos_,
+        0,  // pos_base
+        impl_->session_state_,
+        parts,
+        impl_->stream_,
+        false,  // sync_every_layer
+        err
+    );
+    
+    if (!ok) {
+        std::cerr << "Forward pass failed: " << err << std::endl;
+        return false;
+    }
+    */
     
     // 临时实现：简单的 token 处理
     output.clear();
     output.push_back(tokens[0] % config_.vocab_size);
+    
+    impl_->current_pos_ += static_cast<int64_t>(tokens.size());
     
     return true;
 }
