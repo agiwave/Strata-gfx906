@@ -31,7 +31,7 @@ struct NativeGeom {
 bool native_supported(int gu_type, int d_type);
 
 /// AMD-Q: true when the gfx12 build also takes the IQ2_S and IQ4_XS gate/up layers on the fused kernels (Linux; OPT-IN: STRATA_PF_FUSED_IQ2S=1; STRATA_PF_FUSED=0 turns all fused kernels off).
-/// prefill.cpp picks the CPU share's limit from it (share_rules::gfx12_share_limit).
+/// Legacy query kept for ABI compatibility; native fused experts are disabled in the ACE build.
 bool gfx12_iq2s_default();
 
 /// x [rows][cols] FP32 -> `xa` (act_bytes(rows, cols)): int8 per 32 values in natural order, the native kernels' form.

@@ -8,9 +8,8 @@
 #include "strata/quant/host_blocks.hpp"
 #include "rules/batch_rows.hpp"
 #include "strata/core/per_device_flag.hpp"
-#include "strata/core/sm75_series.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/sm120_series.hpp"   // route_prior_resolve
 #include "rules/device_hits_plan.hpp"
 #include "rules/pcie_fetch_overlap.hpp"
 #include "rules/doorbell_res.hpp"
@@ -232,25 +231,13 @@ inline bool trace_topk_split() {
 // STRATA_GRAPH_PRIO: the capture and graph queries by CUDA version (13 renamed the edge-data forms: the same split as
 // verify_kernels.cu's and the PDL edge check above).  Nothing is returned for the edge data.
 // fork 34a35db + b063c13 (Eddoursul), STRATA_SIDE_MIXER=1 / =2: the mixer's work that reads only the layer's input on
-// branches of the window's graph (bitwise the same outputs); 0 = in line, and no branch stream is created.  Unset: 2 on a
-// compute capability 12.0 card (sm120_series.hpp; STRATA_SM120_PERF=0 turns it off), 0 elsewhere.
+// branches of the window's graph (bitwise the same outputs); 0 = in line, and no branch stream is created.  Unset: 0 (opt-in via STRATA_SIDE_MIXER).
 inline int g_side_mixer() {
     static const int env = [] { const char* v = std::getenv("STRATA_SIDE_MIXER"); return v ? std::max(0, std::min(2, std::atoi(v))) : -1; }();
-    if (env >= 0) return env;
-    static int per_dev[64];   // 0 unknown, else mode + 1
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 64) { strata::rt::last_error(); return 0; }
-    if (!per_dev[dev]) {
-        int maj = 0, mnr = 0;
-        const bool ok = strata::rt::device_get_attribute(&maj, strata::rt::DeviceAttr::ComputeMajor, dev) == strata::rt::Ok &&
-                        strata::rt::device_get_attribute(&mnr, strata::rt::DeviceAttr::ComputeMinor, dev) == strata::rt::Ok;
-        if (!ok) strata::rt::last_error();
-        per_dev[dev] = 1 + (ok && strata::sm120_default(maj, mnr) ? 2 : 0);
-    }
-    return per_dev[dev] - 1;
+    return env >= 0 ? env : 0;
 }
 // STRATA_ROUTE_PRIOR=lambda: residency-biased routing (the top-10 picked again with a logit bonus for the resident
-// experts; route_prior.cu).  OFF unless asked for (STRATA_ROUTE_PRIOR=1.5, strata::kRoutePriorSmallCard in sm120_series.hpp, is the value the
+// experts; route_prior.cu).  OFF unless asked for (STRATA_ROUTE_PRIOR=1.5, strata::kRoutePriorSmallCard, is the value the
 // app's Expert-settings row writes): 0.2.7 turned 1.5 on by itself on a discrete NVIDIA card of 13 GiB or less, and the owner took that default
 // back on 2026-10-29 (#4402: repetition loops and weaker results in long agent sessions).  With nothing set this is 0.2.6's behaviour, exactly.
 // Measured on an RTX 3060 12 GB only (IQ3_XXS; at 1.5 story +15%, code +37% decode against off).  Any value in the variable wins on every card.
@@ -301,26 +288,25 @@ inline const bool g_no_batch_kv = env_on("STRATA_NO_BATCH_KV_STEP");   // #783 P
 // no commit graph runs after it.  Such a window's commit is unconditional (each slot keeps its one row), and the rest
 // of the commit graph only repeats what the window wrote: the indexer tails are put back and appended again from the
 // same rows, the PLE histories are put back to the window's own snapshot.
-// Read at the first use, not at program start: the engine sets the Windows gfx1151 parallel-request defaults (arch_defaults.cpp) in main(),
-// after namespace-scope constants are initialised, so a constant here would never see them.
-inline bool r9700_batch_env(const char* name) {
+// Generic opt-in environment switch ("1" or non-"0" non-empty value turns on, unset/"0" off); read at first use.
+inline bool opt_in_env(const char* name) {
     const char* v = std::getenv(name);
     if (v != nullptr && v[0] != '\0') return v[0] != '0';
     return false;
 }
-inline bool batch_self_commit_on() { static const bool v = r9700_batch_env("STRATA_BATCH_SELF_COMMIT"); return v; }
+inline bool batch_self_commit_on() { static const bool v = opt_in_env("STRATA_BATCH_SELF_COMMIT"); return v; }
 #define g_batch_self_commit (batch_self_commit_on())
 // STRATA_QSA_SLOTS=1 (opt-in; default ON under STRATA_R9700_Q4=1): in a batch window, a QSA layer's block scores, top-k and attention run as one launch
 // each over the window's rows (up to 8 per launch, each row reading its own slot's indexer keys and K/V) instead of
 // one call per row; every row is computed by the same kernel with the same arithmetic as its own call.  Not with a
 // streamed KV cache (a row's block resolve could evict the blocks an earlier row of the same slot selected).
-inline bool qsa_slots_on() { static const bool v = r9700_batch_env("STRATA_QSA_SLOTS"); return v; }
+inline bool qsa_slots_on() { static const bool v = opt_in_env("STRATA_QSA_SLOTS"); return v; }
 #define g_qsa_slots (qsa_slots_on())
 // STRATA_BATCH_QSA_STREAM_OPT=1 (opt-in; default ON under STRATA_R9700_Q4=1): in a batch window (both kv_mode==1 streamed KV and
 // kv_mode==0 resident KV), group contiguous rows of the same slot so scores read idx_pooled once per slot, run top-k
 // once across all rows, resolve distinct streamed slots in parallel in a single epoch per slot (falling back to the
 // per-slot/per-row loop if any slot's ntok*max_pages_per_q exceeds its n_slots), and run batched multi-slot attention.
-inline bool batch_qsa_stream_opt_on() { static const bool v = r9700_batch_env("STRATA_BATCH_QSA_STREAM_OPT"); return v; }
+inline bool batch_qsa_stream_opt_on() { static const bool v = opt_in_env("STRATA_BATCH_QSA_STREAM_OPT"); return v; }
 // STRATA_BATCH_SIDE_MIXER=1 (opt-in, default OFF): enable STRATA_SIDE_MIXER=1/2 branches in batch windows
 // (GDN gates + wg on side_/side2_; QSA indexer + scores + top-k on side_, q_chain on side2_).
 inline bool batch_side_mixer_on() {
@@ -346,7 +332,7 @@ inline bool batch_attn_rows_on() {
     }();
     return v;
 }
-inline bool batch_gdn_groups_on() { static const bool v = r9700_batch_env("STRATA_BATCH_GDN_GROUPS"); return v; }
+inline bool batch_gdn_groups_on() { static const bool v = opt_in_env("STRATA_BATCH_GDN_GROUPS"); return v; }
 #define g_batch_attn_rows (batch_attn_rows_on())
 #define g_batch_gdn_groups (batch_gdn_groups_on())
 inline bool batch_gdn_deferred_on() { static const bool v = env_on("STRATA_GDN_DEFERRED"); return v; }
@@ -411,28 +397,10 @@ inline bool head_mix_multi_enabled() {
 // copy_rows_from_mapped_after): same reads, same values, one kernel node fewer each.  A dependent kernel costs ~2.4 us in a
 // gfx1201 graph whatever it does; measured on gfx12 only, so it is on there by default.  STRATA_FUSE_WAIT=0 / 1 forces it
 // off / on (HIP builds; a CUDA build never fuses).
-// the Turing series (STRATA_SM75_PERF=1, sm75_series.hpp) defaults of the CUDA build's switches below, read per device
-inline bool device_is_sm75() {
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 64) return false;
-    if (!per_dev[dev]) {
-        int maj = 0, mnr = 0;
-        const bool ok = strata::rt::device_get_attribute(&maj, strata::rt::DeviceAttr::ComputeMajor, dev) == strata::rt::Ok &&
-                        strata::rt::device_get_attribute(&mnr, strata::rt::DeviceAttr::ComputeMinor, dev) == strata::rt::Ok;
-        if (!ok) strata::rt::last_error();
-        per_dev[dev] = ok && strata::sm75_default(maj, mnr) ? 2 : 1;   // a Turing card with STRATA_SM75_PERF=1
-    }
-    return per_dev[dev] == 2;
-}
-
 inline bool fuse_wait_on() {
-    // CUDA: STRATA_FUSE_WAIT=1 folds both waits (the plan's and the CPU rows'), =2 only the plan's, =0 neither.  Turing
-    // default 2 (RTX 2080 Ti, Flash-Next Q2_0, two runs each: +0.6..+1.4 % decode); the rows' version makes every row
-    // block of the copy poll the flag over PCIe and was -1.5 % there, so it stays opt-in.
+    // STRATA_FUSE_WAIT=1 folds both waits (the plan's and the CPU rows'), =2 only the plan's, =0 (or unset) neither.
     static const int env = [] { const char* v = std::getenv("STRATA_FUSE_WAIT"); return v != nullptr ? std::atoi(v) : -1; }();
-    if (env >= 0) return env == 1 || env == 2;
-    return device_is_sm75();
+    return env == 1 || env == 2;
 }
 // 143-amdk's rows version of the folded wait (copy_rows_from_mapped_after): HIP with fuse_wait_on, CUDA STRATA_FUSE_WAIT=1
 inline bool fuse_rows_on() {
