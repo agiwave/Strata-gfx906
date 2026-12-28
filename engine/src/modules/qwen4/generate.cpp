@@ -19,7 +19,7 @@ int strata_program_generate_main(int argc, char** argv) {
     }
     if (const int policy_rc = resolve_generate_device_policy(o); policy_rc != 0) return policy_rc;
     bool self_commit_held_back = false;   // #6160: STRATA_BATCH_SELF_COMMIT left out of the stack for STRATA_PIPED_MTP (decided below)
-    if (!o.prefill_cap_warn.empty() && !o.prefill_cap_warn_skip)
+    if (!o.prefill_cap_warn.empty())
         std::fprintf(stderr, "strata: WARNING --prefill %s: prompt chunks of 8192 tokens or more crashed the engine "
                              "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
@@ -3944,11 +3944,7 @@ int strata_program_generate_main(int argc, char** argv) {
         o.batch_groups = r.groups;
         if (groups_said == r.groups) return;   // (the second call, once the slots that fit are known, says nothing new)
         groups_said = r.groups;
-        if (r.serial == strata::program::batch_groups::Serial::TwoCardsSerialFaster)
-            std::fprintf(stderr, "strata generate: --batch-groups auto: 1 group of %d slot%s - %s; --batch-groups %d asks for the "
-                                 "pipelined groups\n", o.batch, o.batch == 1 ? "" : "s",
-                         strata::program::batch_groups::serial_what(r.serial), r.would_be);
-        else if (r.serial != strata::program::batch_groups::Serial::None)
+        if (r.serial != strata::program::batch_groups::Serial::None)
             std::fprintf(stderr, "strata generate: --batch-groups auto: 1 group of %d slot%s - %s does not run in pipelined "
                                  "groups; --batch-groups %d would pipeline them and turn it off\n", o.batch,
                          o.batch == 1 ? "" : "s", strata::program::batch_groups::serial_what(r.serial), r.would_be);
@@ -3968,7 +3964,7 @@ int strata_program_generate_main(int argc, char** argv) {
     int64_t slot_kv_init = 0;
     if (o.batch > 0) {
         const char* slot_kv_env = ::strata::program::RuntimeConfig::value("STRATA_SLOT_KV_ELASTIC");
-        bool asked = strata::core::slot_kv_elastic_parse(slot_kv_env, slot_kv_init);     // the default is NVIDIA's (measured on an RTX 4090); the HIP engine keeps what it did
+        bool asked = strata::core::slot_kv_elastic_parse(slot_kv_env, slot_kv_init);
         
         if (asked && !shared_kv_arenas.empty()) {
             std::fprintf(stderr, "strata generate: STRATA_SLOT_KV_ELASTIC is off (superseded by STRATA_SHARED_KV_POOL=1)\n");

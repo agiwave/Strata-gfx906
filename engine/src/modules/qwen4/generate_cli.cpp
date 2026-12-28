@@ -368,7 +368,7 @@ int parse_generate_options(int argc, char** argv, Options& o, bool& have_tokens,
                 o.prefill_auto_cap = strata::platform::host_limits::auto_chunk_cap(false, bare_auto && o.prefill_auto);
                 if (o.prefill_auto_cap > 0) o.prefill_chunk = std::min(o.prefill_chunk, o.prefill_auto_cap);
                 if (strata::platform::host_limits::warn_user_chunk(false, bare_auto, o.prefill_chunk))
-                    o.prefill_cap_warn = v;   // printed once the device is known (gfx1151 does not print it)
+                    o.prefill_cap_warn = v;
             }
             // #2743: the prompt path launches kernels with one grid row per token of the chunk (the token embedding,
             // the GDN q/k norm), and a grid's y is at most 65535.  --prefill 65536 read prompts up to 65536 tokens and

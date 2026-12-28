@@ -740,7 +740,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
                         hw = dhead_;
                         eff_head_type = GGML_Q4_0;
                         eff_row_bytes = (int64_t) out_rb;
-                        std::fprintf(stderr, "strata dflash2: R9700 Q4_0 draft head over %lld tokens (%.1f MiB read/pass, was %.1f MiB)\n",
+                        std::fprintf(stderr, "strata dflash2: Q4_0 draft head over %lld tokens (%.1f MiB read/pass, was %.1f MiB)\n",
                                      (long long) head_rows, (double) hdst.size() / 1048576.0, (double) hsrc.size() / 1048576.0);
                     } else if (q4_dev != nullptr) {
                         strata::rt::free(q4_dev);
