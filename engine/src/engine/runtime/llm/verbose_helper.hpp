@@ -39,4 +39,10 @@ inline void print_generate_error(const char* err) {
     std::fflush(stdout);
 }
 
+
+// 检查环境变量是否设置且非空
+inline bool env_is_set(const char* env) {
+    return env != nullptr && env[0] != '\0';
+}
+
 } // namespace strata::runtime::llm
