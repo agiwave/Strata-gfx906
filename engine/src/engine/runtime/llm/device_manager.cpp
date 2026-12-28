@@ -1,6 +1,7 @@
 // device_manager.cpp - 设备管理实现
 #include "device_manager.hpp"
 #include "strata/platform/runtime.hpp"
+#include <cstdlib>
 
 namespace strata::runtime::llm {
 
@@ -14,18 +15,28 @@ public:
         }
         
         for (int i = 0; i < n_dev; ++i) {
-            DeviceInfo info;
+            DeviceInfo info{};
             info.id = i;
             
             strata::rt::DeviceProps props{};
             if (strata::rt::get_device_properties(&props, i) == strata::rt::Ok) {
-                info.name = props.name.empty() ? "ACE Device" : props.name;
+                info.name = props.name;
                 info.total_memory = props.total_memory;
-                info.free_memory = props.free_memory;
+                info.free_memory = 0;  // Not available in DeviceProps
+                info.compute_units = props.multi_processor_count;
+                info.clock_rate_khz = props.clock_rate_khz;
+                info.pci_domain = props.pci_domain;
+                info.pci_bus = props.pci_bus;
+                info.pci_device = props.pci_device;
             } else {
                 info.name = "Unknown Device";
                 info.total_memory = 0;
                 info.free_memory = 0;
+                info.compute_units = 0;
+                info.clock_rate_khz = 0;
+                info.pci_domain = -1;
+                info.pci_bus = -1;
+                info.pci_device = -1;
             }
             
             devices.push_back(info);

@@ -1,6 +1,7 @@
 // src/program/generate.cpp - see include/strata/program/generate.hpp.
 #include "generate_internal.hpp"
 #include "strata/platform/device_plan.hpp"
+#include "../../engine/runtime/llm/device_manager.hpp"
 
 using namespace strata::program::generate_detail;
 
@@ -195,11 +196,7 @@ int strata_program_generate_main(int argc, char** argv) {
     // enumerates the cards in a fixed order no HIP_VISIBLE_DEVICES list can change (it only filters), so with a
     // slower card first a run could only put the model on it (RX 6600 before RX 6800).  0 (unset) is upstream's
     // behavior; the helper caches and the peer tier follow it, a layer split still assumes device 0 (see below).
-    const int primary_device = [] {
-        const char* v = ::strata::program::RuntimeConfig::value("STRATA_PRIMARY_DEVICE");
-        const int n = v != nullptr ? std::atoi(v) : 0;
-        return n > 0 ? n : 0;
-    }();
+    const int primary_device = strata::runtime::llm::create_device_manager()->select_primary_device();
     strata::core::set_primary_device(primary_device);
     // parking with --layer-split saves every stage (SavedConversation::stage_images)
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
