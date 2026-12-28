@@ -9,7 +9,6 @@
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/pdl.hpp"
-#include "strata/core/emulate.hpp"
 #include "strata/core/geometry.hpp"
 #define STRATA_Q81_FASTMATH_DIV 1
 #include <atomic>

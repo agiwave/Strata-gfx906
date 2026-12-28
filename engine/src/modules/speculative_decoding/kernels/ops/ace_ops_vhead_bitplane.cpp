@@ -24,10 +24,6 @@
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
-#include "strata/core/bw_q4.hpp"
-#include "strata/core/kqp_amd.hpp"
-#include "strata/core/r9700_q4.hpp"
-#include "strata/core/emulate.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

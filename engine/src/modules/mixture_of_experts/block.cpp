@@ -3,7 +3,6 @@
 
 #include "../gemm/projection.hpp"
 #include "strata/core/block_types.hpp"
-#include "strata/core/q4_opt.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -58,13 +57,6 @@ bool moe_route_decode(const MoeRouteDecodeArgs& args, std::string& err) {
     if (native_router_enabled() && g.n_expert == 512 && k == 10) {
         try {
             native_router_top10(b.logits, b.ids, b.weights, stream);
-        } catch (const std::exception& error) {
-            err = v.name("router") + ": " + error.what();
-            return false;
-        }
-    } else if (native_router_enabled() && strata::core::q4_router_fast(g.n_expert, k)) {
-        try {
-            native_router_topk_logits(b.logits, b.ids, b.weights, 1, stream);
         } catch (const std::exception& error) {
             err = v.name("router") + ": " + error.what();
             return false;

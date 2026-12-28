@@ -411,8 +411,8 @@ int main() {
                 }
             }
         }
-        CHECK(kernel_headers >= 67, "modules own migrated kernel headers under private kernels/");
-        CHECK(kernel_ops >= 59, "modules own migrated ACE op wrappers under private kernels/ops/");
+        CHECK(kernel_headers >= 65, "modules own migrated kernel headers under private kernels/");
+        CHECK(kernel_ops >= 55, "modules own migrated ACE op wrappers under private kernels/ops/");
     }
     {
         int kernel_prefill = 0;
@@ -427,7 +427,7 @@ int main() {
                       "module-owned prefill support header removed from public include");
             }
         }
-        CHECK(kernel_prefill >= 9, "modules own migrated prefill support headers");
+        CHECK(kernel_prefill >= 8, "modules own migrated prefill support headers");
     }
     CHECK(!fs::exists(root / "include/strata/ace"),
           "ACE kernel_refs removed from public include/strata/ace");
@@ -496,10 +496,16 @@ int main() {
     CHECK(fs::exists(root / "src/modules/qwen4/rules/split_dflash2.hpp"),
           "Qwen4 DFlash2 pipeline planner owned by qwen4 module");
     // 设备调优/几何头被多个模块共享，已移到公共 core include（消除反向依赖）。
+    CHECK(fs::exists(root / "include/strata/core/tap_plan.hpp"),
+          "shared geometry header owned by public core include");
+    CHECK(fs::exists(root / "include/strata/scheduler/prompt_rules.hpp"),
+          "generic prompt rule header owned by scheduler include");
     for (const char* h : {"q4_opt.hpp", "q4_arch_switch.hpp", "halo_q4.hpp", "r9700_q4.hpp",
-                          "r9700_q4_draft.hpp", "r9700_q4_pf.hpp", "xtx_q4.hpp", "tap_plan.hpp"}) {
-        CHECK(fs::exists(root / "include/strata/core" / std::string(h)),
-              "shared device tuning/geometry header owned by public core include");
+                          "r9700_q4_draft.hpp", "r9700_q4_pf.hpp", "xtx_q4.hpp", "sm75_series.hpp",
+                          "sm120_series.hpp", "amd_community.hpp", "kqp_amd.hpp", "kqp_cuda.hpp",
+                          "kqp_parallel.hpp", "rdna23_opt.hpp", "bw_q4.hpp", "bw_dense_defaults.hpp"}) {
+        CHECK(!fs::exists(root / "include/strata/core" / std::string(h)),
+              "device-specific tuning header removed from public core include");
     }
     for (const char* h : {"coupled_draft.hpp", "spec_prob.hpp", "spec_proposal.hpp"}) {
         CHECK(!fs::exists(root / "include/strata/core" / std::string(h)) &&
@@ -522,7 +528,7 @@ int main() {
           "quantization module owns quant ACE kernel source");
     CHECK(!fs::exists(root / "include/strata/prefill"),
           "shared prefill helpers removed from public include tree");
-    for (const char* h : {"fused_tile_rule.hpp", "gdn_chunk.hpp", "gdn_probe.hpp", "gemm.hpp",
+    for (const char* h : {"fused_tile_rule.hpp", "gdn_probe.hpp", "gemm.hpp",
                           "kernels.hpp", "mmq_ids_margin.hpp", "moe_fused.hpp", "moe_fused_iq.hpp",
                           "qsa_query_rows.hpp"}) {
         CHECK(fs::exists(root / "src/engine/ace_backend/kernels/strata/prefill" / std::string(h)),
@@ -532,7 +538,7 @@ int main() {
           "no public strata/kernels header directory remains");
     CHECK(!fs::exists(root / "src/engine/ace_backend/ops"),
           "no global backend ops directory remains");
-    CHECK(fs::exists(root / "src/engine/ace_backend/kernels/strata/kernels/gfx_arch.hpp"),
+    CHECK(fs::exists(root / "src/engine/ace_backend/kernels/strata/kernels/grid_pad.hpp"),
           "shared ACE kernel support headers live in backend kernels directory");
     {
         const std::pair<const char*, const char*> kernel_sources[] = {

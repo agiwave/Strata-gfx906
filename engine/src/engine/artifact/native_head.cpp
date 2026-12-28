@@ -3,7 +3,6 @@
 #include "strata/quant/host_blocks.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/p2p_safe.hpp"
-#include "strata/core/kqp_amd.hpp"
 #include "strata/core/env_flag.hpp"
 #include "strata/core/spill_gate.hpp"
 #include "strata/core/run_manifest.hpp"

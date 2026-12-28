@@ -6,7 +6,6 @@
 #include "strata/kernels/window_limits.hpp"
 #include "rules/dflash2_attention_mode.hpp"
 #include "strata/core/geometry.hpp"
-#include "strata/core/r9700_q4_draft.hpp"
 #include "strata/quant/act.hpp"
 #include "strata/quant/dequant.hpp"
 #define STRATA_DF2_Q4_HEAD 1
@@ -426,29 +425,19 @@ bool Dflash2Drafter::make_streams(std::string& err) {
         prio_lo = prio_hi = 0;
     }
     const int dprio = hi_prio ? prio_hi : 0;
-    bool made_green = false;
-    if (green_ != nullptr && green_->active()) {
-        if (green_->create_decode_stream(&cs_, dprio) && green_->create_decode_stream(&cs2_, dprio)) {
-            made_green = true;
-        } else {
-            reset_streams();
-        }
+    ce = strata::rt::stream_create_with_priority(&cs_, strata::rt::StreamNonBlocking, dprio);
+    if (ce == strata::rt::Ok) ce = strata::rt::stream_create_with_priority(&cs2_, strata::rt::StreamNonBlocking, dprio);
+    if (ce != strata::rt::Ok) {
+        // #10735: fall back to default-priority non-blocking streams when priority stream creation fails.
+        reset_streams();
+        (void) strata::rt::last_error();
+        ce = strata::rt::stream_create(&cs_, strata::rt::StreamNonBlocking);
+        if (ce == strata::rt::Ok) ce = strata::rt::stream_create(&cs2_, strata::rt::StreamNonBlocking);
     }
-    if (!made_green) {
-        ce = strata::rt::stream_create_with_priority(&cs_, strata::rt::StreamNonBlocking, dprio);
-        if (ce == strata::rt::Ok) ce = strata::rt::stream_create_with_priority(&cs2_, strata::rt::StreamNonBlocking, dprio);
-        if (ce != strata::rt::Ok) {
-            // #10735: fall back to default-priority non-blocking streams when priority stream creation fails.
-            reset_streams();
-            (void) strata::rt::last_error();
-            ce = strata::rt::stream_create(&cs_, strata::rt::StreamNonBlocking);
-            if (ce == strata::rt::Ok) ce = strata::rt::stream_create(&cs2_, strata::rt::StreamNonBlocking);
-        }
-        if (ce != strata::rt::Ok) {
-            reset_streams();
-            err = std::string("dflash2: stream creation failed: ") + strata::rt::error_string(ce);
-            return false;
-        }
+    if (ce != strata::rt::Ok) {
+        reset_streams();
+        err = std::string("dflash2: stream creation failed: ") + strata::rt::error_string(ce);
+        return false;
     }
     for (auto& e : ev_hs_)
         if (strata::rt::event_create_with_flags(&e, strata::rt::EventDisableTiming) != strata::rt::Ok) { err = "dflash2: head events"; return false; }
@@ -1173,7 +1162,6 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
     taps_ = parent.taps_; vocab_ = parent.vocab_; q4_ = parent.q4_; tensors_ = parent.tensors_;
     block_rows_ = parent.block_rows_; drafts_ = parent.drafts_;
     blob_ = parent.blob_; blob_shared_ = true;
-    if (green_ == nullptr) green_ = parent.green_;
     return make_streams(err) && alloc(err);
 }
 

@@ -29,13 +29,12 @@
 #include "staged_group_rule.hpp"
 #include "staged_fo_rule.hpp"
 #include "ple_batch_cap.hpp"
-#include "strata/core/sm120_series.hpp"   // prefill_layer_major_resolve (pure rule helper)
+#include "strata/scheduler/prompt_rules.hpp"
 #include "share_own_rule.hpp"
 #include "fp16_rows_rule.hpp"
 #include "dense_mmq_notice.hpp"
 #include "own_only_line.hpp"
 #include "own_only_switches.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/per_device_scratch.hpp"
 #include "strata/kernels/tilecert_qsa_contract.hpp"
 #include "strata/quant/types.hpp"
@@ -81,7 +80,6 @@
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
-#include "strata/kernels/qsa_pattn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "../rules/shared_idx_pool_contract.hpp"
@@ -100,9 +98,6 @@
 #include "../../mixture_of_experts/peer_expert_tier.hpp"
 #include "strata/core/expert_nibble.hpp"
 
-namespace strata::kernels {   // the P100 class rule's entry point (iq_kernels.cu; Metal: stubs_i8.cpp); declared here so that no kernel object's header changes
-bool native_expert_i8_floor_gated() noexcept;   // true: the unset int8 default gives way to the FP16 path from stream_all_min() tokens up (Tesla P100, build without MMQ)
-}  // namespace strata::kernels
 #include "strata/core/defaults_026.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "../../gated_deltanet/block.hpp"
@@ -1642,7 +1637,7 @@ inline const MmqPlan& mmq_plan() {
             const bool peer_off = strata::prefill::peer_keeps_mmq(strata::mixture_of_experts::peer_portable(), kPfOwnOnlyBuild);   // the walk's own condition (no_peer): false in this build
             const bool entry_on = staged_fo_on();                           // the staged group entry for a fused-only layer below the floor (staged_fo_rule.hpp)
             strata::prefill::OwnOnlySplit big, small;                       // at or above the long-prompt floor, below it
-            const bool i8_gated = strata::kernels::native_expert_i8_floor_gated();   // P100 class: the int8 default is for chunks under stream_all_min() only, the FP16 path from it up
+            const bool i8_gated = false;
             for (int64_t l = 0; l < layers; ++l) {
                 const bool fo = p.fo[(size_t) l] != 0 && !peer_off;
                 bool i8 = false;                                            // the int8 expert kernels take this layer's formats (the class rule or STRATA_EXPERT_I8, i8_wants_identity's test)

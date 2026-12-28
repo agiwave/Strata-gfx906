@@ -29,11 +29,9 @@
 
 #include "strata/platform/memory.hpp"
 #include "strata/platform/numa_balancing.hpp"
-#include "rules/win_hip_risky.hpp"
 #include "strata/platform/io_priority.hpp"
 #include "rules/adapt_async_default.hpp"
 #include "rules/async_promo.hpp"
-#include "strata/core/r9700_q4_pf.hpp"
 #include "rules/prompt_checkpoint_grid.hpp"
 #include "rules/reader_room.hpp"
 #include "rules/residency_trim.hpp"
@@ -41,7 +39,6 @@
 #include "strata/core/device_error_exit.hpp"
 #include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
 #include "strata/core/page_cache_drop.hpp"
-#include "rules/nv_chunk.hpp"
 #include "rules/device_hits_plan.hpp"
 #include "rules/watchdog_limits.hpp"
 #include "rules/adapt_coverage_rules.hpp"
@@ -49,7 +46,6 @@
 #include "strata/core/cpu_moe_pool.hpp"
 #include "rules/slot_drafter_fit.hpp"
 #include "rules/repeatable_mode.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 #include "rules/batch_telemetry.hpp"
 #include "rules/batch_wide_groups.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -90,7 +86,6 @@
 #include "../mixture_of_experts/peer_expert_tier.hpp"
 #include "layer.hpp"
 #include "qwen4_blocks.hpp"
-#include "strata/core/q4_opt.hpp"
 #include "rules/kv_grow_rules.hpp"
 #include "rules/slot_gdn_vmm.hpp"
 #include "rules/slot_kv_vmm.hpp"
@@ -104,7 +99,6 @@
 #include "rules/pf_alias.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/quant/nvfp4_recipe.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 #include "strata/host/expert.hpp"
 #include "strata/host/pool.hpp"
 #include "strata/host/card_node.hpp"
@@ -138,8 +132,6 @@
 #include "mtp_indirect_contract.hpp"
 #include "rules/gated_proposal.hpp"
 #include "dflash2.hpp"
-#include "strata/core/r9700_q4_draft.hpp"
-#include "strata/kernels/r9700_suffix_sam.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "prefill/suffix_batch.hpp"
 #include "prefill/kva.hpp"
@@ -148,14 +140,13 @@
 #include "strata/compute/plan.hpp"
 #include "strata/prefill/pf_fused_override.hpp"
 #include "prefill/own_only_switches.hpp"
-#include "strata/core/sm120_series.hpp"
+#include "strata/scheduler/prompt_rules.hpp"
 #include "strata/core/native_dense.hpp"
 #include "rules/adapt_decay.hpp"
 #include "rules/batch_direct_slot.hpp"
 #include "strata/core/reference_placement.hpp"
 #include "rules/batch_read.hpp"
 #include "prefill_yield.hpp"   // STRATA_PREFILL_YIELD_TOKENS (header-only rules)
-#include "rules/green_ctx.hpp"
 #include "rules/cuda_stack.hpp"
 #include "rules/logits_selection.hpp"
 #include "rules/conv_cache.hpp"
@@ -210,7 +201,6 @@
 #include "rules/gpu_pause_time.hpp"
 #include "rules/vram_request_notice.hpp"
 #include "strata/core/device.hpp"
-#include "strata/core/emulate.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
 #endif
@@ -265,117 +255,6 @@ using DraftReady = DraftControl::Readiness;
 // int64 pos0, int64 rows, then rows x floats_per_row float32 (the tap rows [rows][taps][n_embd]), for the layer-major / chunk-major
 // equivalence test (DF-08).  Nothing runs without the variable.
 void df2_tap_dump(const float* dev, int64_t rows, int64_t pos0, int64_t floats_per_row) ;
-
-// STRATA_R9700_TEACHER_DUMP=<dir> (offline training data collection only, strictly OFF unless env var is set):
-// Writes one compact binary file per serve request (<dir>/req_<idx>.tbin) containing BF16 block-input taps,
-// prompt tokens, teacher greedy outputs, top-16 teacher logits, and layer-39 QSA selected positions.
-struct R9700TeacherDumper {
-    std::string dir;
-    std::FILE* f = nullptr;
-    int req_idx = 0;
-    int n_taps = 5;
-    int n_embd = 2048;
-    std::vector<float> h_tap;
-    std::vector<uint16_t> h_bf16;
-    std::vector<float> h_logits;
-    std::vector<int32_t> h_sel;
-    std::vector<int32_t> ord;
-
-    void init(int nt, int ne) {
-        const char* e = ::strata::program::RuntimeConfig::value("STRATA_R9700_TEACHER_DUMP");
-        if (e && e[0]) {
-            dir = e;
-            n_taps = nt;
-            n_embd = ne;
-            std::filesystem::create_directories(dir);
-        }
-    }
-    bool active() const { return !dir.empty(); }
-    static uint16_t f32_to_bf16(float v) {
-        uint32_t u;
-        std::memcpy(&u, &v, 4);
-        if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 0x0040u);
-        return (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-    }
-    void begin_request(const int64_t* ids, int64_t n) {
-        if (!active()) return;
-        end_request();
-        char path[512];
-        std::snprintf(path, sizeof path, "%s/req_%04d.tbin", dir.c_str(), req_idx++);
-        f = std::fopen(path, "wb");
-        if (!f) return;
-        const char magic[4] = {'R', '9', 'T', 'D'};
-        const int32_t hdr[5] = {1, (int32_t) n, n_taps, n_embd, 16};
-        std::fwrite(magic, 1, 4, f);
-        std::fwrite(hdr, sizeof(int32_t), 5, f);
-        std::vector<int32_t> p32((size_t) n);
-        for (int64_t i = 0; i < n; ++i) p32[(size_t) i] = (int32_t) ids[i];
-        std::fwrite(p32.data(), sizeof(int32_t), (size_t) n, f);
-    }
-    void write_ctx_taps(const float* dev_taps, int64_t rows, int64_t pos0, int stride) {
-        if (!f || rows <= 0) return;
-        const size_t row_f = (size_t) n_taps * (size_t) n_embd;
-        h_tap.resize((size_t) rows * row_f);
-        if (strata::rt::memcpy(h_tap.data(), dev_taps, h_tap.size() * sizeof(float), strata::rt::CopyDeviceToHost) != strata::rt::Ok) return;
-        h_bf16.resize(row_f);
-        for (int64_t r = 0; r < rows; ++r) {
-            const float* src = h_tap.data() + (size_t) r * row_f;
-            for (size_t j = 0; j < row_f; ++j) h_bf16[j] = f32_to_bf16(src[j]);
-            const int32_t rec[2] = {1, (int32_t) (pos0 + r * stride)};
-            std::fwrite(rec, sizeof(int32_t), 2, f);
-            std::fwrite(h_bf16.data(), sizeof(uint16_t), row_f, f);
-        }
-    }
-    void write_decode_step(const strata::core::Verifier& ver, int row_idx, int64_t pos, int32_t in_tok, int32_t out_tok,
-                           const float* tap_row_dev) {
-        if (!f || tap_row_dev == nullptr) return;
-        const size_t row_f = (size_t) n_taps * (size_t) n_embd;
-        h_tap.resize(row_f);
-        if (strata::rt::memcpy(h_tap.data(), tap_row_dev, row_f * sizeof(float), strata::rt::CopyDeviceToHost) != strata::rt::Ok) return;
-        h_bf16.resize(row_f);
-        for (size_t j = 0; j < row_f; ++j) h_bf16[j] = f32_to_bf16(h_tap[j]);
-        const int64_t V = ver.vocab();
-        h_logits.resize((size_t) V);
-        int32_t top_id[16] = {};
-        float top_val[16] = {};
-        if (ver.copy_logits(row_idx, h_logits.data())) {
-            if (ord.size() != (size_t) V) {
-                ord.resize((size_t) V);
-                for (int64_t v = 0; v < V; ++v) ord[(size_t) v] = (int32_t) v;
-            }
-            std::partial_sort(ord.begin(), ord.begin() + 16, ord.end(),
-                              [&](int32_t a, int32_t b) { return h_logits[(size_t) a] > h_logits[(size_t) b]; });
-            for (int k = 0; k < 16; ++k) { top_id[k] = ord[(size_t) k]; top_val[k] = h_logits[(size_t) top_id[k]]; }
-        }
-        int32_t n_sel = 0;
-        const int32_t* d_sel = ver.qsa_sel_dev();
-        const int64_t sc = ver.qsa_sel_cap();
-        std::vector<int32_t> long_sel;
-        if (d_sel != nullptr && sc > 0 && pos > 1024) {
-            h_sel.resize((size_t) sc);
-            if (strata::rt::memcpy(h_sel.data(), d_sel + (size_t) row_idx * (size_t) sc, (size_t) sc * sizeof(int32_t), strata::rt::CopyDeviceToHost) == strata::rt::Ok) {
-                long_sel.reserve(512);
-                const int32_t lim = (int32_t) (pos - 1024);
-                int32_t last = -1;
-                for (int64_t i = 0; i < sc && long_sel.size() < 512; ++i) {
-                    const int32_t sp = h_sel[(size_t) i];
-                    if (sp >= 0 && sp < lim && sp != last) { long_sel.push_back(sp); last = sp; }
-                }
-                n_sel = (int32_t) long_sel.size();
-            }
-        }
-        const int32_t rec[5] = {2, (int32_t) pos, in_tok, out_tok, n_sel};
-        std::fwrite(rec, sizeof(int32_t), 5, f);
-        std::fwrite(top_id, sizeof(int32_t), 16, f);
-        std::fwrite(top_val, sizeof(float), 16, f);
-        if (n_sel > 0) std::fwrite(long_sel.data(), sizeof(int32_t), (size_t) n_sel, f);
-        std::fwrite(h_bf16.data(), sizeof(uint16_t), row_f, f);
-    }
-    void end_request() {
-        if (f) { std::fclose(f); f = nullptr; }
-    }
-    ~R9700TeacherDumper() { end_request(); }
-};
 
 // logprobs=K / allowed=...: one `LP` line for the token just emitted, from `ver`'s head
 // logits for the window row it came from (before sampling, penalties and temperature).
@@ -1305,8 +1184,6 @@ int adapt_lag() ;
 /// plan back until that layer's copies have landed (AdaptGate in strata/core/verify.hpp).  The ~10 ms a 96-swap round
 /// took at the next window's start (PCIe 3.0 x16, Q2_0) is then hidden behind the window.  Opt-in on every backend
 /// (=1 turns it on); the startup log names the state, and why when it cannot run.
-inline constexpr bool kWinHip = false;
-inline constexpr bool kHipBuild = true;
 bool adapt_overlap() ;
 
 /// --draft-costs: what a learned draft cost table is valid for.  The engine version and backend, every visible card (name, compute

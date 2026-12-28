@@ -19,15 +19,8 @@ using memory::KvFormat;
 #include "strata/core/dispatch_stats.hpp"
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
-#include "strata/core/r9700_q4.hpp"
-#include "strata/core/rdna23_opt.hpp"
-#include "strata/core/q4_opt.hpp"   // STRATA_ATTN_PF's gate
 #include "strata/core/per_device_flag.hpp"
-#include "strata/core/sm75_series.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
-#include "strata/core/kqp_parallel.hpp"
-#include "strata/core/kqp_amd.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -35,7 +28,6 @@ using memory::KvFormat;
 #include "strata/kernels/attn_pre75_pipe.hpp"
 
 #define STRATA_PDL_RESTRICT_SM90 __restrict__
-#include "strata/kernels/gfx_arch.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #include <cfloat>
 #include <cstdio>

@@ -6,21 +6,10 @@
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
-#include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
-#include "strata/core/q4_opt.hpp"
-#include "strata/core/r9700_q4_pf.hpp"
-#include "strata/core/rdna23_opt.hpp"
-#include "strata/core/halo_q4.hpp"
-#include "strata/core/r9700_q4.hpp"
-#include "strata/core/kqp_amd.hpp"
 #include "strata/core/expert_nibble.hpp"
-#include "strata/core/sm75_series.hpp"
-#include "strata/core/sm120_series.hpp"
-#include "strata/core/kqp_parallel.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #include "strata/core/dispatch_stats.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/q3_k_scale.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -55,7 +44,6 @@ namespace strata::kernels::s26ts {
 }  // namespace strata::kernels::s26ts
 
 // ---- end inlined engine/src/kernels/cuda/s26_tsum.cuh ----
-#include "strata/core/kqp_cuda.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -98,15 +86,6 @@ void check(const char* what) {
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
 
 
-// STRATA_HIP_WAVE32_KERNELS (CMake option, OFF by default): the wave32 HIP rewrites of the IQ2/IQ3 decode (sign
-// negation, 24-bit scale multiplies, no staged sign-mask tables), the DPP reductions and the LDS-only barriers.
-// OFF (the default, and every CUDA / gfx906 build) compiles upstream's code everywhere STRATA_IQ_W32 is tested.
-// RDNA2 (gfx1030 / gfx1031 / gfx1032, the rx6000 package) takes the variants by default in its DEVICE code: on an RX 6700 XT (gfx1031,
-// Qwen4-35B-A3B GSQ-RCO-IQ2_S) the greedy tokens are identical and decode is 1.0-1.4 % faster (6 interleaved pairs, MTP and plain; the
-// same on top of the gfx103x STRATA_RDNA2_PERF default: MTP +1.4 %, plain +0.7-0.9 %).  Only the
-// device pass sees these macros; every use of STRATA_IQ_W32 is inside device code (codebook staging, sign math, scale multiplies; the DPP and
-// LDS-barrier parts are gfx11/gfx12 only and stay behind the CMake option).  -DSTRATA_HIP_WAVE32_GFX103=OFF keeps upstream's code there.
-#define STRATA_IQ_W32 0
 
 
 
@@ -326,13 +305,6 @@ STRATA_TQP_FMT(149)
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 2, step = 4;     // NVFP4: 2 calls of 32 values
      };
 
-// STRATA_HIP_WAVE32_KERNELS only: DPP row_xmask / permlanex16 butterflies on gfx11/115x/12 (OFF: upstream's shuffles).
-#if STRATA_IQ_W32 && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
-    defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1200__) || defined(__gfx1201__))
-#define STRATA_IQ_W32_DPP 1
-#else
-#define STRATA_IQ_W32_DPP 0
-#endif
 
 
 
@@ -1086,14 +1058,11 @@ int expdec_r() { return g_expdec_r == 2 ? 2 : 1; }
 int expdec_dr() { return g_expdec_dr == 1 || g_expdec_dr == 2 ? g_expdec_dr : 4; }
 
 bool expdec_gu_ok(const NativeExpertLayout& L) {
-    const bool fmt = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22;
-    // the 64-block tile exists for the q4_lite shape; the paths of STRATA_Q4_OPT are on only where q4_opt_enabled() says so (on HIP the
-    // STRATA_RDNA23 cards): any other card keeps the old test, which a 2048-wide row never passed
-    if (!strata::core::q4_opt_enabled()) return false;
-    return fmt && L.had_block == 0 && L.tail_off == 0 && L.n_embd == 32 * ED_XB && L.n_ff % 64 == 0 && L.n_ff > 0;
+    (void) L;
+    return false;
 }
 bool expdec_down_ok(const NativeExpertLayout& L) {
-    const bool iq_ok = (ED_HB == 16) && (L.d_type == 18 || L.d_type == 21 || L.d_type == 22) && strata::core::q4_opt_enabled();
+    const bool iq_ok = false;
     const bool legacy_ok = (ED_HB == 20) && ((L.d_type == 20 && g_expdec_d20) || L.d_type == 42);
     return expdec_down_on() && L.had_block == 0 && L.tail_off == 0 && (iq_ok || legacy_ok) && L.n_ff == 32 * ED_HB && L.n_embd % 128 == 0 &&
            L.n_embd > 0;
@@ -1450,44 +1419,10 @@ namespace {
 
 
 
-bool launch_dequant_flat_f16_r9700(int t, const void* src, int64_t n_sb, __half* dst, strata::rt::Stream st) {
-    const unsigned grid = (unsigned) ((n_sb + 7) / 8);
-    switch (t) {
-        case 16:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_flat_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), src, dst, n_sb); return true;
-        case 17:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_flat_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), src, dst, n_sb); return true;
-        case 18:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_flat_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), src, dst, n_sb); return true;
-        case 21:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_flat_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), src, dst, n_sb); return true;
-        case 22:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_flat_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), src, dst, n_sb); return true;
-        case 29:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_flat_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), src, dst, n_sb); return true;
-        case 12:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_flat_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), src, dst, n_sb); return true;
-        case 13:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_flat_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), src, dst, n_sb); return true;
-        case 14:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_flat_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), src, dst, n_sb); return true;
-        case 8:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_flat_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), src, dst, n_sb); return true;
-        default: return false;
-    }
-}
-
-bool launch_dequant_gu_f16_r9700(int t, const void* gate, const void* up, int64_t per_row, int64_t n_sb, __half* dst, strata::rt::Stream st) {
-    const strata::rt::Dim3 grid((unsigned) ((n_sb + 7) / 8), 2);
-    switch (t) {
-        case 16:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_gu_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), gate, up, per_row, n_sb, dst); return true;
-        case 17:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_gu_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), gate, up, per_row, n_sb, dst); return true;
-        case 18:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_gu_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), gate, up, per_row, n_sb, dst); return true;
-        case 21:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_gu_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), gate, up, per_row, n_sb, dst); return true;
-        case 22:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_gu_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), gate, up, per_row, n_sb, dst); return true;
-        case 29:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_gu_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), gate, up, per_row, n_sb, dst); return true;
-        case 12:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_gu_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), gate, up, per_row, n_sb, dst); return true;
-        case 13:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_gu_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), gate, up, per_row, n_sb, dst); return true;
-        case 14:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_gu_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), gate, up, per_row, n_sb, dst); return true;
-        case 8:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("dequant_gu_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), gate, up, per_row, n_sb, dst); return true;
-        default: return false;
-    }
-}
 }  // namespace
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
-    static const bool r97_dq = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_DEQUANT", true);
     
      ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_dequant_flat_kernel_v0<__half>), ::strata::rt::to_dim3(((unsigned) (n / 256))), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), t, src, (__half*) dst, scale);
     check("iq_dequant_f16");
@@ -1523,7 +1458,6 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
     // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
     if (n_embd % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
-    static const bool r97_dq = strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_DEQUANT", true);
     
      ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_dequant_gu_kernel_v0), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) (n_ff * per_row), 2))), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), t, gate, up, per_row,
                                                                                            (__half*) dst, tail);
@@ -1747,10 +1681,6 @@ bool gu_nt512() {
     return per_dev[dev] == 2;
 }
 
-[[maybe_unused]] static bool kqp_sm120_dev() {
-    return false;
-}
-
 
 
 
@@ -1763,10 +1693,6 @@ bool gu_nt512() {
 //   - gfx1151 IQ3_S: gate/up -25% (IQ2_S), -8% (IQ3_XXS), -6% (IQ3_S), bitwise equal to mode 0.
 //   - gfx1100 RX 7900 XT IQ2_XS: gen128 94.4 -> 96.9 tps (+2.6% decode, 128/128 bit-identical).
 // STRATA_GFX1151_EXP8=0 (or STRATA_GFX11_EXP8=0 / STRATA_GFX11_DEFAULTS=0 on discrete gfx11) keeps the old layout.
-bool gfx1151_exp8(int dev) {
-    (void) dev;
-    return false;
-}
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
 int exp_mode() {
     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
@@ -1775,7 +1701,6 @@ int exp_mode() {
     return kExpModeDefault;
 }
 int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only, 3 gate/up only
-int sm75_down_em(int em0, int64_t) { return em0; }
 
 void native_expert_set_mode(int mode, int phase) {
     g_exp_mode = mode;
@@ -2112,16 +2037,6 @@ int i8_switch_raw() {
     return s;
 }
 int i8_switch_state() { return strata::kernels::i8_switch_effective(i8_switch_raw(), g_i8_mmq_free.load(std::memory_order_relaxed)); }
-// TUNE-0216: the Volta rule of the int8 kernels (i8_expert_rule.hpp, i8_tile_two_blocks; the global grid of I8Smem GG) - on for a compute capability 7.0 card unless
-// STRATA_I8_SM70=0; the multiprocessor's shared memory and the per-block reservation read once per device.  A HIP card: off.
-struct I8Volta {
-    bool on = false;
-    size_t smem_sm = 0, reserved = 0;
-    bool pascal_grid = false;
-};
-I8Volta i8_volta() {
-    return {};
-}
 }  // namespace
 
 void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
@@ -2145,14 +2060,6 @@ bool native_expert_i8_prompt(const NativeExpertLayout& L, int64_t group_entries)
 
 bool native_expert_i8_by_default() noexcept { return i8_expert_class_default(i8_switch_raw(), nullptr, g_i8_mmq_free.load(std::memory_order_relaxed)); }
 void native_expert_i8_set_mmq_free() noexcept { g_i8_mmq_free.store(true, std::memory_order_relaxed); }
-// The P100 class rule (i8_expert_rule.hpp, i8_chunk_default_allows; declared in prefill.cpp, the one caller): is the int8 DEFAULT of this process the one that gives way to the FP16
-// path from the stream floor up?  True only on a Tesla P100 (compute capability 6.0) in a build without MMQ with STRATA_EXPERT_I8 not set; a set value, a build with MMQ, any other
-// card and a HIP card: false (no size limit).
-bool native_expert_i8_floor_gated() noexcept {
-    if (i8_switch_raw() != -1 || !g_i8_mmq_free.load(std::memory_order_relaxed)) return false;   // before any device query
-    return false;
-}
-
 // OWN-I8 few-rows route: STRATA_I8_FEWROWS read once (not set = the card's class default, 0 = off, N = a limit of N rows per expert); the class default asks the
 // current device's compute capability (a HIP card has none that matters: the CUDA rule's 10)
 int native_expert_i8_few_rows_limit() noexcept {
@@ -2167,9 +2074,8 @@ size_t native_expert_i8_scratch_bytes(int64_t cap_entries, int64_t cap_groups, i
 }
 
 bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
-    static const char* const q4_opt_env = std::getenv("STRATA_Q4_OPT");   // q4_opt_lossy: q4_opt_enabled() but not under STRATA_HALO_Q4_EXACT=1 on the Strix Halo; gfx1030 / 1031 / 1032 need only no "0" and no EXACT switch (#9647)
-    const bool q4_d12_ok = (strata::core::q4_opt_lossy() && (!strata::core::rdna23_exact() || q4_opt_env != nullptr)) || (L.d_type == 12 && !(q4_opt_env != nullptr && q4_opt_env[0] == '0') &&
-                           !strata::core::rdna23_exact() && !strata::core::q4_arch_exact());
+    static const char* const q4_opt_env = std::getenv("STRATA_Q4_OPT");
+    const bool q4_d12_ok = !(q4_opt_env != nullptr && q4_opt_env[0] == '0');
     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && (i8_block_vals(L.d_type) != 256 || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
            i8_smem_bytes(L.gu_type, L.d_type, 2) <= i8_smem_limit();                  // the smallest tile fits the device's shared memory per block
@@ -2223,40 +2129,18 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const bool b_ok = L.n_embd % 128 == 0 && L.n_ff % 64 == 0;
     const bool tm_set = tm > 0;
     if (tm <= 0) tm = (avg >= 96 && b_ok) ? 8 : (int) std::max<int64_t>(2, std::min<int64_t>(4, (avg + 8) / 16));
-    const I8Volta vo = i8_volta();
-    // tile 5: the Volta tensor-core form (i8h_volta.cuh; bit-identical output), on a compute capability 7.0 card for the formats it covers
-    const bool h_ok = false;   // (i8h_volta.cuh is CUDA only: i8_volta() is off on HIP)
-    if (tm == 5 && !h_ok) tm = 4;
-    const bool rdna23_t8 = strata::core::rdna23_active() && b_ok &&
-                           i8_smem_bytes(L.gu_type, L.d_type, 8) <= i8_smem_limit();
-    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && ((i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type)) || rdna23_t8) ? 8 : 4;
-    // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
-    // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
-    bool gg = vo.on && i8_gg_type(L.gu_type);
-    if (vo.on && !tm_set) tm = strata::kernels::i8_tile_two_blocks(tm, i8_smem_bytes(L.gu_type, L.d_type, 2, gg), i8_smem_bytes(L.gu_type, L.d_type, 3, gg),
-                                                                  i8_smem_bytes(L.gu_type, L.d_type, 4, gg), vo.smem_sm, vo.reserved);
-    if (vo.on && !tm_set) tm = strata::kernels::i8_tile_volta(tm, avg, h_ok);   // the tensor-core form from kI8hMinAvg entries an expert (i8_expert_rule.hpp)
-    const size_t smem_limit = i8_smem_limit();   // a tile that does not fit the device's shared memory per block falls to the next smaller one
+    if (tm == 5) tm = 4;
+    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type) ? 8 : 4;
+    bool gg = false;
+    const size_t smem_limit = i8_smem_limit();
     const auto fitting_tile = [&](bool global_grid) {
         int t = tm;
         while (t > 2 && i8_smem_bytes(L.gu_type, L.d_type, t, global_grid) > smem_limit)
-            t = t == 8 || t == 5 ? 4 : t - 1;
+            t = t == 8 ? 4 : t - 1;
         return t;
     };
-    const int stock_tile = fitting_tile(gg);
-    if (vo.pascal_grid && i8_gg_type(L.gu_type)) {
-        // Keep the shared table unless global lookup lets Pascal launch a larger tile.
-        const int global_tile = fitting_tile(true);
-        if (global_tile > stock_tile) {
-            tm = global_tile;
-            gg = true;
-        } else {
-            tm = stock_tile;
-        }
-    } else {
-        tm = stock_tile;
-    }
-    const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
+    tm = fitting_tile(false);
+    const int bm = tm == 8 ? 128 : 16 * tm;
      ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_i8_tiles_kernel_v0), ::strata::rt::to_dim3((1)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
@@ -2353,18 +2237,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
-    // Blackwell sm_120/sm_121 Tensor Core NVFP4 grouped verify (T >= 2, cap_entries > 10):
-    // single-token T=1 (cap_entries <= 10) stays on sub-warp row_dot_20_sub8 to avoid m16n8k16 N=8 padding.
-    if (!g_grouped_v1 && cap_entries > 10 && L.gu_type == 40 && L.d_type == 40 && !L.gu_nib && L.had_block == 0 && g_exp_phase == 0 &&
-        nvfp4_decode_sm120_available()) {
-        const size_t f0 = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float);
-        const size_t fa0 = (f0 + 255) & ~(size_t) 255;
-        void* hq_ptr = (uint8_t*) scratch + 3 * fa0;
-        if (nvfp4_decode_sm120_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
-                                       cap_groups, cap_entries, x_q8_1, hq_ptr, out, stream)) {
-            return;
-        }
-    }
     const bool w64_tc_gu_done = false;
     const bool w64_tc_hot_gu = false; (void) w64_tc_hot_gu;
     const bool w64_tc_hot_dn = false; (void) w64_tc_hot_dn;
@@ -2444,8 +2316,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }();
     // Qwen3.6-35B-A3B / Qwen4-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): under STRATA_HALO_Q4=1 fast mode,
     // prefer 2-kernel fused EXP_MODE=8 + sub16 down over 3-kernel v2k unless STRATA_EXPERT_V2K=1 was set explicitly.
-    const bool halo_skip_v2k = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active()) && std::getenv("STRATA_EXPERT_V2K") == nullptr;
-    const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13 && !halo_skip_v2k;
+    const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
     if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
@@ -2507,34 +2378,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 case 14: STRATA_GU_FUSED_PDL_512(14); break;
                 default: break;
             }
-        } else if (strata::core::kqp_amd_dec() && L.n_embd == 2048 &&
-                   (L.gu_type == 10 || L.gu_type == 11 || L.gu_type == 12 || L.gu_type == 13 || L.gu_type == 23 || L.gu_type == 42)) {
-        // KQP AMD bit-exact 2-3 CTA/CU LNT=8 dual-row 16-lane sub-warp GU + 0-ULP INT8 WMMA for hot buckets (cnt >= min_cnt).
-        const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
-        switch (L.gu_type) {
-            case 10:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 11:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 12:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 13:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 23:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 42:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            default: break;
-        }
-        } else if (strata::core::r9700_q4_moe_lds8() && strata::core::r9700_q4_env_sub("STRATA_R9700_Q4_MOE_GU8", true) && L.n_embd == 2048 &&
-                   (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22)) {
-        const size_t sh8 = (size_t) 8 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
-        switch (L.gu_type) {
-            case 16:
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 17:
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 18:
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 21:
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            case 22:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("native_gu_fused_kernel"), ::strata::rt::to_dim3((gl)), ::strata::rt::to_dim3((256)), (size_t)(sh8), (::strata::rt::Stream)(s), grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-            default: break;
-        }
         } else {
 #define STRATA_GU_FUSED_IQ(T) STRATA_GU_FUSED_PDL(T)
         switch (L.gu_type) {
@@ -2628,11 +2471,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const long long nh = (long long) cap_entries * L.n_ff;
     // 默认用单内核完成 SwiGLU 与 q8_1 量化，去掉中间浮点 h 的写回/重读；
     // STRATA_HIP_SWIGLU_FUSED=0 保留原来的两段内核用于 A/B 对比（位级一致）。
-    static const bool sw_fused = [] {
-        const char* v = std::getenv("STRATA_HIP_SWIGLU_FUSED");
-        return v == nullptr || env_on("STRATA_HIP_SWIGLU_FUSED");
-    }();
-    const bool sw_v1 = v1 || !sw_fused;
+    const bool sw_v1 = v1;
     // APR: Hadamard-folded down weights take the rotated h, so h exists as floats first (the separate passes)
     if (sw_v1 || L.had_block > 0) {
          ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_swiglu_entries_kernel_v0), ::strata::rt::to_dim3(((unsigned) ((nh + 255) / 256))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(s), gate, up, h, nh);
@@ -2656,21 +2495,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped/down sm86_ws");
         return;
     }
-    const int em0d = sm75_down_em(em0, cap_groups);
-    int dev_d = 0;
-    strata::rt::get_device(&dev_d);
+    const int em0d = em0;
     // gfx1151: the LDS down kernel is slower than the CUDA layout for IQ4_NL (86 vs 63 us, 24 groups) and faster for Q2_0 (-18%)
     const bool lds_down_ok = L.n_ff <= 4096 &&
                              (L.d_type == 8 || L.d_type == 10 || L.d_type == 11 || L.d_type == 12 || L.d_type == 13 ||
                               L.d_type == 14 ||
                               L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 ||
                               L.d_type == 22 || L.d_type == 23 ||
-                              L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
+                              L.d_type == 42 || L.d_type == 40 || (L.d_type == 20));
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const strata::rt::Dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
 #define STRATA_DOWN_LDS_PDL(T) ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_lds_kernel_v0<T>), gl, strata::rt::Dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
-#define STRATA_DOWN_LDS_PDL_H(T) ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_lds_kernel_v0<T, 256, false, false, true>), gl, strata::rt::Dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
 #define STRATA_DOWN_LDS_PDL_512(T) ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_lds_kernel_v0<T, 512>), gl, strata::rt::Dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
         if (gu_nt512() && L.n_embd == 2048 && (L.d_type == 8 || L.d_type == 12 || L.d_type == 13
                                                || L.d_type == 14
@@ -2683,17 +2519,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 default: break;
             }
         } else {
-        const int halo_sub512 = (strata::core::halo_q4_fast() || strata::core::r9700_q4_active() || strata::core::kqp_amd_dec()) ? 1 : 0;
-        const bool kqp_sub8 = strata::core::kqp_amd_dec() && L.n_ff == 512;
-#define STRATA_DOWN_LDS_PDL_S8(T) ::strata::rt::launch_kernel(::strata::ace::kref(::strata::ace::ace_kref_native_down_lds_kernel_v0<T, 256, false, false, false, LDS_NT, true>), gl, strata::rt::Dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr)
 #define STRATA_DOWN_LDS_IQ(T) STRATA_DOWN_LDS_PDL(T)
         switch (L.d_type) {
-            case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
-            case 10: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(10); else STRATA_DOWN_LDS_PDL(10); break;
-            case 11: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(11); else STRATA_DOWN_LDS_PDL(11); break;
-            case 12: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(12); else STRATA_DOWN_LDS_PDL(12); break;
-            case 13: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(13); else STRATA_DOWN_LDS_PDL(13); break;
-            case 14: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(14); else STRATA_DOWN_LDS_PDL(14); break;
+            case 8:  STRATA_DOWN_LDS_PDL(8); break;
+            case 10: STRATA_DOWN_LDS_PDL(10); break;
+            case 11: STRATA_DOWN_LDS_PDL(11); break;
+            case 12: STRATA_DOWN_LDS_PDL(12); break;
+            case 13: STRATA_DOWN_LDS_PDL(13); break;
+            case 14: STRATA_DOWN_LDS_PDL(14); break;
             case 16: STRATA_DOWN_LDS_IQ(16); break;
             case 17: STRATA_DOWN_LDS_IQ(17); break;
             case 18: STRATA_DOWN_LDS_IQ(18); break;
@@ -2711,18 +2544,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 break;
             }
             case 22: STRATA_DOWN_LDS_IQ(22); break;
-            case 23: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(23); else STRATA_DOWN_LDS_PDL(23); break;
+            case 23: STRATA_DOWN_LDS_PDL(23); break;
             case 40: {
                     STRATA_DOWN_LDS_PDL(40);
                 break;
             }
-            default: if (kqp_sub8 && L.d_type == 42) STRATA_DOWN_LDS_PDL_S8(42); else STRATA_DOWN_LDS_PDL(42); break;
+            default: STRATA_DOWN_LDS_PDL(42); break;
         }
 #undef STRATA_DOWN_LDS_IQ
-#undef STRATA_DOWN_LDS_PDL_S8
         }
 #undef STRATA_DOWN_LDS_PDL_512
-#undef STRATA_DOWN_LDS_PDL_H
 #undef STRATA_DOWN_LDS_PDL
         check("native_expert_grouped/down");
         return;

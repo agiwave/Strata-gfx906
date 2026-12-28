@@ -1,12 +1,8 @@
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter.  See include/strata/kernels/dflash2.hpp.
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/dflash2_mask.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/pdl.hpp"
-#include "strata/core/kqp_cuda.hpp"
 #include "strata/core/per_device_flag.hpp"
-#include "strata/core/r9700_q4_draft.hpp"
-#include "strata/core/sm120_series.hpp"
 // ---- begin inlined engine/src/kernels/cuda/s26_tsum.cuh ----
 // S26: several warp sums at once (P per-lane values -> P sums), bitwise equal to P separate xor-butterfly warp sums
 // (`for (o = 16; o > 0; o >>= 1) v += shfl_xor(v, o)`).  At offset 16 a lane keeps half of its P values and adds the
@@ -78,13 +74,6 @@ void check(const char* what) {
 
 
 
-#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__))
-#define STRATA_DF2_WMMA_GFX11 1
-#else
-#define STRATA_DF2_WMMA_GFX11 0
-#endif
-#define STRATA_DF2_WMMA_GFX12 0
 
 // ---- the grouped dynamic 2-tap convolution over the block's rows
 
@@ -146,7 +135,7 @@ static bool df2_attn_wmma_g12_enabled() {
     });
     if (!g12) return false;
     if (env > 0) return true;
-    return strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_WMMA", true);
+    return false;
 }
 
 static bool df2_attn_wmma_enabled() {
@@ -539,28 +528,6 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     const int8_t* xqp = static_cast<const int8_t*>(xq);
     strata::rt::Stream st = (strata::rt::Stream) stream;
     if (ncols > 8) {
-        if (g_gemm_variant == 0 && (rows & 15) == 0 &&
-            strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_GEMM_WMMA", true) && df2_attn_wmma_g12_enabled()) {
-            if (ncols <= 16) {
-                if (mats[0].q4) {
-                     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gemm_tc_gfx12_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) (rows / 16), 1u))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), segs, xqp, xd, n_in, ncols);
-                    check("gemm4_tc_gfx12_c16");
-                } else {
-                     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gemm_tc_gfx12_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) (rows / 16), 1u))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), segs, xqp, xd, n_in, ncols);
-                    check("gemm8_tc_gfx12_c16");
-                }
-            } else {
-                const strata::rt::Dim3 grid((unsigned) (rows / 16), (unsigned) ((ncols + 31) / 32));
-                if (mats[0].q4) {
-                     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gemm_tc_gfx12_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), segs, xqp, xd, n_in, ncols);
-                    check("gemm4_tc_gfx12_c32");
-                } else {
-                     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gemm_tc_gfx12_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), segs, xqp, xd, n_in, ncols);
-                    check("gemm8_tc_gfx12_c32");
-                }
-            }
-            return;
-        }
         const int nb = n_in / 32;
         for (int c0 = 0; c0 < ncols; c0 += 8) {
             const int nc = (ncols - c0 < 8) ? (ncols - c0) : 8;
@@ -577,16 +544,6 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
         int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
-        if (g_gemm_variant == 0 && tune4 == 0 && df2_attn_wmma_g12_enabled() && (rows % 16) == 0 &&
-            strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_GEMM_WMMA_C8", false)) {
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gemm_tc_gfx12_kernel"), ::strata::rt::to_dim3((strata::rt::Dim3((unsigned) (rows / 16), 1u))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), segs, xqp, xd, n_in, ncols);
-            check("gemm4_tc_gfx12_c8");
-            return;
-        }
-        if (g_gemm_variant == 0 && tune4 == 0 && df2_attn_wmma_g12_enabled() && (rows % 4) == 0) {
-            // Measured fastest Q4_0 variant on gfx1201 (W=2, R=2, UNR=1: 0 VGPR spills, 1.476ms un-graphed / ~1.0ms graphed).
-            v4 = 26;
-        }
 #define DF2_ROWS4_CASE(V, W, R, U) case V: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gemm4_rows_kernel"), strata::rt::Dim3((rows / 8) * (8 / R) / W), strata::rt::Dim3(W * 32), 0, st, segs, xqp, xd, n_in, ncols); break;
         // 50 = gemm4_lds_pf_kernel<8, 1, 4> on 120 blocks (n_in 2048 only), 51 = gemm4_lds_kernel<8, 2, 4> on 80 blocks;
         // both hold the activations in LDS (8 x n_in codes + 8 x n_in / 32 scales = 9 x n_in bytes, at most 64 KiB)

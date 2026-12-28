@@ -1154,16 +1154,7 @@ bool adapt_overlap() {
         // decode on an A4000, +4.4% on a P100) until an RTX 5090 Laptop (WSL2, Core Ultra 9 275HX, native IQ3_XXS pack,
         // --expert-cache-per-layer) decoded 21% slower with it: 84.6 vs 106.6 tok/s medians of 5 generations of 256
         // tokens from one build, the slowest of the fast run above the fastest of the slow one.
-        const bool asked = e && e[0] == '1';
-        // Windows with an AMD card: refused unless STRATA_WIN_HIP_RISKY=1 (a gfx1030 card ended its first request with a GPU fault and a display-driver
-        // timeout; only checked on CUDA).  include/strata/core/win_hip_risky.hpp
-        const auto verdict = strata::core::win_hip_risky_decide(asked, kWinHip, kHipBuild, ::strata::program::RuntimeConfig::value("STRATA_WIN_HIP_RISKY"));
-        if (verdict == strata::core::WinHipRisky::Refuse) {
-            std::fprintf(stderr, "%s\n", strata::core::win_hip_refused_line("STRATA_ADAPT_OVERLAP=1").c_str());
-            return false;
-        }
-        if (verdict == strata::core::WinHipRisky::AllowWithWarning) std::fprintf(stderr, "%s\n", strata::core::win_hip_warning_line("STRATA_ADAPT_OVERLAP=1").c_str());
-        return asked;
+        return e && e[0] == '1';
     }();
     return v;
 }
@@ -1461,32 +1452,18 @@ bool pcie_auto_split_ok() {
     return on;
 }
 
-// 0.1.43: the HIP defaults of the decode speed push (route tail skip, measured PCIe share) were measured on gfx1201 (Radeon AI PRO
-// R9700) and apply on gfx1200 / gfx1201 only; every other AMD part (gfx11, gfx906, ...) keeps its earlier behaviour.  CUDA: always true.
 [[maybe_unused]] bool decode_defaults_arch_ok() {
     return false;
 }
 
-/// 0.1.44: the pipelined decode puts the drafter on the first stage's card by default where it was measured (gfx12; the HIP builds
-/// only).  STRATA_MTP_STAGE0=0 / 1 decides either way.
 [[maybe_unused]] bool mtp_first_default_on() {
     return decode_defaults_arch_ok();
 }
 
-/// 0.2.7: gfx12 native packs start their decode miss split at 0.15 instead of the x16 share 0.55.  Measured on an R9700
-/// (p620, IQ3_S, 24576 expert pairs of which 13207 resident): --pcie-frac 0.15 decodes 94.6 tok/s at 8K against 86.1 and
-/// 84.4 against 67.2 at 32K (rotated pairs; at 64K the window is attention-bound and it is +4.7%); under serve/server.py a
-/// short chat decodes 93.2 against 84.4.  The CPU lane rounds a missing expert's FP32 rows differently from the GPU lane,
-/// so this changes bits; the first-token KL of 0.0 against 0.55 is 0.0013 mean with the same top-1 in 12 of 12 prompts
-/// (below the engine's own implementation-noise scale).  An explicit --pcie-frac always wins, and
-/// STRATA_PCIE_FRAC_DEFAULT=old restores the old share; the HIP-only gate keeps every CUDA build on its own measured
-/// values.
 [[maybe_unused]] bool pcie_share_gfx12_default() {
     return false;
 }
 
-// HIP outside gfx12: the same refinement, opt-in with STRATA_PCIE_FRAC_DEFAULT=auto (#2224), and on by default on discrete
-// gfx103x (#4007) and discrete RDNA3 (gfx1100 / gfx1101 / gfx1102; STRATA_GFX11_DEFAULTS=0 or STRATA_PCIE_FRAC_DEFAULT=old turns it off).
 [[maybe_unused]] bool pcie_auto_fork_arch_ok() {
     static const bool on = [] {
         const char* pfd = ::strata::program::RuntimeConfig::value("STRATA_PCIE_FRAC_DEFAULT");

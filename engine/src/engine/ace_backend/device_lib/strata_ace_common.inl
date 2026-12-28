@@ -184,11 +184,7 @@
     /* 24 位整数乘：原生 i8 专家内核用 __mul24（gfx906 v_mul_i32_i24）；
      * 调用方保证两个操作数在 signed 24 位内，此时与普通 int 乘法结果一致。 */
     int strata_ace_mul24(int a, int b) {
-#if defined(__HIPCC__) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__) || defined(__CUDACC__)
-        return __mul24(a, b);
-#else
         return a * b;
-#endif
     }
     /* prefill/kernels.cu 的 bf()（f32->bf16 RNE，NaN 保持 quiet）与 bf_lo /
      * bf_to_hf_conv：gr_silu4 / gr_mix_r / gr_write_norm_rs 的激活镜像逐位一致。 */
@@ -273,34 +269,17 @@
      * global load，单条 load_dword 取代 4 次字节拼装；其他后端保持逐字节安全读。
      * 不依赖编译器扩展 __builtin_memcpy，HIP 用 clang 内建，其余后端用可移植字节拼装。 */
     unsigned int strata_ace_ld_u32(const unsigned char* p) {
-#if defined(__HIPCC__)
         unsigned int v;
         __builtin_memcpy(&v, p, 4);
         return v;
-#else
-        return (unsigned int)p[0] | ((unsigned int)p[1] << 8) |
-               ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
-#endif
     }
     void strata_ace_st_u32(unsigned char* p, unsigned int v) {
-#if defined(__HIPCC__)
         __builtin_memcpy(p, &v, 4);
-#else
-        p[0] = (unsigned char)(v & 0xffu);
-        p[1] = (unsigned char)((v >> 8) & 0xffu);
-        p[2] = (unsigned char)((v >> 16) & 0xffu);
-        p[3] = (unsigned char)((v >> 24) & 0xffu);
-#endif
     }
     unsigned long long strata_ace_ld_u64(const unsigned char* p) {
-#if defined(__HIPCC__)
         unsigned long long v;
         __builtin_memcpy(&v, p, 8);
         return v;
-#else
-        return (unsigned long long)strata_ace_ld_u32(p) |
-               ((unsigned long long)strata_ace_ld_u32(p + 4) << 32);
-#endif
     }
     unsigned int strata_ace_f32_bits(float x) {
         union { float f; unsigned int u; } v;
@@ -311,11 +290,7 @@
         return strata_ace_u32_as_f32(0x7f800000u);
     }
     float strata_ace_exp_fast(float x) {
-#if defined(__HIPCC__) || defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__)
-        return __expf(x);
-#else
         return kexp(x);
-#endif
     }
     /* 32-lane 子组 XOR shuffle：使用 ACE 通用固定宽度 subgroup 原语，
      * 在 wave64（gfx906）上显式 32-lane 子组，与原生 WARP=32 归约语义一致；
@@ -359,11 +334,7 @@
      * 原生在 GPU 上使用 __expf；ACE 的 HIP 后端已把 __fmul_rn/__fadd_rn
      * 包装为 contract(off) 的独立舍入（与 CUDA 语义一致）。 */
     float strata_ace_swiglu_q8_1(float g, float u) {
-#if defined(__HIPCC__) || defined(__CUDACC__) || defined(__HIP_PLATFORM_AMD__)
-        return __fmul_rn(g / __fadd_rn(1.0f, __expf(-g)), u);
-#else
         return (g / (1.0f + kexp(-g))) * u;
-#endif
     }
     /* Q8_PACKED wave64 GEMV 主体（native_q8_0_packed_wave_kernel 的逐位移植）。
      * 几何：block=256，4 个 64-lane wave；L = 每个 32 元素块占用的 lane 数
@@ -750,13 +721,9 @@
         return k_dot4_i8(0x01010101, a, k_dot4_i8(0x01010101, b, 0));
     }
     unsigned short strata_ace_ld_u16(const unsigned char* p) {
-#if defined(__HIPCC__)
         unsigned short v;
         __builtin_memcpy(&v, p, 2);
         return v;
-#else
-        return (unsigned short)((unsigned short)p[0] | ((unsigned short)p[1] << 8));
-#endif
     }
     int strata_ace_vsubss4(int a, int b) {
         unsigned int r = 0;

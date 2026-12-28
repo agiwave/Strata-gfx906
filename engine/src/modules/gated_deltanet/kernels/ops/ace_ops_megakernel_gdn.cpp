@@ -8,7 +8,6 @@
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
 #include "strata/kernels/megakernel.hpp"
-#include "strata/kernels/rdna3_wddm_guard.hpp"
 #include <cstdio>
 #include <cstdlib>
 

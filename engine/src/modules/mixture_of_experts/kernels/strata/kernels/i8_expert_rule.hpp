@@ -14,17 +14,11 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "strata/kernels/gfx_arch.hpp"
 
 namespace strata::kernels {
 
 /// Groups (a launch of up to 16 experts) averaging fewer entries than this keep today's path.
 inline constexpr int64_t kI8MinGroupEntries = 256;
-
-/// The RDNA2 parts that take the int8 kernels by default.  `gcn` is hipDeviceProp_t::gcnArchName (a CUDA card has none: nullptr or "").
-inline bool gfx_arch_is_gfx103x_i8(const char* gcn) {
-    return gfx_arch_is(gcn, "gfx1030") || gfx_arch_is(gcn, "gfx1031") || gfx_arch_is(gcn, "gfx1032");
-}
 
 /// STRATA_EXPERT_I8 read as a state: 1 = on (any non-empty text that does not start with '0'), 0 = off (starts with '0'), -1 = not set (null or empty).
 inline int i8_switch_parse(const char* text) {
@@ -37,7 +31,7 @@ inline int i8_switch_parse(const char* text) {
 inline int i8_switch_effective(int state, bool mmq_free) { return state == -1 && mmq_free ? 1 : state; }
 
 /// Does the build / card class alone (switch not set) take the int8 kernels: the RDNA2 class, or any card in a build without MMQ.
-inline bool i8_expert_class_default(int state, const char* gcn, bool mmq_free = false) { return state == -1 && (mmq_free || gfx_arch_is_gfx103x_i8(gcn)); }
+inline bool i8_expert_class_default(int state, const char* /*gcn*/, bool mmq_free = false) { return state == -1 && mmq_free; }
 
 /// The order of the prompt-expert paths for one layer of one chunk: the fused kernels (a long chunk on a layer they cover) and the staged group entry (a short chunk, the fused kernels'
 /// entry) come first, the int8 kernels take what is left, the FP16 path what even they do not cover.  This holds for a value the user set too (STRATA_EXPERT_I8=1 asks for the int8 kernels
@@ -91,45 +85,6 @@ inline bool i8_fewrows_takes(int limit, int64_t rows, int64_t experts) { return 
 inline bool i8_n8_takes(int state, int tile) {
     if (state == 0) return false;
     return state == 1 ? tile >= 2 && tile <= 4 : tile == 2;
-}
-
-// Volta (compute capability 7.0: 96 KB of shared memory per multiprocessor, no int8 matrix cores, so every routed expert of a prompt runs on these kernels).  The tile the
-// other cards take from 96 entries a group on average (tile 8, 128 x 128, 54-62 KB) and tile 4 (51-59 KB) leave one block of 8 warps per multiprocessor there; tiles 2 and 3 of
-// the IQ3 formats (43 / 48 KB) run two.  Tesla V100-SXM2 32 GB, one layer of Flash-Next's shape, uniform routing, MMQ time / int8 time (above 1: ours faster), the call's
-// own pick against tile 3 (phaseA-tests/tune0216, bench1-v100): IQ3_S / IQ4_NL 0.745 -> 0.949 at 8,192 tokens and 0.795 -> 0.820 at 26,000, IQ3_XXS / IQ4_NL 0.721 -> 0.955 and
-// 0.795 -> 0.831; output bits equal at every tile (the tile only groups entries).  The big-grid formats (IQ2_S's 8 KB grid table) read their grid from global memory there
-// (I8Smem GG: the same words, the same bits), so their tile 3 fits two blocks too.  So on Volta the call's pick is lowered to the largest tile that still gives two blocks per
-// multiprocessor (tile 8 counts as 4 first); a tile set by STRATA_I8_TM is kept as given.
-/// `tm` the pick (2, 3, 4 or 8), `bytes2/3/4` the dynamic shared memory of tiles 2-4 for the layer's formats, `smem_sm` the multiprocessor's shared memory, `reserved` the
-/// driver's reservation per block (cudaDevAttrReservedSharedMemoryPerBlock).
-inline int i8_tile_two_blocks(int tm, std::size_t bytes2, std::size_t bytes3, std::size_t bytes4, std::size_t smem_sm, std::size_t reserved) {
-    int t = tm >= 4 ? 4 : tm <= 2 ? 2 : 3;
-    auto fits = [&](int k) { const std::size_t b = (k == 2 ? bytes2 : k == 3 ? bytes3 : bytes4) + reserved; return 2 * b <= smem_sm; };
-    while (t > 2 && !fits(t)) --t;
-    return t;
-}
-/// Volta's tensor-core form of the kernels (tile code 5, src/kernels/cuda/i8h_volta.cuh: the same products on the FP16 tensor cores, bit-identical output) from this many
-/// entries a launch's expert has on average.  Tesla V100, one layer of Flash-Next's shape, uniform routing, MMQ time / time (phaseA-tests/tune0216 bench5), tile 3 -> tile 5:
-/// at 40 entries (2,048 tokens) 1.38 -> 1.22 (slower), at 160 (8,192) 0.95 -> 0.96 (IQ3_S), 0.95 -> 0.94 (IQ3_XXS), 0.90 -> 0.94 (IQ2_S), at 508 (26,000) 0.82 -> 0.86,
-/// 0.83 -> 0.84, 0.82 -> 0.89; output hashes equal at every size.
-inline constexpr int64_t kI8hMinAvg = 160;
-/// The Volta pick: tile 5 from kI8hMinAvg entries on average when the formats have it (`h_ok`), else the two-block tile of i8_tile_two_blocks.
-inline int i8_tile_volta(int two_block_tile, int64_t avg, bool h_ok) { return h_ok && avg >= kI8hMinAvg ? 5 : two_block_tile; }
-/// STRATA_I8_SM70 read as a state (1 / 0 / -1 not set): the Volta tile rule above and the global grid are on unless it is 0.
-inline bool i8_volta_rule_on(int state) { return state != 0; }
-
-// The Tesla P100 (compute capability 6.0) in a build without MMQ.  There the build WITH MMQ takes the FP16 prompt path by default (prefill.cpp gp100_fp16_default: GP100 has no
-// dp4a), so the unset-switch int8 default of a build without MMQ (i8_switch_effective) must not replace it where the int8 kernel loses to it.  Measured on the P100 (OUT build,
-// prompt read ms int8 / FP16, par/RESULTS-P100-GATE.md): 300 0.874, 600 0.865, 1,000 0.844, then 1,200 1.196, 1,500 1.142, 2,048 1.085, 8,192 1.081: the step sits at the chunk size from
-// which every expert streams (stream_all_min, 1,024 tokens, prefill.cpp), so the limit is that floor and no constant of its own: the int8 default applies to chunks BELOW it
-// (the staged per-layer path), the FP16 path from it up, as the build with MMQ does.  A value the user set wins at every size (STRATA_EXPERT_I8=1 keeps the int8 kernels, =0 turns
-// them off); every other card class has no such limit.
-
-/// May the int8 default (switch NOT set, build without MMQ) take a chunk of `chunk_tokens` tokens on this device?  `raw_state` = i8_switch_parse(getenv): a set value (0 or 1) is
-/// not this rule's to decide (true); a build with MMQ, or a card that is not the P100 (`sm60`), has no limit (true); otherwise the chunk must be under `limit`.
-inline bool i8_chunk_default_allows(int raw_state, bool mmq_free, bool sm60, int64_t chunk_tokens, int64_t limit) {
-    if (raw_state != -1 || !mmq_free || !sm60) return true;
-    return chunk_tokens < limit;
 }
 
 }  // namespace strata::kernels

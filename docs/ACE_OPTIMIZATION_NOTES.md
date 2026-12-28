@@ -1,0 +1,62 @@
+# ACE 后端优化参考：已删除的卡型专用逻辑
+
+本文件记录从 Strata 宿主与模块中删除的设备/架构专用计算逻辑，供后续把这些通用能力下沉到
+agierCompute（ACE）时参考。ACE 是唯一计算后端，以下条目不应在 Strata 内按卡型分支实现，
+而应由 ACE 原语或 ACE 调度器统一提供。
+
+## 已删除项与对应优化知识
+
+### 精度相关原语
+- **显式舍入乘加**：`__fmul_rn`/`__fadd_rn`（contract(off)）用于阻断 FMA 融合、保持与参考内核逐位一致。
+  ACE 层应提供无设备分支的显式舍入乘加原语（当前为 `strata_ace_fmul_rn`/`strata_ace_fadd_rn`）。
+- **快速指数**：`__expf` 在 GPU 上比 `expf` 快但精度低；SwiGLU、softmax、DFlash2 量化等路径使用。
+  ACE 应提供可选的快速指数原语，并注明精度边界。
+- **整数舍入转换**：`__float2int_rn`（IEEE round-to-nearest-even）用于 int8 量化；
+  ACE 应提供跨后端一致的 `float->int` RNE 原语（替代宿主侧 `nearbyintf` 推断）。
+- **24 位整数乘**：`__mul24`（gfx906 `v_mul_i32_i24`）用于 i8 专家索引/量化乘加，操作数在 24 位内。
+  现代后端可提供等价快速整数乘原语。
+- **FP16/FP32/BF16 位级转换**：`k_f32_to_f16`、`k_bf16x2_to_f32`、`strata_ace_bf16_from_f32` 等
+  要求 RNE 与次正规数逐位一致，属于量化内核的公共基础。
+
+### 访存与归约
+- **非对齐 32 位读**：AMD GCN 支持非对齐 dword global load，可用单条 load 替代 4 次字节拼装；
+  CUDA/其它后端用 `memcpy`/对齐读。ACE 应提供 `ld_u32`/`ld_u16`/`ld_u64` 统一非对齐读原语。
+- **wave32 子组 shuffle**：RDNA 的 `v_permlanex16_b32` + DPP `row_xmask` 蝶形归约，
+  与 CUDA `__shfl_xor_sync`、wave64 子组 shuffle 语义相同但延迟更低（无 LDS 往返）。
+  ACE 已抽象为 `k_shuffle_xor_w`/`k_shuffle_w`/`k_subgroup_reduce_sum`，后续应优化各后端映射。
+- **32-lane 子组归约**：wave64 后端需显式 32-lane 子组，避免把两个 warp 的结果混在一起。
+- **FMA 归约顺序**：i8/Q8 内核依赖固定 XOR 归约树顺序（如 16,8,4,2,1）保证逐位一致；
+  并行化时不能改变归约结合顺序。
+- **LDS bank 配置**：RDNA3/3.5 用 `ld=80`、RDNA4 用 `ld=72` 避免 `ds_read_b128`/`ds_read_b64` 冲突；
+  ACE 后端应根据硬件自动选择共享内存布局。
+
+### 张量核 / 矩阵乘
+- **WMMA 片段布局**：gfx11 与 gfx12 的 16x16x16 FP16 WMMA 片段布局不同
+  （gfx11 每 lane 16 个 half，gfx12 每 lane 8 个 half，K 维分半）。
+  ACE 应屏蔽片段布局，向内核暴露统一矩阵乘原语。
+- **RDNA2/RDNA3/RDNA4 INT8 矩阵核**：Q8_0/Q4_K/Q5_K/IQ4_XS 的 0-ULP 精确树内核利用
+  Wave32 INT8 WMMA 与固定 warp 升序归约树；GPU 端省去标量量化循环。
+- **NVIDIA Tensor Core / FP4**：`sm_120` NVFP4 grouped decode、FP16/BF16 TC 投影、
+  `sm_70+` Q4S 精确整数 FP16 分裂（hi+lo）方案；相关路径需由 ACE 后端统一提供。
+
+### 调度与多卡
+- **层/张量并行与 PCIe 传输**：R9700 的 128K SAM 多阶后缀查询、双卡流水线窗口、
+  peer 专家缓存等逻辑曾按 AMD/NVIDIA 卡型分别判断；后续应作为 ACE 通用多设备调度能力。
+- **CUDA Green Contexts**：SM 分区并发 prefill/decode 的 CUDA 专有机制（已删除）。
+- **WDDM 防护**：AMD Windows 驱动超时防护（`wall_clock64` 自旋上限）属平台层问题，
+  不应放在计算模块。
+- **Windows HIP 风险开关**：`STRATA_WIN_HIP_RISKY` 平台拒绝逻辑（已删除）。
+
+### 默认值与诊断开关
+- 各卡型性能默认（`sm120_series`、`sm75_series`、`r9700_q4`、`rdna23_opt`、`halo_q4`、
+  `kqp_amd`、`kqp_cuda`、`kqp_parallel` 等）及大量环境变量分支正在清理。
+  后续 ACE 应提供统一的性能调度策略，而非在模型模块内按 `gfx11/gfx12/sm_86/sm_120` 判断。
+- 设备专用诊断开关（`STRATA_PATTN_SM60`、`STRATA_EXPERIMENTAL_SM60` 等）已逐步移除。
+
+## 2026-12-28 简化第三批（无条件删除设备架构代码与 SDK 宏）
+- 删除全部纯设备架构头文件：`sm120_series.hpp`、`sm75_series.hpp`、`bw_dense_defaults.hpp`、`bw_q4.hpp`、`xtx_q4.hpp`、`q4_arch_switch.hpp`、`q4_opt.hpp`、`rdna23_opt.hpp`、`halo_q4.hpp`、`kqp_*.hpp`、`r9700_q4*.hpp`、`amd_community.hpp`、`gfx_arch.hpp`、`r9700_suffix_sam.hpp`、`emulate.hpp`、`fused_tq_hip.hpp`、`rdna3_wddm_guard.hpp`、`gdn_chunk.hpp`、`gfx12_platform_defaults.hpp`。
+- 删除设备实现/stub：`ace_ops_rdna_gr.cpp`、`ace_ops_rdna_mmvq.cpp`、`ace_ops_r9700_suffix_sam.cpp`、`ace_ops_gdn_chunk.cpp`、`ace_ops_qsa_pattn.cpp`、`green_ctx.hpp`、`nv_chunk.hpp`、`pending_cuda_error.hpp`、`win_hip_risky.hpp`。
+- 删除/简化设备分支与 SDK 宏：Green Context、WinHipRisky、PATTN、NVFP4 sm120、RDNA2/RDNA3/RDNA4 Q4S WMMA/sdot4/fdot2、WMMA 张量核、q8_sm60、q8 rows1 卡型选择、r9700 teacher dumper、r9700 suffix SAM、HIP/WDDM 防护、CUDA/HIP 编译宏分支。
+- 新增 `engine/include/strata/scheduler/prompt_rules.hpp`，保留仍有用的通用提示规则（prefill layer-major、route prior、window warm、small-card prompt path）。
+- 简化 `pcie_share_rule.hpp`，仅显式 `STRATA_PCIE_FRAC_DEFAULT=auto` 开启；`grid_pad.hpp` 简化为恒等返回。
+- 验证：`strata` 与 `test_modules` 构建通过（曾遇 GCC ICE，按先 `-j 2` 两次、后 `-j 1` 策略重试）；`ctest` 5/5；`bisect_math.sh ""` 基线 4。

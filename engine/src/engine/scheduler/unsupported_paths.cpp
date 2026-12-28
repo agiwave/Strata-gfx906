@@ -3,7 +3,6 @@
 // ACE 是唯一计算后端，设备差异由 /home/bing/agierCompute 屏蔽。
 // 这里不再出现按厂商/架构命名的 *_absent.cpp；所有已移除的旧原生路径
 // 统一返回 false（查询）或以一致的错误信息终止（被误调用时）。
-#include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/prefill/moe_fp4_tc.hpp"
 #include "strata/prefill/moe_fp8_mxf_tc.hpp"
@@ -21,18 +20,6 @@ namespace {
 }
 
 }  // namespace
-
-namespace strata::kernels {
-
-void nvfp4_decode_sm120_set_override(int) noexcept {}
-bool nvfp4_decode_sm120_available() noexcept { return false; }
-bool nvfp4_decode_sm120_grouped(const NativeExpertLayout&, const unsigned long long*, const int32_t*,
-                                const int32_t*, const int32_t*, const int32_t*, int64_t, int64_t,
-                                const void*, void*, float*, void*) {
-    return false;
-}
-
-}  // namespace strata::kernels
 
 namespace strata::prefill::mmq {
 

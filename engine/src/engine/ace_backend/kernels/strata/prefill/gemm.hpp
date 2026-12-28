@@ -135,22 +135,6 @@ private:
     std::vector<W16Entry> w16_;
     struct WCatEntry { const void *p1, *p2; int t1, t2; int64_t n1, n2, k; uint16_t* d; const void *p3 = nullptr; const void *p4 = nullptr; int64_t n3 = 0, n4 = 0; };
     std::vector<WCatEntry> wcat_;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-    // Persistent row-scaled W8A8 weight cache (STRATA_PF_GEMM_W8A8=1): caches (int8_t* wi8, float* wsc) once per
-    // dense weight matrix while keeping safe VRAM headroom, plus shared X_i8 activation reuse within each HC step.
-    struct W8A8Entry { const void* p; int type; int64_t n, k; int8_t* wi8; float* wsc; size_t bytes; };
-    std::vector<W8A8Entry> w8a8_;
-    int64_t w8a8_budget_ = -1;
-    int64_t w8a8_used_ = 0;
-    bool w8a8_logged_ = false;
-    void* w8a8_x_buf_ = nullptr;
-    size_t w8a8_x_cap_ = 0;
-    const uint16_t* w8a8_x_ptr_ = nullptr;
-    int64_t w8a8_x_T_ = 0;
-    int64_t w8a8_x_K_ = 0;
-    uint64_t w8a8_x_epoch_ = 0;
-    void* w8a8_x_stream_ = nullptr;
-#endif
     int64_t w16_budget_ = -1;   // bytes; -1: env not read yet, 0: off
     int64_t w16_used_ = 0;
     int64_t w16_reserve_ = 2ll << 30;   // VRAM kept free after a cached weight

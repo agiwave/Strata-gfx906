@@ -26,8 +26,6 @@
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/core/spec_proposal.hpp"
-#include "strata/core/emulate.hpp"
-#include "strata/core/kqp_amd.hpp"
 #include <atomic>
 #include <cmath>
 #include <cstddef>

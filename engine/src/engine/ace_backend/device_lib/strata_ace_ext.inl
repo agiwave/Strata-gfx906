@@ -1381,11 +1381,7 @@ static const unsigned int strata_ace_iq1s_grid_gpu[2048] = {
         const float amax = strata_ace_warp_max_xor(kabs(v));
         const float d = amax / 127.0f;
         const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
-#if defined(__CUDACC__) || defined(__HIPCC__)
-        const int q = __float2int_rn(v * inv);
-#else
         const int q = (int)nearbyintf(v * inv);
-#endif
         xq[(size_t) col * K + blk * 32 + lane] = (signed char) q;
         if (lane == 0) xd[(size_t) col * (K / 32) + blk] = d;
     }

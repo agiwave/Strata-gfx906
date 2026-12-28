@@ -35,11 +35,9 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
-#include "strata/core/r9700_q4_draft.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/core/dispatch_stats.hpp"
-#include "strata/core/q4_opt.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -50,7 +48,6 @@
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
-#include "strata/kernels/gfx_arch.hpp"
 
 #include <algorithm>
 #include <atomic>

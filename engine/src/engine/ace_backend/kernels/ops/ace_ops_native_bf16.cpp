@@ -1,13 +1,7 @@
-#include "strata/core/bw_dense_defaults.hpp"
-#include "strata/core/q4_opt.hpp"
 #include "strata/core/wide_lfuse_16.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/kernels/window_limits.hpp"
-#include "strata/core/r9700_q4.hpp"
-#include "strata/core/kqp_parallel.hpp"
 #if __has_include("strata/core/kqp_cuda.hpp")
-#include "strata/core/kqp_cuda.hpp"
 #define STRATA_NATIVE_BF16_HAS_KQP_CUDA 1
 #else
 #define STRATA_NATIVE_BF16_HAS_KQP_CUDA 0
@@ -155,7 +149,7 @@ int mmvf_fast() {
         return on;
     }();
     // the q4_lite 2048-wide read (STRATA_MMVF_Q4W): only where q4_opt_enabled() (a constant false without STRATA_Q4_OPT)
-    return (chk ? 2 : b) | (strata::core::q4_opt_enabled() ? 4 : 0);
+    return chk ? 2 : b;
 }
 int mmvf_block_size(int64_t n_in) {
     int best = 32;
@@ -190,75 +184,9 @@ static bool bf16_tc_enabled();
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
-    if (strata::core::q4_opt_enabled() && n_tok == 1 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && x != nullptr && w != nullptr &&
-        y != nullptr && w_aux != nullptr && y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
-        const strata::rt::Stream st = (strata::rt::Stream) stream;
-        const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
-        const bool use_pdl = false;
-        if (use_pdl) {
-            switch (mmvf_block_size(n_in)) {
-                case 32:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"),  strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(32),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 64:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"),  strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(64),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 96:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"),  strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(96),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 128: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(128), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 160: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(160), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 192: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(192), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 224: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(224), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-                default:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(256), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-            }
-        } else {
-            switch (mmvf_block_size(n_in)) {
-                case 32:   ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)(st), x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 64:   ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((64)), (size_t)(0), (::strata::rt::Stream)(st), x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 96:   ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((96)), (size_t)(0), (::strata::rt::Stream)(st), x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 128:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)(st), x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 160:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((160)), (size_t)(0), (::strata::rt::Stream)(st), x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 192:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((192)), (size_t)(0), (::strata::rt::Stream)(st), x, w, y, w_aux, y_aux, ni, no, f); break;
-                case 224:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((224)), (size_t)(0), (::strata::rt::Stream)(st), x, w, y, w_aux, y_aux, ni, no, f); break;
-                default:   ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_aux1_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), x, w, y, w_aux, y_aux, ni, no, f); break;
-            }
-        }
-        const strata::rt::Error result = strata::rt::last_error();
-        if (result != strata::rt::Ok)
-            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_aux1 launch: ") + strata::rt::error_string(result));
-        return true;
-    }
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
     const int aux_max_t =
         8;
-    if (strata::core::q4_opt_enabled() && !rows && n_tok >= 2 && n_tok <= aux_max_t && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
-        x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
-        (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && mmvf_block_size(n_in) == 256) {
-        // the multi kernel's layout with n_out + 1 CTAs: block n_out computes w_aux -> y_aux
-        const strata::rt::Stream st = (strata::rt::Stream) stream;
-        const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
-        const bool use_pdl = false;
-        if (use_pdl) {
-            switch (n_tok) {
-                case 2: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 3: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 4: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 5: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 6: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 7: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 8: ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), strata::rt::Dim3((unsigned)(no + 1)), strata::rt::Dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            }
-        } else {
-            switch (n_tok) {
-                case 2:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 3:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 4:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 5:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 6:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 7:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-                case 8:  ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("bf16_f32_mmvf_multi_aux_cta_kernel"), ::strata::rt::to_dim3(((unsigned)(no + 1))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            }
-        }
-        const strata::rt::Error result = strata::rt::last_error();
-        if (result != strata::rt::Ok)
-            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi_aux_cta launch: ") + strata::rt::error_string(result));
-        return true;
-    }
     // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
     if (!rows || n_out < 64 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
@@ -440,7 +368,7 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
                               void* stream) {
     // columns contiguous: the existing multi-row kernel (weight read once, each output bitwise its one-row call),
     // up to 8 rows per launch
-    const int step = (STRATA_VERIFY_MAX_T >= 16 && strata::core::r9700_q4_bf16_cols16()) ? 16 : 8;
+    const int step = 8;
     for (int c0 = 0; c0 < ncols; c0 += step) {
         const int nc = ncols - c0 < step ? ncols - c0 : step;
         if (nc == 1) bf16_gemv_fp32_mmvf(x + (size_t) c0 * n_in, w, y + (size_t) c0 * n_out, n_in, n_out, stream);

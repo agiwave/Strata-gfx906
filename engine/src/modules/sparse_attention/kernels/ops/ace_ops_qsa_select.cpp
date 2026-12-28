@@ -1,9 +1,7 @@
 #include <string>
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
-#include "strata/core/emulate.hpp"
 #include "strata/execution/runtime_policy.hpp"
 #include "strata/core/dispatch_stats.hpp"
-#include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/halo_env.hpp"
 #include <cstdlib>
@@ -20,11 +18,6 @@
 
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/core/amd_community.hpp"
-#include "strata/core/r9700_q4.hpp"
-#include "strata/core/kqp_amd.hpp"
-#include "strata/core/r9700_q4_pf.hpp"
 #include "strata/core/per_device_scratch.hpp"
 #include "strata/kernels/tilecert_qsa_contract.hpp"
 #include <algorithm>
@@ -443,7 +436,7 @@ static SelectorDevice selector_device() {
     if (cached!=dev) {
         strata::rt::DeviceProps prop{};
         if (strata::rt::get_device_properties(&prop,dev)!=strata::rt::Ok) { strata::rt::last_error(); return {}; }
-        facts={10*prop.major+prop.minor,strata::cc_of(prop.major,prop.minor)};
+        facts={10*prop.major+prop.minor,10*prop.major+prop.minor};
         cached=dev;
     }
     return facts;
@@ -595,11 +588,8 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const char* s = std::getenv("STRATA_HALO_Q4_SELECT_WMMA");
         return std::getenv("STRATA_SELECT_WMMA") == nullptr && s != nullptr && s[0] == '1';
     }();
-    const int r9700_sel = (std::getenv("STRATA_SELECT_WMMA") == nullptr && std::getenv("STRATA_SELECT_SIMT") == nullptr && strata::core::r9700_pf_fast())
-                              ? strata::core::r9700_pf_sub_int("STRATA_R9700_Q4_PF_SELECT", 2)
-                              : ((std::getenv("STRATA_SELECT_WMMA") == nullptr && std::getenv("STRATA_SELECT_SIMT") == nullptr && strata::core::r9700_pf_exact())
-                                 ? strata::core::r9700_pf_sub_int("STRATA_R9700_Q4_PF_SELECT", 0) : 0);
-    const bool wmma_on = wmma_env || (halo_wmma_sub && qsa_halo_mode() == 2) || (r9700_sel == 2);
+    const int r9700_sel = 0;
+    const bool wmma_on = wmma_env || (halo_wmma_sub && qsa_halo_mode() == 2);
     // any HIP card: the FP32 tiled scorer, opt-in as on CUDA (STRATA_SELECT_SIMT=1; another summation order than the
     // warp kernel, so the default keeps the warp kernel).  RX 6900 XT, 256 queries at 128K: 2.71 -> 0.587 ms
     // STRATA_SELECT_SIMT=2 (#2071): block_scores_simt2_kernel, 32 x 128 tiles with the next K chunk in registers (the same
@@ -610,8 +600,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const char* v = std::getenv("STRATA_SELECT_SIMT");
         return v == nullptr ? -1 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
     }();
-    static const bool community_on = strata::amd_community::tuning_on();
-    const int simt_v = simt_env >= 0 ? simt_env : (r9700_sel == 1 ? 2 : (community_on && sel_gfx103_device() ? 2 : 0));
+    const int simt_v = simt_env >= 0 ? simt_env : 0;
     // STRATA_SELECT_ALT_MIN_TOKENS=N: the simt / WMMA scorer acts only for a read whose reach is at least N tokens (blocks of R = 4);
     // a shorter one keeps the warp kernel.  On the R9700 (p620) neither scorer gains below ~24K tokens and simt2's values move more
     // there, so the gfx12 default sets it (arch_defaults.cpp); the community simt2 default of gfx103x starts at 28,672 tokens, just under the
@@ -622,7 +611,7 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     }();
     if (simt_v != 0 || wmma_on) {
         const int64_t reach_all = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-        const int64_t min_tok = alt_min_env >= 0 ? alt_min_env : (r9700_sel > 0 ? (int64_t) 16384 : (simt_env < 0 && simt_v == 2 ? (int64_t) 28672 : (int64_t) 0));
+        const int64_t min_tok = alt_min_env >= 0 ? alt_min_env : (simt_env < 0 && simt_v == 2 ? (int64_t) 28672 : (int64_t) 0);
         if (reach_all * R < min_tok) return false;
     }
     if (simt_v!=0) {
@@ -646,57 +635,6 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         }
         strata::dispatch::Stats::get().note("qsa_pf_simt1");
         return block_scores_simt(pooled, dead, q_idx, steps, nq, max_blocks, reach, scores, (strata::rt::Stream) stream, rdna2);
-    }
-    {return false;}
-    {
-        const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-        strata::dispatch::Stats::get().note("qsa_pf_wmma");
-        int dev = -1;
-        const bool dev_ok = (strata::rt::get_device(&dev) == strata::rt::Ok && dev >= 0 && dev < 64);
-        if (!dev_ok) (void) strata::rt::last_error();
-        const bool r97_on = dev_ok && strata::core::r9700_pf_active(dev);
-        static const int sel_f16_env = [] {
-            const char* e = std::getenv("STRATA_R9700_Q4_PF_SEL_F16");
-            return (e != nullptr && e[0] != '\0') ? std::atoi(e) : -1;
-        }();
-        const int sel_f16 = r97_on ? (sel_f16_env >= 0 ? sel_f16_env : (strata::core::r9700_pf_fast(dev) ? 1 : 0)) : 0;
-        if (sel_f16 == 1) {
-            static strata::core::PerDeviceScratch<_Float16> s_pf16;
-            const int64_t need = reach * IDX_DIM;
-            const int64_t alloc_n = (max_blocks > reach ? max_blocks : reach) * IDX_DIM;
-            const auto pf16_res = s_pf16.ensure(
-                dev, need, alloc_n,
-                [&] { (void) strata::rt::stream_sync((strata::rt::Stream) stream); },
-                [](_Float16* p) { (void) strata::rt::free(p); },
-                [](_Float16** p, int64_t elems) {
-                    if (strata::rt::malloc((void**) p, (size_t) elems * sizeof(_Float16)) == strata::rt::Ok) return true;
-                    (void) strata::rt::last_error();
-                    return false;
-                });
-            if (pf16_res.ptr != nullptr) {
-                const int64_t nv8 = need / 8;
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("pooled_to_f16_r9700_kernel"), ::strata::rt::to_dim3(((unsigned) ((nv8 + 255) / 256))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), pooled, pf16_res.ptr, nv8);
-                const int64_t per = (int64_t) 8 * WITER_R97 * 16;
-                const strata::rt::Dim3 grid((unsigned) ((nq + WQT_R97 - 1) / WQT_R97), (unsigned) ((reach + per - 1) / per));
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_scores_wmma_f16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), pf16_res.ptr, q_idx, steps, nq, max_blocks, reach, scores);
-            } else {
-                const int64_t per = (int64_t) 4 * WITER_R97 * 16;
-                const strata::rt::Dim3 grid((unsigned) ((nq + WQT - 1) / WQT), (unsigned) ((reach + per - 1) / per));
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_scores_wmma_f16_2s_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), pooled, q_idx, steps, nq, max_blocks, reach, scores);
-            }
-        } else if (sel_f16 == 2) {
-            const int64_t per = (int64_t) 4 * WITER_R97 * 16;
-            const strata::rt::Dim3 grid((unsigned) ((nq + WQT - 1) / WQT), (unsigned) ((reach + per - 1) / per));
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_scores_wmma_f16_2s_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), pooled, q_idx, steps, nq, max_blocks, reach, scores);
-        } else {
-            const int64_t per = (int64_t) 4 * WITER * 16;
-            const strata::rt::Dim3 grid((unsigned) ((reach + per - 1) / per), (unsigned) ((nq + WQT - 1) / WQT));
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_scores_wmma_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((128)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), pooled, q_idx, steps, nq, max_blocks, reach, scores);
-        }
-         ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_scores_tail_kernel"), ::strata::rt::to_dim3(((unsigned) nq)), ::strata::rt::to_dim3((32)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), dead, q_idx, steps, max_blocks, scores);
-        const strata::rt::Error e = strata::rt::last_error();
-        if (e != strata::rt::Ok) { std::fprintf(stderr, "qsa_block_scores_tc: %s\n", strata::rt::error_string(e)); std::exit(1); }
-        return true;
     }
 }
 
@@ -750,7 +688,7 @@ void qsa_block_topk(const ::strata::scheduler::SelectorOp& dispatch_policy, cons
     // moves the line (0: the register kernel always); gfx1151's table sets 4096, the crossover with the cooperative scan.
     // STRATA_HALO_Q4 (exact and fast): use 4096 on the Strix Halo when STRATA_TOPK_REG_MIN_BLOCKS is unset (identical IDs).
     const int64_t kRegMinEnv=dispatch_policy.min_blocks;
-    const int64_t kRegMinBlocks = kRegMinEnv >= 0 ? kRegMinEnv : ((qsa_halo_mode() != 0 || strata::core::r9700_pf_active()) ? (int64_t) 4096 : (int64_t) 7168);
+    const int64_t kRegMinBlocks = kRegMinEnv >= 0 ? kRegMinEnv : (int64_t) 7168;
     const bool too_small = counted && reach < kRegMinBlocks;
     // campaign3: `reach > fit` no longer forces the ref radix - the wide kernel below takes it (same ids).
     if (old || too_small) {
@@ -941,7 +879,7 @@ bool qsa_lsa_exact_mode() {
 
 int64_t qsa_lsa_min_blocks() {
     const char* v = std::getenv("STRATA_QSA_LSA_MIN_TOK");
-    const int64_t dflt_tok = (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_LSA", true)) ? 2048 : 65536;
+    const int64_t dflt_tok = 65536;
     int64_t min_tok = (v && v[0]) ? (int64_t) std::atoll(v) : dflt_tok;
     if (min_tok < 2048) min_tok = 2048;
     return (min_tok + R - 1) / R;
@@ -980,43 +918,6 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
         return false;
     }
     const int64_t reach = (active_blocks > 0 && active_blocks < max_blocks) ? active_blocks : max_blocks;
-    // STRATA_R9700_Q4 (gfx1201): 2x-BW FP16-score WMMA + 4-CTA/CU FP16 top-k (halves 257 GB -> 128 GB at 128K!).
-    // Reuses caller's sel_scores buffer as uint16_t[nq, max_blocks] (half its FP32 size -> 0 extra VRAM!).
-    if (!qsa_lsa_exact_mode() && sel_gfx12_device() && strata::core::r9700_pf_fast() &&
-        strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_SEL_H16", true) &&
-        scratch != nullptr && scratch_bytes >= (uint64_t) nq * (uint64_t) ((reach + 7) & ~7) * sizeof(uint16_t)) {
-        const int64_t sc_ld = (reach + 7) & ~7;
-        int h16_dev = -1;
-        if (strata::rt::get_device(&h16_dev) != strata::rt::Ok) { (void) strata::rt::last_error(); h16_dev = -1; }
-        static strata::core::PerDeviceScratch<_Float16> s_h16_pf;
-        const int64_t conv_blocks = pooled_prep_blocks > reach ? pooled_prep_blocks : reach;
-        const int64_t need_f16 = conv_blocks * IDX_DIM;
-        const int64_t alloc_f16 = (max_blocks > conv_blocks ? max_blocks : conv_blocks) * IDX_DIM;
-        strata::rt::Stream st = (strata::rt::Stream) stream;
-        const auto h16_res = s_h16_pf.ensure(
-            h16_dev, need_f16, alloc_f16,
-            [&] { (void) strata::rt::stream_sync(st); },
-            [](_Float16* p) { (void) strata::rt::free(p); },
-            [](_Float16** p, int64_t elems) {
-                if (strata::rt::malloc((void**) p, (size_t) elems * sizeof(_Float16)) == strata::rt::Ok) return true;
-                (void) strata::rt::last_error();
-                return false;
-            });
-        if (h16_res.ptr != nullptr) {
-            if (pooled_prep_blocks >= 0 || h16_res.allocated) {
-                const int64_t nv8 = need_f16 / 8;
-                 ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("pooled_to_f16_r9700_kernel"), ::strata::rt::to_dim3(((unsigned) ((nv8 + 255) / 256))), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), pooled, h16_res.ptr, nv8);
-            }
-            const int64_t per = (int64_t) 8 * WITER_R97 * 16;
-            const strata::rt::Dim3 grid((unsigned) ((nq + WQT_R97 - 1) / WQT_R97), (unsigned) ((reach + per - 1) / per));
-            uint16_t* h16_sc = reinterpret_cast<uint16_t*>(scratch);
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_scores_wmma_h16_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), h16_res.ptr, q_idx, steps, nq, sc_ld, reach, h16_sc);
-             ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("block_topk_wide_h16_r9700_kernel"), ::strata::rt::to_dim3(((unsigned) nq)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), h16_sc, steps, sc_ld, cap, ids);
-            const strata::rt::Error e = strata::rt::last_error();
-            if (e != strata::rt::Ok) { std::fprintf(stderr, "qsa_block_select_h16_r9700: %s\n", strata::rt::error_string(e)); std::exit(1); }
-            return true;
-        }
-    }
     const uint64_t need = qsa_lsa_scratch_bytes(nq);
     uint8_t* base = nullptr;
     if (scratch && scratch_bytes >= need) {

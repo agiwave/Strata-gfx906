@@ -4,7 +4,6 @@
 #include "strata/quant/host_blocks.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/core/pin_by_need_cap.hpp"
-#include "strata/core/halo_q4.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/arena_thp.hpp"   // arena_skip_thp_request

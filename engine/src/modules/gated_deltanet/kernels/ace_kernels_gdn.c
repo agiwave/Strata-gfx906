@@ -706,11 +706,6 @@ ACE_KERNEL(ace_gdn_rec_quad_pp,
         {
             float* sb = state + (size_t) head * 128;
             unsigned int voff = (unsigned int) ((g * 32) * 32 * 128 + col);
-#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-            asm volatile("" : "+v"(voff));
-#elif defined(__CUDACC__)
-            asm volatile("" : "+r"(voff));
-#endif
             for (int r = 0; r < 32; ++r) sb[(size_t) r * 32 * 128 + voff] = s[r];
         }
     }

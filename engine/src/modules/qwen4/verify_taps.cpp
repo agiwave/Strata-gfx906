@@ -18,7 +18,7 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
         if (!v->tap_layers_.empty() && v->tap_on_) {
             const OnDevice on_stage(v->device_);
             if (v->tap_cs_ == nullptr &&
-                (!((v->green_ != nullptr && v->green_->active()) ? v->green_->create_decode_stream(&v->tap_cs_, 0) : (strata::rt::stream_create(&v->tap_cs_, strata::rt::StreamNonBlocking) == strata::rt::Ok)) ||
+                (strata::rt::stream_create(&v->tap_cs_, strata::rt::StreamNonBlocking) != strata::rt::Ok ||
                  strata::rt::event_create_with_flags(&v->tap_ev_, strata::rt::EventDisableTiming) != strata::rt::Ok)) {
                 err = "verify: the tap gather stream could not be created";
                 return false;
@@ -106,7 +106,7 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
             }
             const OnDevice on_stage(v->device_);
             if (v->tap_cs_ == nullptr &&
-                (!((v->green_ != nullptr && v->green_->active()) ? v->green_->create_decode_stream(&v->tap_cs_, 0) : (strata::rt::stream_create(&v->tap_cs_, strata::rt::StreamNonBlocking) == strata::rt::Ok)) ||
+                (strata::rt::stream_create(&v->tap_cs_, strata::rt::StreamNonBlocking) != strata::rt::Ok ||
                  strata::rt::event_create_with_flags(&v->tap_ev_, strata::rt::EventDisableTiming) != strata::rt::Ok)) {
                 err = "verify: the tap gather stream could not be created";
                 return false;

@@ -394,7 +394,6 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
     if (strata::kernels::cvec().n_embd != 0) return decline("cvec active");
     if (!staged_group_entry_on() || !staged_group_gather() || cpu_pool_ != nullptr)
         return decline("non-fused expert mode active");
-    if (strata::kernels::pattn_mode() != 0) return decline("STRATA_PATTN_SM60 active");
     if (std::getenv("STRATA_DBG_FEAT") || std::getenv("STRATA_DBG_ROUTE_OVERRIDE") ||
         std::getenv("STRATA_PREFILL_DUMP_R_ALL") || std::getenv("STRATA_DBG_NAN")) {
         return decline("debug dump hook active");

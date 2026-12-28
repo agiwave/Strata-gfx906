@@ -752,7 +752,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (df_branch_ && df_fork_ == nullptr) {
             bool okb = strata::rt::event_create_with_flags(&df_fork_, strata::rt::EventDisableTiming) == strata::rt::Ok;
             for (int i = 0; i < 2 && okb; ++i)
-                okb = ((green_ != nullptr && green_->active()) ? make_stream(&df_side_[i], 0) : strata::rt::stream_create(&df_side_[i], strata::rt::StreamNonBlocking)) == strata::rt::Ok &&
+                okb = strata::rt::stream_create(&df_side_[i], strata::rt::StreamNonBlocking) == strata::rt::Ok &&
                       strata::rt::event_create_with_flags(&df_join_[i], strata::rt::EventDisableTiming) == strata::rt::Ok;
             if (!okb) { strata::rt::last_error(); df_branch_ = false; }
         }
@@ -802,10 +802,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             strata::dispatch::note("init: all-resident graph declined: STRATA_VERIFY_ALL_RESIDENT=0");
     }
     if (g_side_mixer() > 0 &&
-        (((green_ != nullptr && green_->active()) ? make_stream(&side_, gp_hi) : strata::rt::stream_create(&side_, strata::rt::StreamNonBlocking)) != strata::rt::Ok ||
+        (strata::rt::stream_create(&side_, strata::rt::StreamNonBlocking) != strata::rt::Ok ||
         strata::rt::event_create_with_flags(&mfork_, strata::rt::EventDisableTiming) != strata::rt::Ok ||
         strata::rt::event_create_with_flags(&mjoin_, strata::rt::EventDisableTiming) != strata::rt::Ok ||
-        ((green_ != nullptr && green_->active()) ? make_stream(&side2_, gp_mid) : strata::rt::stream_create(&side2_, strata::rt::StreamNonBlocking)) != strata::rt::Ok ||
+        strata::rt::stream_create(&side2_, strata::rt::StreamNonBlocking) != strata::rt::Ok ||
         strata::rt::event_create_with_flags(&pfork_, strata::rt::EventDisableTiming) != strata::rt::Ok ||
         strata::rt::event_create_with_flags(&pjoin_, strata::rt::EventDisableTiming) != strata::rt::Ok)) {
         err = "verify: the mixer branch's stream / events could not be created";

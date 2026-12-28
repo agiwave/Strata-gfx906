@@ -21,18 +21,12 @@ using memory::KvFormat;
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/qsa_query_rows.hpp"
-#include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/gdn_probe.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_fp8.hpp"
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/core/r9700_q4_pf.hpp"
 #include "strata/kernels/router_top10.hpp"
-#include "strata/core/emulate.hpp"
 #include "strata/core/per_device_flag.hpp"
-#include "strata/core/q4_opt.hpp"
 #include "strata/core/device_error_exit.hpp"
-#include "strata/core/halo_q4.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
@@ -240,9 +234,6 @@ constexpr int C2PF = HT * 2 * S / 4 / QTH;        // float4 of q/k each thread p
 // (FP32), each product a 16 x 16 x 16 WMMA: k, q, T, P, D and the state as an operand are rounded to FP16 (relative
 // 2^-11), so the output differs from the FP32 kernels by more than their rounding (tests/hip/gdn_chunked.cpp holds it
 // to the bounds of its Error::ok).  The norm and the z gate run in the scan.
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__)
-#define STRATA_GDN_WMMA 1   // device pass with the gfx11 WMMA intrinsic (the list of gfx_arch_is_gfx11_wmma)
-#endif
 constexpr int GW_CK = 16;          // tokens per chunk (a WMMA tile)
 constexpr int GW_NW = S / 16;      // the scan's waves per block: one per 16 value columns
 constexpr int GW_VPK = HV / HK;    // value heads per key head: the prep's waves per block
@@ -255,20 +246,6 @@ constexpr int64_t kGdnWmmaMin = 64;   // STRATA_GDN_CHUNKED=1 takes prompt chunk
 // with the start at 64 measured +1.7% to +3.2% at 1-3K, +3.5% at 4K, +4.7% at 16K, +6.1% at 32K (20 pairs), KL 0.0025 mean /
 // 0.0381 max, 55 of 61 tasks, a 30-minute soak clean.  So gfx12 takes it from the same 64 tokens as gfx11.
 constexpr int64_t kGdnW12MinT = kGdnWmmaMin;
-// gfx12 (RDNA4) only, STRATA_GDN_CHUNKED unset (owner 11-06, "ok" to a length-gated default): the chunked scan takes prompt chunks of 30,000 tokens or more -
-// a long prompt (--prefill auto takes chunks up to 32,768 on gfx12, so a 32K prompt is one chunk of about 31,996-32,087 rows, which is why the line is 30,000 and not 32,000; +6.5% prompt speed at 32K, 3 of 3 rounds).  Shorter chunks keep the kernels they ran.
-// STRATA_GDN_CHUNKED=0 turns it off, =1 takes every chunk of 64 tokens or more (the old opt-in), STRATA_GDN_CHUNKED_MIN=N moves the line.
-inline int gdn_chunked_env() {   // -1 unset, else the number
-    static const int v = [] { const char* e = std::getenv("STRATA_GDN_CHUNKED"); return e == nullptr || e[0] == '\0' ? -1 : std::atoi(e); }();
-    return v;
-}
-inline bool gdn_chunked_auto(int64_t T) {   // unset: only on gfx12, only for long chunks (the caller has checked the device)
-    static const int64_t lo_env = [] { const char* e = std::getenv("STRATA_GDN_CHUNKED_MIN"); return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : (int64_t) -1; }();
-    static const bool gfx12_defaults = [] { const char* e = std::getenv("STRATA_GFX12_DEFAULTS"); return !(e != nullptr && e[0] == '0'); }();   // (the gfx12 defaults' one off switch)
-    if (gdn_chunked_env() >= 0 || !gfx12_defaults) return false;
-    const int64_t lo = lo_env >= 0 ? lo_env : (int64_t) 30000;
-    return T >= lo;
-}
 typedef _Float16 gw_h16 __attribute__((ext_vector_type(16)));
 typedef _Float16 gw_h8 __attribute__((ext_vector_type(8)));
 typedef _Float16 gw_h2 __attribute__((ext_vector_type(2)));
@@ -377,11 +354,6 @@ struct GwSplitChunk {
 
 // ---- end inlined engine/src/prefill/gdn_wmma12.inc ----
 
-// The opt-in chunked recurrence on gfx11 and gfx12 (STRATA_GDN_CHUNKED=1): false (nothing launched) on another part.  y, the
-// FP32 scratch of the other kernels (T x 6144 floats), holds T and P (1 KB per chunk and value head: T x 3 KB).
-// 旧原生架构专用 GDN/HC 路径已移除；统一由 ACE 内核执行，兼容入口返回 false。
-bool gdn_rec_wmma(float*, const float*, const float*, const float*, const float*, const float*,
-                  float, float*, uint16_t*, int64_t, strata::rt::Stream, int64_t) { return false; }
 }  // namespace
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
@@ -502,18 +474,6 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                                 void* stream, int64_t ld16, bool with_out) {
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
-    if (variant == 0 || variant == 1) {
-        // STRATA_GDN_CHUNKED=1 (opt-in): the chunked recurrence on the gfx11 matrix cores, FP16 operands (other bits;
-        // a shorter chunk or another part takes the kernels below)
-        static const bool chunked = gdn_chunked_env() != 0;   // (unset: gdn_rec_wmma applies the gfx12 length gate)
-        // only with the output: the scan fuses the output normalization (it reads z / gamma and writes y16), which the
-        // KVA state-only call passes as null - that combination faulted the device ("unspecified launch failure")
-        if (chunked && !serial && with_out &&
-            gdn_rec_wmma(state, h, gate, beta, z, gamma, eps, y, y16, T, (strata::rt::Stream) stream, ld16)) {
-            check("gdn_recurrence (chunked, WMMA)");
-            return;
-        }
-    }
     if (variant == 3) {   // diagnostics: the quad recurrence + the old norm kernel
         if (T > 0) {
              ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("gdn_rec_quad_kernel"), ::strata::rt::to_dim3((HV * (S / QCB))), ::strata::rt::to_dim3((QTH)), (size_t)(0), (::strata::rt::Stream)((strata::rt::Stream) stream), state, h, gate, beta, y, T);
@@ -830,149 +790,6 @@ void df2_tap_rows_strided_bf16(const uint16_t* src_bf16, float* dst, int64_t dst
     check("df2_tap_rows_strided_bf16");
 }
 
-// ---- begin inlined engine/src/prefill/qsa_attn_r9700.inc ----
-// engine/src/prefill/qsa_attn_r9700.inc
-// Included inside engine/src/prefill/kernels.cu (under namespace strata::prefill).
-// RDNA 4 (gfx1201, Radeon AI PRO R9700, STRATA_R9700_Q4=1) Shared-KV Q_BLK=8 Block-Union WMMA QSA Prompt Attention.
-//
-// 1. qsa_union_q8_r9700_kernel: O(cap) 1-warp-per-group 8-way sorted block merge (0 B LDS, constant time from 4K to 128K!).
-//    Emits compacted ((blk_id << 8) | q_mask) into already-allocated idle m.attn scratch with coalesced 128B warp stores.
-// 2. qsa_prompt_attn_q8_r9700_kernel: 256 threads (4 dim-warps x 2 q-groups = 8 queries), WCH=16, 26 KiB LDS,
-//    <= 192 VGPRs -> 2 CTAs/CU (8 waves/SIMD), PRIV=0, fused gated BF16 output.
-
-namespace r9700_qsa_pa {
-
-constexpr int PA_HD = 256;
-constexpr int PA_G = 8;
-constexpr int PA_QBLK = 8;
-constexpr int PA_WCH = 16;
-constexpr int PA_R = 4;               // idx_block = 4
-constexpr int PA_KV_Q8_GRP = 64;
-constexpr int PA_U_STRIDE = 4128;     // >= 8 * (2051/4 + 2) = 4112
-
-using pa_h8 = _Float16 __attribute__((ext_vector_type(8)));
-using pa_h2 = _Float16 __attribute__((ext_vector_type(2)));
-using pa_f8 = float __attribute__((ext_vector_type(8)));
-
-
-
-
-
-
-
-// Kernel 1: O(cap) 1-warp-per-group 8-way sorted block merge (0 B LDS, 8 warps/CTA).
-
-
-struct SmemPaQ8Tight {
-    uint32_t sVt[4][64][4];          //  4,096 B: 4 dim-warps x 64 dims x 4 u32 cells (16B-aligned!)
-    float    sPart[4][64][16];       // 16,384 B: 4 dim-warps x 64 rows x 16 cells (separate from sP -> eliminates barrier!)
-    union {
-        uint32_t sK[4][PA_WCH][16];  //  4,096 B: 4 dim-warps x 16 cells x 64 B
-        float    sP[64][16];         //  4,096 B: aliases sK only (sK is dead after QK!)
-    } u;
-    float    sKs[4][PA_WCH];         //    256 B
-    float    sVs[4][PA_WCH];         //    256 B
-    float    sQdown[PA_QBLK];        //     32 B
-    float    sQup[PA_QBLK];          //     32 B
-    int      sNkv[PA_QBLK];          //     32 B
-    float    sMrow[64];              //    256 B
-    float    sLsum[64];              //    256 B
-    float    sAlpha[64];             //    256 B
-    int      sCell[PA_WCH];          //     64 B
-    uint8_t  sQmask[PA_WCH];         //     16 B
-    uint8_t  sValid[PA_WCH];         //     16 B
-};
-
-
-
-
-constexpr int PA_QBLK4 = 4;
-constexpr int PA_U_STRIDE4 = 2064;    // >= 4 * (2051/4 + 2) = 2056
-
-// Kernel 3: O(cap) 1-warp-per-group 4-way sorted block merge (0 B LDS, 8 warps/CTA).
-
-
-struct SmemPaQ4Tight {
-    uint32_t sVt[4][64][4];          //  4,096 B
-    float    sPart[4][32][16];       //  8,192 B (half of Q8 -> 17.0 KiB total -> 3 CTAs/CU!)
-    union {
-        uint32_t sK[4][PA_WCH][16];  //  4,096 B
-        float    sP[32][16];         //  2,048 B
-    } u;
-    float    sKs[4][PA_WCH];         //    256 B
-    float    sVs[4][PA_WCH];         //    256 B
-    float    sQdown[PA_QBLK4];       //     16 B
-    float    sQup[PA_QBLK4];         //     16 B
-    int      sNkv[PA_QBLK4];         //     16 B
-    float    sMrow[32];              //    128 B
-    float    sLsum[32];              //    128 B
-    float    sAlpha[32];             //    128 B
-    int      sCell[PA_WCH];          //     64 B
-    uint8_t  sQmask[PA_WCH];         //     16 B
-    uint8_t  sValid[PA_WCH];         //     16 B
-};
-
-// Kernel 4: 3-CTA/CU Shared-KV Q_BLK=4 WMMA QSA Prompt Attention (1 WMMA M-tile/warp -> ~110 VGPRs, PRIV=0).
-
-
-}  // namespace r9700_qsa_pa
-
-bool qsa_prompt_attn_q8_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
-                              const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
-                              const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
-                              void* scratch_attn, void* stream) {
-    const int pa_q8_max_kv = 4096;
-    if (n_q < 64 || max_kv <= 0 || max_kv > pa_q8_max_kv ||
-        qf == nullptr || o16 == nullptr || scratch_attn == nullptr) return false;
-    if (strata::kernels::qsa_pools_fp8(pools) || !pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale ||
-        pools.k_q4 || pools.v_q4 || !pools.page_table) return false;
-    if (s.head_dim != r9700_qsa_pa::PA_HD || s.n_head != s.n_head_kv * r9700_qsa_pa::PA_G ||
-        s.idx_block != r9700_qsa_pa::PA_R || ld16 < s.n_head * r9700_qsa_pa::PA_HD || cap > 2056) return false;
-
-    const int64_t n_grp = (n_q + r9700_qsa_pa::PA_QBLK - 1) / r9700_qsa_pa::PA_QBLK;
-    uint32_t* u_cnt = reinterpret_cast<uint32_t*>(scratch_attn);
-    const size_t cnt_words = ((size_t) n_grp + 63u) & ~size_t(63u);
-    uint32_t* u_entries = u_cnt + cnt_words;
-
-    strata::rt::Stream st = (strata::rt::Stream) stream;
-    const unsigned u_blks = (unsigned) ((n_grp + 7) / 8);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("r9700_qsa_pa::qsa_union_q8_r9700_kernel"), ::strata::rt::to_dim3((u_blks)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), ids, steps, cap, n_q, n_grp, u_cnt, u_entries);
-    const float scale_log2 = 1.4426950408889634f / sqrtf((float) r9700_qsa_pa::PA_HD);
-    const strata::rt::Dim3 grid((unsigned) n_grp, (unsigned) s.n_head_kv);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("r9700_qsa_pa::qsa_prompt_attn_q8_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), q, pools, steps, u_cnt, u_entries, (int) n_q, (int) s.n_head_kv, (int) s.page_size, scale_log2, qf, o16, ld16);
-    check("qsa_prompt_attn_q8_r9700");
-    return true;
-}
-
-
-bool qsa_prompt_attn_q4_r9700(const float* q, const strata::kernels::QsaAttnPools& pools, const int32_t* ids,
-                              const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s,
-                              const float* qf, uint16_t* o16, int64_t ld16, int64_t n_q, int64_t max_kv,
-                              void* scratch_attn, void* stream) {
-    const int pa_q4_max_kv = 4096;
-    if (n_q < 64 || max_kv <= 0 || max_kv > pa_q4_max_kv ||
-        qf == nullptr || o16 == nullptr || scratch_attn == nullptr) return false;
-    if (strata::kernels::qsa_pools_fp8(pools) || !pools.k_q || !pools.v_q || !pools.k_scale || !pools.v_scale ||
-        pools.k_q4 || pools.v_q4 || !pools.page_table) return false;
-    if (s.head_dim != r9700_qsa_pa::PA_HD || s.n_head != s.n_head_kv * r9700_qsa_pa::PA_G ||
-        s.idx_block != r9700_qsa_pa::PA_R || ld16 < s.n_head * r9700_qsa_pa::PA_HD || cap > 2056) return false;
-
-    const int64_t n_grp = (n_q + r9700_qsa_pa::PA_QBLK4 - 1) / r9700_qsa_pa::PA_QBLK4;
-    uint32_t* u_cnt = reinterpret_cast<uint32_t*>(scratch_attn);
-    const size_t cnt_words = ((size_t) n_grp + 63u) & ~size_t(63u);
-    uint32_t* u_entries = u_cnt + cnt_words;
-
-    strata::rt::Stream st = (strata::rt::Stream) stream;
-    const unsigned u_blks = (unsigned) ((n_grp + 7) / 8);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("r9700_qsa_pa::qsa_union_q4_r9700_kernel"), ::strata::rt::to_dim3((u_blks)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), ids, steps, cap, n_q, n_grp, u_cnt, u_entries);
-    const float scale_log2 = 1.4426950408889634f / sqrtf((float) r9700_qsa_pa::PA_HD);
-    const strata::rt::Dim3 grid((unsigned) n_grp, (unsigned) s.n_head_kv);
-     ::strata::rt::launch_kernel(::strata::ace::unsupported_kernel("r9700_qsa_pa::qsa_prompt_attn_q4_r9700_kernel"), ::strata::rt::to_dim3((grid)), ::strata::rt::to_dim3((256)), (size_t)(0), (::strata::rt::Stream)(st), q, pools, steps, u_cnt, u_entries, (int) n_q, (int) s.n_head_kv, (int) s.page_size, scale_log2, qf, o16, ld16);
-    check("qsa_prompt_attn_q4_r9700");
-    return true;
-}
-
-// ---- end inlined engine/src/prefill/qsa_attn_r9700.inc ----
 
 
 }  // namespace strata::prefill

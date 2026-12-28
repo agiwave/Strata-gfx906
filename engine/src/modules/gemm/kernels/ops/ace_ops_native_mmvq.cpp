@@ -28,20 +28,9 @@
 #include "strata/kernels/dense_i8_tc.hpp"
 #include <atomic>
 #include "strata/kernels/iq_kernels.hpp"
-#include "strata/kernels/gfx_arch.hpp"
-#include "strata/core/emulate.hpp"
-#include "strata/core/sm75_series.hpp"
-#include "strata/core/sm120_series.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/mmvq_wide_exact.hpp"
 #include "strata/core/defaults_026.hpp"
-#include "strata/core/rdna23_opt.hpp"
-#include "strata/core/halo_q4.hpp"
-#include "strata/core/r9700_q4.hpp"
-#include "strata/core/kqp_amd.hpp"
-#include "strata/core/kqp_cuda.hpp"
-#include "strata/core/kqp_parallel.hpp"
-#include "strata/core/q4_opt.hpp"
 
 // ---- begin inlined engine/src/kernels/cuda/s26_tsum.cuh ----
 // S26: several warp sums at once (P per-lane values -> P sums), bitwise equal to P separate xor-butterfly warp sums
@@ -106,11 +95,6 @@ namespace strata::kernels::s26ts {
 
 namespace strata::kernels {
 
-bool rdna_q6k_enabled();
-bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
-bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
-bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
-bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
 namespace {
 
@@ -453,37 +437,10 @@ static bool s26_tsum_on() {
 //   sm_120 (RTX 5090, BW-6a, STRATA_Q80_ROWS1=1, opt-in): every shape the one-row kernel exists for (n_in / 32 >= 4 blocks per
 //     iteration); the gains are in the 2-6 column table of q8_gemv_bench (phaseA-tests/bw/RESULTS-BW-C.md).
 // Other cards keep two rows until measured (STRATA_NO_MMVQ_ROWS2=1 forces one row everywhere; =0 keeps two everywhere).
-int dev_class() {   // 1 = gfx12, 2 = sm_86, 3 = sm_120, 0 = the rest; per device
-    static int cls[16];   // 0 unknown, else class + 1
-    int dev = 0;
-    if (strata::rt::get_device(&dev) != strata::rt::Ok || dev < 0 || dev >= 16) return 0;
-    if (cls[dev] == 0) {
-        int c = 0;
-        strata::rt::DeviceProps p;
-        (void) p; (void) dev;
-        (void) strata::rt::last_error();
-        cls[dev] = c + 1;
-    }
-    return cls[dev] - 1;
-}
 template<typename F>
 bool q8_0_rows1(int n_in, int n_out) {
-    if constexpr (!std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
-        (void) n_in; (void) n_out;
-        return false;
-    } else {
-        static const int env = [] {
-            const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
-            return v == nullptr || v[0] == '\0' ? -1 : v[0] != '0';
-        }();
-        if (env == 0) return false;
-        const int c = dev_class();
-        static const bool sm120_rows1 = [] {   // BW-6a: opt-in until the engine A/B is read
-            const char* v = std::getenv("STRATA_Q80_ROWS1");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
-        return (c == 1 && n_in <= 4096 && n_out >= 4096) || (c == 2 && n_out >= 2048) || (c == 3 && sm120_rows1);
-    }
+    (void) n_in; (void) n_out;
+    return false;
 }
 
 // ---- B6 STRATA_B6_MMVQ_ROWS (lab, opt-in): the exact multi-column layout with each column's activation fragment
@@ -1117,7 +1074,6 @@ bool native_q8_0_packed_enabled() {
 }
 
 bool native_q8_0_packed_eligible(int n_in, int n_out) {
-    if (q8_sm60_on()) return n_in >= 128 && n_in % 32 == 0 && n_out > 0;   // the Pascal kernel takes any of them
     if (q8_inplace_on() && native_q8_0_inplace_eligible(n_in, n_out)) return true;
     // the gfx906 wave kernel takes every Q8_0 matrix of the dense arena, including the small shared-expert
     // projections (n_ff = 512) that the former shape test excluded
@@ -1550,7 +1506,6 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    if (rdna_kq_mmvq(13, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ_DYN(13)
     if (ncols > 1) {
         launch_multi<Q5KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -1605,7 +1560,8 @@ bool q2_0_warp_rows_on() {
         const bool ok = strata::rt::device_get_attribute(&maj, strata::rt::DeviceAttr::ComputeMajor, dev) == strata::rt::Ok &&
                         strata::rt::device_get_attribute(&mnr, strata::rt::DeviceAttr::ComputeMinor, dev) == strata::rt::Ok;
         if (!ok) strata::rt::last_error();
-        on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with STRATA_SM75_PERF=1
+        (void) ok; (void) maj; (void) mnr;
+        on[dev] = -1;
     }
     return on[dev] > 0;
 }
@@ -1699,7 +1655,6 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    if (rdna_kq_mmvq(23, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ_DYN(23)
     if (ncols > 1) {
         launch_multi<IQ4XSTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -1740,7 +1695,6 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    if (rdna_kq_mmvq(12, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ_DYN(12)
     if (ncols > 1) {
         launch_multi<Q4KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -1843,7 +1797,6 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
     if (q6k_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6K_TC_EXACT=1|2 (0-ULP)
-    if (rdna_q6k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ_DYN(14)
     if (ncols > 1) {
         launch_multi<Q6KTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -2065,7 +2018,6 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
     if (q8_wave_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
-    if (ncols >= 8 && rdna_q80_wmma_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     if (q8_tc_exact_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_TC_EXACT=1|2 (0-ULP)
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -2330,7 +2282,6 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 21:
-        if (rdna_kq_mmvq(21, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); break; }
         STRATA_WAVE_MMVQ_DYN(21)
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 16: case 17: case 18: case 19: case 22: case 29:

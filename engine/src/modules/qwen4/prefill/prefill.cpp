@@ -2363,16 +2363,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                          qsa_fuse_nr() ? "on" : "off", gated ? "on" : "off");
                         }
                     }
-                    // STRATA_PATTN_SM60=1 (qsa_pattn.hpp, sm_6x, int8 K/V): the decode kernels' output bit for bit from a
-                    // score kernel and a value kernel that merges as it folds (no partials, no merge kernel), ~100
-                    // queries a batch in the same scratch; any refusal or launch failure runs the loop below
                     if (!gated && !pruned_rows && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                                         m.attn, T, m.cs)))
-                        if (!(strata::kernels::pattn_mode() != 0 &&
-                              strata::kernels::qsa_pattn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn_scratch,
-                                                               (uint64_t) m.attn_batch *
-                                                                   strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s),
-                                                               m.attn, T, m.cs)))
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                             const int64_t nb = std::min(m.attn_batch, T - t0);
                             strata::kernels::qsa_decode_attn_batch(m.q + t0 * kQW, pools, m.sel_ids + t0 * m.cap,
@@ -3121,15 +3113,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
                                 // a Q2_0 layer (gate/up on the pool's Q2_0 kernels): ActQ activations, as decode's
                                 const bool q2 = strata::kernels::cpu::q2_native_kernels(cf.gu_type);
-                                static const bool no_i8_cpu = [] {
-                                    const char* e = std::getenv("STRATA_RDNA23_NO_I8_CPU");
-                                    return e != nullptr && e[0] == '1';
-                                }();
-                                bool use_i8_cpu = false;
-#if defined(__x86_64__) || defined(_M_X64)
-                                use_i8_cpu = false;
-#endif
-                                const size_t act_stride = use_i8_cpu ? std::max(AB, (size_t) (N / 32) * 36) : AB;
+                                const size_t act_stride = AB;
                                 if (q2 && m.cpu_actq.size() < (size_t) T) m.cpu_actq.resize((size_t) T);
                                 if (!q2 && m.cpu_nact.size() < (size_t) T * act_stride) m.cpu_nact.resize((size_t) T * act_stride);
                                 std::vector<char> need((size_t) T, 0);
@@ -3153,13 +3137,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         const int32_t* toks;
                                         int n_need;
                                         bool q2;
-                                        bool use_i8_cpu;
                                         size_t act_stride;
                                         const strata::kernels::cpu::NativeFmt* cf;
                                         const float* cpu_x;
                                         strata::kernels::cpu::ActQ* actq;
                                         uint8_t* nact;
-                                    } qctx{need_toks.data(), n_need, q2, use_i8_cpu, act_stride, &cf, m.cpu_x,
+                                    } qctx{need_toks.data(), n_need, q2, act_stride, &cf, m.cpu_x,
                                            q2 ? m.cpu_actq.data() : nullptr,
                                            q2 ? nullptr : m.cpu_nact.data()};
                                     cpu_pool_->run_range(n_tasks, [](void* vp, int tidx) {
@@ -3170,12 +3153,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             const int64_t t = c->toks[i];
                                             if (c->q2)
                                                 strata::kernels::cpu::act_quant_any(c->cpu_x + (size_t) t * N, (int) N, c->actq[(size_t) t]);
-                                            else if (c->use_i8_cpu) {
-#if defined(__x86_64__) || defined(_M_X64)
-                                                strata::kernels::cpu::i8_cpu_avx512_quantize(
-                                                    c->cpu_x + (size_t) t * N, c->nact + (size_t) t * c->act_stride, (int) N);
-#endif
-                                            } else
+                                            else
                                                 strata::kernels::cpu::native_quant_act(*c->cf, c->cpu_x + (size_t) t * N,
                                                                                        c->nact + (size_t) t * c->act_stride);
                                         }
@@ -3185,12 +3163,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         const int64_t t = need_toks[i];
                                         if (q2)
                                             strata::kernels::cpu::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);
-                                        else if (use_i8_cpu) {
-#if defined(__x86_64__) || defined(_M_X64)
-                                            strata::kernels::cpu::i8_cpu_avx512_quantize(
-                                                m.cpu_x + (size_t) t * N, m.cpu_nact.data() + (size_t) t * act_stride, (int) N);
-#endif
-                                        } else
+                                        else
                                             strata::kernels::cpu::native_quant_act(cf, m.cpu_x + (size_t) t * N,
                                                                                    m.cpu_nact.data() + (size_t) t * act_stride);
                                     }
@@ -3213,24 +3186,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             m.cpu_jobs.push_back(j);
                                         }
                                     }
-                                    if (use_i8_cpu) {
-#if defined(__x86_64__) || defined(_M_X64)
-                                        struct I8CpuCtx {
-                                            const strata::kernels::cpu::ExpertJobMulti* jobs;
-                                            const strata::kernels::cpu::NativeFmt* cf;
-                                        } ictx{m.cpu_jobs.data(), &cf};
-                                        cpu_pool_->run_range((int) m.cpu_jobs.size(), [](void* vp, int idx) {
-                                            const auto* c = static_cast<const I8CpuCtx*>(vp);
-                                            const auto& j = c->jobs[idx];
-                                            strata::kernels::cpu::i8_cpu_avx512_expert(
-                                                c->cf->gu_type, c->cf->d_type, (int) c->cf->n_embd, (int) c->cf->n_ff,
-                                                j.blob, c->cf->gu_row, c->cf->up_off, c->cf->down_off, c->cf->d_row,
-                                                j.nact, j.nt, j.out);
-                                        }, &ictx);
-#endif
-                                    } else {
-                                        cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
-                                    }
+                                    cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
                                 }
                                 cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                                 return true;
@@ -3270,7 +3226,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool i8_peer_ok = on_peer.empty()
                                                     ? (!m.pp || (m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr))
                                                     : (m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr);
-                        if (lay.native &&strata::kernels::i8_order_allows(fused_l, fz_staged) &&!had_gu &&!had_d &&share_keeps_own_kernels(rows_cpu) &&i8_peer_ok &&m.group_cap == 0 &&(!m.fused_bufs ||!stream_all)&&!lay.fmt[(size_t) l].tail_off &&!(m.cache &&mmq_plan().direct[(size_t) l])&&i8_group_env &&(!order.empty() ||!order_peer.empty())&&(!order_peer.empty() ||!strata::kernels::native_expert_i8_floor_gated() ||strata::kernels::i8_chunk_default_allows(-1, true, true, (int64_t) T, stream_all_min()))&&m.GU != nullptr &&m.Dm != nullptr &&m.src_dev != nullptr &&m.ids_identity != nullptr               
+                        if (lay.native &&strata::kernels::i8_order_allows(fused_l, fz_staged) &&!had_gu &&!had_d &&share_keeps_own_kernels(rows_cpu) &&i8_peer_ok &&m.group_cap == 0 &&(!m.fused_bufs ||!stream_all)&&!lay.fmt[(size_t) l].tail_off &&!(m.cache &&mmq_plan().direct[(size_t) l])&&i8_group_env &&(!order.empty() ||!order_peer.empty())&&m.GU != nullptr &&m.Dm != nullptr &&m.src_dev != nullptr &&m.ids_identity != nullptr               
                                           
                                       
                                          // the P100 class rule: from the stream floor up the unset default is the FP16 path (i8_expert_rule.hpp); keep peer rows runnable (#9453)

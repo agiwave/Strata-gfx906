@@ -7,16 +7,11 @@
 #include "strata/quant/host_blocks.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
-#include "strata/core/bw_dense_defaults.hpp"
 #include "strata/core/geometry.hpp"
-#include "strata/core/q4_opt.hpp"
 #include "strata/core/ar_router_exact.hpp"
-#include "strata/core/emulate.hpp"
-#include "strata/core/sm120_series.hpp"
 #define STRATA_Q81_FASTMATH_DIV 1   // #3948: the q8_1 stores divide as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
 // #606: q8_1_ds
 #include "strata/kernels/window_start.hpp"  // KVA: the draft layer's window floor
-#include "strata/kernels/gfx_arch.hpp"   // #3264: the gfx12 test of the multi-block head ops
 #include "strata/kernels/pdl.hpp"
 #include <algorithm>
 #include <type_traits>
@@ -508,8 +503,7 @@ static int gdn_ab_fast() {
     static int per_dev[64];   // 0 unknown, else bit + 1
     const char* e = std::getenv("STRATA_SMALL_UNR");
     // HIP: bit 1 (STRATA_GDN_AB_Q4W) only with bit 0 and where q4_opt_enabled() (the STRATA_RDNA23 cards; a constant false without STRATA_Q4_OPT)
-    const int b = e != nullptr ? (std::atoi(e) >> 1) & 1 : 0;
-    return b != 0 && strata::core::q4_opt_enabled() ? 3 : b;
+    return e != nullptr ? (std::atoi(e) >> 1) & 1 : 0;
 }
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {

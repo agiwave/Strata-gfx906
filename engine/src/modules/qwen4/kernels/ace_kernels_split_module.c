@@ -57,14 +57,7 @@ ACE_KERNEL(ace_rms_rope_rows,
         const long long h = row % heads;
         const int tid = LID_X;
         const float x = tid < dim ? in[t * in_ts + h * in_hs + tid] : 0.0f;
-        float ss = x * x;
-#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-        asm volatile("" : "+v"(ss));
-#elif defined(__CUDACC__)
-        asm volatile("mov.f32 %0, %1;" : "=f"(ss) : "f"(ss));
-#else
-        ss = strata_ace_fmul_rn(x, x);
-#endif
+        float ss = strata_ace_fmul_rn(x, x);
         const int lane = tid & 31;
         const int warp = tid >> 5;
         float red = strata_ace_warp_sum_xor(ss);
