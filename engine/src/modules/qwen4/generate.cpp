@@ -3539,7 +3539,6 @@ int strata_program_generate_main(int argc, char** argv) {
         if (strata::core::detail::host_available_memory(hm)) {
             ki.host_ceiling.host_mem_known = true;
             ki.host_ceiling.avail_host_ram = hm.available;
-            ki.host_ceiling.commit_avail = hm.commit;
             ki.host_ceiling.total_phys_ram = strata::platform::total_physical_memory();
             uint64_t later = 0;
             for (int64_t l = 0; l < g.n_layers; ++l)

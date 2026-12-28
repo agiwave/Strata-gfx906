@@ -44,21 +44,13 @@ inline bool auto_resident_enabled(const char* env) noexcept {
 struct HostKvCeilingInput {
     bool host_mem_known = false;
     uint64_t avail_host_ram = 0;        ///< OS/cgroup available RAM bytes
-    uint64_t commit_avail = 0;          ///< Windows commit available bytes (0 = not applicable / unknown)
-    uint64_t wddm_shared_budget = 0;    ///< Windows DXGI non-local budget bytes (0 = unknown / non-Windows)
-    uint64_t wddm_shared_usage = 0;     ///< Windows DXGI non-local current usage bytes
-    uint64_t total_phys_ram = 0;        ///< Total physical RAM (fallback for Windows WDDM ~RAM/2 ceiling)
-    bool is_windows = false;
-    bool is_sycl = false;
-    uint64_t ttm_pages_limit = 0;       ///< Linux AMDGPU /sys/module/ttm/parameters/pages_limit (0 = N/A)
+    uint64_t total_phys_ram = 0;        ///< Total physical RAM
     uint64_t later_host_bytes = 0;      ///< Full expert arena + explicit conversation cache bytes
     uint64_t os_reserve_bytes = 0;      ///< Minimum OS RAM reserve (0 = auto: 4 GiB on <=32 GiB RAM, 6 GiB otherwise)
-    uint64_t wddm_headroom_bytes = 3ull << 30; ///< Headroom kept inside WDDM shared budget for staging/runtime
 };
 
-/// Safe bytes available for pinned host KV copies without triggering OOM killer, WDDM starvation,
-/// or AMDGPU TTM stalls. Respects 4-tier spill: when `later_host_bytes` does not fit in RAM anyway
-/// (e.g. 16-32 GB host running Ultra 28 GB or UD-Q8_K_XL 40 GB -> expert arena spills to pageable/SSD),
+/// Safe bytes available for pinned host KV copies.
+/// Respects 4-tier spill: when `later_host_bytes` does not fit in RAM anyway,
 /// reserves a modest bounce floor (4 GiB) instead of falsely blocking a small 1-2 GiB KV host copy.
 inline uint64_t compute_host_kv_pin_ceiling(const HostKvCeilingInput& h) noexcept {
     if (!h.host_mem_known || h.avail_host_ram == 0) return 0;
@@ -83,34 +75,6 @@ inline uint64_t compute_host_kv_pin_ceiling(const HostKvCeilingInput& h) noexcep
             const uint64_t share_cap = (h.avail_host_ram - os_res) * 2ull / 5ull;
             if (ram_cap > share_cap) ram_cap = share_cap;
         }
-    }
-
-    // Windows commit limit guard (#1607): never exceed available RAM + pagefile minus OS reserve.
-    if (h.is_windows && h.commit_avail > 0 && h.commit_avail != ~uint64_t{0}) {
-        const uint64_t commit_cap = h.commit_avail > os_res ? (h.commit_avail - os_res) : 0;
-        if (commit_cap < ram_cap) ram_cap = commit_cap;
-    }
-
-    // Windows WDDM shared-memory pin ceiling (~50% RAM; DXGI non-local segment when queried).
-    if (h.is_windows) {
-        uint64_t wddm_cap = (std::numeric_limits<uint64_t>::max)();
-        if (h.wddm_shared_budget > 0) {
-            const uint64_t used_plus_head = kve3_auto::saturating_add(h.wddm_shared_usage, h.wddm_headroom_bytes);
-            wddm_cap = h.wddm_shared_budget > used_plus_head ? (h.wddm_shared_budget - used_plus_head) : 0;
-        } else if (h.total_phys_ram > 0) {
-            const uint64_t half = h.total_phys_ram / 2ull;
-            const uint64_t head = h.is_sycl ? (4ull * kGiB) : h.wddm_headroom_bytes;
-            wddm_cap = half > head ? (half - head) : 0;
-        }
-        if (wddm_cap < ram_cap) ram_cap = wddm_cap;
-    }
-
-    // Linux AMDGPU TTM pinned GTT pages_limit (4 KiB pages): cap KV pinning to 75% of TTM limit
-    // (leaving room for expert arena pin slices and driver GTT overhead).
-    if (h.ttm_pages_limit > 0 && h.ttm_pages_limit < (1ull << 48)) {
-        const uint64_t ttm_bytes = h.ttm_pages_limit * 4096ull;
-        const uint64_t ttm_cap = (ttm_bytes / 4ull) * 3ull;
-        if (ttm_cap < ram_cap) ram_cap = ttm_cap;
     }
 
     return ram_cap;
