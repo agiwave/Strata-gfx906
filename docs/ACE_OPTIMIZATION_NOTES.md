@@ -85,3 +85,20 @@ agierCompute（ACE）时参考。ACE 是唯一计算后端，以下条目不应�
 - `verify.{hpp,cpp}`/`verify_window.cpp`：删除 PCIe 余额采样（`m_bal_`/`h_bal_`/`set_pcie_balance`/`pause_pcie_balance`/`pcie_balance_on`）、`no_pcie_share`/`pcie_only_share` 与 `STRATA_VERIFY_DEVICE_HITS` 纯设备命中计划（无 CPU 执行后语义失效）。
 - `generate.cpp` 等：删除 `--pcie-frac`/`--cpu-experts`、`pcie_num`/`pcie_frac`/`pcie_probe_gbps`、serve 侧 `CpuMoeMissPool`/`PcieAuto` 在线校准、请求参数 `pcie_frac`、draft-costs 中的 `pcie` 份额；保留 `probe_pcie_h2d_gbps`（prompt 规划与层拆分链路代价模型）与 `STRATA_DEVICE_PCIE_FILL` 设备端 fill。
 - 验证（CUDA 后端）：`test_compute_plan` 4751 全过；`test_modules` 840/1、`test_module_kernels` 116/31、`test_module_bitwise` 42/7、`qwen4-block-test` 21/24，与既有基线失败集合一致，无回归。
+- 后续清理（`544093250`）：删除 `resident_hits_plan` 声明/实现、`device_hits_env_on`/`build_device_hits_plan` 与 `device_hits_plan.hpp` 过时注释；重跑门禁与基线一致。
+
+## 2026-12-28 简化第八批（任务2：删除设备相关无效代码）
+- 删除仅 CUDA VMM 可用的分段专家缓存（`--vram-elastic`/`--vram-segment-mib`、`open_segmented`/`shrink`/`grow`、
+  `VRAM` 命令、`expert_cache_refuse.hpp`、`reader_room.hpp`），专家缓存统一为一次连续设备分配。
+- 删除旧多设备抽象头 `device_backend.hpp`/`device_policy.hpp`/`placement_table.hpp`/`kpack_path.hpp`、
+  `staged_group_rule.hpp`（HIP 构建开关）、`dense_fp4_tc.hpp`（无实现的 Blackwell 声明）；
+  `--device-order`/`--device-budget` 直接映射到 ACE 设备能力，删除 `--device-policy`/`--cold-device`/`--scheduler`/`--gpu` 与
+  legacy HOT-COLD[-PLE] 角色解析；`test_modules.cpp` 同步去掉已不存在的 `src/engine/policy` 断言（现全过）。
+- 删除 NVML 进程查询（`gpu_report.hpp` 的 dlopen/libnvidia-ml.so）、UMA 卡型专属死规则（`wddm_auto_reserve_mib`、
+  `uma_carveout_all_vram_default`、`uma_pinned_complement_*`）、`own_only_switches.hpp` 的 `hip` 构建参数、
+  `nvfp4_recipe.hpp` 的 `sm_major >= 10` 派发、`batch_groups.hpp` 的两卡 NVIDIA 串行组与 `prefill_cap_warn_skip`。
+- 删除 R9700 QSA 稀疏 KV 池与 landmark tap 死子系统（`sparse_kv_on_`/`mtp_sparse_kv_on_` 恒 false）：
+  `dflash2.cpp/hpp`、`mtp.cpp/hpp`、`prefill.cpp/hpp`、`generate.cpp`、`co_read.hpp` 及
+  `ace_ops_dflash2.cpp` 中 7 个 unsupported 内核包装、`df2_tap_rows_strided_bf16` 共减 441 行。
+- 验证（CUDA 后端）：`test_compute_plan` 4751 全过；`test_modules` 830 全过；`test_module_kernels` 116/31、
+  `test_module_bitwise` 42/7、`qwen4-block-test` 21/24，与基线失败集合一致，无回归。
