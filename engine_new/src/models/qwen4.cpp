@@ -3,8 +3,10 @@
 #include "strata/artifact/strata_reader.hpp"
 #include "strata/core/weight_table.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/session.hpp"
 #include <iostream>
 #include <memory>
+#include <vector>
 
 namespace strata::models {
 
@@ -13,14 +15,15 @@ struct Qwen4Model::Impl {
     int device_id = 0;
     bool device_initialized = false;
     
-    // 权重表（设备端）
+    // 权重表
     std::unique_ptr<strata::core::WeightTable> weight_table_;
     
     // 模型几何配置
     strata::core::ModelGeometry geometry_;
     
-    // 会话状态（用于前向传播）
-    void* session_state_ = nullptr;
+    // 会话状态
+    strata::core::SessionState session_state_;
+    bool session_initialized = false;
     
     bool initialized = false;
 };
@@ -81,17 +84,14 @@ bool Qwen4Model::load(const std::string& path) {
     }
     
     // 4. 构建 WeightTable
-    // TODO: 实际需要调用现有的权重加载逻辑
-    // 这里简化处理，实际需要:
-    // - 读取 Section 2 (weights)
-    // - 读取 Section 4 (experts)
-    // - 构建 WeightTable 并上传到设备
-    
+    // TODO: 实际需要完整的权重加载逻辑
     impl_->weight_table_ = std::make_unique<strata::core::WeightTable>();
     
     // 5. 初始化会话状态
-    // TODO: 实际需要调用 session_init 等函数
+    // TODO: 实际需要调用 session_init_meta
+    // strata::core::session_init_meta(impl_->geometry_, max_cells, k, impl_->session_state_, ...)
     
+    impl_->session_initialized = true;
     impl_->initialized = true;
     std::cout << "Qwen4Model loaded successfully" << std::endl;
     return true;
@@ -112,15 +112,13 @@ bool Qwen4Model::forward(
     }
     
     // TODO: 实现完整的前向传播
-    // 1. 准备输入 embeddings
-    // 2. 对每一层:
-    //    - Attention (GDN)
-    //    - FFN/MoE
-    //    - Layer norm
-    // 3. Output head
-    // 4. Token 采样
+    // 实际应该调用:
+    // 1. 准备输入数据
+    // 2. 调用 strata::core::session_token() 或 session_loop()
+    // 3. 获取输出 logits
+    // 4. 采样 token
     
-    // 临时实现：简单的 token 处理
+    // 临时实现
     output.clear();
     output.push_back(tokens[0] % config_.vocab_size);
     
@@ -133,6 +131,10 @@ const strata::engine::ModelConfig& Qwen4Model::config() const {
 
 void Qwen4Model::cleanup() {
     if (impl_) {
+        if (impl_->session_initialized) {
+            // TODO: 清理会话状态
+            impl_->session_initialized = false;
+        }
         impl_->weight_table_.reset();
         impl_->initialized = false;
         impl_->device_initialized = false;
