@@ -30,9 +30,9 @@ double clamp01(double v) noexcept {
     return std::max(0.0, std::min(1.0, v));
 }
 
-double estimate_initial_share(double link_gbs, int cpu_workers, bool discrete, bool defaults_026,
+double estimate_initial_share(double link_gbs, int cpu_workers, bool defaults_026,
                               bool k_rule_on, const CpuMoePolicyThresholds& thr) noexcept {
-    const double ceiling = (discrete && !defaults_026) ? thr.share_ceiling : strata::kPcieCeilingShipped;
+    const double ceiling = defaults_026 ? strata::kPcieCeilingShipped : thr.share_ceiling;
     const double floor_v = thr.share_floor;
     if (!(link_gbs > 0.0)) return clamp01(std::min(ceiling, std::max(floor_v, 0.25)));
     // Conservative startup throughput model for CPU-miss workers (~4.0 GB/s of expert bytes per core, capped at 65 GB/s).
@@ -178,7 +178,7 @@ CpuMoeActivationPlan plan_cpu_moe_activation(const CpuMoeActivationInput& in) no
     const int eff_workers = (p.worker_override > 0) ? p.worker_override : std::max(1, in.cpu_workers);
     if (in.link_gbs > 0.0) {
         p.initial_pcie_frac = estimate_initial_share(
-            in.link_gbs, eff_workers, in.discrete_gpu, in.defaults_026, in.k_rule_on, in.thr);
+            in.link_gbs, eff_workers, in.defaults_026, in.k_rule_on, in.thr);
     } else {
         p.initial_pcie_frac = clamp01(in.fallback_pcie_frac);
     }
@@ -196,13 +196,12 @@ CpuMoeActivationPlan plan_cpu_moe_activation(const CpuMoeActivationInput& in) no
 }
 
 void CpuMoeMissPool::configure(const CpuMoeActivationPlan& plan, double link_gbs, double avg_blob_bytes,
-                               int batch_slots, int staging_cap, bool discrete_gpu, bool defaults_026,
+                               int batch_slots, int staging_cap, bool defaults_026,
                                bool k_rule_on, bool force_cpu_on,
                                const CpuMoePolicyThresholds& thr) noexcept {
     dormant_          = plan.dormant;
     cpu_miss_enabled_ = plan.cpu_miss_enabled;
     calib_on_         = !plan.dormant && plan.self_calibrate && link_gbs > 0.0 && avg_blob_bytes > 0.0;
-    discrete_         = discrete_gpu;
     defaults_026_     = defaults_026;
     k_rule_on_        = k_rule_on;
     force_cpu_on_     = force_cpu_on;
@@ -276,7 +275,7 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     // read once from RAM, and GPU PCIe staging also copies each distinct blob once -- so both sides
     // amortize blob bytes identically and link_gbs vs cpu_gbs remains directly comparable!
     const double cpu_gbs = blob_bytes_ / (tc_us * 1e-6) / 1e9;
-    const double ceiling = (discrete_ && !defaults_026_) ? thr_.share_ceiling : strata::kPcieCeilingShipped;
+    const double ceiling = defaults_026_ ? strata::kPcieCeilingShipped : thr_.share_ceiling;
 
     // Self-calibration guard for PCIe 3.0/4.0/5.0 links (>= cpu_off_link_gbs, default 10 GB/s):
     // When the host CPU pool is substantially slower than the PCIe link AND the window is narrow enough
@@ -291,7 +290,7 @@ double CpuMoeMissPool::on_window(double ms_run, int64_t jobs, double cur_frac,
     const bool link_beats_cpu = (link_gbs_ >= 20.0)
         ? (link_gbs_ >= thr_.fast_link_ratio * cpu_gbs && (cpu_gbs < 18.0 || link_gbs_ >= 1.35 * cpu_gbs))
         : (link_gbs_ >= 1.50 * cpu_gbs);
-    const bool fast_dma_wins = discrete_ && !defaults_026_ && !force_cpu_on_ &&
+    const bool fast_dma_wins = !defaults_026_ && !force_cpu_on_ &&
                                link_gbs_ >= thr_.cpu_off_link_gbs &&
                                avg_rows <= (double) thr_.batch_dma_max_rows &&
                                link_beats_cpu;

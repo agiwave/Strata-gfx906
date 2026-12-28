@@ -58,18 +58,15 @@ struct CpuMoeActivationInput {
     int    cpu_workers         = 0;     ///< participating CPU threads (pool workers + host if host_works)
     int    batch_slots         = 0;     ///< configured --batch slots (0/1 = single-slot, >= 2 = concurrent batch)
     int    staging_cap         = 16;    ///< max PCIe blobs GPU staging buffer holds per layer
-    bool   discrete_gpu        = true;  ///< false on integrated UMA APUs
     bool   defaults_026        = false; ///< STRATA_DEFAULTS=026 rollback switch
     bool   pcie_explicit       = false; ///< user explicitly passed --pcie-frac
     double explicit_pcie_frac  = -1.0;  ///< user's --pcie-frac value when pcie_explicit == true
     bool   deterministic       = false; ///< --deterministic / STRATA_DETERMINISTIC=1
-    bool   pcie_capable        = true;  ///< false when host experts are not PCIe-DMA-accessible (e.g. SYCL xe without --stream-experts)
+    bool   pcie_capable        = true;  ///< false when host experts are not PCIe-DMA-accessible
     bool   user_device_hits    = false; ///< true ONLY when user explicitly set STRATA_VERIFY_DEVICE_HITS
     bool   auto_device_hits    = false; ///< true when per-arch defaults auto-injected STRATA_VERIFY_DEVICE_HITS=1
     bool   pcie_frac_old       = false; ///< STRATA_PCIE_FRAC_DEFAULT=old
     bool   k_rule_on           = true;  ///< pcie_k_rule_default(...)
-    bool   hip_build           = false;
-    bool   sycl_build          = false;
     double fallback_pcie_frac  = 0.55;  ///< existing probed/base share when link_gbs <= 0 or rollback
     CpuMoePolicyThresholds thr{};
 };
@@ -93,7 +90,7 @@ CpuMoeActivationPlan plan_cpu_moe_activation(const CpuMoeActivationInput& in) no
 class CpuMoeMissPool {
 public:
     void configure(const CpuMoeActivationPlan& plan, double link_gbs, double avg_blob_bytes,
-                   int batch_slots, int staging_cap, bool discrete_gpu, bool defaults_026,
+                   int batch_slots, int staging_cap, bool defaults_026,
                    bool k_rule_on, bool force_cpu_on,
                    const CpuMoePolicyThresholds& thr = {}) noexcept;
 
@@ -122,7 +119,6 @@ private:
     bool   dormant_          = true;
     bool   cpu_miss_enabled_ = false;
     bool   calib_on_         = false;
-    bool   discrete_         = true;
     bool   defaults_026_     = false;
     bool   k_rule_on_        = true;
     bool   force_cpu_on_     = false;

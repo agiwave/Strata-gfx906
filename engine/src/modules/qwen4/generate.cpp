@@ -11571,7 +11571,6 @@ int strata_program_generate_main(int argc, char** argv) {
         moe_in.cpu_workers        = pool.workers() + (pool.host_works() ? 1 : 0);
         moe_in.batch_slots        = o.batch;
         moe_in.staging_cap        = drive.d.plan ? (int) drive.d.plan->staging_cap : 16;
-        moe_in.discrete_gpu       = spill_discrete_gpu();
         moe_in.defaults_026       = strata::qwen_defaults_026();
         moe_in.pcie_explicit      = pcie_given;
         moe_in.explicit_pcie_frac = o.pcie_frac;
@@ -11700,7 +11699,7 @@ int strata_program_generate_main(int argc, char** argv) {
             cpu_moe_pool.configure(
                 moe_plan, o.pcie_probe_gbps, avg_blob, o.batch,
                 drive.d.plan ? (int) drive.d.plan->staging_cap : 16,
-                spill_discrete_gpu(), strata::qwen_defaults_026(), k_rule_serve,
+                strata::qwen_defaults_026(), k_rule_serve,
                 cpu_exp_cfg.mode == strata::core::CpuExpertsMode::Fixed, thr);
             pcie_auto.sync();
         }
@@ -26193,7 +26192,6 @@ int strata_program_generate_main(int argc, char** argv) {
             cli_in.cpu_workers        = pool.workers() + (pool.host_works() ? 1 : 0);
             cli_in.batch_slots        = o.batch;
             cli_in.staging_cap        = drive.d.plan ? (int) drive.d.plan->staging_cap : 16;
-            cli_in.discrete_gpu       = spill_discrete_gpu();
             cli_in.defaults_026       = strata::qwen_defaults_026();
             cli_in.pcie_explicit      = pcie_given;
             cli_in.explicit_pcie_frac = o.pcie_frac;
