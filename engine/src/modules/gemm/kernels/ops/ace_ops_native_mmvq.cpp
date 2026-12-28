@@ -743,6 +743,14 @@ bool wave_launch_dyn(int ggml_type, const void* weights, const void* x_q8_1, flo
     case 20: wave_launch_dyn_t<20>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
     case 23: wave_launch_dyn_t<23>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
     case 42: wave_launch_dyn_t<42>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 7: wave_launch_dyn_t<7>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 16: wave_launch_dyn_t<16>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 17: wave_launch_dyn_t<17>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 18: wave_launch_dyn_t<18>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 19: wave_launch_dyn_t<19>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 21: wave_launch_dyn_t<21>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 22: wave_launch_dyn_t<22>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
+    case 29: wave_launch_dyn_t<29>(weights, x_q8_1, y, n_in, n_out, ncols, s); return true;
     default: return false;
     }
 }
@@ -2310,7 +2318,9 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 7: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 7:
+        STRATA_WAVE_MMVQ_DYN(7)
+        iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 8:
         if (q8_tc_exact_v2_launch(weights, x_q8_1, y, n_in, n_out, ncols, stream)) break;
         native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -2324,8 +2334,10 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 21:
         if (rdna_kq_mmvq(21, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); break; }
+        STRATA_WAVE_MMVQ_DYN(21)
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 16: case 17: case 18: case 19: case 22: case 29:
+        STRATA_WAVE_MMVQ_DYN(ggml_type)
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }

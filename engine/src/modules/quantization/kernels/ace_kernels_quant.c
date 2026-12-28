@@ -1755,7 +1755,10 @@ ACE_KERNEL(NAME, \
  *   Q4_K/Q5_K：256 元素/块，16 个子点积（iqs=2s，各 16 元素）；
  *   Q6_K：256 元素/块，32 个子点积（iqs=s，各 8 元素）；
  *   IQ4_XS：256 元素/块，8 个子点积（iqs=4s，各 32 元素）；
- *   Q2_0：64 元素/块，2 个子点积（iqs=s，各 32 元素）。 */
+ *   Q2_0：64 元素/块，2 个子点积（iqs=s，各 32 元素）；
+ *   Q5_1：32 元素/块，2 个子点积（iqs=2s，各 16 元素）；
+ *   IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S：256 元素/块，8 个子点积（iqs=2s，各 32 元素）；
+ *   IQ1_S/IQ1_M：256 元素/块，8 个子点积（iqs=s，各 32 元素）。 */
 DEF_MMVQ_DYN(ace_mmvq_dyn_q4_0,   2,  32,  18, 2 * (s), strata_ace_dot_q40)
 DEF_MMVQ_DYN(ace_mmvq_dyn_q5_0,   2,  32,  22, 2 * (s), strata_ace_dot_q50)
 DEF_MMVQ_DYN(ace_mmvq_dyn_q3_k,   16, 256, 110, (s),    strata_ace_dot_q3k)
@@ -1765,6 +1768,14 @@ DEF_MMVQ_DYN(ace_mmvq_dyn_q6_k,   32, 256, 210, (s),    strata_ace_dot_q6k)
 DEF_MMVQ_DYN(ace_mmvq_dyn_iq4_nl, 2,  32,  18, 2 * (s), strata_ace_dot_iq4nl)
 DEF_MMVQ_DYN(ace_mmvq_dyn_iq4_xs, 8,  256, 136, 4 * (s), strata_ace_dot_iq4xs)
 DEF_MMVQ_DYN(ace_mmvq_dyn_q2_0,   2,  64,  18, (s),    strata_ace_dot_q20)
+DEF_MMVQ_DYN(ace_mmvq_dyn_q5_1,   2,  32,  24, 2 * (s), strata_ace_dot_q51)
+DEF_MMVQ_DYN(ace_mmvq_dyn_iq2_xxs, 8, 256, 66, 2 * (s), strata_ace_dot_iq2xxs)
+DEF_MMVQ_DYN(ace_mmvq_dyn_iq2_xs,  8, 256, 74, 2 * (s), strata_ace_dot_iq2xs)
+DEF_MMVQ_DYN(ace_mmvq_dyn_iq3_xxs, 8, 256, 98, 2 * (s), strata_ace_dot_iq3xxs)
+DEF_MMVQ_DYN(ace_mmvq_dyn_iq1_s,   8, 256, 50, (s),    strata_ace_dot_iq1s)
+DEF_MMVQ_DYN(ace_mmvq_dyn_iq3_s,   8, 256, 110, 2 * (s), strata_ace_dot_iq3s)
+DEF_MMVQ_DYN(ace_mmvq_dyn_iq2_s,   8, 256, 82, 2 * (s), strata_ace_dot_iq2s)
+DEF_MMVQ_DYN(ace_mmvq_dyn_iq1_m,   8, 256, 56, (s),    strata_ace_dot_iq1m)
 #undef DEF_MMVQ_DYN
 
 ace_kernel_t strata_ace_get_mmvq_dyn_q4_0(void) { return _ace_get_ace_mmvq_dyn_q4_0(); }
@@ -1776,3 +1787,11 @@ ace_kernel_t strata_ace_get_mmvq_dyn_q6_k(void) { return _ace_get_ace_mmvq_dyn_q
 ace_kernel_t strata_ace_get_mmvq_dyn_iq4_nl(void) { return _ace_get_ace_mmvq_dyn_iq4_nl(); }
 ace_kernel_t strata_ace_get_mmvq_dyn_iq4_xs(void) { return _ace_get_ace_mmvq_dyn_iq4_xs(); }
 ace_kernel_t strata_ace_get_mmvq_dyn_q2_0(void) { return _ace_get_ace_mmvq_dyn_q2_0(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_q5_1(void) { return _ace_get_ace_mmvq_dyn_q5_1(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_iq2_xxs(void) { return _ace_get_ace_mmvq_dyn_iq2_xxs(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_iq2_xs(void) { return _ace_get_ace_mmvq_dyn_iq2_xs(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_iq3_xxs(void) { return _ace_get_ace_mmvq_dyn_iq3_xxs(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_iq1_s(void) { return _ace_get_ace_mmvq_dyn_iq1_s(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_iq3_s(void) { return _ace_get_ace_mmvq_dyn_iq3_s(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_iq2_s(void) { return _ace_get_ace_mmvq_dyn_iq2_s(); }
+ace_kernel_t strata_ace_get_mmvq_dyn_iq1_m(void) { return _ace_get_ace_mmvq_dyn_iq1_m(); }

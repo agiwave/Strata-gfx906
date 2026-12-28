@@ -154,6 +154,14 @@ ace_kernel_t strata_ace_get_mmvq_dyn_q6_k(void);
 ace_kernel_t strata_ace_get_mmvq_dyn_iq4_nl(void);
 ace_kernel_t strata_ace_get_mmvq_dyn_iq4_xs(void);
 ace_kernel_t strata_ace_get_mmvq_dyn_q2_0(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_q5_1(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_iq2_xxs(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_iq2_xs(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_iq3_xxs(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_iq1_s(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_iq3_s(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_iq2_s(void);
+ace_kernel_t strata_ace_get_mmvq_dyn_iq1_m(void);
 namespace strata { namespace ace { namespace {
 
 
@@ -574,6 +582,14 @@ static const AceKernelDesc kDescs[] = {
     { strata_ace_get_mmvq_dyn_iq4_nl, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
     { strata_ace_get_mmvq_dyn_iq4_xs, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
     { strata_ace_get_mmvq_dyn_q2_0, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_q5_1, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_iq2_xxs, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_iq2_xs, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_iq3_xxs, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_iq1_s, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_iq3_s, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_iq2_s, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
+    { strata_ace_get_mmvq_dyn_iq1_m, ACE_DTYPE_FLOAT32, mmvq_dyn_args, 6, nullptr, mmvq_dyn_filter, false },
 };
 
 static const DescKey kKeys[] = {
@@ -700,6 +716,14 @@ static const DescKey kKeys[] = {
     { "native_mmvq_dyn_kernel", "20", 120 },
     { "native_mmvq_dyn_kernel", "23", 121 },
     { "native_mmvq_dyn_kernel", "42", 122 },
+    { "native_mmvq_dyn_kernel", "7", 123 },
+    { "native_mmvq_dyn_kernel", "16", 124 },
+    { "native_mmvq_dyn_kernel", "17", 125 },
+    { "native_mmvq_dyn_kernel", "18", 126 },
+    { "native_mmvq_dyn_kernel", "19", 127 },
+    { "native_mmvq_dyn_kernel", "21", 128 },
+    { "native_mmvq_dyn_kernel", "22", 129 },
+    { "native_mmvq_dyn_kernel", "29", 130 },
 };
 
 }  // namespace

@@ -83,6 +83,7 @@ namespace strata::kernels::s26ts {
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 
@@ -1435,17 +1436,12 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
 }
 
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
-    const size_t rb = iq_row_bytes(t, n_in);
-    strata::rt::Stream s = (strata::rt::Stream) stream;
-    const auto* W = (const uint8_t*) w;
-    const auto* X = (const block_q8_1*) x_q8_1;
-    switch (t) {
-#define STRATA_MMVQ(T) case T: launch_mmvq<T>(W, rb, X, y, n_in, n_out, ncols, s); break;
-        STRATA_MMVQ_FMTS(STRATA_MMVQ)
-#undef STRATA_MMVQ
-        default: std::fprintf(stderr, "iq_mmvq: type %d is not supported\n", t); std::exit(1);
-    }
-    check("iq_mmvq");
+    // IQ 类型的原生 MMVQ 由 ACE dyn wave 内核承担（见 ace_ops_native_mmvq.cpp 的
+    // STRATA_WAVE_MMVQ_DYN 分发，仅在 g_wave_off 关闭时到达此处）。本入口在 ACE 上
+    // 没有可执行实现（launch_mmvq 各分支均为 unsupported_kernel 占位），对未支持
+    // 类型干净抛错返回，而非 std::exit 终止进程。
+    (void) w; (void) x_q8_1; (void) y; (void) n_in; (void) n_out; (void) ncols; (void) stream;
+    throw std::invalid_argument("iq_mmvq: no native ACE MMVQ implementation for GGML type " + std::to_string(t));
 }
 
 namespace {
