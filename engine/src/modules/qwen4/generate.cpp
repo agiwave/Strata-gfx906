@@ -19735,9 +19735,7 @@ int strata_program_generate_main(int argc, char** argv) {
                         strata::core::ConversationRestore::restored) {
                     if (strata::core::shared_kv_is_pool_oom_error(err) && strata::rt::peek_error() == strata::rt::Ok) {
                         release_main_shared_kv();
-                        strata::runtime::llm::verbose_print( "strata serve: %s\n", err.c_str());
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
+                        strata::runtime::llm::print_serve_error(err.c_str());
                         continue;
                     }
                     // validated above and guarded while parking: a failure here is fatal, as for a whole restore
@@ -19792,9 +19790,7 @@ int strata_program_generate_main(int argc, char** argv) {
                         (void) conversations.put(std::move(*incoming));
                         incoming.reset();
                         release_main_shared_kv();
-                        strata::runtime::llm::verbose_print( "strata serve: %s\n", err.c_str());
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
+                        strata::runtime::llm::print_serve_error(err.c_str());
                         continue;
                     }
                     // Already prevalidated above: a failure here is fatal, never
@@ -19822,9 +19818,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     (void) conversations.put(std::move(*incoming));
                     incoming.reset();
                     release_main_shared_kv();
-                    strata::runtime::llm::verbose_print( "strata serve: %s\n", err.c_str());
-                    std::printf("ERR %s\n", err.c_str());
-                    std::fflush(stdout);
+                    strata::runtime::llm::print_serve_error(err.c_str());
                     continue;
                 }
                 if (use_mtp && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_VERIFY") != nullptr) {
@@ -22327,9 +22321,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     }
                     if (yielded_at < 0 && (batch_fatal || !stop_req.load())) {
                         exit_if_gpu_fatal(err);
-                        strata::runtime::llm::verbose_print( "strata serve: %s\n", err.c_str());
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
+                        strata::runtime::llm::print_serve_error(err.c_str());
                         std::fflush(stderr);
                         // #224: a CUDA fault (an illegal address) poisons the context for the whole process, and
                         // unwinding the destructors on it could hang until the 60 s watchdog: leave at once
@@ -22391,9 +22383,7 @@ int strata_program_generate_main(int argc, char** argv) {
             }
             if (shared_kv_oom_abort) {
                 release_main_shared_kv();
-                strata::runtime::llm::verbose_print( "strata serve: %s\n", err.c_str());
-                std::printf("ERR %s\n", err.c_str());
-                std::fflush(stdout);
+                strata::runtime::llm::print_serve_error(err.c_str());
                 continue;
             }
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
@@ -24681,9 +24671,7 @@ int strata_program_generate_main(int argc, char** argv) {
             }
             if (solo_shared_kv_oom) {
                 release_main_shared_kv();
-                strata::runtime::llm::verbose_print( "strata serve: %s\n", err.c_str());
-                std::printf("ERR %s\n", err.c_str());
-                std::fflush(stdout);
+                strata::runtime::llm::print_serve_error(err.c_str());
                 continue;
             }
             if (dec_timing && dec_windows > 0) {

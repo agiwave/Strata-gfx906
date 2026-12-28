@@ -26,4 +26,17 @@ inline void verbose_print(const char* fmt, ...) {
     va_end(args);
 }
 
+// 统一的错误处理输出
+inline void print_serve_error(const char* err) {
+    verbose_print("strata serve: %s\n", err);
+    std::printf("ERR %s\n", err);
+    std::fflush(stdout);
+}
+
+inline void print_generate_error(const char* err) {
+    verbose_print("strata generate: %s\n", err);
+    std::printf("ERR %s\n", err);
+    std::fflush(stdout);
+}
+
 } // namespace strata::runtime::llm
