@@ -118,15 +118,6 @@ void Prefill::release() {
     impl_->steps_up.release();
     impl_->tok_up.release();
     impl_->up_ring.release();
-    if (impl_->cpu_x_stream) { (void) strata::rt::stream_sync(impl_->cpu_x_stream); (void) strata::rt::stream_destroy(impl_->cpu_x_stream); }
-    if (impl_->cpu_x_ready) (void) strata::rt::event_destroy(impl_->cpu_x_ready);
-    if (impl_->cpu_x_done) (void) strata::rt::event_destroy(impl_->cpu_x_done);
-    for (float* p : {impl_->cpu_x, impl_->cpu_rows, impl_->cpu_ones})
-        if (p) strata::rt::free_host(p);
-    for (strata::rt::Event e : impl_->cpu_ev)
-        if (e) strata::rt::event_destroy(e);
-    for (strata::rt::Event e : impl_->cpu_wall)
-        if (e) strata::rt::event_destroy(e);
     for (void* p : impl_->owned) strata::rt::free(p);
 }
 
@@ -879,19 +870,6 @@ int64_t Prefill::ring_max_slots() {
 }
 
 int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chunk); }
-void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
-void Prefill::arm_cpu_share(bool applies) {
-    if (applies && cpu_share_on()) g_stream_min_share = cpu_share_max();
-    {   // the floor is final now (the card answered before this call): the start-up line of a build without MMQ
-        std::lock_guard<std::mutex> lk(g_own_line_mu);
-        g_own_line.mark_ready();
-    }
-    own_only_line_flush();
-}
-
-void Prefill::set_share_blocked(bool blocked) { g_share_blocked.store(blocked, std::memory_order_release); }
-
-bool Prefill::cpu_share_balancing() { return cpu_share_env() < 0.0; }
 bool Prefill::ring_bytes_enabled() { return ring_bytes_on(); }
 size_t Prefill::slot_guard_bytes() { return mmq::direct_slot_guard(); }
 
@@ -1448,17 +1426,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const strata::kernels::cpu::ExpertLayout& lay0 = strata::kernels::cpu::expert_layout();
         const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
-        // the CPU share: this chunk takes the pool if no other stage of a layer split has it now (released at the end
-        // of the chunk, after the last layer's CPU thread is joined)
-        struct PoolHold {
-            bool held = false;
-            ~PoolHold() { if (held) g_cpu_pool_busy.store(false, std::memory_order_release); }
-        } pool_hold;
-        if (cpu_pool_ != nullptr && cpu_share_on() && !stream_all && !pipe_chunked &&
-            !g_share_blocked.load(std::memory_order_acquire)) {
-            bool expect = false;
-            pool_hold.held = g_cpu_pool_busy.compare_exchange_strong(expect, true, std::memory_order_acq_rel);
-        }
         const bool ps_on = stream_all && m.pp && m.pp->ps_frac > 0.0;
         if (m.pp && !ps_on) m.pp->ps_flag.clear();
         // multi-GPU: the peer's ring - issue its copies up to `limit` / give entries back (the peer device is current)
@@ -2544,17 +2511,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     size_t n_order = 0;                   // the routed experts (the debug report; unknown when fused)
                     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
-                    // set_cpu_pool: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm), computed on a thread
-                    // that reads on_cpu: declared first, so the future (which waits for the thread) goes first
-                    std::vector<char> on_cpu;
-                    std::vector<const uint8_t*> cpu_blob;   // the CPU experts' blobs, taken on this thread (the source is not thread-safe)
-                    double cpu_ms = 0;                    // the thread's time (the measured share)
-                    std::future<bool> cpu_fut;
-                    bool cpu_x_async = false;
-                    int64_t rows_cpu = 0, n_cpu = 0, n_stream = 0, cpu_at = 0;   // cpu_at: the CPU's first row of Dm
-                    bool cpu_arm = true;                  // auto: this layer may share (false: the arm without)
-                    int cpu_set = -1;                     // auto: the wall events' set, -1 when not measured
-                    bool cpu_cold = false;                // auto: one-time costs in the window (no reading)
                     if (fused_l) {
                         constexpr int kTypeNvfp4 = (int) strata::quant::Type::NVFP4;
                         const bool fp4_nat = fused_nat && !had_gu && !had_d && mmq_gt == kTypeNvfp4 &&
@@ -2698,129 +2654,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             err = "prefill: the routed ids' download failed";   // #1996
                             return false;
                         }
-                        bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
-                                         lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
-                        
-                        // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
-                        // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
-                        // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
-                        // failing the request.
-                        auto cpu_share_off = [&](const char* what) {
-                            m.cpu_dead = true;
-                            cpu_maybe = false;
-                            std::fprintf(stderr, "prefill: the CPU share is off for this run: the host could not give %s "
-                                                 "(RAM is short); the GPU streams every expert\n", what);
-                        };
-                        // auto shares only while the layers that share cost less per non-resident expert than their
-                        // neighbours that do not.  #1282 (RX 7900 GRE + 5700X3D): every share lost, auto's 0.47 by
-                        // 4.5%, the host's issue time per streamed expert rising 107 -> 200 us with the CPU busy -
-                        // a cost g / (c + g) cannot see, as both sides are measured with the share on.  The first
-                        // eligible layers alternate, without first, until CPU_MIN_RATIOS ratios are in; then the
-                        // cheaper arm, and every CPU_PROBE-th layer the other one (a prime: the probes move across
-                        // the layers from one chunk to the next), so both stay measured.
-                        if (cpu_maybe &&cpu_share_env() < 0.0       ) {
-                            constexpr int64_t CPU_PROBE = 29;
-                            constexpr int CPU_MIN_RATIOS = 3;
-                            const int64_t i = m.cpu_layers++;
-                            cpu_arm = m.cpu_nratio < CPU_MIN_RATIOS ? (i & 1) != 0 : (i % CPU_PROBE == 0) != m.cpu_gate;
-                            if (m.cpu_first_l < 0) m.cpu_first_l = l;
-                            cpu_cold = l == m.cpu_first_l;
-                            if (m.cpu_wall[0] == nullptr)
-                                for (strata::rt::Event& e : m.cpu_wall) strata::rt::event_create(&e);
-                            cpu_set = (int) (i & 1);
-                            strata::rt::event_record(m.cpu_wall[2 * cpu_set], m.cs);
-                        }
-                        if (cpu_maybe && cpu_arm) {
-                            const size_t want = (size_t) T * N;
-                            if (m.cpu_x_n < want) {
-                                cpu_cold = true;
-                                if (m.cpu_x) strata::rt::free_host(m.cpu_x);
-                                m.cpu_x = nullptr;
-                                m.cpu_x_n = 0;
-                                if (strata::rt::host_alloc((void**) &m.cpu_x, want * sizeof(float), strata::rt::HostAllocDefault) != strata::rt::Ok) {
-                                    (void) strata::rt::last_error();
-                                    m.cpu_x = nullptr;
-                                    cpu_share_off("the activation buffer");
-                                } else {
-                                    m.cpu_x_n = want;
-                                }
-                            }
-                            if (cpu_maybe) {
-                                if (m.cpu_x_stream != nullptr && m.cpu_x_ready != nullptr && m.cpu_x_done != nullptr) {
-                                    strata::rt::event_record(m.cpu_x_ready, m.cs);
-                                    strata::rt::stream_wait_event(m.cpu_x_stream, m.cpu_x_ready, 0);
-                                    strata::rt::memcpy_async(m.cpu_x, m.mixed, want * sizeof(float), strata::rt::CopyDeviceToHost, m.cpu_x_stream);
-                                    strata::rt::event_record(m.cpu_x_done, m.cpu_x_stream);
-                                    cpu_x_async = true;
-                                } else {
-                                    strata::rt::memcpy_async(m.cpu_x, m.mixed, want * sizeof(float), strata::rt::CopyDeviceToHost, m.cs);
-                                }
-                            }
-                        }
-                        // #579: a stall here is the GPU (this layer's attention and router, or the previous layer's
-                        // work), not the host: the watchdog's report says so (only its text changes)
-                        core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
-                                          l, p0);
-                        strata::rt::stream_sync(m.cs);
-                        core::progress_at("reading the prompt (batched): layer", l, p0);
-                        if (on_routes) on_routes(l, ids_h, T * K);   // 149-prefetch: the RAM policy's prompt seed
-                        if (cpu_maybe) {   // the rows buffer, once, at its largest (an expert takes at most MAXT tokens' rows)
-                            const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
-                            const size_t cap = (false
-                                ? (size_t) std::min<int64_t>({T * K, nt_cap * m.g->n_expert, share_rows_max()})
-                                : (size_t) std::min<int64_t>(T * K, (int64_t) strata::kernels::cpu::MAXT * m.g->n_expert)) * N;
-                            if (m.cpu_rows_n < cap) {
-                                if (m.cpu_rows) strata::rt::free_host(m.cpu_rows);
-                                m.cpu_rows = nullptr;
-                                m.cpu_rows_n = 0;
-                                if (strata::rt::host_alloc((void**) &m.cpu_rows, cap * sizeof(float), strata::rt::HostAllocDefault) != strata::rt::Ok) {
-                                    (void) strata::rt::last_error();
-                                    m.cpu_rows = nullptr;
-                                    cpu_share_off("the rows buffer");
-                                } else {
-                                    m.cpu_rows_n = cap;
-                                }
-                            }
-                        }
-                        if (m.cpu_pend) {   // the measured share: the last CPU-sharing layer's GPU time is final now
-                            m.cpu_pend = false;
-                            float g_ms = 0;
-                            if (strata::rt::event_elapsed_time(&g_ms, m.cpu_ev[0], m.cpu_ev[1]) == strata::rt::Ok) {
-                                constexpr double a = 0.25;
-                                const double c = m.pend_cpu_ms / (double) m.pend_n_cpu, g = g_ms / (double) m.pend_n_gpu;
-                                m.cpu_c_ms = m.cpu_c_ms > 0 ? m.cpu_c_ms + a * (c - m.cpu_c_ms) : c;
-                                m.cpu_g_ms = m.cpu_g_ms > 0 ? m.cpu_g_ms + a * (g - m.cpu_g_ms) : g;
-                                  {
-                                    m.cpu_share_now = std::clamp(m.cpu_g_ms / (m.cpu_c_ms + m.cpu_g_ms), 0.05, 0.9);
-                                }
-                                stats_.cpu_share_balanced = m.cpu_share_now;
-                                ++stats_.cpu_share_readings;
-                            }
-                        }
-                        if (m.pend_wall) {   // the last eligible layer's wall, and its ratio to the one before it
-                            float w_ms = 0;
-                            if (strata::rt::event_elapsed_time(&w_ms, m.cpu_wall[2 * m.pend_set], m.cpu_wall[2 * m.pend_set + 1]) == strata::rt::Ok) {
-                                const double w = w_ms / (double) m.pend_wall_n;
-                                if (m.last_arm != 0 && m.last_arm != m.pend_wall && m.pend_l > m.last_l) {   // same chunk
-                                    std::rotate(m.cpu_ratio, m.cpu_ratio + 1, m.cpu_ratio + Impl::CPU_RATIOS);
-                                    m.cpu_ratio[Impl::CPU_RATIOS - 1] = m.pend_wall == 2 ? w / m.last_w : m.last_w / w;
-                                    m.cpu_nratio = std::min(m.cpu_nratio + 1, Impl::CPU_RATIOS);
-                                    double v[Impl::CPU_RATIOS];
-                                    std::copy(m.cpu_ratio + Impl::CPU_RATIOS - m.cpu_nratio, m.cpu_ratio + Impl::CPU_RATIOS, v);
-                                    std::nth_element(v, v + m.cpu_nratio / 2, v + m.cpu_nratio);   // even: the upper one
-                                    m.cpu_gate = v[m.cpu_nratio / 2] < 1.0;
-                                }
-                                // debug: STRATA_DBG_CPU_GATE=1 prints each reading and what the next layers do
-                                if (static const bool dbg = std::getenv("STRATA_DBG_CPU_GATE") != nullptr; dbg)
-                                    std::fprintf(stderr, "cpu gate: layer %d %s, %lld non-resident, %.2f ms (%.4f a expert) -> %s\n",
-                                                 m.pend_l, m.pend_wall == 2 ? "shared" : "not shared", (long long) m.pend_wall_n,
-                                                 w_ms, w, m.cpu_gate ? "share" : "do not share");
-                                m.last_arm = m.pend_wall;
-                                m.last_l = m.pend_l;
-                                m.last_w = w;
-                            }
-                            m.pend_wall = 0;
-                        }
                         pt.fold();
                         if (pe.on) {   // the peer's marks so far are done: the primary waited for its last rows
                             int pd = 0; strata::rt::get_device(&pd); strata::rt::set_device(pe.dev); strata::rt::stream_sync(m.pp->s); pe.fold(); strata::rt::set_device(pd);
@@ -2843,50 +2676,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool pre_peer_i8 = m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr &&
                                                  !fused_l && peer_layer_i8_ok(l);
                         const bool pre_peer = pre_mmq || pre_peer_i8;
-                        // STRATA_PF_PEER_CPU: an expert the peer computes below (streamed to it, or held by it) is not
-                        // the CPU's to take, nor one the primary would stream
-                        auto peer_takes = [&](int32_t e) -> bool {
-                            if (!m.pp || !pre_peer) return false;
-                            const size_t i = (size_t) l * m.g->n_expert + e;
-                            if (!m.pp->ps_flag.empty() && m.pp->ps_flag[i]) return true;
-                            return m.pp->peer != nullptr && m.pp->peer->has(l, e);
-                        };
-                        if (cpu_maybe) {
-                            std::vector<std::pair<int32_t, int32_t>> cand;   // (tokens, expert)
-                            int64_t nstream = 0;
-                            for (int32_t e = 0; e < m.g->n_expert; ++e) {
-                                const int32_t c = m.cnt[(size_t) e];
-                                if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0))
-                                    continue;
-                                if (peer_takes(e)) continue;
-                                ++nstream;
-                                // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
-                                // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages)
-                                if (c <= cpu_share_nt() && (m.src->pinned(l, e) || !m.src->transient(l, e)))
-                                    cand.emplace_back(c, e);
-                            }
-                            std::sort(cand.begin(), cand.end());
-                            const double share = cpu_share_env() >= 0.0 ? cpu_share_env() : cpu_arm ? m.cpu_share_now : 0.0;
-                            const size_t take = std::min(cand.size(), (size_t) std::llround(share * (double) nstream));
-                            n_stream = nstream;
-                            // The CPU thread touches no ExpertSource (its blob() counts reads without a lock, and its
-                            // calls race with this thread's own blob_stable()/pinned() ones): the pointers are taken
-                            // here, and an expert without a stable blob stays on the GPU.
-                            for (size_t i = 0; i < cand.size() && n_cpu < (int64_t) take; ++i) {
-                                const int32_t e = cand[i].second;
-                                if (rows_cpu + cand[i].first > share_rows_max()) break;   // (only a wide group, STRATA_PREFILL_CPU_SHARE_NT, gets near it)
-                                const uint8_t* b = m.src->blob_stable(l, e);
-                                if (b == nullptr) continue;
-                                if (on_cpu.empty()) {
-                                    on_cpu.assign((size_t) m.g->n_expert, 0);
-                                    cpu_blob.assign((size_t) m.g->n_expert, nullptr);
-                                }
-                                on_cpu[(size_t) e] = 1;
-                                cpu_blob[(size_t) e] = b;
-                                rows_cpu += cand[i].first;
-                                ++n_cpu;
-                            }
-                        }
                         // multi-GPU: the rows of the experts the peer computes go last, as one block [peer_at, T*K)
                         std::vector<char> on_peer;
                         int64_t rows_local = T * K, rows_peer = 0;
@@ -2908,10 +2697,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             rows_local = T * K - rows_peer;
                         }
-                        // STRATA_PF_PEER_CPU: beside the peer the CPU's block goes before the peer's, which stays the tail
-                        // (its combine takes every row from back_at on); alone, last as before
                         const bool tier_sort = detail::mmq_tier_sort_requested();
-                        const bool cpu_mid = !on_peer.empty() && !on_cpu.empty();
                         std::vector<int32_t> order_peer_res;
                         if (tier_sort && pre_peer && !on_peer.empty()) {
                             for (int32_t e = 0; e < m.g->n_expert; ++e)
@@ -2924,12 +2710,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         {
                             int32_t r = 0;
                             for (int32_t e = 0; e < m.g->n_expert; ++e)
-                                if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e])) {
+                                if (on_peer.empty() || !on_peer[(size_t) e]) {
                                     m.off[(size_t) e] = r;
                                     r += m.cnt[(size_t) e];
                                 }
-                            for (int32_t e = 0; e < m.g->n_expert && cpu_mid; ++e)   // the CPU's block, before the peer's
-                                if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
                             // the peer's rows in order_peer's order (peer-held, then peer-streamed): its groups need them contiguous
                             if (!order_peer_res.empty()) {
                                 for (int32_t e = 0; e < m.g->n_expert; ++e)
@@ -2942,13 +2726,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     for (int32_t e = 0; e < m.g->n_expert; ++e)
                                         if (on_peer[(size_t) e] == kind) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
                             }
-                            for (int32_t e = 0; e < m.g->n_expert && !on_cpu.empty() && !cpu_mid; ++e)   // the CPU's block, last
-                                if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
                             m.off[(size_t) m.g->n_expert] = r;
-                            rows_local -= rows_cpu;
                         }
-                        cpu_at = cpu_mid ? rows_local : T * K - rows_cpu;              // the CPU's first row
-                        const int64_t peer_at = cpu_mid ? rows_local + rows_cpu : rows_local;       // the peer's first row
+                        const int64_t peer_at = rows_local;       // the peer's first row
                         std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
                         for (int64_t i = 0; i < T * K; ++i) {
                             const int32_t e = ids_h[(size_t) i];
@@ -2960,8 +2740,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         std::vector<int32_t> order, order_peer;
                         if (!order_peer_res.empty()) order_peer = order_peer_res;
                         for (int32_t e = 0; e < m.g->n_expert; ++e)
-                            if (m.cnt[(size_t) e] > 0 && (on_peer.empty() || on_peer[(size_t) e] != 2) &&
-                                (on_cpu.empty() || !on_cpu[(size_t) e])) {
+                            if (m.cnt[(size_t) e] > 0 && (on_peer.empty() || on_peer[(size_t) e] != 2)) {
                                 if (!on_peer.empty() && on_peer[(size_t) e]) {
                                     if (order_peer_res.empty()) order_peer.push_back(e);
                                 } else {
@@ -3072,126 +2851,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                         n_order = order.size();
-                        // set_cpu_pool: the CPU's experts on a thread while this one streams and runs the GPU's; their
-                        // unweighted rows land in Dm's row order, so the combine weights them as any other row
-                        if (rows_cpu > 0) {
-                            const size_t want = (size_t) rows_cpu * N;
-                            if (m.cpu_rows_n < want) {
-                                cpu_cold = true;
-                                if (m.cpu_rows) strata::rt::free_host(m.cpu_rows);
-                                m.cpu_rows = nullptr;
-                                m.cpu_rows_n = 0;
-                                const size_t cap_rows = (size_t) rows_cpu * 2;   // headroom: few reallocations
-                                if (strata::rt::host_alloc((void**) &m.cpu_rows, cap_rows * N * sizeof(float), strata::rt::HostAllocDefault) != strata::rt::Ok) {
-                                    err = "prefill: cannot allocate the CPU experts' rows";
-                                    return false;
-                                }
-                                m.cpu_rows_n = cap_rows * N;
-                            }
-                            // this fork (NVFP4): row_sd 1 for the CPU's rows, which carry s_down already - sized on its
-                            // own, as the rows buffer is now taken once at its largest above (0.1.42)
-                            if (m.cpu_ones_n < (size_t) rows_cpu) {
-                                if (m.cpu_ones) strata::rt::free_host(m.cpu_ones);
-                                m.cpu_ones = nullptr;
-                                m.cpu_ones_n = 0;
-                                const size_t n1 = std::max<size_t>((size_t) rows_cpu * 2, m.cpu_rows_n / N);
-                                if (strata::rt::host_alloc((void**) &m.cpu_ones, n1 * sizeof(float), strata::rt::HostAllocDefault) != strata::rt::Ok) {
-                                    err = "prefill: cannot allocate the CPU experts' row scales";
-                                    return false;
-                                }
-                                std::fill(m.cpu_ones, m.cpu_ones + n1, 1.0f);
-                                m.cpu_ones_n = n1;
-                            }
-                            const int64_t r0c = cpu_at;
-                            const strata::kernels::cpu::NativeFmt& cf = lay.fmt[(size_t) l];
-                            if (cpu_share_env() < 0.0) {
-                                if (m.cpu_ev[0] == nullptr) { strata::rt::event_create(&m.cpu_ev[0]); strata::rt::event_create(&m.cpu_ev[1]); }
-                                strata::rt::event_record(m.cpu_ev[0], m.cs);
-                            }
-                            cpu_fut = std::async(std::launch::async, [&m, &on_cpu, &cpu_blob, &cf, &cpu_ms, src_h, l, T, r0c, rows_cpu, cpu_x_async, this]() -> bool {
-                                const auto t0 = std::chrono::steady_clock::now();
-                                constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
-                                // a Q2_0 layer (gate/up on the pool's Q2_0 kernels): ActQ activations, as decode's
-                                const bool q2 = strata::kernels::cpu::q2_native_kernels(cf.gu_type);
-                                const size_t act_stride = AB;
-                                if (q2 && m.cpu_actq.size() < (size_t) T) m.cpu_actq.resize((size_t) T);
-                                if (!q2 && m.cpu_nact.size() < (size_t) T * act_stride) m.cpu_nact.resize((size_t) T * act_stride);
-                                std::vector<char> need((size_t) T, 0);
-                                std::vector<int32_t> need_toks;
-                                need_toks.reserve((size_t) T);
-                                for (int32_t e = 0; e < m.g->n_expert; ++e)   // the tokens the CPU's experts read
-                                    if (on_cpu[(size_t) e])
-                                        for (int32_t r = 0; r < m.cnt[(size_t) e]; ++r) {
-                                            const int32_t tok = src_h[(size_t) m.off[(size_t) e] + (size_t) r];
-                                            if (!need[(size_t) tok]) { need[(size_t) tok] = 1; need_toks.push_back(tok); }
-                                        }
-                                if (cpu_x_async) {
-                                    if (m.device >= 0) strata::rt::set_device(m.device);
-                                    strata::rt::event_sync(m.cpu_x_done);
-                                }
-                                const int n_need = (int) need_toks.size();
-                                if (n_need >= 64 && cpu_pool_->workers() > 1) {
-                                    constexpr int kTokChunk = 32;
-                                    const int n_tasks = (n_need + kTokChunk - 1) / kTokChunk;
-                                    struct QuantCtx {
-                                        const int32_t* toks;
-                                        int n_need;
-                                        bool q2;
-                                        size_t act_stride;
-                                        const strata::kernels::cpu::NativeFmt* cf;
-                                        const float* cpu_x;
-                                        strata::kernels::cpu::ActQ* actq;
-                                        uint8_t* nact;
-                                    } qctx{need_toks.data(), n_need, q2, act_stride, &cf, m.cpu_x,
-                                           q2 ? m.cpu_actq.data() : nullptr,
-                                           q2 ? nullptr : m.cpu_nact.data()};
-                                    cpu_pool_->run_range(n_tasks, [](void* vp, int tidx) {
-                                        const auto* c = static_cast<const QuantCtx*>(vp);
-                                        const int i0 = tidx * kTokChunk;
-                                        const int i1 = std::min(c->n_need, i0 + kTokChunk);
-                                        for (int i = i0; i < i1; ++i) {
-                                            const int64_t t = c->toks[i];
-                                            if (c->q2)
-                                                strata::kernels::cpu::act_quant_any(c->cpu_x + (size_t) t * N, (int) N, c->actq[(size_t) t]);
-                                            else
-                                                strata::kernels::cpu::native_quant_act(*c->cf, c->cpu_x + (size_t) t * N,
-                                                                                       c->nact + (size_t) t * c->act_stride);
-                                        }
-                                    }, &qctx);
-                                } else {
-                                    for (int i = 0; i < n_need; ++i) {
-                                        const int64_t t = need_toks[i];
-                                        if (q2)
-                                            strata::kernels::cpu::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);
-                                        else
-                                            strata::kernels::cpu::native_quant_act(cf, m.cpu_x + (size_t) t * N,
-                                                                                   m.cpu_nact.data() + (size_t) t * act_stride);
-                                    }
-                                }
-                                m.cpu_jobs.clear();
-                                 {
-                                    for (int32_t e = 0; e < m.g->n_expert; ++e) {
-                                        if (!on_cpu[(size_t) e]) continue;
-                                        // an expert of more than MAXT tokens (STRATA_PREFILL_CPU_SHARE_NT): jobs of MAXT tokens that share its blob; each token's row is the same bits whatever its job
-                                        for (int r0j = 0; r0j < m.cnt[(size_t) e]; r0j += strata::kernels::cpu::MAXT) {
-                                            strata::kernels::cpu::ExpertJobMulti j;
-                                            j.blob = cpu_blob[(size_t) e];
-                                            j.nt = std::min<int>(strata::kernels::cpu::MAXT, m.cnt[(size_t) e] - r0j);
-                                            for (int r = 0; r < j.nt; ++r) {
-                                                const int64_t p = (int64_t) m.off[(size_t) e] + r0j + r;
-                                                if (q2) j.act[r] = &m.cpu_actq[(size_t) src_h[(size_t) p]];
-                                                else j.nact[r] = m.cpu_nact.data() + (size_t) src_h[(size_t) p] * act_stride;
-                                                j.out[r] = m.cpu_rows + (size_t) (p - r0c) * N;
-                                            }
-                                            m.cpu_jobs.push_back(j);
-                                        }
-                                    }
-                                    cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
-                                }
-                                cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                                return true;
-                            });
-                        }
                         if (use_mmq &&mmq_plan().wmma_only[(size_t) l]      ) {
                             err = "prefill: an IQ1_M layer in the MMQ grouping needs the WMMA tiles, which this chunk cannot take";
                             return false;
@@ -3204,16 +2863,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // staging slot), in place of MMQ's per-row quantize, gather, gate/up, SwiGLU, quantize and down.  The activations go to int8
                         // ONCE PER TOKEN (quantize_act_native into Xq, where MMQ wrote a q8_1 copy for each of a token's K rows); the rows' tokens are
                         // src_dev, the groups' relative bounds MMQ's own, H into H, the down rows into Dm at the group's rows (the combine is MMQ's).
-                        // The staging is the resident groups' (STAGE_GRP slots held until the group's launch).  Not (in a build with MMQ) with a layer the CPU share took experts of (share_own_rule.hpp), nor with a peer,
+                        // The staging is the resident groups' (STAGE_GRP slots held until the group's launch).  Not with a peer,
                         // STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4 tails, Hadamard-folded or nibble layers.
-                        const bool fz_staged = !stream_all &&strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) &&lay.native &&!fused_l &&!had_gu &&!had_d &&share_keeps_own_kernels(rows_cpu) &&on_peer.empty() &&!m.pp &&m.group_cap == 0 &&(!lay.fmt[(size_t) l].tail_off ||fused::native_supported(mmq_gt, mmq_dt))&&!(m.cache &&mmq_plan().direct[(size_t) l])&&staged_group_gather() &&staged_group_entry_on() &&MMQ_GROUP <= mmq::kGatherGroupMax &&MMQ_GROUP <= fused::kMaxBatch &&(fused::native_supported(mmq_gt, mmq_dt) ||fp8_supported);
+                        const bool fz_staged = !stream_all &&strata::prefill::staged_entry_layer(use_mmq, fused_only, staged_fo_on()) &&lay.native &&!fused_l &&!had_gu &&!had_d &&on_peer.empty() &&!m.pp &&m.group_cap == 0 &&(!lay.fmt[(size_t) l].tail_off ||fused::native_supported(mmq_gt, mmq_dt))&&!(m.cache &&mmq_plan().direct[(size_t) l])&&staged_group_gather() &&staged_group_entry_on() &&MMQ_GROUP <= mmq::kGatherGroupMax &&MMQ_GROUP <= fused::kMaxBatch &&(fused::native_supported(mmq_gt, mmq_dt) ||fp8_supported);
                         // OWN-I8 (STRATA_EXPERT_I8=1 on any card; unset: the default of the HIP cards gfx1030 / 1031 / 1032, i8_expert_rule.hpp; =0 off): the MMQ groups of a native layer on our own
                         // int8 dot-product kernels (native_expert_i8, src/kernels/cuda/i8_expert.cuh), where MMQ's gather, per-row quantize,
                         // gate/up, SwiGLU, quantize and down run.  The group's experts are read where they are (the cache slot or the ring slot:
                         // the gather's wait and slot release are kept, the copy is not made); the layer's tokens go to q8_1 ONCE per token (fr_xq,
                         // the few-row path's rows) in place of MMQ's per-row copy; SwiGLU and the q8_1 of H are inside the gate/up launch, down
                         // writes the rows of Dm the combine reads.  Not with a layer the fused kernels take (they are the faster path on the
-                        // cards that have them), (in a build with MMQ) a layer the CPU share took experts of, a peer, STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4
+                        // cards that have them), a peer, STRATA_MMQ_DIRECT / _WS, the WMMA tiles, STRATA_PF_GROUP_SCRATCH, NVFP4
                         // tails, Hadamard-folded or nibble layers; and only for groups of 256 entries or more (native_expert_i8_prompt).
                         static const bool i8_group_env = [] {   // the group walk's own switch: the I8 launches ride on it
                             const char* v = std::getenv("STRATA_PREFILL_GROUP_GATHER");
@@ -3226,7 +2885,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         const bool i8_peer_ok = on_peer.empty()
                                                     ? (!m.pp || (m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr))
                                                     : (m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr);
-                        if (lay.native &&strata::kernels::i8_order_allows(fused_l, fz_staged) &&!had_gu &&!had_d &&share_keeps_own_kernels(rows_cpu) &&i8_peer_ok &&m.group_cap == 0 &&(!m.fused_bufs ||!stream_all)&&!lay.fmt[(size_t) l].tail_off &&!(m.cache &&mmq_plan().direct[(size_t) l])&&i8_group_env &&(!order.empty() ||!order_peer.empty())&&m.GU != nullptr &&m.Dm != nullptr &&m.src_dev != nullptr &&m.ids_identity != nullptr               
+                        if (lay.native &&strata::kernels::i8_order_allows(fused_l, fz_staged) &&!had_gu &&!had_d &&i8_peer_ok &&m.group_cap == 0 &&(!m.fused_bufs ||!stream_all)&&!lay.fmt[(size_t) l].tail_off &&!(m.cache &&mmq_plan().direct[(size_t) l])&&i8_group_env &&(!order.empty() ||!order_peer.empty())&&m.GU != nullptr &&m.Dm != nullptr &&m.src_dev != nullptr &&m.ids_identity != nullptr               
                                           
                                       
                                          // the P100 class rule: from the stream floor up the unset default is the FP16 path (i8_expert_rule.hpp); keep peer rows runnable (#9453)
@@ -4378,35 +4037,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     }
                     pt.mark(kPfCombine, cs);
-                    if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
-                        if (cpu_share_env() < 0.0) strata::rt::event_record(m.cpu_ev[1], m.cs);   // after the GPU's expert work
-                        if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }
-                        if (cpu_share_env() < 0.0 && n_stream > n_cpu) {
-                            m.cpu_pend = true;
-                            m.pend_cpu_ms = cpu_ms;
-                            m.pend_n_cpu = n_cpu;
-                            m.pend_n_gpu = n_stream - n_cpu;
-                        }
-                        stats_.cpu_share = cpu_share_env() >= 0.0 ? cpu_share_env() : m.cpu_share_now;
-                        const int64_t r0c = cpu_at;
-                        strata::rt::memcpy_async(m.Dm + (size_t) r0c * N, m.cpu_rows, (size_t) rows_cpu * N * sizeof(float),
-                                        strata::rt::CopyHostToDevice, m.cs);
-                        if (use_mmq && !fused_l && !fz_staged_l && lay.native && lay.fmt[(size_t) l].tail_off)
-                            strata::rt::memcpy_async(m.row_sd + r0c, m.cpu_ones, (size_t) rows_cpu * sizeof(float),
-                                            strata::rt::CopyHostToDevice, m.cs);
-                        stats_.experts_cpu += n_cpu;
-                    } else if (cpu_x_async) {
-                        strata::rt::stream_wait_event(m.cs, m.cpu_x_done, 0);
-                    }
-                    // no reading from a layer the share could not change (nothing taken) or with one-time costs
-                    if (cpu_set >= 0 && n_stream > 0 && (!cpu_arm || n_cpu > 0) && !cpu_cold) {
-                        strata::rt::event_record(m.cpu_wall[2 * cpu_set + 1], m.cs);
-                        m.pend_wall = cpu_arm ? 2 : 1;
-                        m.pend_set = cpu_set;
-                        m.pend_l = (int) l;
-                        m.pend_wall_n = n_stream;
-                    }
-                    if (peer_now) {   // multi-GPU: the peer's rows are in Dm (or, without P2P, in host memory)
+ {   // multi-GPU: the peer's rows are in Dm (or, without P2P, in host memory)
                         if (m.pp->cross_backend) {
                             int pcur = 0;
                             strata::rt::get_device(&pcur);
@@ -4458,8 +4089,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             return c;
                         };
                         // (fused: GU and H hold the grouping tables and int8 rows, not floats)
-                        // (the CPU's rows, the last rows_cpu of GU and H, are never written by the GPU: not checked)
-                        const int64_t gpu_rows = T * K - rows_cpu;
+                        const int64_t gpu_rows = T * K;
                         const int64_t bgu = fused_l || fz_staged_l || m.group_cap > 0 ? 0 : bad(m.GU, gpu_rows * kFF2),
                                       bdm = bad(m.Dm, T * K * N),
                                       bbo = bad(m.bo, T * N), bsh = bad(m.shared, T * N), bsg = bad(m.sg, T), bw = bad(m.w, T * K);

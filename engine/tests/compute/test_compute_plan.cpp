@@ -1263,22 +1263,6 @@ void test_prefill_plan_rules() {
     CHECK(stream_floor_default(false, false) == 1024);
     CHECK(stream_floor_default(true, false) == 64);
     CHECK(stream_floor_default(false, true) == 64);
-    CHECK(floor_with_share(0, 1024) == 1024);
-    CHECK(floor_with_share(3072, 1024) == 3072);
-    CHECK(floor_with_share(-1, 64) == 64);
-
-    // Host memory guard: enough RAM passes, tight RAM / tight commit / unpinned file pages refuse.
-    ShareMemory m;
-    m.avail_ram = 16ull << 30;
-    m.buffer_bytes = 512ull << 20;
-    CHECK(share_memory_verdict(m).ok);
-    m.avail_ram = 2ull << 30;
-    CHECK(!share_memory_verdict(m).ok);
-    ShareMemory c;
-    c.avail_commit = 1ull << 30;
-    c.buffer_bytes = 512ull << 20;
-    CHECK(!share_memory_verdict(c).ok);
-
     // Pipeline chunk planning: fewer than 2 stages or disabled ratio keep cap; ratio=1 evens chunks when tail streams.
     CHECK(prefill_pipeline_chunk(4096, 2048, 1, 1.0, 1024, 512) == 2048);
     CHECK(prefill_pipeline_chunk(4096, 2048, 2, 0.0, 1024, 512) == 2048);

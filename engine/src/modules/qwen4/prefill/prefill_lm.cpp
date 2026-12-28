@@ -392,7 +392,7 @@ bool Prefill::suffix_batch_can_run(const std::vector<Seg>& segs, std::string* wh
     if (kva_config().on) return decline("STRATA_KVA active");
     if (m.pp || helper_ != nullptr || strata::mixture_of_experts::peer_portable()) return decline("peer GPU active");
     if (strata::kernels::cvec().n_embd != 0) return decline("cvec active");
-    if (!staged_group_entry_on() || !staged_group_gather() || cpu_pool_ != nullptr)
+    if (!staged_group_entry_on() || !staged_group_gather())
         return decline("non-fused expert mode active");
     if (std::getenv("STRATA_DBG_FEAT") || std::getenv("STRATA_DBG_ROUTE_OVERRIDE") ||
         std::getenv("STRATA_PREFILL_DUMP_R_ALL") || std::getenv("STRATA_DBG_NAN")) {

@@ -343,7 +343,7 @@ int main() {
                           "i8_group.hpp", "kva_floor.hpp", "kva.hpp", "lm_walk_rule.hpp", "loan_rules.hpp",
                           "own_only_line.hpp", "own_only_switches.hpp",
                           "ple_batch_cap.hpp", "pp_pool_tracker.hpp", "prefill.hpp", "residency.hpp",
-                          "routed_stream.hpp", "share_own_rule.hpp", "staged_fo_rule.hpp",
+                          "routed_stream.hpp", "staged_fo_rule.hpp",
                           "staged_group_rule.hpp", "suffix_batch.hpp", "timer_marks.hpp"}) {
         CHECK(!fs::exists(root / "include/strata/prefill" / h),
               "qwen4-private prefill header removed from public include/strata/prefill");

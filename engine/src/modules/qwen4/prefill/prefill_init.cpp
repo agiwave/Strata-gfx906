@@ -103,8 +103,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
-    // the CPU share's staged-chunk limit, before the ring is sized below (a caller that sizes loans first armed it)
-    arm_cpu_share(cpu_pool_ != nullptr);
+    // the layout/card floor is final now, before the ring is sized below: release the deferred start-up line
+    own_only_line_ready();
     
     // a cyclic split: a stage hands rows on from each visit but the final one (and relays m_prev where one says so)
     bool cyc_writes = false, cyc_relays = false;
@@ -273,39 +273,6 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             m.owned.push_back(m.ident_table);
     }
     if (!ok) { err = "prefill: host buffers or events for a chunk of " + std::to_string(chunk) + " tokens"; return false; }
-    // Pre-pin the CPU prompt share buffers + async D2H stream at init time on CUDA so Layer 0 never pays a 30-40 ms
-    // cudaHostAlloc stall inside kPfHostGroup and wide cpu_share_nt never reallocates mid-prompt.
-    if (T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
-        const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(cpu_share_max(), 1));
-        const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
-        const size_t rows = (size_t) std::min<int64_t>({(int64_t) ts * K, nt_cap * g.n_expert, share_rows_max()});
-        auto pin = [](float*& p, size_t& n, size_t want) {
-            if (p != nullptr && n >= want) return;
-            if (p != nullptr) { strata::rt::free_host(p); p = nullptr; n = 0; }
-            if (strata::rt::host_alloc((void**) &p, want * sizeof(float), strata::rt::HostAllocDefault) == strata::rt::Ok) {
-                n = want;
-            } else {
-                p = nullptr;
-                n = 0;
-                (void) strata::rt::last_error();
-            }
-        };
-        pin(m.cpu_x, m.cpu_x_n, ts * N);
-        pin(m.cpu_rows, m.cpu_rows_n, rows * N);
-        const bool ones_new = m.cpu_ones == nullptr || m.cpu_ones_n < rows;
-        pin(m.cpu_ones, m.cpu_ones_n, rows);
-        if (ones_new && m.cpu_ones != nullptr) std::fill(m.cpu_ones, m.cpu_ones + rows, 1.0f);
-        if (!m.cpu_x_stream) {
-            if (strata::rt::stream_create(&m.cpu_x_stream, strata::rt::StreamNonBlocking) != strata::rt::Ok ||
-                strata::rt::event_create_with_flags(&m.cpu_x_ready, strata::rt::EventDisableTiming) != strata::rt::Ok ||
-                strata::rt::event_create_with_flags(&m.cpu_x_done, strata::rt::EventDisableTiming) != strata::rt::Ok) {
-                if (m.cpu_x_stream) { (void) strata::rt::stream_destroy(m.cpu_x_stream); m.cpu_x_stream = nullptr; }
-                if (m.cpu_x_ready) { (void) strata::rt::event_destroy(m.cpu_x_ready); m.cpu_x_ready = nullptr; }
-                if (m.cpu_x_done) { (void) strata::rt::event_destroy(m.cpu_x_done); m.cpu_x_done = nullptr; }
-                (void) strata::rt::last_error();
-            }
-        }
-    }
     pf_mark("init: host buffers, PLE rows, identity table", tr_last);
     Alloc o;
     o.base = m.slab ? m.slab : (uint8_t*) borrow;

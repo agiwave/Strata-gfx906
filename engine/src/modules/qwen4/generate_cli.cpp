@@ -171,7 +171,7 @@ int prepare_generate_process(int argc, char** argv, bool& exit_now) {
         const char* rv = std::getenv("STRATA_REPEATABLE");
         if (rv != nullptr && rv[0] != '\0' && rv[0] != '0') {
             g_repeatable = true;
-            const char* keep[3][2] = {{"STRATA_PREFILL_CPU_SHARE", "0"}, {"STRATA_SPEC_FIXED", "1"}, {"STRATA_ADAPT_OVERLAP", "0"}};
+            const char* keep[2][2] = {{"STRATA_SPEC_FIXED", "1"}, {"STRATA_ADAPT_OVERLAP", "0"}};
             std::string set_note;
             for (const auto& kv : keep) {
                 if (std::getenv(kv[0]) != nullptr) continue;   // a value you set is kept
@@ -190,22 +190,15 @@ int prepare_generate_process(int argc, char** argv, bool& exit_now) {
         if (const char* dv = ::strata::program::RuntimeConfig::value("STRATA_DETERMINISTIC")) det = det || (dv[0] != '\0' && dv[0] != '0');
         if (det) {
             g_deterministic = true;
-            const char* sh = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_CPU_SHARE");
             std::string share_note;
-            if (sh == nullptr) {
-                setenv("STRATA_PREFILL_CPU_SHARE", "0", 0);
-                share_note = "the prompt does not use CPU experts (STRATA_PREFILL_CPU_SHARE=0)";
-            } else {
-                share_note = std::string("STRATA_PREFILL_CPU_SHARE=") + sh + " is kept, so the prompt may not repeat exactly";
-            }
             // the draft policy picks each verify window's size from live round times, and a different window is a different batch for the verifier, so two runs
             // can print different tokens: STRATA_SPEC_FIXED=1 is its fixed cost table (draft_policy.hpp), the same words it uses for --draft-costs
             if (::strata::program::RuntimeConfig::value("STRATA_SPEC_FIXED") == nullptr) {
                 setenv("STRATA_SPEC_FIXED", "1", 0);
-                share_note += " and the window sizes follow a fixed cost table, not the round times (STRATA_SPEC_FIXED=1)";
+                share_note = " and the window sizes follow a fixed cost table, not the round times (STRATA_SPEC_FIXED=1)";
             }
             std::fprintf(stderr, "strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every missed expert is computed on the GPU "
-                                 "(--pcie-frac 1 unless you give one) and %s, so the same prompt and settings give the same answer on every run. "
+                                 "(--pcie-frac 1 unless you give one)%s, so the same prompt and settings give the same answer on every run. "
                                  "Measured on an NVIDIA card with an IQ3_S pack: decode about 3%% slower with the model mostly cached, none with a small expert cache; "
                                  "prompt speed and other cards and packs not measured yet\n", share_note.c_str());
         }
@@ -900,7 +893,6 @@ int resolve_generate_device_policy(Options& o) {
                 o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
                 o.resident_headroom = std::max<uint64_t>(o.resident_headroom, 4ull << 30);
                 if (o.pcie_frac < 0.0) o.pcie_frac = 1.0;
-                policy_env("STRATA_PREFILL_CPU_SHARE", "0", 0);
             } else if (cold == "hip" || (hot == "hip" && cold == "cuda")) {
                 if (!((hot == "cuda" && cold == "hip") || (hot == "hip" && cold == "cuda"))) {
                     std::fprintf(stderr, "strata generate: device policy: cold device %s is not a peer device in this build\n", cold.c_str());
@@ -914,7 +906,6 @@ int resolve_generate_device_policy(Options& o) {
                 // PeerExpertTier 直接通过 ACE MoE 模块内核执行，无需共享内存协议。
                 o.mmap_experts = true;
                 o.resident_cpu_experts = o.resident_pin = o.resident_soft = false;
-                policy_env("STRATA_PREFILL_CPU_SHARE", "0", 0);
                 policy_env("STRATA_DISJOINT_ADAPT", "1", 0);
             } else if (cold == "cuda") {
                 std::fprintf(stderr, "strata generate: device policy: cold device cuda needs a HIP build (this build's hot device is cuda); use a HIP build for hip+cuda\n");

@@ -147,7 +147,6 @@ private:
 ///   strata-draft-costs 2      (1: tables learned from every round of a stretch; they are learned again)
 ///   key <one line>
 ///   bucket <0..2> <ms of T1>,<ms of T2>,...
-///   share <0..1>              (optional: the CPU prompt share learned on this machine, src/prefill/prefill.cpp)
 ///   pcie <0..1>               (optional: the decode PCIe share PcieAuto settled on, src/program/generate.cpp)
 ///   end
 /// The real rounds of one size seen since the table was learned: n rounds, their sum in ms (each clamped to [kCalibLo, kCalibHi] x the learned cost), and the
@@ -164,7 +163,6 @@ struct CalAcc {
 struct CostFile {
     std::string key;
     std::array<std::vector<double>, CostLearner::kCtxBuckets> tables{};
-    double cpu_share = -1.0;   ///< < 0: none stored
     double pcie_frac = -1.0;   ///< the decode PCIe share PcieAuto settled on; < 0: none stored (a file from before it: refined, then written)
     /// Calibration against real requests (see DraftPolicy::start_calibration); a file without these lines has none done.
     int reqs = 0;   ///< requests that ran while the table was held back (DraftPolicy::kCalibReqs ends the holding)

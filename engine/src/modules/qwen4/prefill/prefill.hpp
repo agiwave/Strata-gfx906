@@ -26,7 +26,6 @@
 #include <string>
 
 namespace strata::mixture_of_experts { class PeerExpertTier; }
-namespace strata::kernels::cpu { class ExpertPool; }
 #ifdef STRATA_WITH_LOOP
 namespace strata::kernels { struct LoopVisit; }
 #endif
@@ -42,10 +41,6 @@ struct PrefillStats {
     int64_t experts_dma = 0;        ///< ...of which straight from the pinned arena (no CPU copy)
     int64_t experts_resident = 0;   ///< expert-layer groups served from the VRAM tier
     int64_t experts_direct = 0;     ///< ...of which MMQ read in their cache slots, not gathered (STRATA_MMQ_DIRECT=1)
-    int64_t experts_cpu = 0;        ///< ...computed on the CPU pool instead of streamed (STRATA_PREFILL_CPU_SHARE)
-    double cpu_share = 0;           ///< ...the share of the streamed ones it took last (measured by default)
-    double cpu_share_balanced = 0;  ///< the balanced share as last measured (the default share's EMA of CPU / GPU ms per expert)
-    int64_t cpu_share_readings = 0; ///< how many measurements that balance has taken since the start
     double ms_ple = 0;
 };
 
@@ -129,8 +124,7 @@ public:
     static void set_pinned_share(double share);
     static double pinned_share();
     /// The chunk size from which a chunk streams every expert the GPU does not hold, routed or not; a smaller one
-    /// stages only the experts it routes to.  1024, or STRATA_PREFILL_STREAM_MIN, or the CPU share's limit once that
-    /// is armed (3072 when STRATA_PREFILL_CPU_SHARE is set).
+    /// stages only the experts it routes to.  1024, or STRATA_PREFILL_STREAM_MIN (or the pack/card floor rule).
     static int64_t stream_all_min_tokens();
     /// --prefill-pipe (opt-in): the chunk a layer split's first stage reads an `n`-token prompt in, for `stages`
     /// stages, chunks of at most `cap` (the buffers' size) and a stage-chunk cost of b + a C with b/a = `ratio` tokens
@@ -353,25 +347,6 @@ public:
     /// run `init`.
     bool set_stage_helper(Prefill* helper, std::string& err);
 
-    /// The CPU expert pool (decode's, idle while a prompt is read). With STRATA_PREFILL_CPU_SHARE set, a chunk below
-    /// stream_all_min() tokens - an agent's tool output - hands it the non-resident experts routed by at most MAXT of
-    /// its tokens, fewest first, up to a share of the experts it would stream (`auto`: measured, where both sides end
-    /// together). The CPU reads them from RAM (the arena, the page-locked copy, or the mapped experts.bin's pages)
-    /// while the rest come over PCIe; their rows go to Dm's tail, as a peer's do. Not bit-identical to the GPU's rows
-    /// (the CPU's own activation format). Unset (default) or null: every expert on the GPU. Only for a pool no other
-    /// thread runs meanwhile (no batch slots); on a layer split every stage may have it - one stage at a time takes it
-    /// for a chunk. Set before `init`.
-    void set_cpu_pool(kernels::cpu::ExpertPool* pool);
-    /// With STRATA_PREFILL_CPU_SHARE set and `applies` (a pool will be set): the chunks staged after their routing - the
-    /// only ones the share applies to - go up to STRATA_PREFILL_CPU_SHARE_MAX tokens (default 3072) instead of 1024.
-    /// Before any `bytes_needed` (the ring and the small-chunk buffers follow the limit); `init` also sets it.
-    static void arm_cpu_share(bool applies);
-    /// STRATA_PREFILL_CPU_SHARE_BATCH=1 (batch slots beside the pool): set before each read - true while a slot decodes
-    /// (its windows use the pool), so no chunk of that read takes the share; false lets the read's chunks take it.
-    static void set_share_blocked(bool blocked);
-    /// Is the explicit share on in measured (`auto`) mode?
-    static bool cpu_share_balancing();
-
     /// Layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): true while `on_chunk` reports a sub-chunk before the end of
     /// its super-chunk.  The session state is already at the super-chunk's end then, so no checkpoint may be taken.
     /// On a layer split it is the last stage's (the one that reports the rows), asked through the first.
@@ -414,7 +389,6 @@ public:
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                       bool owned_pages, bool src, int64_t tail = -1, bool compact = false);
-    kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
     // Layer-major prefill: the super-chunk's buffers for an n-token prompt (its size, 0 = not this prompt: `why`),
     // the run, and the buffers given back after it.  `cap` (> 0): at most that many tokens (a layer split's stages
     // share one size); lm_prepare_chain sizes every stage of a split.

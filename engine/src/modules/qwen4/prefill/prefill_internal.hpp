@@ -30,7 +30,6 @@
 #include "staged_fo_rule.hpp"
 #include "ple_batch_cap.hpp"
 #include "strata/scheduler/prompt_rules.hpp"
-#include "share_own_rule.hpp"
 #include "fp16_rows_rule.hpp"
 #include "dense_mmq_notice.hpp"
 #include "own_only_line.hpp"
@@ -302,10 +301,7 @@ constexpr int RING_MAX = 1024;          // the arrays; the ring itself is ring_s
 // The chunk size from which every expert streams: 1024 since 0.1.30 (was 2048).  Measured on the 5070, Q2_0 / IQ2_XS,
 // fixed cache: 1,500-token prompts 621 -> 785 / 612 -> 735 tok/s, 2,000 727 -> 934 / 712 -> 892, 4,000 (its last
 // chunk) 779 -> 912 / 766 -> 844, the same output.  Below ~1,000 tokens the output changed on Q2_0 (a smaller chunk
-// takes other kernels), so 1024 is the floor.  STRATA_PREFILL_STREAM_MIN overrides (A/B).  With the CPU share armed
-// (Prefill::arm_cpu_share) it is the share's own limit instead: the share applies to staged chunks only.
-constexpr int64_t kStreamAllMinDefault = 1024;   // the default above (and the CPU share's default limit)
-inline int64_t g_stream_min_share = 0;
+// takes other kernels), so 1024 is the floor.  STRATA_PREFILL_STREAM_MIN overrides (A/B).
 // A layer set in which EVERY layer has no MMQ tile for its formats and the fused kernels take it (UD-Q4_K_XL's Q4_K / Q5_K gate/up with a Q5_1 / Q8_0 down: STRATA_MMQ_KQ is
 // opt-in, so mmq::fits is false; the same test mmq_plan() makes, p.fo).  Its chunks below the floor take the staged walk, which has no fused entry for such a layer
 // (fz_staged needs use_mmq, or the staged entry for fused-only layers: STRATA_PF_STAGED_FO, on by default on the class below) and without it runs every routed expert on the dequantize-to-FP16 path: about 1.6 s a prompt whatever its length (stream_floor_rule.hpp).
@@ -335,14 +331,6 @@ inline bool staged_fo_on() {
     cached.store(v ? 1 : 0, std::memory_order_release);
     return v;
 }
-// A layer on which the CPU share took experts (rows_cpu > 0) in a build without MMQ keeps the staged fused entry and the int8 kernels for the GPU's own experts: their rows, bounds and scratch come
-// from `order` / `off`, the CPU's rows are the last block of Dm and the GPU never writes them (share_own_rule.hpp).  A build with MMQ keeps the old rule (MMQ's groups take the layer).
-// STRATA_PF_SHARE_OWN=0 is the old rule everywhere, =1 the new one in a build with MMQ too (research).
-inline bool share_keeps_own_kernels(int64_t rows_cpu) {
-    static const char* const env = std::getenv("STRATA_PF_SHARE_OWN");
-    constexpr bool own_only = true;
-    return strata::prefill::share_layer_keeps_own_kernels(own_only, env, rows_cpu);
-}
 // A build without MMQ (STRATA_PF_OWN_ONLY) loading a pack that is not a native one (the AVX-512 Q2_0 pack) whose layers the plan marks fused (mmq_plan(): `!lay.native && fused::enabled()`).
 // The staged fused entry (fz_staged) and the int8 kernels (i8_l) read the native layout only, so below the floor each routed expert of such a layer runs on the dequantize + FP16 path.
 // False without a loaded layout (the caller does not cache then) and in a build with MMQ.
@@ -371,13 +359,12 @@ inline bool layers_any_folded() {
     return false;
 }
 // The two start-up lines of a build without MMQ that name the long-prompt floor ("prompt pieces of N tokens or more read on the fused kernels ..." when the pack's own floor is
-// cached, and "prompt kernels: chunks of N tokens or more ..." when the plan is made) are printed once arm_cpu_share has run (own_only_line.hpp OwnOnlyLineDeferred), with
-// the floor stream_all_min() returns then: both moments come before the CPU share is armed and before the card has answered, and printed there they named 64 while the engine
-// ran at the share's 3,072 or the plain pack's 1,536.  own_only_line_flush() is defined after stream_all_min().
+// cached, and "prompt kernels: chunks of N tokens or more ..." when the plan is made) are printed once the layout/card floor has been finalized
+// (own_only_line.hpp OwnOnlyLineDeferred) by Prefill::init, with the floor stream_all_min() returns then.  own_only_line_flush() is defined after stream_all_min().
 inline std::mutex g_own_line_mu;
 inline strata::prefill::OwnOnlyLineDeferred g_own_line;
 inline void own_only_line_flush();
-// The floor without STRATA_PREFILL_STREAM_MIN and the CPU share: decided once when the expert layout is known (a call before that gets the default and is not cached).
+// The floor without STRATA_PREFILL_STREAM_MIN: decided once when the expert layout is known (a call before that gets the default and is not cached).
 inline int64_t default_stream_floor() {
     static std::atomic<int64_t> cached{-1};
     const int64_t c = cached.load(std::memory_order_acquire);
@@ -387,7 +374,7 @@ inline int64_t default_stream_floor() {
     if ((!lay.native || lay.fmt.empty()) && !plain) return strata::scheduler::kStreamFloorDefault;
     const int64_t v = strata::scheduler::stream_floor_default(plain, trellis_cuda_all_fused());
     cached.store(v, std::memory_order_release);
-    if (v != strata::scheduler::kStreamFloorDefault) {   // printed with the floor in force once the share is armed (own_only_line_flush)
+    if (v != strata::scheduler::kStreamFloorDefault) {   // printed with the floor in force once the layout/card answer is final (own_only_line_flush)
         {
             std::lock_guard<std::mutex> lk(g_own_line_mu);
             g_own_line.want_pieces(plain);
@@ -396,12 +383,11 @@ inline int64_t default_stream_floor() {
     }
     return v;
 }
-inline double cpu_share_explicit();
 inline bool fused_ring();
 inline int64_t stream_all_min() {
     static const int64_t env = [] { const char* e = std::getenv("STRATA_PREFILL_STREAM_MIN"); return e ? (int64_t) std::atoll(e) : (int64_t) -1; }();
     if (env >= 0) return env;
-    return strata::scheduler::floor_with_share(g_stream_min_share, g_stream_min_share <= 0 ? default_stream_floor() : 0);
+    return default_stream_floor();
 }
 inline void own_only_line_flush() {
     {
@@ -413,69 +399,13 @@ inline void own_only_line_flush() {
     if (g_own_line.pieces_due()) std::fprintf(stderr, "%s\n", g_own_line.take_pieces(floor_tokens).c_str());
     if (g_own_line.due()) std::fprintf(stderr, "%s\n", g_own_line.take(floor_tokens).c_str());
 }
-// STRATA_PREFILL_CPU_SHARE (opt-in; set_cpu_pool): a chunk below stream_all_min() hands the decode CPU pool - idle
-// while a prompt is read - the non-resident experts few of its tokens route to, instead of streaming them over PCIe.
-// `auto`: the share measured, each layer's CPU time per expert and the GPU's per streamed expert (CUDA events around
-// its expert work, read after the next layer's routing sync - the host reaches the combine long before the GPU does)
-// as running means, and the next layers hand the CPU g / (c + g) of them, where both sides end together - so a small
-// CPU takes a small share - and only while the layers that share are measured cheaper than the ones that do not (the
-// gate at cpu_maybe).  x: a fixed x.  Unset or 0: every expert on the GPU (the default).  RTX 5090 + 9950X3D,
-// 600-token prompts: UD-Q4_K_XL 1,528-1,548 -> 1,296-1,369 ms (share 0.65), Q2_0 472-491 -> 445-448, IQ2_XS 507 -> 490
-// (250 tokens 402 -> 368); IQ2_XS on 2 AVX2 workers 512 -> 487 (share 0.49).
-// The CPU share is opt-in only (STRATA_PREFILL_CPU_SHARE=auto or a fraction); no card-class default arms it.
-inline double cpu_share_explicit() {   // -2: the variable is not set; -1: measured
-    static const double v = [] {
-        const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE");
-        if (e == nullptr) return -2.0;
-        if (std::strcmp(e, "auto") == 0) return -1.0;
-        return std::clamp(std::atof(e), 0.0, 1.0);
-    }();
-    return v;
+inline void own_only_line_ready() {
+    {
+        std::lock_guard<std::mutex> lk(g_own_line_mu);
+        g_own_line.mark_ready();
+    }
+    own_only_line_flush();
 }
-inline double cpu_share_env() {   // -1: measured
-    const double v = cpu_share_explicit();
-    return v == -2.0 ? 0.0 : v;
-}
-inline bool cpu_share_on() { return cpu_share_env() != 0.0; }
-// STRATA_PF_PEER_CPU=1 (opt-in): the share also runs beside a peer GPU (--peer-device), which it otherwise leaves off.  It
-// takes only experts that neither card computes, and its rows go before the peer's block, so the peer's stays the tail
-// its combine reads from (back_at); the staged chunks then go up to cpu_share_max()'s 3072 tokens, not the default
-// share's 1024.  Measured on an RTX 5060 Ti (PCIe 3.0 x8) + RTX 3060, IQ3_XXS, a 161-173K-token conversation, tool results
-// read one after another: 117-132 tokens 1.80-1.92 -> 1.16 s, 325-335 2.12-2.89 -> 1.36-1.63 s, 524 3.33 -> 1.99 s,
-// 1067 3.74 -> 2.64 s, 2012 4.33 -> 4.22 s, 3.2-3.5K unchanged (the whole chain 36.0 -> 29.7 s).
-inline bool pf_peer_cpu() {
-    static const bool on = [] { const char* e = std::getenv("STRATA_PF_PEER_CPU"); return e != nullptr && std::atoi(e) != 0; }();
-    return on;
-}
-// STRATA_PREFILL_CPU_SHARE_NT (BW-3 / BW-4, opt-in): the most tokens of a chunk one expert may route and still be the CPU share's to take.  Default 0 = the pool's MAXT (8): only
-// the experts a few tokens route to, as since 0.1.41.  N > 8: the CPU also takes experts of up to N tokens (cheapest first, as before); the pool runs such an expert as jobs of MAXT
-// tokens that share its blob (the rows of each token are the same bits whatever the group: kq512 / kq256 / the per-token dot), and the rows come back to the GPU as before.  An expert's
-// rows cost 10 KB each over the link, so an expert of ~300 tokens costs more to bring back than to stream (3 MB): N is clamped to 256.  The rows of one layer are capped (kShareRowsMax).
-inline int cpu_share_nt() {
-    static const int env_n = [] {
-        const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE_NT");
-        return e ? std::atoi(e) : 0;
-    }();
-    return env_n <= strata::kernels::cpu::MAXT ? (int) strata::kernels::cpu::MAXT : std::min(env_n, 256);
-}
-constexpr int64_t kShareRowsMax = 16384;   // the CPU share's rows a layer may take (wide groups): 16384 x 2560 floats = 160 MiB of pinned rows
-inline int64_t share_rows_max() {
-    return kShareRowsMax;
-}
-// STRATA_PREFILL_CPU_SHARE_MAX (default 3072, at least 1024): with the share on, chunks below it are staged after their
-// routing - so they can hand the CPU its share - instead of streaming every expert the cards do not hold.
-inline int64_t cpu_share_max() {
-    static const int64_t v = [] {
-        const char* e = std::getenv("STRATA_PREFILL_CPU_SHARE_MAX");
-        return e ? std::max<int64_t>(kStreamAllMinDefault, (int64_t) std::atoll(e)) : (int64_t) 3072;
-    }();
-    return v;
-}
-// On a layer split every stage may have the pool (set_cpu_pool), and the stages read different chunks at the same time:
-// one stage at a time takes it for a chunk, the other reads its chunk with the GPU alone.
-inline std::atomic<bool> g_cpu_pool_busy{false};
-// STRATA_PREFILL_CPU_SHARE_BATCH: a slot is decoding beside this read (Prefill::set_share_blocked): the pool is its windows'
-inline std::atomic<bool> g_share_blocked{false};
 inline double g_pinned_share = 1.0;
 // The streamed ring: 384 slots when (nearly) every streamed expert is DMA'd from pinned RAM - measured on Q2_0,
 // 8192-token chunks: 96 slots 1153 tok/s, 384 1294 (the next layer's experts arrive during its attention half) -
@@ -1269,40 +1199,6 @@ struct Prefill::Impl {
     int64_t group_cap = 0;
     std::unique_ptr<mmq::Context> mmq_ctx;
     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;
-    // set_cpu_pool: a small chunk's CPU experts. The layer's MoE input (T x N, from `mixed`), the rows the pool writes
-    // (Dm's tail, in Dm's row order), ones for row_sd (the CPU's rows carry s_down already), all pinned; and the
-    // pool's per-token activations and jobs.
-    float *cpu_x = nullptr, *cpu_rows = nullptr, *cpu_ones = nullptr;
-    size_t cpu_x_n = 0, cpu_rows_n = 0, cpu_ones_n = 0;
-    strata::rt::Stream cpu_x_stream = nullptr;
-    strata::rt::Event cpu_x_ready = nullptr, cpu_x_done = nullptr;
-    bool cpu_dead = false;   // a pinned buffer of the share could not be had (host memory is short): the GPU does it all
-    std::vector<uint8_t> cpu_nact;
-    std::vector<kernels::cpu::ActQ> cpu_actq;   // a Q2_0 layer's activations (the pool's Q2_0 kernels read ActQ)
-    std::vector<kernels::cpu::ExpertJobMulti> cpu_jobs;
-    // the measured share: running means of the CPU's ms per expert and the GPU's per streamed expert, and the share
-    // they balance at (cpu_share_env)
-    double cpu_c_ms = 0, cpu_g_ms = 0, cpu_share_now = 0.5;
-    strata::rt::Event cpu_ev[2] = {};   // the GPU's expert work of the last CPU-sharing layer, read once the stream is done
-    bool cpu_pend = false;
-    double pend_cpu_ms = 0;
-    int64_t pend_n_cpu = 0, pend_n_gpu = 0;
-    // ... and whether sharing pays at all (auto): an eligible layer's wall time per non-resident expert, from before
-    // its routing sync to its combine (CUDA events, two sets: a layer's start is recorded before the last one's is
-    // read); two adjacent layers of the two arms give a ratio (with / without), and the median of the last
-    // CPU_RATIOS decides.  Layers differ up to 8x in that cost, the same in every run, which is why adjacent layers
-    // are compared rather than a running mean per arm.
-    static constexpr int CPU_RATIOS = 5;
-    int64_t cpu_layers = 0;   // the eligible layers so far (the arms' schedule)
-    int64_t cpu_first_l = -1;   // the model's first eligible layer: 2x the others' cost in both arms, never read
-    strata::rt::Event cpu_wall[4] = {};
-    int pend_wall = 0, pend_set = 0, pend_l = 0;   // pend_wall 1: the last eligible layer ran without the share, 2: with
-    int64_t pend_wall_n = 0;
-    int last_arm = 0, last_l = 0;
-    double last_w = 0;
-    double cpu_ratio[CPU_RATIOS] = {};
-    int cpu_nratio = 0;
-    bool cpu_gate = false;   // the median ratio is below 1: the layers that share are the cheaper ones
     // The grouping tables in mapped pinned memory, [ids | slot | src] of T_max * K each, then the MMQ bounds: kernels
     // read and write them in place.  A cudaMemcpyAsync of them queues behind the expert blobs the copy stream already
     // holds (up to `ring` of them, ~70 us each), and the GPU idles meanwhile - measured 4.2 s of a 128K prompt's
@@ -1652,7 +1548,7 @@ inline const MmqPlan& mmq_plan() {
                 }
                 strata::prefill::own_only_count_layer(big, small, fo, i8, i8_gated, entry_on, staged_ok);
             }
-            {   // printed once the share is armed, with the floor in force then (own_only_line_flush)
+            {   // printed once the layout/card floor is final, with the floor in force then (own_only_line_flush)
                 std::lock_guard<std::mutex> lk(g_own_line_mu);
                 g_own_line.plan(layers, big, small, peer_off);
             }

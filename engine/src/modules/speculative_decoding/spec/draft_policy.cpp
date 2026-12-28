@@ -278,13 +278,7 @@ bool read_cost_file(const std::string& path, const std::string& key, CostFile& o
     bool ended = false, any = false;
     while (std::getline(f, line)) {
         if (line == "end") { ended = true; break; }
-        if (line.rfind("share ", 0) == 0) {
-            char* e = nullptr;
-            const double s = std::strtod(line.c_str() + 6, &e);
-            if (e == line.c_str() + 6 || *e != '\0' || !(s >= 0.0) || !(s <= 1.0)) { why = "a malformed share"; return false; }
-            out.cpu_share = s;
-            continue;
-        }
+        if (line.rfind("share ", 0) == 0) continue;   // legacy CPU prompt share (no longer used)
         if (line.rfind("pcie ", 0) == 0) {
             char* e = nullptr;
             const double s = std::strtod(line.c_str() + 5, &e);
@@ -418,10 +412,6 @@ bool write_cost_file(const std::string& path, const CostFile& c, std::string& wh
                     }
                 f << "\n";
             }
-        }
-        if (c.cpu_share >= 0.0) {
-            std::snprintf(b, sizeof b, "share %.3f\n", std::min(c.cpu_share, 1.0));
-            f << b;
         }
         if (c.pcie_frac >= 0.0) {
             std::snprintf(b, sizeof b, "pcie %.3f\n", std::min(c.pcie_frac, 1.0));

@@ -8013,14 +8013,6 @@ int strata_program_generate_main(int argc, char** argv) {
     };
     int64_t region_chunk = 0;   // the chunk the RAM copy's lend region was sized for (the warning below names it)
     int64_t region_today = 0, region_today_k = 0;   // today's chunk and its start-up loan, which the scan keeps when the RAM holds less
-    // Arm the explicit serve CPU prefill share (STRATA_PREFILL_CPU_SHARE) before sizing the lend regions so bytes_needed()
-    // sees the exact stream_all_min() tail that the serve scan will borrow after pin_cache_complement().
-    static const bool share_batch_env = [] {
-        const char* v = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_CPU_SHARE_BATCH");
-        return v != nullptr && v[0] == '1';
-    }();
-    const bool serve_share_pool = (o.batch <= 0 || share_batch_env) && !o.no_pool;
-    if (o.serve) strata::prefill::Prefill::arm_cpu_share(serve_share_pool);
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;
         if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {
@@ -8590,31 +8582,6 @@ int strata_program_generate_main(int argc, char** argv) {
                          (double) avail_before / GiB, (double) auto_thresh / GiB);
         }
     }
-    // An explicit STRATA_PREFILL_CPU_SHARE (other than 0) is kept, with a warning when host memory is short.
-    auto share_memory_warn = [&]() {
-        const char* ev = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_CPU_SHARE");
-        if (ev == nullptr || std::strcmp(ev, "0") == 0) return;
-        strata::scheduler::ShareMemory sm;
-        strata::core::detail::HostMemory hm;
-        if (strata::core::detail::host_available_memory(hm)) {
-            sm.avail_ram = hm.available;
-            sm.avail_commit = hm.commit == ~uint64_t{0} ? strata::scheduler::kShareUnknown : hm.commit;
-        }
-        sm.buffer_bytes = (uint64_t) (1024 + 8 * g.n_expert) * (uint64_t) g.n_embd * 4 + (256ull << 20);
-        if (srcp == &src) {
-            const auto& lay = strata::kernels::cpu::expert_layout();
-            for (int64_t l = 0; l < g.n_layers; ++l)
-                for (int64_t e = 0; e < g.n_expert; ++e)
-                    if (xcache.slot_of(l, e) < 0 && src.resident_blob(l, e) == nullptr && !src.transient(l, e))
-                        sm.inplace_bytes += (uint64_t) lay.blob_bytes(l);
-        }
-        const auto v = strata::scheduler::share_memory_verdict(sm);
-        if (!v.ok)
-            std::fprintf(stderr, "strata: WARNING STRATA_PREFILL_CPU_SHARE=%s is set and kept, but %s: the share can slow "
-                                 "prompts or fail on a machine this short of memory (STRATA_PREFILL_CPU_SHARE=0 turns it off)\n",
-                         ev, v.why.c_str());
-    };
-    share_memory_warn();
     if (o.serve) {
         if (o.spec < 2 || o.prefill_chunk <= 0 ||
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
@@ -8663,17 +8630,8 @@ int strata_program_generate_main(int argc, char** argv) {
             if (const char* w = ::strata::program::RuntimeConfig::value("STRATA_RAM_ADAPT_PER_LAYER")) ram_adapt2.per_layer = std::max(1, std::atoi(w));
             if (const char* w = ::strata::program::RuntimeConfig::value("STRATA_RAM_ADAPT_SKIP_TOP")) ram_adapt2.skip_top = std::max(0, std::atoi(w));
         }
-        // the pool is idle while a prompt is read unless batch slots decode between its parts; with
-        // STRATA_PREFILL_CPU_SHARE the staged-chunk limit before the chunk below sizes the loans (bytes_needed reads it)
         // #1607: Windows, the commit limit (RAM + page file) is what ends the engine silently; compare what this run plans
         // to allocate on the host from here (the conversation cache, checkpoints) with the commit that is left
-        // STRATA_PREFILL_CPU_SHARE_BATCH=1 (opt-in): the prompt path gets the pool beside batch slots too; a read takes the
-        // share only while no slot decodes (set_share_blocked before each read), since the slots' windows use the pool
-        const bool share_batch = share_batch_env;
-        const bool share_pool = serve_share_pool;
-        if (share_batch && o.batch > 0 && !o.no_pool)
-            std::fprintf(stderr, "strata serve: STRATA_PREFILL_CPU_SHARE_BATCH=1: the prompt path may use the CPU pool beside the "
-                                 "%lld batch slots, for a read with no slot decoding\n", (long long) o.batch);
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
         int32_t lend_first = -1;          // the first slot the prompt path may borrow (its largest chunk)
@@ -9289,7 +9247,6 @@ int strata_program_generate_main(int argc, char** argv) {
                 if (room_here) room_path = &st.sp;
                 st.sp.set_ring_room(room_here ? mtp_room_slots : 0);
                 st.sp.set_ring_room_base(room_here ? mtp.experts_base() : nullptr, room_here ? mtp.experts_bytes() : 0);
-                if (share_pool) st.sp.set_cpu_pool(&pool);   // one stage at a time takes it for a chunk (prefill.cpp)
                 if (!st.sp.init(st.weights.table(), g, st.ss, srcp, &st.cache, host_res.data(), o.prefill_chunk, (void*) st.stream,
                                 err, sb, sbb, o.prefill_head_alias)) {
                     err = "layer split, CUDA" + std::to_string(st.dev) + " prompt path: " + err;
@@ -9297,7 +9254,6 @@ int strata_program_generate_main(int argc, char** argv) {
                 }
             }
             if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
-            if (share_pool) sp.set_cpu_pool(&pool);
             int cur_dev = 0;
             if (strata::rt::get_device(&cur_dev) != strata::rt::Ok) { (void) strata::rt::last_error(); cur_dev = 0; }   // the device this path is about to run on (dev -1: the current one)
             const bool room_here = mtp_room_slots > 0 && mtp.device() == cur_dev;
@@ -13449,7 +13405,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 dc_calib = policy.calibrating();
                 if (policy.table_held()) dc_shares_due = true;   // a held table leaves the shares live too: they are fixed when the table takes over
                 else dc_apply_shares(cf);
-                std::string extra = cf.cpu_share >= 0.0 ? "; CPU prompt share " + std::to_string(cf.cpu_share).substr(0, 4) : "";
+                std::string extra;
                 if (dc_pcie_ok && cf.pcie_frac >= 0.0) {   // PcieAuto's settled share: fixed, no refinement in this run
                     extra += "; PCIe share " + std::to_string(cf.pcie_frac).substr(0, 4);
                 } else if (dc_pcie_ok) {   // a file from before the stored PCIe share: refined as before, then written into the file
@@ -20901,18 +20857,6 @@ int strata_program_generate_main(int argc, char** argv) {
             // continues from the slot with the same chunks.  #656's cooperative preemption, with a slot as the park.
             int64_t req_chunk = 0, req_chunk_len = 0;   // the DONE line's chunk=: the longest batched segment's first chunk
 
-            // STRATA_PREFILL_CPU_SHARE_BATCH: the read takes the CPU share only with no slot decoding (their windows use the pool)
-            auto share_gate = [&]() {
-                int busy = 0;
-                for (const auto& x : bs) busy += x.active ? 1 : 0;
-                strata::prefill::Prefill::set_share_blocked(busy > 0);
-                static int said = 0;
-                static const bool on = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_PREFILL_CPU_SHARE_BATCH"); return v != nullptr && v[0] == '1'; }();
-                if (on && said < 4) {
-                    ++said;
-                    std::fprintf(stderr, "strata batch: CPU share for this read: %s (%d slot(s) decoding)\n", busy > 0 ? "off" : "on", busy);
-                }
-            };
             int64_t co_lcp_cut = -1;
             bool co_suffix_done = false;
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
@@ -21449,10 +21393,8 @@ int strata_program_generate_main(int argc, char** argv) {
                     const int64_t need = (r - q + ps - 1) / ps + 1;
                     return shared_kv_min_free_pages() >= need || reclaim(need);
                 };
-                bool conc_read = false;   // run_conc: the slots decode beside the read, so the share stays off for all of it
                 auto run = [&](int64_t q, int64_t r) -> bool {
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
-                    if (!conc_read) share_gate();   // STRATA_PREFILL_CPU_SHARE_BATCH: re-decided for every run (a piece beside decoding slots too)
                     bool run_ok;
                     if (!co_set.empty() && !co_tried && !co_suffix_done && admit_slot >= 0 && req_imgs.empty() &&
                         !(co_lcp_cut > 0 && r <= co_lcp_cut)) {
@@ -21505,8 +21447,6 @@ int strata_program_generate_main(int argc, char** argv) {
                     bool read_ok = false;
                     in_prompt_read = true;
                     in_conc_prompt_read = true;
-                    conc_read = true;
-                    strata::prefill::Prefill::set_share_blocked(true);
                     conc_worker.submit([&] {
                         try {   // (an exception leaving the worker ends the process: a failed read instead)
                             read_ok = run(q, r);
@@ -21546,7 +21486,6 @@ int strata_program_generate_main(int argc, char** argv) {
                     conc_worker.wait();
                     in_prompt_read = false;
                     in_conc_prompt_read = false;
-                    conc_read = false;
                     std::fprintf(stderr, "strata batch: read %lld tokens on a thread of its own in %.0f ms; the slots ran %lld windows meanwhile\n",
                                  (long long) (r - q),
                                  std::chrono::duration<double, std::milli>(Clock::now() - tc).count(),
@@ -21788,7 +21727,6 @@ int strata_program_generate_main(int argc, char** argv) {
                         in_prompt_read = true;
                         in_conc_prompt_read = true;
                         sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
-                        share_gate();   // on this thread, before the reader starts
                         std::thread reader([&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
@@ -24692,14 +24630,6 @@ int strata_program_generate_main(int argc, char** argv) {
                         cf.tables[(size_t) k] = policy.learner().table(k, kDraftCostMinN, policy.top_size());
                     cf.state_effect = policy.learner().state_effect(0, kDraftCostMinN);   // real rounds are counted by the same rule (fresh only, or all)
                     strata::spec::mark_learned_real(cf);   // the stretch measured every size: the next start uses the table at once, and nothing rewrites the file
-                    // the CPU prompt share, when it is on and balancing from measured times: its balance as measured so far, to a 0.05
-                    // step (0.5 when no short prompt has measured it yet: on an RTX A6000 a fixed 0.5 read a 981-token chunk as fast as the
-                    // balancing share, 1,001-1,009 against 995-997 ms); fixed from now on like the table
-                    if (strata::prefill::Prefill::cpu_share_balancing()) {
-                        const strata::prefill::PrefillStats& pst = sp.stats();
-                        const double s = pst.cpu_share_readings > 0 ? pst.cpu_share_balanced : 0.5;
-                        cf.cpu_share = std::clamp(std::round(s * 20.0) / 20.0, 0.05, 0.9);
-                    }
                     // the decode PCIe share as PcieAuto has it now (its third reading, or what it had reached by this request's end);
                     // fixed from now on like the table
                     if (dc_pcie_ok) cf.pcie_frac = o.pcie_frac;
@@ -24722,10 +24652,6 @@ int strata_program_generate_main(int argc, char** argv) {
                         std::snprintf(b, sizeof b, "%s%.2f", i ? "," : "", cf.tables[0][i]);
                         t0 += b;
                     }
-                    if (cf.cpu_share >= 0.0) {
-                        std::snprintf(b, sizeof b, "; CPU prompt share %.2f", cf.cpu_share);
-                        t0 += b;
-                    }
                     if (cf.pcie_frac >= 0.0) {
                         std::snprintf(b, sizeof b, "; PCIe share %.2f", cf.pcie_frac);
                         t0 += b;
@@ -24743,9 +24669,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 strata::spec::CostFile cc = dc_file;
                 std::string rep, why;
                 if (policy.calibrate(cc, rep)) {
-                    if (dc_was_passive && !policy.passive()) {   // the table is made: the shares go in with it, the CPU share only when a short prompt has measured it
-                        if (strata::prefill::Prefill::cpu_share_balancing() && sp.stats().cpu_share_readings > 0)
-                            cc.cpu_share = std::clamp(std::round(sp.stats().cpu_share_balanced * 20.0) / 20.0, 0.05, 0.9);
+                    if (dc_was_passive && !policy.passive()) {   // the table is made: the shares go in with it
                         if (dc_pcie_ok) {
                             if (!pcie_auto.on) cc.pcie_frac = o.pcie_frac;
                             else dc_pcie_pending = true;
@@ -24765,7 +24689,7 @@ int strata_program_generate_main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: draft costs: %s; this machine's table decides the windows from the next request on%s\n",
                                  dc_calib ? "100 requests have run, sizes real requests did not reach keep a scaled learned cost until they have their own rounds"
                                           : "every size is calibrated",
-                                 dc_file.cpu_share >= 0.0 || dc_file.pcie_frac >= 0.0 ? " (the stored shares are fixed with it)" : "");
+                                 dc_file.pcie_frac >= 0.0 ? " (the stored shares are fixed with it)" : "");
                 }
             }
             // --draft-costs with a table from before the stored PCIe share: once PcieAuto has settled (three readings, or it gave up), its
@@ -25719,8 +25643,6 @@ int strata_program_generate_main(int argc, char** argv) {
     int64_t pos_start = 0;
     int64_t spec_pos = strata::spec::kSpecNotStarted;   // plan v0.3 P6: where the speculative loop starts (0 is a real position: a 1-token prompt on a native pack)
     strata::prefill::Prefill prefill(resolved_policy);
-    // Explicit CPU share (STRATA_PREFILL_CPU_SHARE) is armed before the chunk below sizes the loan.
-    strata::prefill::Prefill::arm_cpu_share(!multi_gpu && !o.no_pool);
     bool kvg_started = false;   // the elastic K/V took this run's cells
     double prefill_batched_ms = 0;
     std::FILE* final_r = o.dump_final_r.empty() ? nullptr : std::fopen(o.dump_final_r.c_str(), "wb");
@@ -25842,7 +25764,6 @@ int strata_program_generate_main(int argc, char** argv) {
         }
         if (borrow == nullptr)
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
-        if (!multi_gpu && !o.no_pool) prefill.set_cpu_pool(&pool);
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -25933,11 +25854,10 @@ int strata_program_generate_main(int argc, char** argv) {
         ss.ple_prev[1] = pos_start >= 1 ? (int32_t) o.tokens[(size_t) (pos_start - 1)] : -1;
         const strata::prefill::PrefillStats& ps = prefill.stats();
         std::fprintf(stderr, "strata generate: prefill %lld tokens in %lld chunks, %.1f ms (%.1f tok/s); experts "
-                             "streamed %lld (%lld by DMA, host %.1f ms), resident %lld, on the CPU %lld (share %.2f); PLE %.1f ms\n",
+                             "streamed %lld (%lld by DMA, host %.1f ms), resident %lld; PLE %.1f ms\n",
                      (long long) ps.tokens, (long long) ps.chunks, ps.ms_total,
                      ps.ms_total > 0 ? 1000.0 * (double) ps.tokens / ps.ms_total : 0.0, (long long) ps.experts_streamed,
-                     (long long) ps.experts_dma, ps.ms_experts_host, (long long) ps.experts_resident,
-                     (long long) ps.experts_cpu, ps.cpu_share, ps.ms_ple);
+                     (long long) ps.experts_dma, ps.ms_experts_host, (long long) ps.experts_resident, ps.ms_ple);
         if (ps.experts_direct > 0)
             std::fprintf(stderr, "strata generate: prompt MMQ read %lld of the %lld resident experts in their slots "
                                  "(STRATA_MMQ_DIRECT)\n", (long long) ps.experts_direct, (long long) ps.experts_resident);
