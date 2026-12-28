@@ -310,3 +310,6 @@ if(STRATA_BUILD_TESTS)
     )
     add_test(NAME multi_model COMMAND test_multi_model)
 endif()
+
+# 新架构（实验性）
+# add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../engine_new ${CMAKE_CURRENT_BINARY_DIR}/engine_new)
