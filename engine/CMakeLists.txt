@@ -292,6 +292,9 @@ if(STRATA_BUILD_TESTS)
         INSTALL_RPATH "${STRATA_ACE_BUILD_DIR}/lib"
     )
     add_test(NAME module_bitwise COMMAND test_module_bitwise)
+    # module_bitwise's default golden path is relative to the repository root (engine/tests/module/...).
+    get_filename_component(STRATA_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}" DIRECTORY)
+    set_tests_properties(module_bitwise PROPERTIES WORKING_DIRECTORY "${STRATA_REPO_ROOT}")
 
     add_executable(test_multi_model
         tests/module/test_multi_model.cpp
