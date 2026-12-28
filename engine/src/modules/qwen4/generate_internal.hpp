@@ -1486,7 +1486,6 @@ bool pcie_auto_split_ok() ;
 /// (below the engine's own implementation-noise scale).  An explicit --pcie-frac always wins, and
 /// STRATA_PCIE_FRAC_DEFAULT=old restores the old share; the HIP-only gate keeps every CUDA build on its own measured
 /// values.
-[[maybe_unused]] bool pcie_share_gfx12_default() ;
 
 // HIP outside gfx12: the same refinement, opt-in with STRATA_PCIE_FRAC_DEFAULT=auto (#2224), and on by default on discrete
 // gfx103x (#4007) and discrete RDNA3 (gfx1100 / gfx1101 / gfx1102; STRATA_GFX11_DEFAULTS=0 or STRATA_PCIE_FRAC_DEFAULT=old turns it off).

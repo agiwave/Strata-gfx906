@@ -1448,9 +1448,6 @@ bool pcie_auto_split_ok() {
     return decode_defaults_arch_ok();
 }
 
-[[maybe_unused]] bool pcie_share_gfx12_default() {
-    return false;
-}
 
 [[maybe_unused]] bool pcie_auto_fork_arch_ok() {
     static const bool on = [] {

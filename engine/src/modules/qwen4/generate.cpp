@@ -1013,7 +1013,7 @@ int strata_program_generate_main(int argc, char** argv) {
         const bool pf_old = pfd != nullptr && std::strcmp(pfd, "old") == 0;
         // 0.2.7: gfx12 native packs start at 0.15 (see pcie_share_gfx12_default above); other cards and
         // STRATA_PCIE_FRAC_DEFAULT=old keep the x16 share measured for them.
-        const double base = strata::pcie_start_frac(nvfp4_pack, native_pack, pcie_share_gfx12_default(), pf_old, strata::qwen_defaults_026());
+        const double base = strata::pcie_start_frac(nvfp4_pack, native_pack, pf_old, strata::qwen_defaults_026());
         std::string bursts;
         const bool pf_old_canon = pf_old;
         // the canonical pack keeps its 0.2 as the START value, but is probed too (CUDA, unless
