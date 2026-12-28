@@ -71,9 +71,6 @@ bool under_wddm() {
 
 // The expert layout is Q4S (a .strata tier's experts read in place, the "sk" layout).  `ExpertLayout::sk` exists only in a build with Q4S
 // (STRATA_HAVE_Q4S: the CUDA / HIP q4_lite shape and the SYCL engine); a Metal, CPU-only or Flash-Next build has no Q4S layout.
-bool q4s_layout() {
-    return false;
-}
 
 
 
@@ -1009,9 +1006,6 @@ void pl_diag_print(std::FILE* f) {
 // raises once cudaGraphLaunch has returned, and a blocking launch returns only when the graph has finished, so the
 // first window never ends (the batched prompt path has no such wait and runs).  HIP's own switches are not checked.
 bool launch_blocking() {
-    return false;
-}
-int64_t gpu_pause_now() {
     return strata::core::gpu_pause_ms_self();
 }
 
@@ -1440,13 +1434,7 @@ bool pcie_auto_split_ok() {
     return on;
 }
 
-[[maybe_unused]] bool decode_defaults_arch_ok() {
-    return false;
-}
 
-[[maybe_unused]] bool mtp_first_default_on() {
-    return decode_defaults_arch_ok();
-}
 
 
 [[maybe_unused]] bool pcie_auto_fork_arch_ok() {
@@ -1834,4 +1822,9 @@ void peer_autonomous_guard(strata::mixture_of_experts::PeerExpertTier& peer, con
     }
 }
 
+
+int64_t gpu_pause_now() {
+    return 0;
+}
 }  // namespace strata::program::generate_detail
+

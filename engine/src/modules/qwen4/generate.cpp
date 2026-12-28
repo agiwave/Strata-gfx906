@@ -1037,7 +1037,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: PCIe probe: %.1f GB/s host->device (best of %s) -> pcie_frac %.2f "
                                      "(default %.2f)\n", bw, bursts.c_str(), o.pcie_frac, base);
                 o.pcie_frac_auto = (o.layer_split.empty() || pcie_auto_split_ok()) && !pf_old &&
-                                   (decode_defaults_arch_ok() || pcie_auto_fork_arch_ok());
+                                   pcie_auto_fork_arch_ok();
             }
             o.pcie_probe_gbps = bw;
         } else {
@@ -2240,9 +2240,9 @@ int strata_program_generate_main(int argc, char** argv) {
         static const char* am = ::strata::program::RuntimeConfig::value("STRATA_PIPELINE_AUTO_MIN_STAGES");
         // two stages pay off only with the drafter on the first card (0.1.44, mtp_first): its chain no longer shares the last card with the window
         const size_t min_st = am != nullptr ? (size_t) std::max(2, std::atoi(am))
-                                            : (mtp_first_ok && mtp_first_default_on() ? 2 : 3);
+                                            : 3;
         bool on = o.serve && multi_gpu && !split_same && split_devs.size() + 1 >= min_st && !(ae != nullptr && std::atoi(ae) == 0);
-        on = on && decode_defaults_arch_ok();
+        on = false;  // decode_defaults_arch_ok() always returns false
         const bool helpers_a = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
         if (on && o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp")
             std::fprintf(stderr, "strata generate: --pipeline-windows is off by default here: DFlash2 drafts from the finished window's taps on "
@@ -2280,7 +2280,7 @@ int strata_program_generate_main(int argc, char** argv) {
             // #2637: the default (above) takes two stages only with the draft layer on the first card (mtp_first); asked for by
             // hand it was taken without a word.  Recommend, never force: it stays on as asked, and the line says what it costs.
             const char* e0 = ::strata::program::RuntimeConfig::value("STRATA_MTP_STAGE0");
-            const bool first_card = mtp_first_ok && (e0 != nullptr ? std::atoi(e0) != 0 : mtp_first_default_on());
+            const bool first_card = mtp_first_ok && e0 != nullptr && std::atoi(e0) != 0;
             if (!first_card)
                 std::fprintf(stderr, "strata generate: note: --pipeline-windows %d on a layer split of two stages without the draft layer "
                                      "on the first card (%s): the draft chain then shares the last card with its window and the "
@@ -13210,8 +13210,7 @@ int strata_program_generate_main(int argc, char** argv) {
                         std::fprintf(stderr, "strata serve: no progress for %lld s during a request (%s) - stopping "
                                              "the engine so the server starts it again (issue #29)%s\n",
                                      (long long) std::chrono::duration_cast<std::chrono::seconds>(now - since).count(), stage_text().c_str(),
-                                     launch_blocking() ? "; CUDA_LAUNCH_BLOCKING=1 is set, and no verify window can "
-                                                         "finish with it (#1341)" : "");
+                                     stage_text().c_str());
                         stall_report(stderr, p.ticks.load() - ticks_at);
                         strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
                         std::fflush(stderr);

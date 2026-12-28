@@ -4618,7 +4618,7 @@ bool ExpertDispatch::fetch_can(int64_t layer) const {
     return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr &&
            (plan->pcie_mode == 2 || plan->pcie_mode == 0) &&
            plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
-           src != nullptr && (plan->pcie_mode == 0 || src->pcie_layer(layer)) && !q4s_layout();
+           src != nullptr && (plan->pcie_mode == 0 || src->pcie_layer(layer));
 }
 
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,

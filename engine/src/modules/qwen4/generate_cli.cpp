@@ -142,11 +142,6 @@ int prepare_generate_process(int argc, char** argv, bool& exit_now) {
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; staging instead of pin-in-place (see above)
     else if (::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP") && ::strata::program::RuntimeConfig::value("STRATA_ARENA_MMAP")[0] == '1')
         setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
-    if (launch_blocking())
-        std::fprintf(stderr, "warning: CUDA_LAUNCH_BLOCKING=1: the verify windows cannot run with blocking launches, so "
-                             "the first one after a prompt hangs until the watchdog ends the engine (#1341). Unset it; "
-                             "STRATA_PF_STEP_SYNC=1 narrows down a failing prompt step without it\n");
-    // ACE 是唯一计算后端，设备可见性由 agierCompute 内部管理，无需设置 CUDA/HIP 环境变量。
     {   // STRATA_REPEATABLE=1: see g_repeatable above.  Nothing here runs without it.
         const char* rv = std::getenv("STRATA_REPEATABLE");
         if (rv != nullptr && rv[0] != '\0' && rv[0] != '0') {
