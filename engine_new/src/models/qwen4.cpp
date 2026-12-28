@@ -1,8 +1,10 @@
 #include "strata/models/qwen4.hpp"
 #include "strata/platform/runtime.hpp"
+#include "strata/artifact/strata_reader.hpp"
+#include "strata/core/weight_table.hpp"
+#include "strata/core/geometry.hpp"
 #include <iostream>
-#include <cstring>
-#include <vector>
+#include <memory>
 
 namespace strata::models {
 
@@ -11,18 +13,14 @@ struct Qwen4Model::Impl {
     int device_id = 0;
     bool device_initialized = false;
     
-    // 权重内存（设备端）
-    void* weights_dev = nullptr;
-    size_t weights_size = 0;
+    // 权重表（设备端）
+    std::unique_ptr<strata::core::WeightTable> weight_table_;
     
-    // 激活内存（设备端）
-    void* activations_dev = nullptr;
-    size_t activations_size = 0;
+    // 模型几何配置
+    strata::core::ModelGeometry geometry_;
     
-    // 模型配置
-    int n_layers = 64;
-    int hidden_dim = 8192;
-    int vocab_size = 152064;
+    // 会话状态（用于前向传播）
+    void* session_state_ = nullptr;
     
     bool initialized = false;
 };
@@ -37,9 +35,12 @@ Qwen4Model::Qwen4Model()
     config_.vocab_size = 152064;
     config_.max_position = 32768;
     
-    impl_->n_layers = config_.n_layers;
-    impl_->hidden_dim = config_.hidden_dim;
-    impl_->vocab_size = config_.vocab_size;
+    // 初始化几何配置
+    impl_->geometry_.n_layers = config_.n_layers;
+    impl_->geometry_.n_heads = config_.n_heads;
+    impl_->geometry_.n_kv_heads = config_.n_kv_heads;
+    impl_->geometry_.hidden_dim = config_.hidden_dim;
+    impl_->geometry_.vocab_size = config_.vocab_size;
 }
 
 Qwen4Model::~Qwen4Model() {
@@ -57,30 +58,39 @@ bool Qwen4Model::load(const std::string& path) {
     }
     impl_->device_initialized = true;
     
-    // 2. 读取 GGUF 文件（简化版，实际需要完整的 GGUF 解析器）
-    // TODO: 集成现有的 strata_reader
-    std::cout << "Loading weights from " << path << std::endl;
-    
-    // 3. 分配设备内存
-    impl_->weights_size = static_cast<size_t>(impl_->n_layers) * 
-                          impl_->hidden_dim * impl_->hidden_dim * 4;  // 简化计算
-    if (strata::rt::alloc(&impl_->weights_dev, impl_->weights_size) != strata::rt::Ok) {
-        std::cerr << "Failed to allocate device memory for weights" << std::endl;
+    // 2. 使用 StrataFileReader 打开文件
+    strata::artifact::StrataFileReader reader;
+    std::string err;
+    if (!reader.open(path, err)) {
+        std::cerr << "Failed to open strata file: " << err << std::endl;
         return false;
     }
     
-    // 4. 加载权重到设备
-    // TODO: 实际从 GGUF 文件读取并上传
-    std::vector<float> dummy_weights(impl_->weights_size / 4, 0.0f);
-    strata::rt::memcpy(impl_->weights_dev, dummy_weights.data(), impl_->weights_size, 
-                       strata::rt::MemcpyHostToDevice);
+    std::cout << "Strata file opened: " << reader.file_size() << " bytes" << std::endl;
     
-    // 5. 分配激活内存
-    impl_->activations_size = impl_->hidden_dim * 4 * 1024;  // 简化计算
-    if (strata::rt::alloc(&impl_->activations_dev, impl_->activations_size) != strata::rt::Ok) {
-        std::cerr << "Failed to allocate device memory for activations" << std::endl;
-        return false;
+    // 3. 读取 manifest 获取模型配置
+    std::string arch;
+    if (reader.manifest_top_string("arch", arch)) {
+        std::cout << "Model architecture: " << arch << std::endl;
     }
+    
+    uint64_t num_layers;
+    if (reader.manifest_top_uint("num_physical_layers", num_layers)) {
+        std::cout << "Number of layers: " << num_layers << std::endl;
+        impl_->geometry_.n_layers = static_cast<int>(num_layers);
+    }
+    
+    // 4. 构建 WeightTable
+    // TODO: 实际需要调用现有的权重加载逻辑
+    // 这里简化处理，实际需要:
+    // - 读取 Section 2 (weights)
+    // - 读取 Section 4 (experts)
+    // - 构建 WeightTable 并上传到设备
+    
+    impl_->weight_table_ = std::make_unique<strata::core::WeightTable>();
+    
+    // 5. 初始化会话状态
+    // TODO: 实际需要调用 session_init 等函数
     
     impl_->initialized = true;
     std::cout << "Qwen4Model loaded successfully" << std::endl;
@@ -102,8 +112,8 @@ bool Qwen4Model::forward(
     }
     
     // TODO: 实现完整的前向传播
-    // 1. Embedding 层
-    // 2. 每一层的:
+    // 1. 准备输入 embeddings
+    // 2. 对每一层:
     //    - Attention (GDN)
     //    - FFN/MoE
     //    - Layer norm
@@ -111,11 +121,8 @@ bool Qwen4Model::forward(
     // 4. Token 采样
     
     // 临时实现：简单的 token 处理
-    // 实际需要调用 ACE 内核
     output.clear();
-    
-    // 示例：使用第一个 token 作为输出（占位符）
-    output.push_back(tokens[0] % impl_->vocab_size);
+    output.push_back(tokens[0] % config_.vocab_size);
     
     return true;
 }
@@ -126,14 +133,7 @@ const strata::engine::ModelConfig& Qwen4Model::config() const {
 
 void Qwen4Model::cleanup() {
     if (impl_) {
-        if (impl_->weights_dev) {
-            strata::rt::free(impl_->weights_dev);
-            impl_->weights_dev = nullptr;
-        }
-        if (impl_->activations_dev) {
-            strata::rt::free(impl_->activations_dev);
-            impl_->activations_dev = nullptr;
-        }
+        impl_->weight_table_.reset();
         impl_->initialized = false;
         impl_->device_initialized = false;
     }
