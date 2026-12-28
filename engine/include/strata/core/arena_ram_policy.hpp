@@ -115,7 +115,7 @@ inline uint64_t ram_keep_from_gib(double gib) {
     return (uint64_t) (gib * (double) kGiB);
 }
 
-inline uint64_t fallback_safety_headroom(bool windows) { return windows ? 8ull * kGiB : 4ull * kGiB; }
+inline uint64_t fallback_safety_headroom() { return 4ull * kGiB; }
 
 /// The RAM the arena (plus its spare blob) must find available: its need and the RAM to keep free, no overflow.
 inline uint64_t arena_need_with_keep(uint64_t need, uint64_t keep) {

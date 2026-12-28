@@ -225,7 +225,6 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, stra
                     grp_commit = S <= 8;
                     for (int t = 1; grp_commit && t < S; ++t) grp_commit = rows[t] != rows[t - 1];
                 }
-                constexpr bool grp_conv_commit = false;
                 strata::kernels::GdnGroups gg;
                 strata::kernels::GdnConvCommitGroups ccg;
                 for (int t = 0; t < S;) {

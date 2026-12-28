@@ -360,16 +360,6 @@ int parse_generate_options(int argc, char** argv, Options& o, bool& have_tokens,
             o.prefill_auto_max = want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
             o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
             o.configured_chunk = o.prefill_auto ? 0 : o.prefill_chunk;
-            {   // #1630: Windows HIP, RX 7900 XTX: a first long prompt at 8192-token chunks charged ~70 GB of commit and
-                // killed the engine; 7500 and below were flat.  A bare auto stops at 6144; a chunk the user names stays.
-                constexpr bool win_hip = false;
-                const bool bare_auto = v == "auto" && !(o.prefill_auto && env_max != nullptr);
-                o.prefill_auto_bare = bare_auto && o.prefill_auto;
-                o.prefill_auto_cap = strata::platform::host_limits::auto_chunk_cap(false, bare_auto && o.prefill_auto);
-                if (o.prefill_auto_cap > 0) o.prefill_chunk = std::min(o.prefill_chunk, o.prefill_auto_cap);
-                if (strata::platform::host_limits::warn_user_chunk(false, bare_auto, o.prefill_chunk))
-                    o.prefill_cap_warn = v;
-            }
             // #2743: the prompt path launches kernels with one grid row per token of the chunk (the token embedding,
             // the GDN q/k norm), and a grid's y is at most 65535.  --prefill 65536 read prompts up to 65536 tokens and
             // stopped the engine at the first longer one ("iq_embed_rows: invalid argument").  auto stays at 32768.

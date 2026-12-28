@@ -84,7 +84,6 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
     const int dev_pcie_max_m = dev_pcie
         ? strata::core::device_pcie_fill_max_m_env(std::getenv("STRATA_DEVICE_PCIE_FILL_MAX_M"), dev_pcie_per)
         : 0;
-    constexpr bool pcie_ov_metal = false;
     const bool pcie_fetch_ov = strata::core::pcie_fetch_overlap_active(
         pcie_fetch_overlap_, false, ar_on(), false, sink_.pcie_mode,
         pcie_cs_ != nullptr && pcie_fork_ != nullptr && pcie_join_ != nullptr,
@@ -127,8 +126,7 @@ bool Verifier::record_window(int T, strata::rt::Stream cs, std::string& err) {
     // reads them), STRATA_L2_PF_BLOCKS the grid size.  One-token and all-resident windows are left alone.
     static const int l2pf_env = [] { const char* e = std::getenv("STRATA_L2_PF"); return e != nullptr ? std::atoi(e) : 0; }();
     std::vector<strata::kernels::L2PrefetchSet> l2pf;
-    constexpr bool l2pf_cuda = true;
-    if (l2pf_cuda && l2pf_env != 0 && G == 1 && !batch_rec_ && !prof_on_ && !ar_on()) {
+    if (l2pf_env != 0 && G == 1 && !batch_rec_ && !prof_on_ && !ar_on()) {
         static const long l2pf_mib = [] { const char* e = std::getenv("STRATA_L2_PF_MIB"); return e != nullptr ? std::atol(e) : 0L; }();
         l2pf.resize((size_t) g.n_layers);
         std::vector<std::vector<std::pair<int, std::pair<const void*, uint64_t>>>> per((size_t) g.n_layers);

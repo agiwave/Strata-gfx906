@@ -19,11 +19,6 @@ int strata_program_generate_main(int argc, char** argv) {
     }
     if (const int policy_rc = resolve_generate_device_policy(o); policy_rc != 0) return policy_rc;
     bool self_commit_held_back = false;   // #6160: STRATA_BATCH_SELF_COMMIT left out of the stack for STRATA_PIPED_MTP (decided below)
-    if (!o.prefill_cap_warn.empty())
-        std::fprintf(stderr, "strata: WARNING --prefill %s: prompt chunks of 8192 tokens or more crashed the engine "
-                             "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
-                             "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
-                     o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
     strata::spec::SuffixDrafter::set_v2_default(false);   // REVIEW-NV M3: the released suffix index unless R9700/KQP-AMD or the main card takes the #8211 defaults (below)
     strata::spec::SuffixDrafter::set_v3_default(false);
     {   // 多设备能力快照：ACE 按设备后端 JIT/翻译内核，Strata 不再按单一编译架构拒绝设备；
@@ -1170,7 +1165,6 @@ int strata_program_generate_main(int argc, char** argv) {
                              rope_cfg.type == RST::YaRN ? "YaRN" : "--yarn-attn-factor", rope_cfg.mscale());
         }
     }
-    constexpr bool metal_window_slim = false;
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
         if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
@@ -4381,9 +4375,6 @@ int strata_program_generate_main(int argc, char** argv) {
     {
         const strata::prefill::KvaConfig& kc = strata::prefill::kva_config();
         strata::prefill::KvaEngine& ke = strata::prefill::kva_engine();
-        if (kc.explicit_on && !strata::prefill::kKvaBackend)
-            std::fprintf(stderr, "strata generate: STRATA_KVA is set, but this build has no state-only late-layer path; "
-                                 "every prompt is read exactly\n");
         if (kc.on) {
             if (multi_gpu) ke.blocked = "a layer split across GPUs";
             else if (o.batch > 0) ke.blocked = "batch slots (--batch)";
@@ -4863,12 +4854,11 @@ int strata_program_generate_main(int argc, char** argv) {
     const bool ram_fallback_resident_off = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_ARENA_FALLBACK_RESIDENT"); return v != nullptr && v[0] == '0'; }();
     // The RAM-copy fallback leaves max(--ram-keep-gib, the safety headroom: 8 GiB on Windows, where the page trim of the copy needs the
     // room, 4 GiB elsewhere) free; STRATA_RESIDENT_HEADROOM_GIB, when set, decides instead.  arena_ram_policy.hpp.
-    constexpr bool kWindowsHost = false;
     const uint64_t ram_fallback_headroom = [&] {
         std::optional<uint64_t> env_headroom;
         if (const char* v = ::strata::program::RuntimeConfig::value("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
             env_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
-        return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
+        return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom());
     }();
     for (bool again = true; again;) {
     again = false;
@@ -5081,7 +5071,7 @@ int strata_program_generate_main(int argc, char** argv) {
                                  "otherwise the RAM copy of the hottest experts leaves %.2f GiB free (the larger of that and the %.0f GiB safety headroom, "
                                  "STRATA_RESIDENT_HEADROOM_GIB decides when set)\n",
                          (double) o.ram_keep / 1073741824.0, (double) o.ram_keep / 1073741824.0, (double) ram_fallback_headroom / 1073741824.0,
-                         (double) strata::core::fallback_safety_headroom(kWindowsHost) / 1073741824.0);
+                         (double) strata::core::fallback_safety_headroom() / 1073741824.0);
         const int arena_threads = o.pool_workers > 0 ? std::min(6, o.pool_workers) : 6;
         const bool arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, arena_threads, err, pin_limit,
                                              o.shared_expert_arena);
@@ -5700,7 +5690,6 @@ int strata_program_generate_main(int argc, char** argv) {
                                    (int64_t) (post_cache_non_pf_b >> 20)
                              : 0;
             int64_t ctx_cap = o.max_context > 0 ? std::min<int64_t>(o.prefill_auto_max, o.max_context) : o.prefill_auto_max;
-            if (o.prefill_auto_cap > 0) ctx_cap = std::min<int64_t>(ctx_cap, o.prefill_auto_cap);
             int64_t top_c = (env_val == 1) ? ctx_cap : std::min<int64_t>(ctx_cap, env_val);
             if (!o.serve && o.tokens.size() > 1) {
                 const int64_t prompt_need = (((int64_t) o.tokens.size() + 255) / 256) * 256;
@@ -7576,7 +7565,6 @@ int strata_program_generate_main(int argc, char** argv) {
     // IQ2_XS (RTX 5090, 64K context) read at 5,624 tok/s in 8192-token chunks and 6,465 in one 32768 chunk (40K
     // -> 18K experts streamed; an NVFP4 pack at 262K: 3,535 -> 5,201).
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
-    if (o.prefill_auto_cap > 0) auto_ceiling = std::min<int64_t>(auto_ceiling, o.prefill_auto_cap);   // #1630
     // The auto scan used to walk a fixed list of sizes - 32768, 16384, 8192, 6144, ... - and take the first that
     // fit.  That list is coarse exactly where a rig needs it: this one affords ~8,700 tokens and was handed 8192,
     // and 8704 is not on it.  `bytes_needed` is a sum of (T x positive constant) terms plus a max of such sums,
@@ -7607,7 +7595,6 @@ int strata_program_generate_main(int argc, char** argv) {
             for (const int64_t c : kAutoChunks) {
                 // above 8192: only when asked for, and only when a prompt of the context can use it
                 if (c > 8192 && (c > o.prefill_auto_max || c > o.max_context)) continue;
-                if (o.prefill_auto_cap > 0 && c > o.prefill_auto_cap) continue;   // #1630
                 const int64_t k = old_slots(c);
                 if (k + g_lend_keep <= xcache.slots() && k * 100 <= kAutoLendPct * xcache.slots()) return c;
             }
@@ -7944,7 +7931,6 @@ int strata_program_generate_main(int argc, char** argv) {
                 // auto_ceiling (e.g. 32768 when the cards fit 8192).
                 auto split_auto_fits = [&](int64_t c) -> bool {
                     if (c > 8192 && (c > o.prefill_auto_max || c > o.max_context)) return false;
-                    if (o.prefill_auto_cap > 0 && c > o.prefill_auto_cap) return false;
                     for (size_t i = 0; i <= stages.size(); ++i) {
                         const strata::core::ExpertCache& xc = i == 0 ? xcache : stages[i - 1]->cache;
                         const strata::core::SessionState& ses = i == 0 ? ss : stages[i - 1]->ss;
@@ -8575,7 +8561,6 @@ int strata_program_generate_main(int argc, char** argv) {
             };
             int64_t c = 0;
             for (const int64_t s : kNoLoanChunks) {
-                if (o.prefill_auto_cap > 0 && s > o.prefill_auto_cap) continue;   // the operator's cap (#1630)
                 if (no_loan_fits(s)) { c = s; break; }
             }
             if (c > 0) {
@@ -8667,8 +8652,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 static constexpr int64_t kAutoChunks[] = {32768, 16384, 8192, 6144, 4096, 3072, 2048, 1024, 512, 256};
                 for (const int64_t c : kAutoChunks) {
                     if (c > 8192 && (c > o.prefill_auto_max || c > o.max_context)) continue;   // #282, as plan_lend
-                    if (o.prefill_auto_cap > 0 && c > o.prefill_auto_cap) continue;   // #1630
-                    if (fits(c, true, only)) return c;
+                        if (fits(c, true, only)) return c;
                 }
                 return 0;
             };
@@ -10106,8 +10090,7 @@ int strata_program_generate_main(int argc, char** argv) {
         const strata::core::ParkPoolPlan park_plan = strata::core::park_pool_plan(cache_mib_now, park_ckpt_bytes);
         // the checkpoint pool: on by default in a single-stage serve with a cache (STRATA_CKPT_POOL=0 turns it off), as before when asked for
         // or when STRATA_SLOT_CKPT_MOVE needs it; the count of ready checkpoints is the plan's unless STRATA_CKPT_POOL_READY says
-        constexpr bool ckpt_default_build = true;
-        const bool ckpt_default_on = ckpt_default_build && ckpt_pool_env_state() == -1 && cache_mib_now > 0 && stages.empty() && park_ckpt_bytes > 0;
+        const bool ckpt_default_on = ckpt_pool_env_state() == -1 && cache_mib_now > 0 && stages.empty() && park_ckpt_bytes > 0;
         if (ckpt_default_on) ckpt_pool_ready_default().store(park_plan.ckpt_ready);
         ckpt_pool.configure(ckpt_pool_env() || slot_ckpt_move_env() || ckpt_default_on, ckpt_pool_cap_env());
         auto segpool_kick = [&] {
@@ -14529,9 +14512,6 @@ int strata_program_generate_main(int argc, char** argv) {
             int nact_all = 0;
             for (size_t i = 0; i < bs.size(); ++i) if (bs[i].active) ++nact_all;
             bool df2_backoff = false;
-            constexpr bool metal_spec_batch = false;
-            int metal_extra[64] = {};
-            (void) metal_extra;
             if (batch_df2) {
                 nact_all = 0;
                 int act_ids[64] = {}, nact = 0;

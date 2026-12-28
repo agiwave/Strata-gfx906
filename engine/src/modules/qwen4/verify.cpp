@@ -1088,7 +1088,6 @@ void Verifier::refresh_ar() {
         layer_ar_ = strata::core::LayerArSchedule{};
         return;
     }
-    constexpr bool layer_ar_metal = false;
     const bool layer_ar_loop = strata::kernels::loop_adapter().loaded() && !bypass_loaded_;
     const bool layer_ar_cyc = cyclic();
     const int64_t le_eff = le_ < 0 ? g_->n_layers : le_;

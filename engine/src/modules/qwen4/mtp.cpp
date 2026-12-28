@@ -689,7 +689,6 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         share_arena_bytes = sc.used;
     }
     static const bool conc_read = strata::core::mtp_slim_concurrent_read_parse(std::getenv("STRATA_BATCH_CONCURRENT_READ"));
-    constexpr bool cond_graph_on = false;
     strata::core::MtpArenaShareArgs share_args;
     share_args.slim = slim;
     share_args.has_shared = shared != nullptr;
@@ -698,7 +697,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     share_args.floor_on = floor_on_;
     share_args.shared_floor_on = shared != nullptr && shared->floor_on_;
     share_args.concurrent_read = conc_read;
-    share_args.cond_graph = cond_graph_on;
+    share_args.cond_graph = false;
     share_args.same_geometry_and_k =
         shared != nullptr && shared->g_ != nullptr && shared->ss_ != nullptr &&
         shared->g_->n_embd == g.n_embd && shared->g_->hc == g.hc && shared->g_->hc_lr == g.hc_lr &&

@@ -153,7 +153,6 @@
 #include "strata/scheduler/prefill_fit_out.hpp"
 #include "strata/scheduler/prefill_equal_cut.hpp"
 #include "strata/scheduler/prefill_plan.hpp"
-#include "strata/platform/host_limits.hpp"
 #include "rules/split_ring.hpp"
 #include "strata/scheduler/decode_window_planner.hpp"
 #include "rules/prefill_plan.hpp"
@@ -258,8 +257,6 @@ void print_lp_line(const std::vector<float>& row, int32_t token, int k,
                           const std::vector<int32_t>& allowed) ;
 
 namespace nib = strata::core::nibble;
-// llama.cpp's MMQ prompt kernels are in this build (STRATA_PREFILL_MMQ, defined on strata_prefill only): the start-up lines that name them ask
-[[maybe_unused]] constexpr bool kMmqBuilt = false;
 // Windows' WDDM driver model: native Windows, or WSL2 (its GPU goes through /dev/dxg to the Windows driver).  There,
 // pinning a large arena into two CUDA contexts leaves WDDM refusing every later allocation (the 5080 + 3090 rig);
 // a Linux driver has no such limit (#253: the 8 GiB cap cost a 4090 + 3060 split 3x of its prompt speed).
@@ -703,9 +700,7 @@ struct Options {
     /// `auto:32768` (or STRATA_PREFILL_AUTO_MAX) lets it go further, never past the context
     int64_t prefill_auto_max = 8192;
     /// #1630: a bare `--prefill auto` stops here on a Windows HIP build (0: no cap). A chunk the user names is not capped.
-    int64_t prefill_auto_cap = 0;
     /// a bare `--prefill auto` (no ":N", no STRATA_PREFILL_AUTO_MAX): the gfx12 Linux rule below may raise its ceiling
-    bool prefill_auto_bare = false;
     /// 0.2.8 (Strix Halo on Windows): the prompt path keeps its own buffers by default (no lending), so `--prefill auto`
     /// must not fall back to 2048 ("reserved buffers, keep them small") - the gfx1151 rule above has already chosen a
     /// chunk that fits this box's carve-out.
@@ -713,7 +708,6 @@ struct Options {
     bool prefill_own_from_auto = false;   ///< true when --prefill auto fell back to 2048 because no lending is active (STRATA_PF_OWN_CHUNK)
     /// #1630's warning for a chunk the user named (8192 or more on a Windows HIP build), held until the device is known: it was printed at argument
     /// parsing, so it also appeared on the Strix Halo (gfx1151), where 8192 and 16384 are the measured default and a bare auto no longer stops at 6144.
-    std::string prefill_cap_warn;
     /// --prefill-pipe (opt-in): a layer split's prompt chunks sized for its pipeline (Prefill::pipeline_chunk): 0 off,
     /// 1 today's chunk count evened out, a number > 1 the rig's b/a in tokens (setup's --calibrate measures it).
     /// < 0: not given - STRATA_PREFILL_PIPE, else off.
