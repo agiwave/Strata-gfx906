@@ -33,7 +33,6 @@
 #include "rules/adapt_async_default.hpp"
 #include "rules/async_promo.hpp"
 #include "rules/prompt_checkpoint_grid.hpp"
-#include "rules/reader_room.hpp"
 #include "rules/residency_trim.hpp"
 #include "rules/kpack_path.hpp"
 #include "strata/core/device_error_exit.hpp"
@@ -697,10 +696,6 @@ struct Options {
     /// and the KV state, minus this reserve for the graphs, the hit scratch and the head.
     int vram_reserve_mib = 700;
     bool vram_reserve_given = false;   ///< --vram-reserve-mib on the command line (#496: no smaller automatic reserve)
-    /// #533 (opt-in): the expert cache in physical segments (CUDA virtual memory management), so the serve loop's
-    /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
-    bool vram_elastic = false;
-    int64_t vram_segment_mib = 512;
     /// `--vram-reserve-later-mib N`: the reserve on a layer split's later cards (default: the same as the first).
     /// A card that drives no display needs less than the one the monitors are on.
     int vram_reserve_later_mib = -1;

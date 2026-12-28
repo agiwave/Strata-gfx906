@@ -125,7 +125,6 @@ struct Kve3PlanInput {
     bool split_same = false;
     bool auto_cache = false;
     bool kv_grow_on = false;
-    bool vram_elastic = false;
     int batch = 0;
     int n_kv_sessions = 0;       ///< Number of full-KV sessions allocated (1 + batch stock; batch with direct-slot)
     bool batch_mtp = false;
@@ -194,7 +193,7 @@ inline Kve3PlanResult plan_kv_expert_balance(const Kve3PlanInput& in, SessionByt
         return r;
     }
     if (in.n_kv_sessions < 1 || !in.auto_cache ||
-        in.kv_grow_on || in.vram_elastic ||
+        in.kv_grow_on ||
         in.n_qsa_layers <= 0 || in.total_experts <= 0 || in.avg_expert_blob == 0) {
         r.reason = "ineligible";
         return r;

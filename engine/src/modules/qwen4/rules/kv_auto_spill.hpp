@@ -125,7 +125,6 @@ struct AutoKvSpillInput {
     bool kv_grow_effective = false;     ///< True ONLY if --kv-grow will ACTUALLY activate (never true when batch > 0!)
     bool shared_kv_pool_active = false; ///< True if STRATA_SHARED_KV_POOL is active
     bool slot_kv_elastic_active = false;///< True if STRATA_SLOT_KV_ELASTIC is active
-    bool vram_elastic = false;
     bool lazy_host_supported = false;   ///< True on Linux CUDA/HIP when STRATA_KV_HOST_LAZY != 0
     bool lazy_host_explicit_on = false; ///< True when user set STRATA_KV_HOST_LAZY=1
 
@@ -204,7 +203,7 @@ inline AutoKvSpillResult plan_auto_kv_spill(const AutoKvSpillInput& in,
         return r;
     }
     if (in.n_kv_sessions < 1 || !in.auto_cache || in.shared_kv_pool_active ||
-        in.slot_kv_elastic_active || in.vram_elastic ||
+        in.slot_kv_elastic_active ||
         in.n_qsa_layers <= 0 || in.total_experts <= 0 || in.avg_expert_blob == 0) {
         r.reason = "ineligible";
         return r;

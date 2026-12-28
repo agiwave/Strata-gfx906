@@ -3369,7 +3369,7 @@ int strata_program_generate_main(int argc, char** argv) {
         const bool kv_grow_eff = kv_grow_want && !multi_gpu && o.kv_resident <= 0 &&
                                  !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 &&
                                  !any_remote && false &&
-                                 o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+                                 o.batch == 0 && o.peer_device < 0;
 
         int64_t kas_slot_kv_init = 0;
         const char* skv_el_env = ::strata::program::RuntimeConfig::value("STRATA_SLOT_KV_ELASTIC");
@@ -3390,7 +3390,6 @@ int strata_program_generate_main(int argc, char** argv) {
         ki.kv_grow_effective = kv_grow_eff;
         ki.shared_kv_pool_active = skv_pool_active;
         ki.slot_kv_elastic_active = slot_kv_explicit && !kve3_explicit;
-        ki.vram_elastic = o.vram_elastic;
         {
             const char* le = ::strata::program::RuntimeConfig::value("STRATA_KV_HOST_LAZY");
             ki.lazy_host_supported = !(le != nullptr && le[0] == '0');
@@ -3697,11 +3696,11 @@ int strata_program_generate_main(int argc, char** argv) {
             const bool on = asked && !multi_gpu && o.kv_resident <= 0 &&
                             !o.expert_profile.empty() && !o.resident_cpu_experts && o.expert_cache != 0 && !remote &&
                             false &&
-                            // the batch slots carve their own K/V and --vram-elastic's cache is not one VMM range
-                            o.batch == 0 && !o.vram_elastic && o.peer_device < 0;
+                            // the batch slots carve their own K/V
+                            o.batch == 0 && o.peer_device < 0;
             if (asked && !on)
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
-                                     "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+                                     "every expert in RAM, no --batch or --peer-device)\n");
             const char* iv = ::strata::program::RuntimeConfig::value("STRATA_KV_GROW_INIT");
             strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
         }
@@ -5180,17 +5179,6 @@ int strata_program_generate_main(int argc, char** argv) {
         srcp = &arena_src;
     }
     }   // the arena / file pass loop (#4846)
-    // Elastic resident mode: `vram_command` backs up evicted GPU slots D2H into host RAM on shrink and restores them H2D on grow,
-    // so `--resident-experts` + `--vram-elastic` no longer needs to reserve 2,048 MiB up front for the picture reader.
-    if (!o.vram_elastic) {
-        if (const int keep = strata::core::reader_room_reserve_mib(o.vram_reserve_mib, o.vision, o.vram_elastic && o.serve,
-                                                                   o.resident_cpu_experts);
-            keep != o.vram_reserve_mib) {
-            std::fprintf(stderr, "strata generate: the resident RAM mode cannot resize the expert cache, so the picture reader's %d MiB "
-                                 "stay in the reserve (%d MiB asked)\n", keep, o.vram_reserve_mib);
-            o.vram_reserve_mib = keep;
-        }
-    }
     // 0.1.43.1: on by default (STRATA_ADAPT_CALLBACK_WARMUP=0 turns it off).  Linux threads inherit the creator's CPU mask, and
     // the host pins itself to one CPU later; a callback thread the driver creates lazily after that would run on the
     // host's CPU and fight the host's spin-wait (985 us instead of 4 us per callback, #1964 #1975).  Windows CPU Sets are
@@ -5748,22 +5736,6 @@ int strata_program_generate_main(int argc, char** argv) {
         }
     }
 
-    // #533: --vram-elastic: the caches in physical segments (the VRAM command resizes them between requests).  Serve
-    // mode, no helper caches; a layer split resizes every card's segmented cache with its own reserve (address-stable
-    // per-card arenas).  Anything else keeps the one cudaMalloc, said once.
-    if (o.vram_elastic) {
-        const char* why = !o.serve ? "it works between requests of --serve"
-                        : std::any_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(),
-                                      [](int n) { return n > 0; }) ? "the helper caches on other GPUs"
-                        : o.vram_segment_mib < 64 ? "--vram-segment-mib is below 64" : nullptr;
-        if (why == nullptr) why = "it is NVIDIA-only for now";
-        if (why != nullptr) {
-            std::fprintf(stderr, "strata generate: --vram-elastic is off: %s\n", why);
-            o.vram_elastic = false;
-        } else {
-            xcache.set_segment_bytes(o.vram_segment_mib << 20);
-        }
-    }
     // STRATA_MMQ_DIRECT: the guard after each sized slot (kept across the retry loop's close/open)
     xcache.set_slot_guard(slot_guard);
     if (slot_guard > 0 && o.expert_cache > 0) {
@@ -6291,8 +6263,6 @@ int strata_program_generate_main(int argc, char** argv) {
         // try said.  Nothing changes when the first open works.
         bool stage_open = false;
         st.cache.set_slot_guard(slot_guard);   // STRATA_MMQ_DIRECT: the stages' prompt MMQ reads their own slots
-        if (o.vram_elastic)                    // #533 multi-GPU: this card's cache in segments so the VRAM command resizes it too.
-            st.cache.set_segment_bytes(o.vram_segment_mib << 20);
         for (int attempt = 0; !sized.empty(); ++attempt) {
             stage_open = native_pack ? st.cache.open_sized(sized, g.n_layers, g.n_expert, err)
                                      : st.cache.open((int64_t) sized.size(), g.n_layers, g.n_expert, (int64_t) lay.max_blob, err);
@@ -12880,7 +12850,7 @@ int strata_program_generate_main(int argc, char** argv) {
                         "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d "
                         "spec_min_p=%.2f conversation_cache_mib=%lld conversation_cache_slots=%d "
                         "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%lld "
-                        "tail_role_token=%lld vram_elastic=%d token_mask=2 "
+                        "tail_role_token=%lld vram_elastic=0 token_mask=2 "
                         "prefill_cap=%lld prefill_stages=%d stream_all_min=%lld prefill_pipe=%g%s%s engine=" STRATA_VERSION "\n",
                         (long long) o.max_context, o.kv.c_str(),
                         (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
@@ -12893,8 +12863,8 @@ int strata_program_generate_main(int argc, char** argv) {
                         pool.workers(),
                         o.spec_min_p, (long long) o.conversation_cache_mib, o.conversation_cache_slots,
                         (long long) o.conversation_cache_min_free_mib, (long long) o.conversation_cache_min_tokens,
-                        (long long) o.tail_role_token, xcache.segmented() ? 1 : 0,
-                        // the prompt path: its chunk cap (the VRAM command's relend can lower it later), the stages a
+                        (long long) o.tail_role_token,
+                        // the prompt path: its chunk cap, the stages a
                         // prompt flows through, the chunk size from which a chunk streams every expert, --prefill-pipe
                         (long long) o.prefill_chunk, sp.stage_count(),
                         (long long) strata::prefill::Prefill::stream_all_min_tokens(),
@@ -13224,8 +13194,6 @@ int strata_program_generate_main(int argc, char** argv) {
         // loan moves down to the end of what is left (a smaller chunk when it no longer fits).  A grow maps them
         // again and puts each slot's expert back (or, when the adaptive tier already brought that one back, the
         // most-routed missing expert of the same layer); the adaptive tier carries on from there.
-        std::vector<std::pair<int32_t, int32_t>> vram_evicted;   // (residency index, slot) the shrinks took
-        std::unordered_map<int32_t, std::vector<uint8_t>> vram_evicted_blobs;   // D2H host RAM backup for --resident-experts shrink/grow
         const int64_t chunk_full = o.prefill_chunk;              // the loan's chunk with the whole cache
         auto relend = [&]() {   // the prompt path's loan: one chunk that fits every card, each part ending at its own slots left.
             if (pf_parts.empty()) return;
@@ -13236,12 +13204,7 @@ int strata_program_generate_main(int argc, char** argv) {
                 for (const PfPart& p : pf_parts) {
                     if (!p.cache || p.first < 0) continue;
                     const int64_t live = p.cache->slots();
-                    // #6417: when an elastic grow falls at most one segment short of full_slots(), judge the soft kAutoLendPct
-                    // cap against full_slots() so --prefill auto:32768 does not stick at 16384; the hard floor still protects live.
-                    const int64_t cap_slots =
-                        (p.cache->segmented() && p.cache->segment_bytes() > 0 && p.cache->full_bytes() - p.cache->mapped_bytes() <= p.cache->segment_bytes())
-                            ? p.cache->full_slots()
-                            : live;
+                    const int64_t cap_slots = live;
                     const int64_t k = part_slots(p, c, o.prefill_auto ? pf_fit_tail : -1);
                     const int64_t k_floor = part_slots(p, c);
                     if (k <= 0 || k_floor <= 0) return false;
@@ -13260,194 +13223,6 @@ int strata_program_generate_main(int argc, char** argv) {
                 p.first = (int32_t) std::max<int64_t>(0, live - std::max<int64_t>(k, 0));
                 p.first_now = -1;   // laid out again at the next loan
             }
-        };
-        auto vram_command = [&](const std::string& cmd, std::string& e) -> bool {
-            // Grammar (back-compat kept): `VRAM` = every card to start reserve; `VRAM <reserve_mib>` = every card;
-            // `VRAM <reserve_mib> <dev>` = ONE card only (CUDA device id).
-            std::vector<std::string> tk;
-            { std::string t; for (char ch : (cmd.size() > 4 ? cmd.substr(4) : std::string()))
-                  if (ch == ' ' || ch == '\t') { if (!t.empty()) { tk.push_back(t); t.clear(); } } else t += ch;
-              if (!t.empty()) tk.push_back(t); }
-            const auto is_nonneg_int = [](const std::string& x) {
-                if (x.empty()) return false;
-                for (char ch : x) if (ch < '0' || ch > '9') return false;
-                return true;
-            };
-            long long reserve = o.vram_reserve_mib;
-            int dev_sel = -1;
-            if (tk.empty()) { /* bare: start reserve, every card */ }
-            else if (tk.size() == 1 && is_nonneg_int(tk[0])) { reserve = std::strtoll(tk[0].c_str(), nullptr, 10); }
-            else if (tk.size() == 2 && is_nonneg_int(tk[0]) && is_nonneg_int(tk[1])) {
-                reserve = std::strtoll(tk[0].c_str(), nullptr, 10);
-                dev_sel = (int) std::strtoll(tk[1].c_str(), nullptr, 10);
-            } else { e = "expected: VRAM [reserve_mib] [dev]"; return false; }
-            if (!xcache.segmented()) {
-                e = "VRAM needs an engine started with --vram-elastic (NVIDIA GPU, --serve)";
-                return false;
-            }
-            if (peer.valid()) { e = "VRAM: not with --peer-device"; return false; }
-            for (const PfPart& p : pf_parts)
-                if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
-            if (!ver.wait_commit(e) || (batch_direct_slot && !ver.commit_slot_prefixes_wait(e))) return false;
-            adapt_quiesce();                         // the adaptive tier's swaps in flight land first (async too)
-            if (strata::rt::device_sync() != strata::rt::Ok) {
-                e = std::string("VRAM: ") + strata::rt::error_string(strata::rt::last_error());
-                return false;
-            }
-            const auto t0 = Clock::now();
-            struct VCard { strata::core::ExpertCache* c; int dev; int64_t lo, hi; PfPart* part; };
-            std::vector<VCard> cards;
-            cards.push_back({&xcache, 0, 0, stages.empty() ? (int64_t) g.n_layers : stages.front()->lb,
-                             pf_parts.empty() ? nullptr : &pf_parts[0]});
-            for (size_t i = 0; i < stages.size(); ++i)
-                cards.push_back({&stages[i]->cache, stages[i]->dev, stages[i]->lb, stages[i]->le,
-                                 i + 1 < pf_parts.size() ? &pf_parts[i + 1] : nullptr});
-            const int64_t want_free = (int64_t) reserve << 20;
-            size_t free_b = 0, total_b = 0;
-            std::string note;
-            std::vector<int> sel;
-            if (dev_sel == -1) {
-                for (size_t i = 0; i < cards.size(); ++i) sel.push_back((int) i);
-            } else {
-                bool found = false;
-                for (size_t i = 0; i < cards.size(); ++i)
-                    if (cards[i].dev == dev_sel) { sel.push_back((int) i); found = true; }
-                if (!found) { e = "VRAM: no such device"; return false; }
-            }
-            for (int ci : sel) {
-                VCard& cd = cards[(size_t) ci];
-                const strata::core::OnDevice on(cd.dev);
-                size_t fb = 0, tb = 0;
-                strata::rt::memory_info(&fb, &tb);
-                const int64_t mapped = cd.c->mapped_bytes();
-                if ((int64_t) fb < want_free) {
-                    const int64_t floor_slots = std::min<int64_t>(cd.c->full_slots(),
-                        g_lend_keep + (cd.part != nullptr && cd.part->first >= 0 ? part_slots(*cd.part, 256) : 0));
-                    const int64_t floor_b = cd.c->bytes_of(floor_slots);
-                    int64_t keep = mapped - (want_free - (int64_t) fb);
-                    if (keep < floor_b) {
-                        keep = floor_b;
-                        note = " (a cache keeps its smallest size: the prompt path's buffers)";
-                    }
-                    if (src.complement_ready()) {
-                        const int64_t new_slots = cd.c->slots_after_shrink(keep);
-                        if (new_slots < cd.c->slots()) {
-                            const auto& lay = strata::kernels::cpu::expert_layout();
-                            const int64_t lo_i = cd.lo * g.n_expert;
-                            const int64_t hi_i = std::min<int64_t>(cd.hi * g.n_expert, (int64_t) host_res.size());
-                            for (int64_t i = lo_i; i < hi_i; ++i) {
-                                const int32_t slot = host_res[(size_t) i];
-                                if (slot >= new_slots) {
-                                    const int64_t layer = i / g.n_expert;
-                                    const size_t nbytes = (size_t) lay.blob_bytes(layer);
-                                    auto& buf = vram_evicted_blobs[(int32_t) i];
-                                    buf.resize(nbytes);
-                                    if (strata::rt::memcpy_async(buf.data(), cd.c->device_slot(slot), nbytes,
-                                                        strata::rt::CopyDeviceToHost, nullptr) != strata::rt::Ok) {
-                                        e = std::string("VRAM: D2H backup failed: ") + strata::rt::error_string(strata::rt::last_error());
-                                        vram_evicted_blobs.erase((int32_t) i);
-                                        return false;
-                                    }
-                                }
-                            }
-                            if (strata::rt::device_sync() != strata::rt::Ok) {
-                                e = std::string("VRAM: D2H backup sync failed: ") + strata::rt::error_string(strata::rt::last_error());
-                                return false;
-                            }
-                        }
-                    }
-                    const bool shrunk = cd.c->shrink(keep, e);
-                    strata::core::evict_slots_past(host_res, cd.c->slots(), cd.lo, cd.hi, g.n_expert, vram_evicted);
-                    if (!shrunk) { relend(); res_upload(); return false; }
-                } else if (mapped < cd.c->full_bytes()) {
-                    std::string gerr;
-                    if (!cd.c->grow(mapped + ((int64_t) fb - want_free), gerr)) note = " (" + gerr + ")";
-                    const int64_t live = cd.c->slots();
-                    std::vector<std::pair<int32_t, int32_t>> keep_out;
-                    std::vector<int32_t> restored_backups;
-                    for (const auto& [i, slot] : vram_evicted) {
-                        const int64_t layer = i / g.n_expert;
-                        if (layer < cd.lo || layer >= cd.hi) { keep_out.emplace_back(i, slot); continue; }
-                        if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
-                        int64_t pick = i;
-                        if (host_res[(size_t) i] >= 0) {
-                            vram_evicted_blobs.erase(i);
-                            pick = -1;
-                            float best = -1.0f;
-                            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                                const size_t j = (size_t) (layer * g.n_expert + ex);
-                                if (host_res[j] >= 0) continue;
-                                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
-                                if (u > best) { best = u; pick = (int64_t) j; }
-                            }
-                        }
-                        if (pick < 0) continue;
-                        if (auto it = vram_evicted_blobs.find((int32_t) pick); it != vram_evicted_blobs.end()) {
-                            if (!cd.c->fill_slot_queued(slot, it->second.data(), e, (int64_t) it->second.size())) {
-                                e = "VRAM: refilling a cache failed: " + e;
-                                vram_evicted.swap(keep_out);
-                                relend();
-                                res_upload();
-                                return false;
-                            }
-                            restored_backups.push_back((int32_t) pick);
-                            host_res[(size_t) pick] = slot;
-                            continue;
-                        }
-                        const uint8_t* b = srcp->blob_stable(layer, pick % g.n_expert);
-                        if (b == nullptr || !cd.c->fill_slot_queued(slot, b, e,
-                                (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(layer))) {
-                            e = "VRAM: refilling a cache failed: " + e;
-                            vram_evicted.swap(keep_out);
-                            relend();
-                            res_upload();
-                            return false;
-                        }
-                        srcp->note_async_read(b, nullptr);
-                        host_res[(size_t) pick] = slot;
-                    }
-                    vram_evicted.swap(keep_out);
-                    if (!cd.c->sync_queued(e)) { e = "VRAM: " + e; relend(); res_upload(); return false; }
-                    for (int32_t idx : restored_backups) vram_evicted_blobs.erase(idx);
-                }
-            }
-            relend();
-            res_upload();
-            strata::rt::memory_info(&free_b, &total_b);
-            long long sum_slots = 0, sum_full = 0;
-            int64_t sum_mapped = 0, sum_bytes = 0;
-            std::string card_detail;
-            long long dev_free = -1;
-            for (const VCard& cd : cards) {
-                const strata::core::OnDevice on(cd.dev);
-                size_t f2 = 0, t2 = 0;
-                strata::rt::memory_info(&f2, &t2);
-                sum_slots += cd.c->slots();
-                sum_full += cd.c->full_slots();
-                sum_mapped += cd.c->mapped_bytes();
-                sum_bytes += cd.c->full_bytes();
-                char buf[96];
-                std::snprintf(buf, sizeof buf, "%s%d:%lld:%lld", card_detail.empty() ? "" : "|", cd.dev,
-                              (long long) (cd.c->mapped_bytes() >> 20), (long long) (f2 >> 20));
-                card_detail += buf;
-                if (dev_sel >= 0 && cd.dev == dev_sel) dev_free = (long long) (f2 >> 20);
-            }
-            std::fprintf(stderr, "strata serve: VRAM %lld MiB kept free on each card: the expert caches hold %lld of %lld slots "
-                                 "(%.2f of %.2f GiB over %zu cache(s)), CUDA0 %lld MiB free now, prompt chunk %lld, in %.0f ms%s\n",
-                         reserve, sum_slots, sum_full, (double) sum_mapped / 1073741824.0, (double) sum_bytes / 1073741824.0,
-                         cards.size(), (long long) (free_b >> 20), (long long) o.prefill_chunk,
-                         std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), note.c_str());
-            std::string extra = " cards=" + card_detail;
-            if (dev_sel >= 0) {
-                char d[80];
-                std::snprintf(d, sizeof d, " device=%d vram_free_on_device_mib=%lld", dev_sel, dev_free);
-                extra += d;
-            }
-            std::printf("VRAM reserve_mib=%lld expert_slots=%lld expert_slots_full=%lld expert_cache_mib=%lld "
-                        "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%lld%s\n", reserve,
-                        sum_slots, sum_full, (long long) (sum_mapped >> 20), (long long) (sum_bytes >> 20),
-                        (long long) (free_b >> 20), (long long) o.prefill_chunk, extra.c_str());
-            return true;
         };
         // ---- --batch: the slots of the batch windows
         struct BSlot {
@@ -17443,14 +17218,6 @@ int strata_program_generate_main(int argc, char** argv) {
                 if (trace && piped)
                     std::fprintf(stderr, "strata trace: BYIELD dropped, %d groups in flight\n",
                                  (int) std::count_if(pg.begin(), pg.end(), [](const PGroup& G) { return G.inflight; }));
-                continue;
-            }
-            if (line.rfind("VRAM", 0) == 0) {   // #533 (above): between requests, not a request
-                std::string verr;
-                if (batch_on()) verr = "VRAM: not while batch slots are decoding";
-                else vram_command(line, verr);
-                if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
-                std::fflush(stdout);
                 continue;
             }
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore

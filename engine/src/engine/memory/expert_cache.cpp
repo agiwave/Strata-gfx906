@@ -3,7 +3,6 @@
 #include "strata/ace/kernel_refs.hpp"
 #include "strata/quant/host_blocks.hpp"
 #include "strata/core/expert_cache.hpp"
-#include "strata/core/expert_cache_refuse.hpp"
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -199,71 +198,6 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 
 ExpertCache::~ExpertCache() { close(); }
 
-namespace ec_test {   // strata/core/expert_cache_refuse.hpp: tests only, null in the engine
-bool (*refuse_segment_call)(const char* call, int64_t seg) = nullptr;
-}  // namespace ec_test
-
-// ---- #533: the segmented arena (--vram-elastic).  The driver API's virtual memory functions, looked up through the
-// runtime (no link against the driver library): one address range for the whole arena, backed by physical segments,
-// and the tail's segments unmapped / mapped again later.  Nothing here runs unless a segment size was set.
-
-
-bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
-    (void) want;
-    err = "ExpertCache: --vram-elastic (a segmented expert cache) is CUDA-only for now";
-    return false;
-}
-
-void ExpertCache::release_segmented() {
-    segs_.clear();
-    seg_size_.clear();
-    mapped_segs_ = 0;
-    reserved_ = 0;
-    base_ = nullptr;
-}
-
-int64_t ExpertCache::mapped_bytes() const {
-    if (segs_.empty()) return base_ != nullptr ? full_bytes() : 0;
-    int64_t b = 0;
-    for (int64_t i = 0; i < mapped_segs_; ++i) b += seg_size_[(size_t) i];
-    return b;
-}
-
-int64_t ExpertCache::slots_within(int64_t bytes) const {
-    if (bytes >= full_bytes()) return slots_;
-    if (bytes <= 0) return 0;
-    if (off_.empty()) return blob_ > 0 ? bytes / blob_ : 0;
-    // off_[i + 1] is slot i's end: count the slots whose end is at most `bytes`
-    return (int64_t) (std::upper_bound(off_.begin() + 1, off_.end(), (uint64_t) bytes) - (off_.begin() + 1));
-}
-
-int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
-    if (segs_.empty()) return live_slots_;
-    int64_t keep = 0, at = 0;
-    while (keep < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) keep++];
-    if (keep >= mapped_segs_) return live_slots_;
-    return slots_within(at);
-}
-
-bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
-    if (segs_.empty()) {
-        err = "the expert cache is not segmented (the engine needs --vram-elastic)";
-        return false;
-    }
-    (void) keep_bytes;
-    return false;
-}
-
-bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
-    if (segs_.empty()) {
-        err = "the expert cache is not segmented (the engine needs --vram-elastic)";
-        return false;
-    }
-    (void) want_bytes;
-    return false;
-}
-
-
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,
                        std::string& err) {
     close();
@@ -300,25 +234,22 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     }
 
-    if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
-        if (!open_segmented(want, err)) return false;
-    } else if (strata::rt::malloc((void**) &base_, (size_t) want) != strata::rt::Ok) {
+    if (strata::rt::malloc((void**) &base_, (size_t) want) != strata::rt::Ok) {
         base_ = nullptr;
         char buf[256];
-        std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed: %s",
+        std::snprintf(buf, sizeof buf, "ExpertCache: device malloc(%.2f GiB) failed: %s",
                       (double) want / 1073741824.0, strata::rt::error_string(strata::rt::last_error()));
         err = buf;
         return false;
     }
     if (strata::rt::memset(base_, 0, (size_t) want) != strata::rt::Ok) {
-        err = "ExpertCache: cudaMemset of the slot arena failed";
+        err = "ExpertCache: device memset of the slot arena failed";
         close();
         return false;
     }
 
     residency_.assign((size_t) (n_layers * n_expert), kNotResident);
     slots_ = n_slots;
-    live_slots_ = n_slots;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     blob_ = blob_bytes;
@@ -350,7 +281,6 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
     if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
     slots_ = (int64_t) slot_bytes.size();
-    live_slots_ = slots_;
     blob_ = mx;
     off_ = std::move(off);
     guard_ = guard_req_;
@@ -368,15 +298,12 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
 void ExpertCache::close() {
     off_.clear();
     guard_ = 0;
-    if (!segs_.empty()) {
-        release_segmented();
-    } else if (base_ != nullptr) {
+    if (base_ != nullptr) {
         strata::rt::free(base_);
         base_ = nullptr;
     }
     residency_.clear();
     slots_ = 0;
-    live_slots_ = 0;
     n_layers_ = 0;
     n_expert_ = 0;
     blob_ = 0;
