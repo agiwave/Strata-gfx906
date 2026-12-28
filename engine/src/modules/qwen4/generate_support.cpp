@@ -77,10 +77,6 @@ bool q4s_layout() {
 
 
 
-// ACE handles all device types uniformly. Spill is allowed on all devices.
-bool spill_discrete_gpu() {
-    return true;
-}
 
 std::string vram_free_note() {
     (void) strata::rt::last_error();

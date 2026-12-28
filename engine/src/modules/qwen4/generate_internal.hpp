@@ -281,8 +281,6 @@ bool q4s_layout() ;
 
 
 
-// May a start short of VRAM be moved off the GPU (strata/core/spill_gate.hpp)?  A discrete card only: not Metal, not an integrated GPU (Strix Halo and the other APUs share the host's RAM).
-bool spill_discrete_gpu() ;
 
 std::string vram_free_note() ;
 
