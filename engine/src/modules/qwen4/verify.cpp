@@ -2543,10 +2543,6 @@ bool Verifier::capture_commit_tree(std::string& err) {
 
 bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t pos0, PoolMultiFn pool, void* user,
                           int32_t* out, std::string& err) {
-    {
-        err = "verify: run_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
-        return false;
-    }
     if (T < 2 || T > strata::spec::TreePlan16::kMaxT || T > max_t_ || T > tree.T) {
         err = "verify: tree16 width out of range";
         return false;
@@ -2567,10 +2563,6 @@ bool Verifier::run_tree16(int T, const strata::spec::TreePlan16& tree, int64_t p
 
 bool Verifier::commit_tree16(const int32_t* path, int n_keep, std::string& err) {
     const OnDevice on_device(device_);
-    {
-        err = "verify: commit_tree16 requires STRATA_R9700_Q4=1 on gfx1201 or STRATA_KQP_CUDA=1 on CUDA";
-        return false;
-    }
     if (n_keep < 1 || n_keep > last_t_ || n_keep > kTreeCap || path == nullptr) {
         err = "verify: tree16 commit count out of range";
         return false;

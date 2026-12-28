@@ -1837,51 +1837,38 @@ void exit_if_gpu_fatal(const std::string& err) {
     if (!err.empty() && has_fatal_phrase(err)) exit_gpu_fatal(err);
 }
 
-// STRATA_PEER_AUTONOMOUS runs a window with no host in it (include/strata/core/peer_autonomous_policy.hpp says when that is right):
-// no STRATA_ADAPT_OVERLAP=1 (the window would not wait for the adaptive copies; FORCE does not override), a main card of sm_120
-// (FORCE overrides, for testers: the start never returned on sm_86 / sm_89 pairs), and every expert on one of the two cards (an
-// expert on neither is computed by nobody, so its rows would be stale or zero and the answer would differ; LOSSY accepts that).
+// STRATA_PEER_AUTONOMOUS runs a window with no host in it:
+// no STRATA_ADAPT_OVERLAP=1, and every expert on one of the two cards (or LOSSY=1 explicitly accepting partial coverage).
 // Otherwise one log line and the normal peer path.
 void peer_autonomous_guard(strata::mixture_of_experts::PeerExpertTier& peer, const std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert) {
     if (!peer.valid() || !peer.autonomous()) return;
     const auto env_on = [](const char* name) { const char* e = ::strata::program::RuntimeConfig::value(name); return e != nullptr && std::atoi(e) != 0; };
     const bool overlap = adapt_overlap();
-    const bool force = env_on("STRATA_PEER_AUTONOMOUS_FORCE");
     const bool lossy = env_on("STRATA_PEER_AUTONOMOUS_LOSSY");
     int64_t uncovered = 0;   // only counted when the verdict can depend on it
-    if (!overlap &&(force)&&!lossy      ) {
-        if (host_res.size() != (size_t) (n_layers * n_expert)) uncovered = -1;   // the primary's table is not per layer here: not judged
+    if (!overlap && !lossy) {
+        if (host_res.size() != (size_t) (n_layers * n_expert)) uncovered = -1;
         else
             for (int64_t l = 0; l < n_layers; ++l)
                 for (int64_t e = 0; e < n_expert; ++e)
                     if (host_res[(size_t) (l * n_expert + e)] < 0 && !peer.has(l, e)) ++uncovered;
     }
     using strata::core::PeerAutoVerdict;
-    const PeerAutoVerdict v = strata::core::peer_autonomous_decide(overlap, false, force, lossy, uncovered);
+    const PeerAutoVerdict v = strata::core::peer_autonomous_decide(overlap, lossy, uncovered);
     if (strata::core::peer_autonomous_on(v)) {
-        if (v == PeerAutoVerdict::OnForced)
-            std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_FORCE=1: the autonomous window runs on a main card that is not sm_120 "
-                                 "(its start never returned on 2x RTX 4090 and 2x RTX A6000)\n");
-        if (v == PeerAutoVerdict::OnLossy || (lossy && v == PeerAutoVerdict::OnForced))
+        if (v == PeerAutoVerdict::OnLossy || (lossy && v == PeerAutoVerdict::On))
             std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS_LOSSY=1: experts on neither card are left out of every window (this changes the answers)\n");
         return;
     }
     peer.set_autonomous(false);
-    switch (v) {
-    case PeerAutoVerdict::OffAdaptOverlap:
+    if (v == PeerAutoVerdict::OffAdaptOverlap) {
         std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS is off: it does not wait for the adaptive copies of STRATA_ADAPT_OVERLAP=1 to land; "
-                             "the normal peer path runs (STRATA_PEER_AUTONOMOUS_FORCE=1 does not override this)\n");
-        break;
-    case PeerAutoVerdict::OffNotSm120:
-        std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS is off: it is only enabled when the main card is sm_120 (Blackwell); "
-                             "the normal peer path runs instead (STRATA_PEER_AUTONOMOUS_FORCE=1 overrides, for testers)\n");
-        break;
-    default:
+                             "the normal peer path runs\n");
+    } else {
         std::fprintf(stderr, "strata peer: STRATA_PEER_AUTONOMOUS is off: %s (the host computes them; "
                              "STRATA_PEER_AUTONOMOUS_LOSSY=1 leaves them out instead)\n",
                      uncovered < 0 ? "the primary's residency table is not per layer"
                                    : (std::to_string((long long) uncovered) + " experts are on neither card").c_str());
-        break;
     }
 }
 

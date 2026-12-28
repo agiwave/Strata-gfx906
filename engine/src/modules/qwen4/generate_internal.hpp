@@ -139,7 +139,6 @@
 #include "rules/gated_proposal.hpp"
 #include "dflash2.hpp"
 #include "strata/core/r9700_q4_draft.hpp"
-#include "rules/draft_cap.hpp"
 #include "strata/kernels/r9700_suffix_sam.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "prefill/suffix_batch.hpp"
@@ -1072,7 +1071,6 @@ struct Options {
     bool draft_mtp_spec_set = false;   ///< --draft-mtp-spec was given: it is also the window the MTP runs when --draft dflash2 falls back to it (the wider --spec was for DFlash2)
     double draft_mtp_min_p = -1.0;   ///< --draft-mtp-min-p P: the MTP requests' --spec-min-p under --draft auto (-1 = --spec-min-p)
     int draft_cap = 0;   ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = by card class, see where the drafter loads)
-    bool bw_deep_spec = false;   ///< Blackwell cc 12.0 >= 22 GiB wide-window adaptive chained DFlash2 + LOOK (T up to 17)
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
